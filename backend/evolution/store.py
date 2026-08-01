@@ -48,6 +48,56 @@ CREATE TABLE IF NOT EXISTS feedback_events (
     FOREIGN KEY (paper_id) REFERENCES papers(paper_id)
 );
 
+CREATE TABLE IF NOT EXISTS paper_artifacts (
+    paper_id TEXT PRIMARY KEY,
+    source_url TEXT NOT NULL DEFAULT '',
+    pdf_path TEXT,
+    markdown_path TEXT,
+    text_path TEXT,
+    sha256 TEXT,
+    size_bytes INTEGER,
+    status TEXT NOT NULL,
+    parser TEXT,
+    downloaded_at TEXT,
+    processed_at TEXT,
+    retain_until TEXT,
+    error TEXT,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (paper_id) REFERENCES papers(paper_id)
+);
+
+CREATE TABLE IF NOT EXISTS document_sections (
+    section_id TEXT PRIMARY KEY,
+    paper_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    level INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    page_start INTEGER,
+    page_end INTEGER,
+    ordinal INTEGER NOT NULL,
+    FOREIGN KEY (paper_id) REFERENCES papers(paper_id)
+);
+
+CREATE TABLE IF NOT EXISTS document_chunks (
+    chunk_id TEXT PRIMARY KEY,
+    paper_id TEXT NOT NULL,
+    section_id TEXT,
+    content TEXT NOT NULL,
+    page_start INTEGER,
+    page_end INTEGER,
+    ordinal INTEGER NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    FOREIGN KEY (paper_id) REFERENCES papers(paper_id),
+    FOREIGN KEY (section_id) REFERENCES document_sections(section_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_paper_artifacts_status
+    ON paper_artifacts(status, retain_until);
+CREATE INDEX IF NOT EXISTS idx_document_sections_paper
+    ON document_sections(paper_id, ordinal);
+CREATE INDEX IF NOT EXISTS idx_document_chunks_paper
+    ON document_chunks(paper_id, ordinal);
+
 CREATE TABLE IF NOT EXISTS profiles (
     profile_id TEXT PRIMARY KEY,
     state_json TEXT NOT NULL,
