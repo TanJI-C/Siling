@@ -1,0 +1,35 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# The paper corpus and generated artifacts stay local.
+*.pdf
+*.docx
+*.pptx
+*.zip
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+Papers/
+AI4DB/
+secret/
+Card Cost Estimator/
+DataAgent/
+ICDE/
+NL2SQL/
+PIPE SQL/
+output/
+tmp/
+
+data/runtime/*
+!data/runtime/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+data/user/*
+!data/user/.gitkeep
+data/catalog/*
+!data/catalog/.gitkeep
+
+.DS_Store
