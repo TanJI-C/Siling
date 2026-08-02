@@ -46,6 +46,10 @@
         </div>
         <span id="listLoading" class="loading-indicator" hidden>加载中</span>
       </div>
+      <div class="selection-toolbar">
+        <span id="selectionMeta" class="muted">勾选论文后进行跨论文讨论</span>
+        <button id="clearSelection" class="text-button" type="button" disabled>清除选择</button>
+      </div>
       <div id="paperList" class="paper-list" aria-live="polite"></div>
       <div id="listEmpty" class="empty-state" hidden>
         <strong>没有匹配论文</strong>
@@ -86,8 +90,12 @@
           <button class="action-button event-button" type="button" data-event="starred" title="标记为重点论文">
             <span aria-hidden="true">★</span> 重点
           </button>
+          <button class="action-button event-button" type="button" data-event="not_relevant" title="减少相似论文推荐">
+            <span aria-hidden="true">×</span> 不相关
+          </button>
           <a id="pdfLink" class="secondary-button link-button" href="#" target="_blank" rel="noopener" hidden>打开 PDF</a>
           <a id="abstractLink" class="text-link" href="#" target="_blank" rel="noopener" hidden>原文页面</a>
+          <button id="addCurrentDiscussion" class="text-button" type="button">加入讨论</button>
         </div>
         <div id="eventMessage" class="message success-message" role="status" hidden></div>
 
@@ -110,6 +118,16 @@
           <p id="processingDetails" class="muted">尚未下载或解析 PDF。</p>
         </section>
 
+        <section id="documentSection" class="content-section document-section" aria-labelledby="documentHeading" hidden>
+          <div class="section-heading">
+            <h3 id="documentHeading">全文阅读</h3>
+            <button id="documentButton" class="secondary-button" type="button"><span aria-hidden="true">▤</span> 查看 Markdown</button>
+          </div>
+          <p id="documentMeta" class="muted">解析完成后可查看全文。</p>
+          <pre id="documentOutput" class="markdown-output" hidden></pre>
+          <div id="documentChunks" class="document-chunks" hidden></div>
+        </section>
+
         <section class="content-section analysis-section" aria-labelledby="analysisHeading">
           <div class="section-heading"><h3 id="analysisHeading">分析与讨论</h3></div>
           <div class="analysis-controls">
@@ -125,6 +143,25 @@
           </div>
           <div id="analysisError" class="message error-message" role="alert" hidden></div>
           <div id="analysisOutput" class="analysis-output" aria-live="polite">还没有分析结果。</div>
+        </section>
+
+        <section class="content-section discussion-section" aria-labelledby="discussionHeading">
+          <div class="section-heading">
+            <h3 id="discussionHeading">跨论文讨论</h3>
+            <span id="discussionSelectionMeta" class="muted">尚未选择论文</span>
+          </div>
+          <div class="analysis-controls">
+            <label for="discussionKind">任务</label>
+            <select id="discussionKind">
+              <option value="idea">Idea 发现</option>
+              <option value="insight">Insight 对比</option>
+              <option value="discussion">研究讨论</option>
+            </select>
+            <textarea id="discussionPrompt" rows="2" placeholder="例如：比较这些论文的共同假设，找出可验证的研究空白"></textarea>
+            <button id="discussionButton" class="primary-button" type="button"><span aria-hidden="true">✦</span> 开始讨论</button>
+          </div>
+          <div id="discussionError" class="message error-message" role="alert" hidden></div>
+          <div id="discussionOutput" class="analysis-output" aria-live="polite">选择论文并提出问题后开始。</div>
         </section>
       </article>
     </section>

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Research Library"
+  short_description: "Search, read, and discuss local research papers"
+  default_prompt: "Use $research-library to search the local paper library and discuss a paper with grounded citations."

@@ -103,7 +103,10 @@ class DocumentService:
         """Download and parse one paper, reusing a complete artifact when possible."""
         self.store.add_paper(paper)
         existing = self._artifact(paper.paper_id)
-        if not force and existing and existing["status"] == "processed" and self._outputs_exist(existing):
+        requested_url = paper.pdf_url or ""
+        existing_url = (existing["source_url"] if existing else "") or ""
+        source_changed = bool(requested_url and requested_url != existing_url)
+        if not force and not source_changed and existing and existing["status"] == "processed" and self._outputs_exist(existing):
             return self._load_parsed_document(paper, existing)
 
         output_dir = self.artifact_root / safe_filename(paper.paper_id)
@@ -112,8 +115,8 @@ class DocumentService:
         markdown_path = output_dir / "paper.md"
         text_path = output_dir / "paper.txt"
         source_url = paper.pdf_url or (existing["source_url"] if existing else "") or ""
-        downloaded_at = existing["downloaded_at"] if existing else None
-        retain_until = existing["retain_until"] if existing else None
+        downloaded_at = existing["downloaded_at"] if existing and not source_changed and not force else None
+        retain_until = existing["retain_until"] if existing and not source_changed and not force else None
         pdf_sha256 = existing["sha256"] if existing else None
         pdf_size = existing["size_bytes"] if existing else None
         parser_name = existing["parser"] if existing else None
@@ -123,6 +126,7 @@ class DocumentService:
                 paper,
                 source_url=source_url,
                 destination=pdf_path,
+                force=force or source_changed,
             )
             pdf_sha256 = download.sha256
             pdf_size = download.size_bytes
@@ -203,6 +207,38 @@ class DocumentService:
                 raise
             raise DocumentProcessingError(paper.paper_id, str(exc)) from exc
 
+    def status(self, paper: PaperRecord | str) -> dict[str, Any]:
+        """Return a small API-safe view of the latest processing state."""
+        paper_id = paper.paper_id if isinstance(paper, PaperRecord) else str(paper)
+        row = self._artifact(paper_id)
+        if row is None:
+            return {
+                "paper_id": paper_id,
+                "status": "not_downloaded",
+                "downloaded": False,
+                "parsed": False,
+            }
+        paths = {
+            column: str(self._path_from_row(row, column))
+            if self._path_from_row(row, column) is not None
+            else None
+            for column in ("pdf_path", "markdown_path", "text_path")
+        }
+        return {
+            "paper_id": paper_id,
+            "status": row["status"],
+            "downloaded": bool(paths["pdf_path"] and Path(paths["pdf_path"]).is_file()),
+            "parsed": row["status"] == "processed" and bool(
+                paths["markdown_path"] and Path(paths["markdown_path"]).is_file()
+            ),
+            **paths,
+            "parser": row["parser"],
+            "downloaded_at": row["downloaded_at"],
+            "processed_at": row["processed_at"],
+            "retain_until": row["retain_until"],
+            "error": row["error"],
+        }
+
     def cleanup_expired(self, now: str | None = None) -> dict[str, Any]:
         """Remove expired arXiv files and derived rows while keeping paper metadata."""
         cutoff = _parse_time(now or utc_now())
@@ -268,6 +304,11 @@ class DocumentService:
                 self.store.connection.execute(
                     "DELETE FROM document_sections WHERE paper_id = ?", (row["paper_id"],)
                 )
+                if self._has_table("document_embeddings"):
+                    self.store.connection.execute(
+                        "DELETE FROM document_embeddings WHERE chunk_id NOT IN "
+                        "(SELECT chunk_id FROM document_chunks)",
+                    )
                 self.store.connection.execute(
                     "DELETE FROM paper_artifacts WHERE paper_id = ?", (row["paper_id"],)
                 )
@@ -282,16 +323,19 @@ class DocumentService:
         *,
         source_url: str,
         destination: Path,
+        force: bool = False,
     ) -> DownloadResult:
         if source_url:
             return self.downloader.download(
                 source_url,
                 destination,
                 paper_id=paper.paper_id,
+                force=force,
             )
         if not paper.path:
             raise ValueError("paper has neither pdf_url nor local path")
-        source = Path(paper.path).expanduser().resolve()
+        source_path = Path(paper.path).expanduser()
+        source = (self.root / source_path).resolve() if not source_path.is_absolute() else source_path.resolve()
         if not source.is_file():
             raise FileNotFoundError(source)
         if source == destination.resolve():
@@ -322,6 +366,12 @@ class DocumentService:
     ) -> None:
         now = utc_now()
         with self.store.connection:
+            if self._has_table("document_embeddings"):
+                self.store.connection.execute(
+                    "DELETE FROM document_embeddings WHERE chunk_id IN "
+                    "(SELECT chunk_id FROM document_chunks WHERE paper_id = ?)",
+                    (paper.paper_id,),
+                )
             self.store.connection.execute(
                 "DELETE FROM document_chunks WHERE paper_id = ?", (paper.paper_id,)
             )
@@ -541,12 +591,18 @@ class DocumentService:
         row = self.store.connection.execute(
             """
             SELECT 1 FROM feedback_events
-            WHERE paper_id = ? AND LOWER(event_type) IN ('saved', 'starred')
+            WHERE paper_id = ? AND LOWER(event_type) IN ('liked', 'saved', 'starred')
             LIMIT 1
             """,
             (paper_id,),
         ).fetchone()
         return row is not None
+
+    def _has_table(self, table: str) -> bool:
+        return self.store.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table,),
+        ).fetchone() is not None
 
     def _remove_artifact_file(self, path: Path) -> None:
         resolved = path.resolve()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Any, Iterable, Protocol
 
 from .adapters import MemoryMirror, build_mirrors_from_env
@@ -202,10 +203,12 @@ class MemoryService:
                     "error": str(exc)[:500],
                 })
 
+        document_error = self._sync_document_memory()
         return {
             "accepted": accepted,
             "merged": merged,
             "errors": errors,
+            "document_memory_error": document_error,
             "warnings": list(self.warnings),
         }
 
@@ -215,11 +218,13 @@ class MemoryService:
             raise ValueError(f"unknown proposal_id: {proposal_id}")
         memory = self.store.apply_memory_proposal(proposal_id)
         mirror_errors = self._mirror(memory)
+        document_error = self._sync_document_memory()
         return {
             "proposal_id": proposal_id,
             "memory": memory.to_dict() if memory else None,
             "manual": True,
             "mirror_errors": mirror_errors,
+            "document_memory_error": document_error,
         }
 
     def reject(self, proposal_id: str, reason: str = "") -> dict[str, Any]:
@@ -229,7 +234,48 @@ class MemoryService:
         if proposal.status != "pending":
             raise ValueError(f"proposal is not pending: {proposal.status}")
         self.store.reject_memory_proposal(proposal_id, reason)
-        return {"proposal_id": proposal_id, "status": "rejected", "reason": reason}
+        return {
+            "proposal_id": proposal_id,
+            "status": "rejected",
+            "reason": reason,
+            "document_memory_error": self._sync_document_memory(),
+        }
+
+    def _sync_document_memory(self) -> str | None:
+        """Mirror auditable SQLite state into a human-editable Markdown file."""
+        try:
+            from .document_memory import DocumentMemory
+
+            path = Path(
+                os.getenv(
+                    "LIBRARY_MEMORY_PATH",
+                    str(Path(__file__).resolve().parents[2] / "data" / "user" / "memory.md"),
+                )
+            )
+            accepted = [
+                item.to_dict()
+                for item in self.store.list_memory_items(
+                    profile_id=self.profile_id,
+                    status=None,
+                    limit=1000,
+                )
+            ]
+            proposals = [
+                item.to_dict()
+                for item in self.store.list_memory_proposals(
+                    profile_id=self.profile_id,
+                    status=None,
+                    limit=1000,
+                )
+            ]
+            DocumentMemory(path).save({
+                "accepted_memories": accepted,
+                "pending_proposals": proposals,
+            })
+            return None
+        except Exception as exc:
+            # The Markdown mirror is derived state and must never roll back SQLite.
+            return str(exc)[:500]
 
     def _support_count(self, proposal: MemoryProposal) -> int:
         candidates = [proposal, *self.store.list_supporting_proposals(proposal)]

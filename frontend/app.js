@@ -10,6 +10,7 @@
     hasMore: false,
     papers: [],
     selectedId: null,
+    discussionIds: new Set(),
     detail: null,
     memory: null,
   };
@@ -63,6 +64,13 @@
   function text(value, fallback) {
     const result = value == null ? "" : String(value).trim();
     return result || (fallback || "-");
+  }
+
+  function displayPath(value) {
+    const result = text(value, "");
+    if (!result) return "";
+    const parts = result.split(/[\\/]+/).filter(Boolean);
+    return parts.length > 2 ? `.../${parts.slice(-2).join("/")}` : result;
   }
 
   function safeUrl(value) {
@@ -153,16 +161,40 @@
       const selected = paper.paper_id === state.selectedId;
       const tags = (paper.tags || []).slice(0, 3).map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join("");
       const score = paper.score == null ? "" : `<span class="score">${Number(paper.score).toFixed(2)}</span>`;
-      return `<button class="paper-item ${selected ? "selected" : ""}" type="button" data-paper-id="${escapeHtml(paper.paper_id)}">
-        <span class="paper-item-title">${escapeHtml(text(paper.title, "无标题"))}</span>
-        <span class="paper-item-meta">${escapeHtml(text((paper.authors || []).slice(0, 2).join(", "), "作者未知"))} ${score}</span>
-        <span class="paper-item-snippet">${escapeHtml(text(paper.snippet || paper.abstract, "暂无摘要"))}</span>
-        <span class="tag-row">${tags}</span>
-      </button>`;
+      const checked = state.discussionIds.has(paper.paper_id);
+      return `<div class="paper-item-row">
+        <label class="paper-select" title="选择用于跨论文讨论">
+          <input class="paper-checkbox" type="checkbox" data-paper-id="${escapeHtml(paper.paper_id)}" ${checked ? "checked" : ""} aria-label="选择 ${escapeHtml(text(paper.title, "这篇论文"))}">
+        </label>
+        <button class="paper-item ${selected ? "selected" : ""}" type="button" data-paper-id="${escapeHtml(paper.paper_id)}">
+          <span class="paper-item-title">${escapeHtml(text(paper.title, "无标题"))}</span>
+          <span class="paper-item-meta">${escapeHtml(text((paper.authors || []).slice(0, 2).join(", "), "作者未知"))} ${score}</span>
+          <span class="paper-item-snippet">${escapeHtml(text(paper.snippet || paper.abstract, "暂无摘要"))}</span>
+          <span class="tag-row">${tags}</span>
+        </button>
+      </div>`;
     }).join("");
     $$(".paper-item").forEach((button) => {
       button.addEventListener("click", () => selectPaper(button.dataset.paperId));
     });
+    $$(".paper-checkbox").forEach((checkbox) => {
+      checkbox.addEventListener("click", (event) => event.stopPropagation());
+      checkbox.addEventListener("change", () => {
+        const paperId = checkbox.dataset.paperId;
+        if (checkbox.checked) state.discussionIds.add(paperId);
+        else state.discussionIds.delete(paperId);
+        updateDiscussionSelection();
+      });
+    });
+    updateDiscussionSelection();
+  }
+
+  function updateDiscussionSelection() {
+    const count = state.discussionIds.size;
+    const label = count ? `已选择 ${count} 篇论文` : "勾选论文后进行跨论文讨论";
+    $("#selectionMeta").textContent = label;
+    $("#discussionSelectionMeta").textContent = count ? `${count} 篇论文` : "尚未选择论文";
+    $("#clearSelection").disabled = count === 0;
   }
 
   async function loadPapers(selectFirst) {
@@ -208,9 +240,19 @@
     abstract.href = safeUrl(links.abstract || links.external);
     abstract.hidden = !(links.abstract || links.external);
     renderProcessing(detail.processing || {});
+    $("#documentOutput").hidden = true;
+    $("#documentChunks").hidden = true;
+    $("#documentOutput").textContent = "";
+    $("#documentChunks").innerHTML = "";
+    $("#documentMeta").textContent = detail.processing && detail.processing.parsed
+      ? "解析完成，可加载 Markdown 全文。"
+      : "解析完成后可查看全文。";
     showMessage("#eventMessage", "", false);
     $("#analysisOutput").textContent = "还没有分析结果。";
     showMessage("#analysisError", "", false);
+    showMessage("#discussionError", "", false);
+    $("#discussionOutput").textContent = "选择论文并提出问题后开始。";
+    updateDiscussionSelection();
   }
 
   function renderProcessing(processing) {
@@ -219,11 +261,13 @@
     badge.textContent = status;
     badge.className = `status-badge ${processing.parsed ? "status-good" : processing.downloaded ? "status-warn" : "status-neutral"}`;
     const details = [];
-    if (processing.path) details.push(`文件：${processing.path}`);
+    if (processing.pdf_path || processing.path) details.push(`PDF：${displayPath(processing.pdf_path || processing.path)}`);
+    if (processing.markdown_path) details.push(`Markdown：${displayPath(processing.markdown_path)}`);
     if (processing.parser) details.push(`解析器：${processing.parser}`);
     if (processing.page_count) details.push(`页数：${processing.page_count}`);
     if (processing.error) details.push(`错误：${processing.error}`);
     $("#processingDetails").textContent = details.join(" · ") || "尚未下载或解析 PDF。";
+    $("#documentSection").hidden = !processing.parsed;
   }
 
   async function selectPaper(paperId) {
@@ -265,7 +309,32 @@
     try {
       const result = await api(`/api/papers/${encodeURIComponent(state.selectedId)}/process`, jsonOptions("POST", {}));
       renderProcessing(Object.assign({ status: "processed", parsed: true }, result.document || {}));
+      await loadDocument();
       showToast("PDF 处理完成", false);
+    } catch (error) {
+      showMessage("#processingDetails", error.message, true);
+      showToast(error.message, true);
+    } finally {
+      setBusy(button, false);
+    }
+  }
+
+  async function loadDocument() {
+    if (!state.selectedId) return;
+    const button = $("#documentButton");
+    setBusy(button, true, "加载全文");
+    try {
+      const document = await api(`/api/papers/${encodeURIComponent(state.selectedId)}/document`);
+      $("#documentOutput").textContent = document.markdown || "没有可显示的 Markdown 内容。";
+      $("#documentOutput").hidden = false;
+      const chunks = document.chunks || [];
+      $("#documentMeta").textContent = `${chunks.length} 个带页码引用的文本块`;
+      $("#documentChunks").innerHTML = chunks.map((chunk) => `<article class="document-chunk">
+        <div class="document-chunk-meta">${escapeHtml(text(chunk.chunk_id, "chunk"))} · 第 ${escapeHtml(text(chunk.page_start, "?"))}-${escapeHtml(text(chunk.page_end, "?"))} 页</div>
+        <p>${escapeHtml(text(chunk.content, ""))}</p>
+      </article>`).join("");
+      $("#documentChunks").hidden = chunks.length === 0;
+      recordEvent("viewed", { source: "markdown" });
     } catch (error) {
       showMessage("#processingDetails", error.message, true);
       showToast(error.message, true);
@@ -301,6 +370,50 @@
     }
   }
 
+  function addCurrentToDiscussion() {
+    if (!state.selectedId) return;
+    state.discussionIds.add(state.selectedId);
+    renderPapers({
+      items: state.papers,
+      total: state.total,
+      has_more: state.hasMore,
+      query: state.query,
+      retrieval: state.query ? "service" : "metadata",
+    });
+    showToast("已加入跨论文讨论", false);
+  }
+
+  function renderDiscussion(result) {
+    const value = result && result.analysis;
+    $("#discussionOutput").textContent = typeof value === "string"
+      ? value
+      : JSON.stringify(value == null ? result : value, null, 2);
+  }
+
+  async function runDiscussion() {
+    const query = $("#discussionPrompt").value.trim();
+    const paperIds = Array.from(state.discussionIds);
+    if (!paperIds.length && state.selectedId) paperIds.push(state.selectedId);
+    if (!paperIds.length || !query) {
+      showMessage("#discussionError", "请先选择论文并填写讨论问题", true);
+      return;
+    }
+    const button = $("#discussionButton");
+    setBusy(button, true, "讨论中");
+    showMessage("#discussionError", "", false);
+    try {
+      renderDiscussion(await api("/api/analysis", jsonOptions("POST", {
+        paper_ids: paperIds,
+        query,
+        kind: $("#discussionKind").value,
+      })));
+    } catch (error) {
+      showMessage("#discussionError", error.message, true);
+    } finally {
+      setBusy(button, false);
+    }
+  }
+
   function memoryData(data) {
     if (data && data.memory && typeof data.memory === "object" && !Array.isArray(data.memory)) {
       return Object.assign({}, data, data.memory);
@@ -310,7 +423,10 @@
 
   function renderMemory(data) {
     state.memory = memoryData(data);
-    const items = state.memory.items || state.memory.memories || [];
+    const items = state.memory.items
+      || state.memory.memories
+      || state.memory.accepted_memories
+      || [];
     $("#memoryMeta").textContent = state.memory.version == null
       ? `${items.length} 条记忆`
       : `版本 ${state.memory.version} · ${items.length} 条记忆`;
@@ -405,9 +521,16 @@
         loadPapers(true);
       }
     });
+    $("#clearSelection").addEventListener("click", () => {
+      state.discussionIds.clear();
+      renderPapers({ items: state.papers, total: state.total, has_more: state.hasMore, query: state.query, retrieval: state.query ? "service" : "metadata" });
+    });
     $$(".event-button").forEach((button) => button.addEventListener("click", () => recordEvent(button.dataset.event)));
+    $("#addCurrentDiscussion").addEventListener("click", addCurrentToDiscussion);
     $("#processButton").addEventListener("click", processPaper);
+    $("#documentButton").addEventListener("click", loadDocument);
     $("#analysisButton").addEventListener("click", runAnalysis);
+    $("#discussionButton").addEventListener("click", runDiscussion);
     $("#memoryForm").addEventListener("submit", saveMemory);
     $("#correctionForm").addEventListener("submit", submitCorrection);
     document.addEventListener("keydown", (event) => {

@@ -362,6 +362,8 @@ class LibraryWebApp:
                 return self._json(200, self._success(self._record_event(parts[1], body)))
             if len(parts) == 3 and parts[2] == "process" and method == "POST":
                 return self._json(200, self._success(self._process_paper(parts[1], body)))
+            if len(parts) == 3 and parts[2] == "document" and method == "GET":
+                return self._json(200, self._success(self._paper_document(parts[1])))
         if parts == ["memory"]:
             if method == "GET":
                 return self._json(200, self._success(self._get_memory(query)))
@@ -672,6 +674,55 @@ class LibraryWebApp:
             raise WebError(502, "processing_failed", str(exc)[:500]) from exc
         return {"paper_id": paper_id, "force": force, "document": _jsonable(result)}
 
+    def _paper_document(self, paper_id: str) -> dict[str, Any]:
+        """Return parsed Markdown and source-positioned chunks for local reading."""
+        paper = self._get_store_paper(paper_id)
+        if paper is None:
+            raise WebError(404, "paper_not_found", f"paper not found: {paper_id}")
+        service, _service_error = self.dependencies.resolve_service("document")
+        status = self._processing_status(paper)
+        markdown = ""
+        markdown_path = status.get("markdown_path") if isinstance(status, Mapping) else None
+        if markdown_path:
+            try:
+                markdown_file = Path(markdown_path).resolve()
+                root = Path(getattr(service, "artifact_root", markdown_file.parent)).resolve()
+                markdown_file.relative_to(root)
+                markdown = markdown_file.read_text(encoding="utf-8")
+            except (OSError, ValueError):
+                markdown = ""
+        chunks: list[dict[str, Any]] = []
+        connection = getattr(self.dependencies.store, "connection", None)
+        if connection is not None:
+            table = connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='document_chunks'"
+            ).fetchone()
+            if table is not None:
+                rows = connection.execute(
+                    "SELECT chunk_id, section_id, content, page_start, page_end, ordinal "
+                    "FROM document_chunks WHERE paper_id = ? ORDER BY ordinal",
+                    (paper_id,),
+                ).fetchall()
+                chunks = [
+                    {
+                        "chunk_id": row["chunk_id"],
+                        "section_id": row["section_id"],
+                        "content": row["content"],
+                        "page_start": row["page_start"],
+                        "page_end": row["page_end"],
+                        "ordinal": row["ordinal"],
+                    }
+                    for row in rows
+                ]
+        if not markdown and chunks:
+            markdown = "\n\n".join(item["content"] for item in chunks)
+        return {
+            "paper_id": paper_id,
+            "status": status,
+            "markdown": markdown,
+            "chunks": chunks,
+        }
+
     def _get_memory(self, query: Mapping[str, list[str]]) -> dict[str, Any]:
         profile_id = query.get("profile_id", [self.dependencies.profile_id])[0]
         limit = _parse_int(query.get("limit", [None])[0], 100, minimum=1, maximum=500)
@@ -844,10 +895,12 @@ class LibraryWebApp:
     def _analyze(self, body: bytes) -> dict[str, Any]:
         payload = self._read_json_object(body)
         paper_id = str(payload.get("paper_id", "")).strip()
-        if not paper_id:
-            raise WebError(400, "invalid_parameter", "paper_id is required")
-        paper = self._get_store_paper(paper_id)
-        if paper is None:
+        paper_ids = [str(item).strip() for item in payload.get("paper_ids", []) if str(item).strip()]
+        query_text = str(payload.get("query", payload.get("question", ""))).strip()
+        if not paper_id and not (paper_ids and query_text):
+            raise WebError(400, "invalid_parameter", "paper_id or (paper_ids and query) is required")
+        paper = self._get_store_paper(paper_id) if paper_id else None
+        if paper_id and paper is None:
             raise WebError(404, "paper_not_found", f"paper not found: {paper_id}")
         service, service_error = self.dependencies.resolve_service("analysis")
         if service is None:
@@ -865,25 +918,34 @@ class LibraryWebApp:
         request = dict(payload)
         request.update({"paper_id": paper_id, "kind": kind, "prompt": prompt})
         try:
-            result = _invoke(
-                analyze,
-                [
-                    ((paper,), {"prompt": prompt, "mode": kind, "request": request}),
-                    ((paper,), {"prompt": prompt, "kind": kind}),
-                    ((paper,), {"prompt": prompt, "mode": kind}),
-                    ((paper_id,), {"kind": kind, "force": bool(payload.get("force", False))}),
-                    ((paper_id,), {"kind": kind}),
-                    ((paper, request), {}),
-                    ((), {"paper": paper, "request": request}),
-                    ((), {"paper_id": paper_id, "prompt": prompt, "mode": kind}),
-                    ((paper,), {}),
-                    ((request,), {}),
-                ],
-            )
+            if paper_ids and query_text and hasattr(service, "discuss"):
+                result = _invoke(
+                    service.discuss,
+                    [
+                        ((query_text, paper_ids), {"kind": kind}),
+                        ((query_text, paper_ids), {}),
+                    ],
+                )
+            else:
+                result = _invoke(
+                    analyze,
+                    [
+                        ((paper_id,), {"kind": kind, "force": bool(payload.get("force", False))}),
+                        ((paper_id,), {"kind": kind}),
+                        ((paper,), {"prompt": prompt, "mode": kind, "request": request}),
+                        ((paper,), {"prompt": prompt, "mode": kind}),
+                        ((paper,), {"prompt": prompt, "kind": kind}),
+                        ((paper_id,), {}),
+                        ((paper,), {}),
+                        ((request,), {}),
+                    ],
+                )
         except Exception as exc:
             raise WebError(502, "analysis_failed", str(exc)[:500]) from exc
         return {
-            "paper_id": paper_id,
+            "paper_id": paper_id or None,
+            "paper_ids": paper_ids,
+            "query": query_text,
             "kind": kind,
             "prompt": prompt,
             "analysis": _jsonable(result),

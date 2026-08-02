@@ -10,6 +10,7 @@ from backend.evolution.engine import EvolutionEngine
 from backend.evolution.memory import MemoryService
 from backend.evolution.models import PaperRecord
 from backend.evolution.store import SQLiteStore
+from backend.config import LibraryConfig
 from backend.sources.arxiv import ArxivConfig, ArxivSource, configured_sources
 from backend.worker import run_once, serve_forever
 
@@ -55,6 +56,31 @@ def build_parser() -> argparse.ArgumentParser:
     recommend.add_argument("--limit", type=int, default=10)
     recommend.add_argument("--include-seen", action="store_true")
 
+    search_papers = sub.add_parser("search")
+    search_papers.add_argument("--query", required=True)
+    search_papers.add_argument("--mode", choices=["keyword", "semantic", "hybrid"], default="hybrid")
+    search_papers.add_argument("--limit", type=int, default=20)
+
+    process = sub.add_parser("process")
+    process.add_argument("--paper-id", required=True)
+    process.add_argument("--force", action="store_true")
+
+    analyze = sub.add_parser("analyze")
+    analyze.add_argument("--paper-id", required=True)
+    analyze.add_argument(
+        "--kind",
+        choices=["summary", "deep_analysis", "idea", "insight", "discussion"],
+        default="summary",
+    )
+    analyze.add_argument("--force", action="store_true")
+
+    cleanup = sub.add_parser("cleanup")
+    cleanup.add_argument("--retention-days", type=int)
+
+    web = sub.add_parser("web")
+    web.add_argument("--host")
+    web.add_argument("--port", type=int)
+
     profile = sub.add_parser("profile")
     profile.add_argument("--top", type=int, default=20)
 
@@ -70,6 +96,9 @@ def build_parser() -> argparse.ArgumentParser:
     worker.add_argument("--arxiv-lookback-days", type=float)
     worker.add_argument("--arxiv-page-size", type=int)
     worker.add_argument("--arxiv-max-pages", type=int)
+    worker.add_argument("--no-download", action="store_true")
+    worker.add_argument("--no-analysis", action="store_true")
+    worker.add_argument("--retention-days", type=int)
 
     memory = sub.add_parser("memory")
     memory.add_argument("--profile-id", default="default")
@@ -153,6 +182,73 @@ def main() -> None:
         print(json.dumps({"run_id": run_id, "recommendations": [item.to_dict() for item in recommendations]}, ensure_ascii=False))
         return
 
+    if args.command == "search":
+        from backend.contracts import SearchQuery
+        from backend.search.service import LibrarySearchService
+
+        with SQLiteStore(args.db) as store:
+            hits = LibrarySearchService(store).search(SearchQuery(
+                text=args.query,
+                mode=args.mode,
+                limit=max(1, args.limit),
+            ))
+        print(json.dumps([hit.__dict__ for hit in hits], ensure_ascii=False, default=str))
+        return
+
+    if args.command == "process":
+        from backend.documents.service import DocumentService
+
+        config = LibraryConfig.from_environment(ROOT)
+        with SQLiteStore(args.db) as store:
+            paper = store.get_paper(args.paper_id)
+            if paper is None:
+                raise SystemExit(f"unknown paper_id: {args.paper_id}")
+            result = DocumentService(
+                store,
+                root=config.root,
+                retention_days=config.retention_days,
+            ).process(paper, force=args.force)
+        print(json.dumps(result, ensure_ascii=False, default=str))
+        return
+
+    if args.command == "analyze":
+        from backend.analysis.service import PaperAnalysisService
+
+        with SQLiteStore(args.db) as store:
+            result = PaperAnalysisService(store).analyze(
+                args.paper_id,
+                kind=args.kind,
+                force=args.force,
+            )
+        print(json.dumps(result, ensure_ascii=False, default=str))
+        return
+
+    if args.command == "cleanup":
+        from backend.documents.service import DocumentService
+
+        config = LibraryConfig.from_environment(ROOT)
+        retention_days = args.retention_days or config.retention_days
+        with SQLiteStore(args.db) as store:
+            result = DocumentService(
+                store,
+                root=config.root,
+                retention_days=retention_days,
+            ).cleanup_expired()
+        print(json.dumps(result, ensure_ascii=False, default=str))
+        return
+
+    if args.command == "web":
+        from backend.web import serve
+
+        config = LibraryConfig.from_environment(ROOT)
+        serve(
+            host=args.host or config.web_host,
+            port=args.port or config.web_port,
+            db_path=args.db,
+            root=config.root / "frontend",
+        )
+        return
+
     if args.command == "profile":
         with SQLiteStore(args.db) as store:
             state, version = store.load_profile()
@@ -179,13 +275,34 @@ def main() -> None:
 
     if args.command == "worker":
         sources = () if args.no_arxiv else _arxiv_sources(args)
+        config = LibraryConfig.from_environment(ROOT)
+        auto_download = config.auto_download and not args.no_download
+        auto_analysis = config.auto_analysis and not args.no_analysis
+        retention_days = args.retention_days or config.retention_days
         if args.once:
             print(json.dumps(
-                run_once(args.db, sources=sources, limit=args.limit),
+                run_once(
+                    args.db,
+                    sources=sources,
+                    limit=args.limit,
+                    auto_download=auto_download,
+                    auto_analysis=auto_analysis,
+                    retention_days=retention_days,
+                    project_root=config.root,
+                ),
                 ensure_ascii=False,
             ))
         else:
-            serve_forever(args.db, args.interval, args.limit, sources=sources)
+            serve_forever(
+                args.db,
+                args.interval,
+                args.limit,
+                sources=sources,
+                auto_download=auto_download,
+                auto_analysis=auto_analysis,
+                retention_days=retention_days,
+                project_root=config.root,
+            )
         return
 
     if args.command == "memory":

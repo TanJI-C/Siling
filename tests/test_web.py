@@ -58,6 +58,9 @@ class FakeAnalysisService:
     def analyze(self, paper: PaperRecord, prompt: str = "", mode: str = "summary") -> dict:
         return {"title": paper.title, "mode": mode, "prompt": prompt, "answer": "test analysis"}
 
+    def discuss(self, query: str, paper_ids: list[str], kind: str = "idea") -> dict:
+        return {"query": query, "paper_ids": paper_ids, "mode": kind, "answer": "test discussion"}
+
 
 class FakeDocumentMemory:
     def __init__(self):
@@ -257,6 +260,38 @@ class WebApiTests(unittest.TestCase):
         status, payload = self.request("/api/papers/missing")
         self.assertEqual(status, 404)
         self.assertEqual(payload["error"]["code"], "paper_not_found")
+
+    def test_document_endpoint_returns_markdown_chunks(self) -> None:
+        self.store.connection.execute(
+            """
+            INSERT INTO document_chunks
+                (chunk_id, paper_id, section_id, content, page_start, page_end, ordinal, metadata_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("p1-chunk-1", "p1", None, "## Method\nA source-positioned chunk.", 2, 3, 1, "{}"),
+        )
+        self.store.connection.commit()
+
+        status, payload = self.request("/api/papers/p1/document")
+        self.assertEqual(status, 200)
+        document = payload["data"]
+        self.assertIn("A source-positioned chunk", document["markdown"])
+        self.assertEqual(document["chunks"][0]["page_start"], 2)
+
+    def test_cross_paper_discussion_uses_discuss_contract(self) -> None:
+        status, payload = self.request(
+            "/api/analysis",
+            "POST",
+            {
+                "paper_ids": ["p1", "p2"],
+                "query": "compare the optimization ideas",
+                "kind": "insight",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertIsNone(payload["data"]["paper_id"])
+        self.assertEqual(payload["data"]["analysis"]["mode"], "insight")
+        self.assertEqual(payload["data"]["analysis"]["paper_ids"], ["p1", "p2"])
 
     def test_stable_serve_entrypoint_has_expected_defaults(self) -> None:
         self.assertEqual(serve.__defaults__, ("127.0.0.1", 8787, DEFAULT_DB_PATH, DEFAULT_FRONTEND_DIR))
