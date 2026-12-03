@@ -1,0 +1,775 @@
+import React, { useState, useEffect, useRef, useCallback } from 'react'
+import { Markdown } from './markdown.jsx'
+import { ResearchDesk } from './research-desk.jsx'
+import { ReadingList, taskKind } from './queue-view.jsx'
+import { AgentWorkspace, AgentToggle, PrimaryConversation, useAgentPage } from './agent-workspace.jsx'
+import { diffLines } from 'diff'
+
+async function request(session, op, options = {}, signal) {
+  const res = await fetch('api/library.workspace', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session, op, ...options }),
+    signal,
+  })
+  const data = await res.json()
+  if (!res.ok) throw new Error(data.error || '工作台连接失败')
+  return data
+}
+const date = (v) => v?.slice(0, 10)
+const axes = [
+  ['Problem', '研究问题'],
+  ['Core Idea', '核心机制'],
+  ['Research Delta', '技术增量'],
+  ['Key Findings', '实验发现'],
+  ['Scope & Limitations', '适用边界'],
+]
+const selectedTitles = (data, cache) =>
+  data.state.selected.map((id) => cache.get(id)?.shortTitle || cache.get(id)?.title || id)
+function Papers({ data, act, busy }) {
+  const [q, setQ] = useState(data.state.query)
+  useEffect(() => setQ(data.state.query), [data.state.query])
+  return (
+    <>
+      <div className="lw-heading">
+        <div>
+          <h1>论文研读</h1>
+        </div>
+        <span>
+          {data.groups} 篇论文 · {data.notes} 份笔记
+        </span>
+      </div>
+      <form
+        className="lw-search"
+        onSubmit={(e) => {
+          e.preventDefault()
+          act('search', { query: q })
+        }}
+      >
+        <input
+          aria-label="检索阅读笔记"
+          placeholder="搜索论文、方法或研究问题"
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+        />
+        <button disabled={busy}>检索</button>
+      </form>
+      <div className="lw-listhead">
+        <b>
+          {data.state.query ? '检索结果' : '阅读档案'} <small>{data.items.length}</small>
+        </b>
+        <span>按论文归组</span>
+      </div>
+      {data.warnings.length > 0 && <p role="status">有 {data.warnings.length} 份文件暂时无法读取。</p>}
+      {data.items.map((r) => (
+        <div className="lw-row" key={r.id}>
+          <input
+            type="checkbox"
+            aria-label={'选择 ' + r.title}
+            checked={data.state.selected.includes(r.id)}
+            disabled={busy || (data.state.selected.length >= 4 && !data.state.selected.includes(r.id))}
+            onChange={(e) =>
+              act('select', {
+                ids: e.target.checked
+                  ? [...data.state.selected, r.id]
+                  : data.state.selected.filter((x) => x !== r.id),
+              })
+            }
+          />
+          <button className="lw-rowbody" onClick={() => act('read', { id: r.id })}>
+            <span className="lw-meta">
+              {date(r.date)}　·　{r.structured ? 'First Impression' : '阅读导读'}　·　{r.versions} 份笔记
+            </span>
+            <strong>{r.title}</strong>
+            <span className="lw-excerpt">{r.summary || r.noteTitle}</span>
+          </button>
+        </div>
+      ))}
+      {!data.items.length && (
+        <p className="lw-empty">没有匹配的阅读笔记。试试论文简称、英文方法名或中文研究问题。</p>
+      )}
+    </>
+  )
+}
+function Reader({ note, act, state }) {
+  const [q, setQ] = useState(state.evidence?.query || '')
+  if (!note) return <p role="status">正在读取笔记…</p>
+  return (
+    <>
+      <button className="lw-link" onClick={() => act('browse')}>
+        ← 阅读档案
+      </button>
+      <h1>{note.title}</h1>
+      <div className="lw-tools">
+        <select
+          aria-label="阅读笔记版本"
+          value={note.id}
+          onChange={(e) => act('read', { id: e.target.value })}
+        >
+          {note.versions.map((v) => (
+            <option key={v.id} value={v.id}>
+              {date(v.date)} · {v.title}
+            </option>
+          ))}
+        </select>
+        {note.paperUrl && (
+          <a href={note.paperUrl} target="_blank" rel="noreferrer">
+            论文原文 ↗
+          </a>
+        )}
+      </div>
+      <div className="lw-file">{note.source}</div>
+      {note.warning && <p>{note.warning}</p>}
+      <details className="lw-evidence" open={state.evidence ? true : undefined}>
+        <summary>核对原文片段</summary>
+        <form
+          className="lw-search"
+          onSubmit={(e) => {
+            e.preventDefault()
+            act('evidence', { id: note.id, query: q })
+          }}
+        >
+          <input
+            aria-label="原文检索词"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            placeholder="输入原文术语，如 ablation"
+          />
+          <button disabled={!q.trim()}>查原文</button>
+        </form>
+        {state.evidence?.status && <p role="status">{state.evidence.status}</p>}
+        {state.evidence?.items.map((v, i) => (
+          <blockquote key={v.chunk_id + i}>
+            <strong>{v.section || '原文片段'}</strong>
+            <p>{v.text}</p>
+            <small>
+              {v.paper_id} ·{' '}
+              {v.source ? (
+                v.source + ' · 第 ' + v.line + ' 行'
+              ) : (
+                <>
+                  {v.page_start != null
+                    ? 'p. ' +
+                      v.page_start +
+                      (v.page_end && v.page_end !== v.page_start ? '–' + v.page_end : '')
+                    : '页码未提供'}{' '}
+                  · {v.chunk_id}
+                </>
+              )}
+            </small>
+          </blockquote>
+        ))}
+      </details>
+      <Markdown text={note.markdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '')} />
+    </>
+  )
+}
+function Matrix({ rows, act }) {
+  if (!rows) return <p role="status">正在读取比较材料…</p>
+  const structured = rows.some((r) => r.structured)
+  const dimensions = structured
+    ? axes
+    : [
+        ['summary', '笔记摘录'],
+        ['question', '阅读问题'],
+      ]
+  return (
+    <>
+      <h1>论文比较</h1>
+      <p className="lw-sub">并排核对笔记中的记录。点论文标题可阅读全文、查询原文证据。</p>
+      <div className="lw-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>对照维度</th>
+              {rows.map((r) => (
+                <th key={r.id}>
+                  <button className="lw-link" onClick={() => act('read', { id: r.id })}>
+                    {r.title}
+                  </button>
+                  <small>{r.structured ? 'First Impression' : '历史导读'}</small>
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {dimensions.map(([k, n]) => (
+              <tr key={k}>
+                <th>{n}</th>
+                {rows.map((r) => (
+                  <td key={r.id}>{r.axes[k] || r[k] || '笔记未单列'}</td>
+                ))}
+              </tr>
+            ))}
+            {structured && rows.some((r) => !r.structured) && (
+              <tr>
+                <th>旧版笔记摘录</th>
+                {rows.map((r) => (
+                  <td key={r.id}>{r.structured ? '—' : r.summary}</td>
+                ))}
+              </tr>
+            )}
+            <tr>
+              <th>笔记出处</th>
+              {rows.map((r) => (
+                <td key={r.id}>
+                  <code>{r.source}</code>
+                </td>
+              ))}
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <button
+        className="lw-primary"
+        onClick={() =>
+          act('draft', {
+            title:
+              '比较笔记 · ' +
+              rows
+                .map((r) => r.shortTitle || r.title)
+                .join(' / ')
+                .slice(0, 110),
+            body: rows
+              .map(
+                (r) =>
+                  '## ' +
+                  r.title +
+                  '\n\n' +
+                  (r.axes['Research Delta'] || r.summary || '待补充') +
+                  '\n\n笔记来源：' +
+                  r.source,
+              )
+              .join('\n\n'),
+          })
+        }
+      >
+        整理为比较笔记
+      </button>
+    </>
+  )
+}
+function Review({ state, act, busy, savedNote }) {
+  const draft = state.draft
+  const [title, setTitle] = useState(draft?.title || ''),
+    [body, setBody] = useState(draft?.body || '')
+  const dirty = draft && (title !== draft.title || body !== draft.body)
+  if (!draft)
+    return (
+      <>
+        <h1>笔记审阅</h1>
+        <p>
+          {state.saved
+            ? '已保存「' + state.saved.title + '」 · ' + state.saved.noteId + ' · r' + state.saved.revision
+            : '还没有待审阅的草稿。'}
+        </p>
+        {state.saved?.viewError && (
+          <p role="alert">笔记已保存，Markdown 阅读副本生成失败。{state.saved.viewError}</p>
+        )}
+        {savedNote && (
+          <>
+            <button onClick={() => act('revise')}>修订这份笔记</button>
+            <Markdown text={savedNote.body} />
+          </>
+        )}
+      </>
+    )
+  return (
+    <>
+      <h1>{draft.base ? '审阅笔记修订' : '审阅新增笔记'}</h1>
+      <p className="lw-sub">
+        {draft.base
+          ? '基于 Library 笔记 r' + draft.base.revision + '，确认后生成新版本。'
+          : '以下为拟新增的研究笔记。确认后保存到 Library 笔记库。'}
+      </p>
+      <label className="lw-label">
+        标题
+        <input value={title} maxLength={180} onChange={(e) => setTitle(e.target.value)} />
+      </label>
+      <label className="lw-label">
+        正文
+        <textarea
+          aria-label="正文"
+          value={body}
+          maxLength={40000}
+          rows={12}
+          onChange={(e) => setBody(e.target.value)}
+        />
+      </label>
+      <details>
+        <summary>{draft.base ? '查看逐行差异及来源' : '查看新增内容及来源'}</summary>
+        {draft.base ? (
+          <div className="lw-diff">
+            {diffLines(draft.base.title + '\n' + draft.base.body, title + '\n' + body).map((part, i) => (
+              <pre key={i} className={part.added ? 'added' : part.removed ? 'removed' : ''}>
+                {part.value
+                  .trimEnd()
+                  .split('\n')
+                  .map((line) => (part.added ? '+ ' : part.removed ? '− ' : '  ') + line)
+                  .join('\n')}
+              </pre>
+            ))}
+          </div>
+        ) : (
+          <Markdown text={body} />
+        )}
+        {draft.sources.map((s) => (
+          <div className="lw-file" key={s}>
+            {s}
+          </div>
+        ))}
+      </details>
+      {draft.base && (
+        <button disabled={busy} onClick={() => act('revise', { draftId: draft.id, title, body })}>
+          与库中最新版本重新核对
+        </button>
+      )}
+      {dirty ? (
+        <button
+          className="lw-primary"
+          disabled={busy || !title.trim() || !body.trim()}
+          onClick={() => act('edit-draft', { title, body, draftId: draft.id })}
+        >
+          更新待审草稿
+        </button>
+      ) : (
+        <button className="lw-primary" disabled={busy} onClick={() => act('save', { draftId: draft.id })}>
+          确认保存到 Library
+        </button>
+      )}
+      <button
+        disabled={busy}
+        onClick={() => {
+          if (window.confirm('放弃这份尚未保存的草稿？')) act('discard-draft', { draftId: draft.id })
+        }}
+      >
+        放弃草稿
+      </button>
+    </>
+  )
+}
+function Workbench({ binding, insertQuestion, connect, chat, connected, modern, ordinary }) {
+  const [data, setData] = useState(null),
+    [extra, setExtra] = useState(null),
+    [error, setError] = useState(''),
+    [busy, setBusy] = useState(false)
+  useAgentPage(data?.root || '', '工作区对话')
+  const cache = useRef(new Map()),
+    pending = useRef(false),
+    alive = useRef(true),
+    known = useRef({})
+  const pull = useCallback(
+    async (signal) => {
+      const v = await request(binding, 'view', known.current, signal)
+      if (!alive.current || v.unchanged) return
+      if ((known.current.revision ?? -1) > v.state.revision) return
+      known.current = { revision: v.state.revision, generation: v.generation }
+      setData((old) =>
+        old &&
+        (old.state.revision > v.state.revision ||
+          (old.state.revision === v.state.revision && old.generation >= v.generation))
+          ? old
+          : v,
+      )
+      for (const r of v.items) cache.current.set(r.id, r)
+    },
+    [binding],
+  )
+  useEffect(() => {
+    alive.current = true
+    const ac = new AbortController()
+    const sync = () =>
+      pull(ac.signal).catch((e) => {
+        if (!ac.signal.aborted) setError(e.message)
+      })
+    sync()
+    const timer = setInterval(sync, 2800)
+    return () => {
+      alive.current = false
+      ac.abort()
+      clearInterval(timer)
+    }
+  }, [pull])
+  const state = data?.state
+  const active =
+    state?.page === 'reader'
+      ? state.opened
+      : state?.page === 'compare'
+        ? state.selected.join(',')
+        : state?.page === 'draft' && !state.draft && state.saved
+          ? state.saved.noteId + '@' + state.saved.revision
+          : ''
+  useEffect(() => {
+    setExtra(null)
+    if (!active) return
+    const ac = new AbortController()
+    request(
+      binding,
+      state.page === 'reader' ? 'detail' : state.page === 'compare' ? 'matrix' : 'savedNote',
+      { id: state.opened },
+      ac.signal,
+    )
+      .then((v) => {
+        if (!ac.signal.aborted) setExtra({ active, v })
+      })
+      .catch((e) => {
+        if (!ac.signal.aborted) setError(e.message)
+      })
+    return () => ac.abort()
+  }, [active, state?.page, data?.generation, binding])
+  const act = async (action, args = {}) => {
+    if (!data || pending.current) return
+    pending.current = true
+    setBusy(true)
+    setError('')
+    try {
+      await request(binding, 'act', { action, ...args, expected: state.revision })
+      await pull()
+    } catch (e) {
+      if (alive.current) setError(e.message)
+      await pull().catch(() => {})
+    } finally {
+      pending.current = false
+      if (alive.current) setBusy(false)
+    }
+  }
+  return (
+    <>
+      <header className="lw-top">
+        <div className="lw-brand">
+          <i aria-hidden="true">L</i>
+          <strong>Library Workspace</strong>
+          <button onClick={modern}>返回论文库</button>
+          <button onClick={ordinary}>普通对话</button>
+        </div>
+        <AgentToggle />
+      </header>
+      <div className="lw-layout">
+        <nav className="lw-nav" aria-label="研究工作区">
+          <button aria-current={state?.page === 'queue' ? 'page' : undefined} onClick={() => act('queue')}>
+            待读清单
+          </button>
+          <button
+            aria-current={state?.page === 'papers' || state?.page === 'reader' ? 'page' : undefined}
+            onClick={() => act('browse')}
+          >
+            阅读档案
+          </button>
+          <button
+            aria-current={state?.page === 'compare' ? 'page' : undefined}
+            disabled={(state?.selected.length ?? 0) < 2}
+            onClick={() => act('compare')}
+          >
+            论文比较 <small>{state?.selected.length || ''}</small>
+          </button>
+          <button
+            aria-current={state?.page === 'draft' ? 'page' : undefined}
+            disabled={!state?.draft && !state?.saved}
+            onClick={() => act('review')}
+          >
+            笔记审阅
+          </button>
+        </nav>
+        <main className="lw-main" aria-busy={busy}>
+          {error && (
+            <div role="alert" className="lw-error">
+              {error}{' '}
+              <button
+                onClick={() => {
+                  setError('')
+                  pull().catch((e) => setError(e.message))
+                }}
+              >
+                重试
+              </button>
+            </div>
+          )}
+          {!data ? (
+            <p>正在连接 Library…</p>
+          ) : state.page === 'queue' ? (
+            <ReadingList binding={binding} request={request} Markdown={Markdown} />
+          ) : state.page === 'papers' ? (
+            <Papers data={data} act={act} busy={busy} />
+          ) : state.page === 'reader' ? (
+            <Reader
+              key={state.opened}
+              note={extra?.active === active ? extra.v : null}
+              state={state}
+              act={act}
+            />
+          ) : state.page === 'compare' ? (
+            <Matrix rows={extra?.active === active ? extra.v : null} act={act} />
+          ) : (
+            <Review
+              savedNote={extra?.active === active ? extra.v : null}
+              key={state.draft?.id || 'saved'}
+              state={state}
+              act={act}
+              busy={busy}
+            />
+          )}
+        </main>
+        <PrimaryConversation>
+          {data && (
+            <div className="lw-context">
+              <b>当前上下文</b>
+              <span>
+                {
+                  {
+                    papers: '阅读档案',
+                    reader: '阅读笔记',
+                    compare: '论文比较',
+                    draft: '笔记审阅',
+                    queue: '待读清单',
+                  }[state.page]
+                }
+                {state.query ? ' · ' + state.query : ''}
+              </span>
+              {state.selected.length > 0 && <small>{selectedTitles(data, cache.current).join(' / ')}</small>}
+            </div>
+          )}
+          {connected && data && (state.selected.length >= 2 || state.page === 'reader') && (
+            <button
+              className="lw-ask"
+              onClick={() => {
+                const prompt =
+                  state.selected.length >= 2
+                    ? '请比较当前选中论文的技术路线与研究增量。用 library_workspace 打开对照表，核对原文证据，并列出尚不可比的实验条件。'
+                    : '请围绕当前阅读笔记，在 Library 中找相关工作。用 library_workspace 将候选结果显示在主区，并解释哪些地方值得进一步核对。'
+                if (!insertQuestion(prompt)) setError('输入框正忙，请稍后重试')
+              }}
+            >
+              {state.selected.length >= 2 ? '起草比较问题' : '起草相关工作问题'}
+            </button>
+          )}
+          <div className="lw-chat-body">
+            {connected ? (
+              chat
+            ) : (
+              <div className="lw-connect">
+                <p>连接 Library 会话后，助手可以读取当前选区、查找原文并在主区展示结果。</p>
+                <button
+                  className="lw-primary"
+                  disabled={!data || busy}
+                  onClick={async () => {
+                    setBusy(true)
+                    try {
+                      await connect(data.root, binding)
+                    } catch (e) {
+                      setError(e.message)
+                    } finally {
+                      if (alive.current) setBusy(false)
+                    }
+                  }}
+                >
+                  连接 Library 会话
+                </button>
+              </div>
+            )}
+          </div>
+        </PrimaryConversation>
+      </div>
+    </>
+  )
+}
+const browserId = () => {
+  let id = sessionStorage.getItem('library.browse')
+  if (!id) {
+    id = 'browse-' + crypto.randomUUID()
+    sessionStorage.setItem('library.browse', id)
+  }
+  return id
+}
+export const inject = ['slots', 'uiWorkspace', 'workspaces', 'layout', 'sessions', 'modelDirectories']
+export function apply(ctx) {
+  const guest = browserId()
+  const panel = 'library-workspace'
+  const resumeKey = 'library.workspace.resume'
+  const modeKey = (id) => 'library.workspace.mode.' + id
+  // A blank Session can be reused by DSH's New Session command. Only restore
+  // its desk on a page reload, never just because its id was seen before.
+  let resume = sessionStorage.getItem(resumeKey)
+  const openDesk = (id, { restore = false } = {}) => {
+    resume = null
+    if (!restore) {
+      const paper = /^library-paper-([a-f0-9]{24})$/.exec(id || '')
+      if (paper) sessionStorage.setItem('library.currentPaper', paper[1])
+      else sessionStorage.removeItem('library.currentPaper')
+      sessionStorage.setItem('library.legacy', String(localStorage.getItem(modeKey(id)) === 'legacy'))
+    }
+    sessionStorage.setItem(resumeKey, id || guest)
+    ctx.layout.selectPanel(panel)
+  }
+  const ordinary = (id) => {
+    resume = null
+    sessionStorage.removeItem(resumeKey)
+    if (id) localStorage.setItem(modeKey(id), 'chat')
+    ctx.layout.selectPanel(null)
+  }
+  let previousPanel = ctx.layout.panelInfo.getSnapshot().activePanelId
+  ctx.effect(() =>
+    ctx.layout.panelInfo.subscribe(() => {
+      const current = ctx.layout.panelInfo.getSnapshot().activePanelId
+      if (previousPanel === panel && current !== panel) {
+        resume = null
+        sessionStorage.removeItem(resumeKey)
+      }
+      previousPanel = current
+    }),
+  )
+  // Leave the built-in main.conversation completely owned by DSH. Its home
+  // frame supplies the mode chooser alongside the native composer and picker.
+  ctx.slots.inject('conversation.hero.frame', () =>
+    ctx.slots.register(
+      {
+        name: 'conversation.hero.frame',
+        id: 'library-mode',
+        children: { 'library.mode-entry': { kind: 'single', scope: 'session-maybe' } },
+      },
+      ({ hero, children, renderSlot }) => (
+        <>
+          {renderSlot('library.mode-entry', { hero })}
+          {children}
+        </>
+      ),
+    ),
+  )
+  ctx.slots.inject('library.mode-entry', () =>
+    ctx.slots.register(
+      { name: 'library.mode-entry' },
+      function ModeEntry({ hero, sessionId, useSessions, usePanelInfo }) {
+        const active = usePanelInfo((s) => s.activePanelId)
+        const blank = useSessions((s) => (sessionId ? s.byId[sessionId]?.blank : undefined))
+        useEffect(() => {
+          if (active !== null) return
+          if (sessionId && !ctx.sessions.retainInfo(sessionId).getSnapshot().retainedBy.mainView) return
+          if (resume === (sessionId || guest)) {
+            openDesk(sessionId, { restore: true })
+            return
+          }
+          if (!sessionId || blank !== false) return
+          const saved = localStorage.getItem(modeKey(sessionId))
+          if (
+            saved === 'legacy' ||
+            saved === 'library' ||
+            (!saved && (/^library-paper-[a-f0-9]{24}$/.test(sessionId) || taskKind(sessionId)))
+          )
+            openDesk(sessionId)
+        }, [active, sessionId, blank])
+        if (!hero || active !== null) return null
+        return (
+          <div className="lw-modebar" role="group" aria-label="新会话模式">
+            <button
+              aria-pressed="true"
+              onClick={(e) =>
+                e.currentTarget
+                  .closest('[data-conversation-content]')
+                  ?.querySelector('[data-composer-input]')
+                  ?.focus()
+              }
+            >
+              普通对话
+            </button>
+            <button aria-pressed="false" onClick={() => openDesk(sessionId)}>
+              Library 工作台
+            </button>
+          </div>
+        )
+      },
+    ),
+  )
+  ctx.slots.inject('main', () =>
+    ctx.slots.register(
+      {
+        name: 'main',
+        key: panel,
+        children: {
+          'library.legacy-page': { kind: 'single', scope: 'session-maybe' },
+          'library.agent-chat': { kind: 'single', scope: 'session' },
+        },
+      },
+      function LibraryPanel(props) {
+        const sessionId = props.useSessions(
+          (s) => Object.values(s.byId).find((row) => row.retainedBy?.mainView > 0)?.id,
+        )
+        const [legacy, setLegacy] = useState(() => sessionStorage.getItem('library.legacy') === 'true')
+        useEffect(() => {
+          sessionStorage.setItem(resumeKey, sessionId || guest)
+        }, [sessionId])
+        const setView = (value) => {
+          sessionStorage.setItem('library.legacy', String(value))
+          if (sessionId && ctx.sessions.list.getSnapshot().byId[sessionId]?.blank === false)
+            localStorage.setItem(modeKey(sessionId), value ? 'legacy' : 'library')
+          setLegacy(value)
+        }
+        return (
+          <AgentWorkspace legacy={legacy} ctx={ctx} SessionProvider={props.SessionProvider} renderSlot={props.renderSlot}
+            historyTask={taskKind(sessionId) ? sessionId : ''}>
+            {legacy ? props.renderSlot('library.legacy-page', { modern: () => setView(false) }) : (
+              <ResearchDesk binding={guest} ctx={ctx} legacy={() => setView(true)}
+                ordinary={() => ordinary(sessionId)} SessionProvider={props.SessionProvider} renderSlot={props.renderSlot} />
+            )}
+          </AgentWorkspace>
+        )
+      },
+    ),
+  )
+  for (const name of ['library.agent-chat', 'library.legacy-chat']) {
+    ctx.slots.inject(name, () =>
+      ctx.slots.register({ name }, (props) =>
+        props.renderFactorySlot('conversation.content', {
+          variant: 'embedded',
+          phase: 'active',
+          hero: false,
+          onWorkspaceSelected: (id, adopt) => ctx.uiWorkspace.openWorkspace(id, adopt),
+        }),
+      ),
+    )
+  }
+  ctx.slots.inject('library.legacy-page', () =>
+    ctx.slots.register(
+      {
+        name: 'library.legacy-page',
+        children: { 'library.legacy-chat': { kind: 'single', scope: 'session' } },
+      },
+      function LegacyPanel(props) {
+        const { sessionId, useSessions, useWorkspaces } = props
+        const cwd = useSessions((s) => (sessionId ? s.byId[sessionId]?.cwd : null))
+        const workspaces = useWorkspaces((s) => s)
+        const [root, setRoot] = useState('')
+        useEffect(() => {
+          const ac = new AbortController()
+          request(guest, 'view', {}, ac.signal)
+            .then((v) => setRoot(v.root))
+            .catch(() => {})
+          return () => ac.abort()
+        }, [])
+        const current = workspaces.items.find((w) => sessionId && w.sessionIds.includes(sessionId))
+        const connected = !!sessionId && !!root && (current?.path ?? cwd) === root
+        const connect = async (path) => {
+          const w = workspaces.items.find((w) => w.path === path) ?? (await ctx.workspaces.create({ path }))
+          const target = await ctx.uiWorkspace.connectWorkspace(w.workspaceId)
+          await request(guest, 'attach', { target })
+          ctx.uiWorkspace.openSession(target)
+          openDesk(target, { restore: true })
+        }
+        const chat = connected ? props.renderSlot('library.legacy-chat', {}) : null
+        const insertQuestion = (text) =>
+          props.inputActions?.insertText(text, props.inputActions.captureInsertion()) ?? false
+        const blank = useSessions((s) => (sessionId ? s.byId[sessionId]?.blank : undefined))
+        useEffect(() => {
+          if (connected && blank === false) localStorage.setItem(modeKey(sessionId), 'legacy')
+        }, [connected, blank, sessionId])
+        return (
+          <Workbench
+            ordinary={() => ordinary(sessionId)}
+            modern={props.modern}
+            key={connected ? sessionId : guest}
+            binding={connected ? sessionId : guest}
+            {...{ insertQuestion, connect, chat, connected }}
+          />
+        )
+      },
+    ),
+  )
+}

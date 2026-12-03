@@ -1,0 +1,185 @@
+// The test copies this adapter to a disposable DSH profile, substituting the SDK import.
+import { appendFile } from 'node:fs/promises'
+import { LlmAdapter } from 'DSH_LLM_ADAPTER'
+export const inject = ['llm']
+function visible(m) {
+  return (m?.content || [])
+    .filter((b) => b.type === 'text')
+    .map((b) => b.text)
+    .join('\n')
+}
+function stringify(v) {
+  return typeof v === 'string' ? v : JSON.stringify(v)
+}
+function decoded(m) {
+  if (!m) return null
+  const walk = (x) => {
+    if (typeof x === 'string') {
+      try {
+        return walk(JSON.parse(x))
+      } catch {
+        return null
+      }
+    }
+    if (!x || typeof x !== 'object') return null
+    if (
+      x.card ||
+      x.current ||
+      x.items ||
+      x.title ||
+      x.body ||
+      x.name === 'paper-reading' ||
+      x.name === 'paper-reading-note'
+    )
+      return x
+    for (const v of Object.values(x)) {
+      const got = walk(v)
+      if (got) return got
+    }
+  }
+  return walk(m)
+}
+class TestResearch extends LlmAdapter {
+  async listModels(provider) {
+    return [
+      { provider, id: 'queue', name: 'Local research workflow test' },
+      { provider, id: 'alternate', name: 'Local alternate' },
+    ]
+  }
+  async resolveModel(provider, model) {
+    return { provider, id: model, name: 'Local research workflow test', context: { contextWindow: 512000 } }
+  }
+  async *stream({ messages, model }) {
+    let i = messages.findLastIndex((m) => m.role === 'user' && (!m.source || m.source.kind === 'user'))
+    if (i < 0) i = messages.findLastIndex((m) => m.role === 'user')
+    const prompt = visible(messages[i]),
+      after = messages.slice(i + 1),
+      results = after.filter((m) => m.role === 'tool')
+    await appendFile(
+      new URL('./routes.jsonl', import.meta.url),
+      JSON.stringify({ model, prompt: prompt.slice(0, 80) }) + '\n',
+    )
+    if (prompt === '论文研究动作 · 深度解读' && !after.length)
+      await new Promise((resolve) => setTimeout(resolve, 1300))
+    const match = prompt.startsWith('论文研究动作 · ')
+    const step = results.length,
+      kind = decoded(results[0])?.state?.task?.kind,
+      run = decoded(results[0])?.state?.task?.id
+    let call,
+      text = '已更新论文工作区。'
+    if (match) {
+      const context = decoded(results[0]),
+        source = decoded(results[1]),
+        discussion = decoded(results[3])
+      if (step === 0) call = { op: 'context' }
+      else if (step === 1) call = { op: 'source', section: 1 }
+      else if (step === 2) call = { op: 'skill', kind }
+      else if (step === 3) call = { op: 'discussion', offset: 0 }
+      else if (kind === 'delta' && step < 4 + 2 * (context.state.comparison.papers.length - 1)) {
+        const index = step - 4,
+          target = context.state.comparison.papers[1 + Math.floor(index / 2)]
+        call = { op: index % 2 ? 'source' : 'preview', target, section: 1 }
+      } else if (step === (kind === 'delta' ? 4 + 2 * (context.state.comparison.papers.length - 1) : 4)) {
+        if (!context?.card || !source?.items || !decoded(results[2]) || !discussion?.items)
+          throw Error(
+            'Required tool data missing: ' + results.map((r) => stringify(r).slice(0, 160)).join('/'),
+          )
+        const quote =
+          source.items[0]?.text
+            .split('\n')
+            .filter((l) => l.trim().length > 30)
+            .slice(0, 1)
+            .join(' ')
+            .trim() || '本地未登记原文'
+        const citation = '「' + quote + '」 · ' + (source.items[0]?.locator || '来源待核验')
+        let result
+        if (kind === 'impression')
+          result = {
+            body:
+              '### 研究问题\n如何让计算机操作 Agent 的评测环境随任务演化？\n\n### 阅读依据\n' +
+              citation +
+              '\n\n### 待核验\n环境变化前后的任务难度与成功标准是否保持可比？',
+          }
+        else if (kind === 'note')
+          result = {
+            body:
+              '---\ntitle: ' +
+              JSON.stringify(context.card.title) +
+              '\ntags: [计算机操作, 评测环境]\n---\n\n## First Impression\n' +
+              (context.state.impression || citation) +
+              '\n\n## Full Research Note\n### 原文依据\n' +
+              citation +
+              '\n\n### 用户评价与待验证假设\n' +
+              context.state.insights
+                .filter((x) => x.include)
+                .map((x) => x.type + ' · ' + x.text)
+                .join('\n') +
+              '\n\n### 相关讨论\n' +
+              discussion.items
+                .map((v) => v.text)
+                .join('\n')
+                .slice(0, 2400),
+          }
+        else if (kind === 'delta') {
+          const m = context.state.comparison
+          const axes = context.state.task.dimension ? [context.state.task.dimension] : m.dimensions
+          result = {
+            cells: axes.flatMap((axis) =>
+              m.papers.map((p, i) => {
+                const row = i === 0 ? context.card : decoded(results[4 + 2 * (i - 1)])
+                const original = i === 0 ? source : decoded(results[5 + 2 * (i - 1)])
+                const excerpt = original.items[0]?.text
+                  .split('\n')
+                  .find((l) => l.trim().length > 30)
+                  ?.trim()
+                return {
+                  paper: p,
+                  dimension: axis,
+                  text:
+                    axis === '研究问题'
+                      ? (row?.summary || row?.title || '待核对').slice(0, 110)
+                      : '需要核对任务定义、评测协议及适用假设。',
+                  evidence: excerpt
+                    ? '「' + excerpt.slice(0, 160) + '」 · ' + original.items[0].locator
+                    : '未取得可引用的本地原文，仅供筛选。',
+                  ...(excerpt ? { section: 1 } : {}),
+                }
+              }),
+            ),
+          }
+        } else if (kind === 'comparisonNote')
+          result = {
+            body:
+              '# 跨论文综合\n\n' +
+              context.state.comparison.cells
+                .map((c) => c.dimension + ' · ' + c.text + ' ' + c.evidence)
+                .join('\n'),
+          }
+        else result = { body: citation }
+        call = { op: 'publish', run, result }
+      }
+    } else if (prompt.includes('相关工作') && !step) call = { op: 'related', query: 'evaluation agents' }
+    else if (!prompt.includes('相关工作'))
+      text = '这是一个待验证的问题。需要核对不同环境的任务难度与成功标准。'
+    if (call) {
+      const args = JSON.stringify(call),
+        id = 'research-' + i + '-' + step
+      yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+      yield { type: 'tool-call-delta', index: 0, id, name: 'library_research', argumentsDelta: args }
+      yield {
+        type: 'block-end',
+        index: 0,
+        block: { type: 'tool-call', id, name: 'library_research', arguments: args },
+      }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+    } else {
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+}
+export function apply(ctx) {
+  ctx.effect(() => ctx.llm.registerAdapter(['queue-local'], new TestResearch()))
+}

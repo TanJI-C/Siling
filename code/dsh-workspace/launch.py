@@ -1,0 +1,104 @@
+"""Build and open the local research workspace alongside the standard DSH profile."""
+import argparse
+import http.cookiejar
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import webbrowser
+
+PLUGIN = Path(__file__).resolve().parent
+LIBRARY = PLUGIN.parents[1]
+RUNTIME = LIBRARY / "data/runtime/dsh-library"
+
+
+
+def healthy(url):
+    try:
+        # A DSH login URL redirects after setting its owner cookie.
+        client = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
+        )
+        with client.open(url, timeout=2) as response:
+            return response.status == 200
+    except (OSError, ValueError):
+        return False
+
+
+def start(argv, cwd, env, log):
+    with os.fdopen(os.open(log, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), "wb") as stream:
+        return subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
+
+
+def wait_for(probe, process, label, log):
+    for _ in range(150):
+        if process.poll() is not None:
+            raise SystemExit(f"{label} exited ({process.returncode}). Log: {log}")
+        result = probe()
+        if result:
+            return result
+        time.sleep(.4)
+    raise SystemExit(f"{label} startup timed out. Log: {log}")
+
+
+def entry(log, port):
+    if not log.exists():
+        return None
+    match = re.search(rf"^dsh web: (http://127\.0\.0\.1:{port}/\S*)", log.read_text(errors="replace"), re.M)
+    if match and healthy(match[1]):
+        return match[1]
+    return None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dsh", type=Path, default=LIBRARY.parent / "deepseek-harness")
+    parser.add_argument("--port", type=int, default=3081)
+    parser.add_argument("--no-open", action="store_true")
+    args = parser.parse_args()
+    RUNTIME.mkdir(mode=0o700, parents=True, exist_ok=True)
+    log = RUNTIME / f"web-{args.port}.log"
+    env = os.environ.copy()
+    # Prefer the local toolchain provisioned for the source checkout when available.
+    cache = Path.home() / ".cache/dsh-build-tools"
+    bins = [cache / "node24/node_modules/node-bin-darwin-arm64/bin", cache / "node_modules/.bin"]
+    env["PATH"] = os.pathsep.join([*(str(p) for p in bins if p.is_dir()), env["PATH"]])
+    api = "http://127.0.0.1:8787"
+    if not healthy(api + "/api/health"):
+        backend_log = RUNTIME / "library-api.log"
+        api_proc = start([sys.executable, "-u", "-m", "backend.cli", "web", "--host", "127.0.0.1", "--port", "8787"],
+                         LIBRARY, {**env, "PYTHONPATH": str(LIBRARY/"code")}, backend_log)
+        wait_for(lambda: healthy(api + "/api/health"), api_proc, "Library API", backend_log)
+    url = entry(log,args.port)
+    if not url:
+        if not (args.dsh/"apps/cli").is_dir() or not shutil.which("pnpm", path=env["PATH"]):
+            raise SystemExit("Provide a built DSH checkout via --dsh and add pnpm to PATH.")
+        if not (PLUGIN/"node_modules/esbuild").exists():
+            subprocess.run(["npm","ci","--no-audit","--no-fund"],cwd=PLUGIN,env=env,check=True)
+        subprocess.run(["npm","run","build"],cwd=PLUGIN,env=env,check=True)
+        overlay = RUNTIME / "library.patch.yml"
+        overlay.write_text(json.dumps([{"id":"ui-settings-models","config":{"credentialOnboarding":False}},{"insert":[
+            {"id":"library-paper-index","name":str(PLUGIN/"paper-index/index.mjs"),"config":{"root":str(LIBRARY),"api":api}},
+            {"id":"library-research-workspace","name":str(PLUGIN/"workspace/index.mjs")}]}],ensure_ascii=False))
+        env["DSH_HOME"] = str(RUNTIME/"harness")
+        server = start(["pnpm","dsh","--patch",str(overlay),"--profile","web","--no-open","--host","127.0.0.1","--port",str(args.port)],
+                       args.dsh, env, log)
+        (RUNTIME/f"web-{args.port}.pid").write_text(str(server.pid))
+        url = wait_for(lambda: entry(log,args.port),server,"DSH",log)
+    if not args.no_open:
+        if sys.platform == "darwin":
+            subprocess.run(["/usr/bin/open", url], check=True)
+        elif not webbrowser.open(url):
+            raise SystemExit(f"Could not open the system browser. DSH printed its login URL in {log}.")
+    print(f"Library Workspace is ready on local port {args.port}.")
+
+
+if __name__ == "__main__":
+    main()

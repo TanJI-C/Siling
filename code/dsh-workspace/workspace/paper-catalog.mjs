@@ -1,0 +1,357 @@
+import { createHash } from 'node:crypto'
+import { readFile, realpath, stat } from 'node:fs/promises'
+import { join, resolve, relative, dirname, extname, sep } from 'node:path'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { parsePreview } from '../paper-index/index.mjs'
+import { queueCommand } from './queue.mjs'
+import { notesCli } from './notes.mjs'
+
+const run = promisify(execFile)
+export const hash = (value) => createHash('sha256').update(value).digest('hex').slice(0, 24)
+const norm = (value) =>
+  String(value || '')
+    .normalize('NFKC')
+    .toLocaleLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim()
+const allowed = (p, base) => p.startsWith(base + sep)
+function identity(value) {
+  if (!value) return ''
+  if (/^arxiv:/i.test(value)) return norm(value).replace(/v\d+$/, '')
+  try {
+    const url = new URL(value),
+      host = url.hostname.replace(/^www\./, '')
+    if (!['https:', 'http:'].includes(url.protocol)) return ''
+    if (['arxiv.org', 'alphaxiv.org'].includes(host)) {
+      const id = url.pathname.match(/^\/(?:abs|pdf|html)\/(.+?)(?:v\d+)?(?:\.pdf)?\/?$/i)?.[1]
+      if (id) return 'arxiv:' + id.toLowerCase()
+    }
+    if (['doi.org', 'dx.doi.org'].includes(host))
+      return 'doi:' + decodeURIComponent(url.pathname.slice(1)).toLowerCase()
+    url.hash = ''
+    return url.href.replace(/\/$/, '')
+  } catch {
+    return value.includes(':') ? value : ''
+  }
+}
+const titleTerms = (text) =>
+  new Set(
+    norm(text)
+      .match(/[a-z][\w-]{2,}|[\p{Script=Han}]{2,}/gu)
+      ?.flatMap((t) =>
+        /^\p{Script=Han}/u.test(t)
+          ? [t, ...Array.from({ length: t.length - 1 }, (_, i) => t.slice(i, i + 2))]
+          : [t],
+      )
+      .filter(
+        (t) =>
+          !['the', 'for', 'with', 'and', 'are', 'from', 'that', 'based', '研究', '论文', '方法'].includes(t),
+      ),
+  )
+export class PaperCatalog {
+  constructor(index) {
+    this.index = index
+    this.root = index.root
+    this.items = new Map()
+    this.extractions = new Map()
+    this.previews = new Map()
+  }
+  async refresh(force = false) {
+    if (this.loading) return this.loading
+    if (!force && Date.now() < this.expires) return
+    this.loading = this.scan().finally(() => {
+      this.loading = null
+    })
+    return this.loading
+  }
+  async scan() {
+    const [queue, notes] = await Promise.all([
+      queueCommand(this.root, { op: 'list' }),
+      this.managedNotes(),
+      this.index.refresh(),
+    ])
+    const items = new Map(),
+      aliases = new Map(),
+      titles = new Map()
+    function add(key, title, ids = [], fallback = true) {
+      const exact = [key, ...ids].map((id) => aliases.get(id)).filter(Boolean)
+      const byTitle = titles.get(norm(title))
+      let item = exact[0] || (fallback && byTitle?.size === 1 ? [...byTitle][0] : null)
+      if (!item) {
+        item = {
+          id: hash(key),
+          title,
+          key,
+          archive: [],
+          queue: [],
+          managed: [],
+          tags: [],
+          meta: {},
+          urls: [],
+        }
+        items.set(item.id, item)
+      }
+      for (const id of [key, ...ids].filter(Boolean)) aliases.set(id, item)
+      if (!titles.has(norm(title))) titles.set(norm(title), new Set())
+      titles.get(norm(title)).add(item)
+      return item
+    }
+    for (const r of [...this.index.byId.values()].sort((a, b) => b.date.localeCompare(a.date))) {
+      const id = identity(r.paperId) || identity(r.paperUrl)
+      const p = add(id || 'group:' + r.group, r.title, [identity(r.paperUrl), 'group:' + r.group], !id)
+      p.archive.push(r)
+      p.paperId ||= r.paperId
+      p.tags = [...new Set([...p.tags, ...r.tags])]
+      p.meta = { ...r.metadata, ...p.meta }
+      if (r.paperUrl && !p.urls.includes(r.paperUrl)) p.urls.push(r.paperUrl)
+    }
+    for (const q of queue) {
+      const urls = q.primary.map((m) => m.url).filter(Boolean),
+        ids = urls.map(identity)
+      const id = ids.find((v) => v.startsWith('arxiv:') || v.startsWith('doi:')) || ids[0]
+      const p = add(id || 'queue:' + q.id, q.paperTitle || q.title, ids, !id)
+      p.queue.push(q)
+      p.urls = [...new Set([...p.urls, ...urls])]
+      if (id?.startsWith('arxiv:')) p.paperId ||= id
+      for (const nid of q.noteIds) aliases.set('note:' + nid, p)
+    }
+    for (const n of notes) {
+      const ids = [
+        ...n.paper_ids.map(identity),
+        ...n.sources.filter((r) => r.kind === 'url').map((r) => identity(r.url)),
+      ].filter(Boolean)
+      const p = add(ids[0] || 'note:' + n.note_id, n.title, ['note:' + n.note_id, ...ids], !ids.length)
+      p.managed.push(n)
+      p.tags = [...new Set([...p.tags, ...n.tags, ...n.topics, ...n.preview.tags])]
+      p.meta = { ...n.preview.metadata, ...p.meta }
+      for (const src of n.sources)
+        if (src.kind === 'url' && /^https?:\/\//i.test(src.url) && !p.urls.includes(src.url))
+          p.urls.push(src.url)
+      p.paperId ||= n.paper_ids[0]
+    }
+    this.fingerprint = hash(
+      JSON.stringify([this.index.generation, queue, notes.map((n) => [n.note_id, n.revision])]),
+    )
+    this.items = items
+    this.expires = Date.now() + 4500
+  }
+  async managedNotes() {
+    const result = []
+    for (let offset = 0; ; offset += 100) {
+      const page = await notesCli(
+        this.root,
+        ['list', '--type', 'paper', '--limit', '100', '--offset', String(offset)],
+        {},
+      )
+      result.push(...page.items)
+      if (result.length >= page.total || !page.items.length) break
+    }
+    for (const n of result) {
+      let v = this.previews.get(n.note_id)
+      if (v?.rev !== n.revision) {
+        const { note } = await notesCli(this.root, ['show', n.note_id], {})
+        v = {
+          rev: note.revision,
+          preview: parsePreview(note.body.slice(0, 65000)),
+          sources: note.sources || [],
+        }
+        this.previews.set(n.note_id, v)
+      }
+      Object.assign(n, v)
+    }
+    return result
+  }
+  get(id) {
+    const paper = this.items.get(id)
+    if (!paper) throw Error('论文已变更，请刷新论文库')
+    return paper
+  }
+  card(p, state = {}) {
+    const r = p.archive[0],
+      q = p.queue[0],
+      n = p.managed[0]
+    const summary = state.impression || n?.preview?.summary || r?.summary || n?.summary || n?.snippet || ''
+    const hasNote = !!(r || n || state.saved || q?.noteIds.length)
+    return {
+      id: p.id,
+      title: p.title,
+      paperId: p.paperId,
+      tags: [...new Set([...p.tags, ...(state.preview?.tags || [])])],
+      metadata: p.meta,
+      summary: summary.slice(0, 550),
+      structured: !!(state.impression || n?.preview?.structured || r?.structured),
+      status: state.draft ? '待审阅' : hasNote || q?.done ? '已归档' : state.started ? '阅读中' : '待读',
+      date: q?.date || r?.date?.slice(0, 10) || n?.updated_at?.slice(0, 10) || '',
+      queued: !!q,
+      done: q?.done,
+      sourceAvailable: !!(p.urls.length || r?.markdownPath || r?.pdfPath || q?.primary.some((m) => m.file)),
+      noteCount: p.archive.length + p.managed.length,
+      insightCount: state.insights?.length || 0,
+      discussion: !!state.sessionUsed,
+      queryHints: [
+        r?.question,
+        p.queue[0]?.title,
+        ...p.archive.flatMap((a) => [a.question, ...Object.values(a.axes)]),
+        ...Object.values(n?.preview?.axes || {}),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .slice(0, 2200),
+    }
+  }
+  related(p, cards, query = '') {
+    const row = cards.find((v) => v.id === p.id)
+    const terms = titleTerms([row.title, ...row.tags, row.summary, row.queryHints, query].join(' '))
+    const extra = titleTerms(query)
+    const sets = cards
+      .filter((c) => c.id !== p.id)
+      .map((c) => [c, titleTerms([c.title, ...c.tags, c.summary, c.queryHints].join(' '))])
+    const counts = new Map()
+    for (const [, ts] of sets) for (const t of ts) counts.set(t, (counts.get(t) || 0) + 1)
+    return sets
+      .map(([c, ts]) => {
+        const hits = [...terms].filter((t) => ts.has(t)).sort((a, b) => counts.get(a) - counts.get(b))
+        const weight =
+          hits.reduce((v, t) => v + Math.log(1 + sets.length / counts.get(t)) * (extra.has(t) ? 4 : 1), 0) /
+          Math.sqrt(ts.size || 1)
+        return { id: c.id, title: c.title, summary: c.summary, hits: hits.slice(0, 6), weight }
+      })
+      .filter((x) => x.weight > 0)
+      .sort((a, b) => b.weight - a.weight)
+      .slice(0, 8)
+  }
+  async safe(path, exts, bases) {
+    if (!path) return null
+    const file = await realpath(resolve(this.root, path)).catch(() => null)
+    if (
+      !file ||
+      !exts.includes(extname(file).toLowerCase()) ||
+      !bases.some((b) => allowed(file, resolve(this.root, b)))
+    )
+      return null
+    return (await stat(file)).isFile() ? file : null
+  }
+  async sources(p) {
+    let markdown, pdf
+    for (const r of p.archive) {
+      markdown ||= await this.safe(
+        r.markdownPath,
+        ['.md', '.txt'],
+        ['data/processed/documents', dirname(r.source)],
+      )
+      pdf ||= await this.safe(
+        r.pdfPath,
+        ['.pdf'],
+        ['papers', 'data/processed/documents', 'data/output/readings'],
+      )
+      if (markdown && pdf) break
+    }
+    for (const q of p.queue) {
+      for (const [index, m] of q.primary.entries()) {
+        if (!pdf && m.file?.toLowerCase().endsWith('.pdf'))
+          pdf = await queueCommand(this.root, { op: 'material', id: q.id, group: 'primary', index }).catch(
+            () => null,
+          )
+        if (!markdown && /\.(md|txt)$/i.test(m.file || ''))
+          markdown = await queueCommand(this.root, {
+            op: 'material',
+            id: q.id,
+            group: 'primary',
+            index,
+          }).catch(() => null)
+      }
+    }
+    for (const note of p.managed) {
+      for (const src of note.sources)
+        if (src.kind === 'file')
+          pdf ||= await this.safe(
+            src.path,
+            ['.pdf'],
+            ['papers', 'data/processed/documents', 'data/output/readings', 'data/user/notes/attachments'],
+          )
+    }
+    return { markdown, pdf, url: p.urls[0] || null }
+  }
+  async original(p, section = 1, query = '', offset = 0) {
+    const src = await this.sources(p),
+      path = src.markdown || src.pdf
+    if (!path) return { items: [], total: 0, url: src.url, status: '本地正文尚未登记', kind: 'external' }
+    const info = await stat(path),
+      stamp = info.mtimeMs + ':' + info.size
+    let entry = this.extractions.get(path)
+    if (entry?.stamp !== stamp) {
+      let units
+      if (src.markdown) {
+        const lines = (await readFile(path, 'utf8')).split(/\r?\n/)
+        units = Array.from({ length: Math.ceil(lines.length / 32) }, (_, i) => ({
+          at: i + 1,
+          locator: `行 ${i * 32 + 1}–${Math.min(lines.length, (i + 1) * 32)}`,
+          text: lines.slice(i * 32, i * 32 + 32).join('\n'),
+        }))
+      } else {
+        const { stdout } = await run('pdftotext', ['-layout', path, '-'], {
+          timeout: 30000,
+          maxBuffer: 20 * 1024 * 1024,
+        })
+        const pages = stdout.split('\f')
+        if (!pages.at(-1)?.trim()) pages.pop()
+        units = pages.map((text, i) => ({
+          at: i + 1,
+          locator: 'PDF 第 ' + (i + 1) + ' 页',
+          text: text.trim(),
+        }))
+      }
+      entry = { stamp, units }
+      if (this.extractions.size >= 8) this.extractions.delete(this.extractions.keys().next().value)
+      this.extractions.set(path, entry)
+    }
+    let items = query
+      ? entry.units.filter((v) => norm(v.text).includes(norm(query))).slice(0, 6)
+      : entry.units.slice(Math.max(0, section - 1), Math.max(0, section - 1) + 1)
+    return {
+      total: entry.units.length,
+      kind: src.markdown ? 'markdown' : 'pdf',
+      source: relative(this.root, path),
+      url: src.url,
+      paperId: p.paperId,
+      items: items.map((u) => ({
+        ...u,
+        offset,
+        length: u.text.length,
+        text: u.text.slice(offset, offset + 14000),
+      })),
+      status: items.some((u) => u.text.trim()) ? '' : '当前页没有可提取的文本',
+    }
+  }
+  async note(p, version) {
+    if (version?.startsWith('db:')) {
+      const [, id, rev] = version.split(':')
+      if (!p.managed.some((n) => n.note_id === id) && !p.queue.some((q) => q.noteIds.includes(id)))
+        throw Error('笔记不属于当前论文')
+      const { note } = await notesCli(this.root, ['show', id, ...(rev ? ['--revision', rev] : [])], {})
+      return { id: note.note_id, revision: note.revision, title: note.title, body: note.body, version }
+    }
+    const row = p.archive.find((r) => r.id === version)
+    if (!row) throw Error('版本不属于当前论文')
+    const result = await this.index.detail(row.id)
+    return { title: result.title, body: result.markdown, version: row.id, source: row.source }
+  }
+  async history(p) {
+    const versions = p.archive.map((r) => ({
+      value: r.id,
+      label: r.date.slice(0, 10) + ' · ' + (r.question || r.noteTitle || '历史导读'),
+      date: r.date,
+    }))
+    for (const n of p.managed) {
+      const { items } = await notesCli(this.root, ['history', n.note_id], {})
+      for (const h of items)
+        versions.push({
+          value: `db:${n.note_id}:${h.revision}`,
+          label: `r${h.revision} · ${h.updated_at.slice(0, 10)} · ${n.title}`,
+          date: h.updated_at,
+        })
+    }
+    return versions.sort((a, b) => b.date.localeCompare(a.date))
+  }
+}
