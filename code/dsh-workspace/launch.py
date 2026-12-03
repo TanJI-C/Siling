@@ -14,8 +14,17 @@ import urllib.request
 import webbrowser
 
 PLUGIN = Path(__file__).resolve().parent
-LIBRARY = PLUGIN.parents[1]
-RUNTIME = LIBRARY / "data/runtime/dsh-library"
+CHECKOUT = PLUGIN.parents[1]
+
+
+def library_root():
+    if (CHECKOUT / "code/backend").is_dir():
+        return CHECKOUT
+    common = subprocess.check_output(
+        ["git", "-C", str(CHECKOUT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        text=True,
+    ).strip()
+    return Path(common).parent
 
 
 
@@ -51,20 +60,28 @@ def wait_for(probe, process, label, log):
 def entry(log, port):
     if not log.exists():
         return None
-    match = re.search(rf"^dsh web: (http://127\.0\.0\.1:{port}/\S*)", log.read_text(errors="replace"), re.M)
-    if match and healthy(match[1]):
-        return match[1]
+    matches = re.findall(rf"^dsh web: (http://127\.0\.0\.1:{port}/\S*)", log.read_text(errors="replace"), re.M)
+    if matches and healthy(matches[-1]):
+        return matches[-1]
     return None
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dsh", type=Path, default=LIBRARY.parent / "deepseek-harness")
-    parser.add_argument("--port", type=int, default=3081)
+    parser.add_argument("--library", type=Path, help="Library corpus and API source")
+    parser.add_argument("--dsh", type=Path, help="Built deepseek-harness checkout")
+    parser.add_argument("--port", type=int)
     parser.add_argument("--no-open", action="store_true")
     args = parser.parse_args()
-    RUNTIME.mkdir(mode=0o700, parents=True, exist_ok=True)
-    log = RUNTIME / f"web-{args.port}.log"
+    library = (args.library or library_root()).resolve()
+    if not (library / "code/backend").is_dir():
+        raise SystemExit("Select the Library checkout with code/backend using --library.")
+    linked = CHECKOUT != library
+    args.port = args.port or (3082 if linked else 3081)
+    args.dsh = (args.dsh or library.parent / "deepseek-harness").resolve()
+    runtime = CHECKOUT / "data/runtime" / (f"dsh-journal-{args.port}" if linked else "dsh-library")
+    runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+    log = runtime / f"web-{args.port}.log"
     env = os.environ.copy()
     # Prefer the local toolchain provisioned for the source checkout when available.
     cache = Path.home() / ".cache/dsh-build-tools"
@@ -72,9 +89,9 @@ def main():
     env["PATH"] = os.pathsep.join([*(str(p) for p in bins if p.is_dir()), env["PATH"]])
     api = "http://127.0.0.1:8787"
     if not healthy(api + "/api/health"):
-        backend_log = RUNTIME / "library-api.log"
+        backend_log = runtime / "library-api.log"
         api_proc = start([sys.executable, "-u", "-m", "backend.cli", "web", "--host", "127.0.0.1", "--port", "8787"],
-                         LIBRARY, {**env, "PYTHONPATH": str(LIBRARY/"code")}, backend_log)
+                         library, {**env, "PYTHONPATH": str(library/"code")}, backend_log)
         wait_for(lambda: healthy(api + "/api/health"), api_proc, "Library API", backend_log)
     url = entry(log,args.port)
     if not url:
@@ -83,14 +100,14 @@ def main():
         if not (PLUGIN/"node_modules/esbuild").exists():
             subprocess.run(["npm","ci","--no-audit","--no-fund"],cwd=PLUGIN,env=env,check=True)
         subprocess.run(["npm","run","build"],cwd=PLUGIN,env=env,check=True)
-        overlay = RUNTIME / "library.patch.yml"
+        overlay = runtime / "library.patch.yml"
         overlay.write_text(json.dumps([{"id":"ui-settings-models","config":{"credentialOnboarding":False}},{"insert":[
-            {"id":"library-paper-index","name":str(PLUGIN/"paper-index/index.mjs"),"config":{"root":str(LIBRARY),"api":api}},
+            {"id":"library-paper-index","name":str(PLUGIN/"paper-index/index.mjs"),"config":{"root":str(library),"api":api}},
             {"id":"library-research-workspace","name":str(PLUGIN/"workspace/index.mjs")}]}],ensure_ascii=False))
-        env["DSH_HOME"] = str(RUNTIME/"harness")
+        env["DSH_HOME"] = str(runtime/"harness")
         server = start(["pnpm","dsh","--patch",str(overlay),"--profile","web","--no-open","--host","127.0.0.1","--port",str(args.port)],
                        args.dsh, env, log)
-        (RUNTIME/f"web-{args.port}.pid").write_text(str(server.pid))
+        (runtime/f"web-{args.port}.pid").write_text(str(server.pid))
         url = wait_for(lambda: entry(log,args.port),server,"DSH",log)
     if not args.no_open:
         if sys.platform == "darwin":

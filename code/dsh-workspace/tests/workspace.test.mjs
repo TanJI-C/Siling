@@ -3,13 +3,12 @@ import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, writeFile, readFile, realpath, symlink, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { library } from './library-root.mjs'
 import { PaperIndex } from '../paper-index/index.mjs'
 import { Workspace } from '../workspace/state.mjs'
 import { readNote, saveNote } from '../workspace/notes.mjs'
 import { apply } from '../workspace/index.mjs'
 
-const library = fileURLToPath(new URL('../../..', import.meta.url))
 const structured =
   '---\ntitle: Attention Planner\nretrieval_keywords: [latency, caches]\n---\n## 1. First Impression\n**Core Idea**\n\nCompare tokens.\n\n**Research Delta**\n\nA measured gain.\n\n## 2. Key Insights\nOnlyDeepTerm is excluded from the light index.'
 async function fixture(t) {

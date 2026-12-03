@@ -652,7 +652,7 @@ export function apply(ctx) {
           if (
             saved === 'legacy' ||
             saved === 'library' ||
-            (!saved && (/^library-paper-[a-f0-9]{24}$/.test(sessionId) || taskKind(sessionId)))
+            (!saved && (/^library-paper-[a-f0-9]{24}$/.test(sessionId) || /^library-journal-[a-f0-9-]{36}$/.test(sessionId) || taskKind(sessionId)))
           )
             openDesk(sessionId)
         }, [active, sessionId, blank])
@@ -706,7 +706,7 @@ export function apply(ctx) {
           <AgentWorkspace legacy={legacy} ctx={ctx} SessionProvider={props.SessionProvider} renderSlot={props.renderSlot}
             historyTask={taskKind(sessionId) ? sessionId : ''}>
             {legacy ? props.renderSlot('library.legacy-page', { modern: () => setView(false) }) : (
-              <ResearchDesk binding={guest} ctx={ctx} legacy={() => setView(true)}
+              <ResearchDesk key={sessionId || guest} workspaceSession={sessionId || guest} binding={guest} ctx={ctx} legacy={() => setView(true)}
                 ordinary={() => ordinary(sessionId)} SessionProvider={props.SessionProvider} renderSlot={props.renderSlot} />
             )}
           </AgentWorkspace>

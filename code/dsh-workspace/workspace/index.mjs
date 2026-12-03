@@ -1,4 +1,5 @@
 import { join } from 'node:path'
+import { registerJournal } from './journal-host.mjs'
 import { registerResearch } from './research.mjs'
 import { Workspace } from './state.mjs'
 import { queueCommand, registerQueue } from './queue.mjs'
@@ -29,6 +30,7 @@ export function apply(ctx) {
     if (typeof id === 'string' && belongs(ctx.sessions.get(id))) return id
     throw new Error('请连接 Library 工作目录中的 DSH 会话')
   }
+  registerJournal(ctx, papers, belongs, scope)
   registerResearch(ctx, papers, belongs, scope)
   registerQueue(ctx, papers, belongs)
   ctx.connection.fetch.register({

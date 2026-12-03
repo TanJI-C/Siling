@@ -4,10 +4,9 @@ import { mkdtemp, mkdir, writeFile, readFile, rm, cp } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { library as source } from './library-root.mjs'
 import { queueCommand, registerQueue } from '../workspace/queue.mjs'
 
-const source = fileURLToPath(new URL('../../..', import.meta.url))
 async function setup(t) {
   const temp = await mkdtemp(join(tmpdir(), 'reading-queue-')),
     root = join(temp, 'Library'),

@@ -16,7 +16,7 @@ const norm = (value) =>
     .replace(/\s+/g, ' ')
     .trim()
 const allowed = (p, base) => p.startsWith(base + sep)
-function identity(value) {
+export function identity(value) {
   if (!value) return ''
   if (/^arxiv:/i.test(value)) return norm(value).replace(/v\d+$/, '')
   try {

@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react'
 import { diffLines } from 'diff'
+import { JournalView, PaperJournalLinks } from './journal-view.jsx'
 import { Markdown } from './markdown.jsx'
 import { AgentToggle, PrimaryConversation, useAgentPage } from './agent-workspace.jsx'
 const stages = ['全部论文', '待读', '阅读中', '待审阅', '已归档']
@@ -857,6 +858,7 @@ function Reading({
   SessionProvider,
   renderSlot,
   selectAgent,
+  openJournal,
 }) {
   const call = useCallback((op, opts = {}) => api(binding, op, { ...opts, paper: id }), [binding, id])
   const [d, setD] = useState(null),
@@ -1071,6 +1073,7 @@ function Reading({
                 </label>
               )}
             </div>
+            {tab === '速览' && <PaperJournalLinks binding={binding} paper={d.card.paperId} open={openJournal}/>}
             {noModel && (
               <p className="rd-task" role="status">
                 DSH 尚无可用模型。阅读和编辑可直接使用；执行 AI 动作需要先在设置中配置模型提供商。
@@ -1208,7 +1211,7 @@ function Reading({
     </>
   )
 }
-export function ResearchDesk({ binding, ctx, legacy, ordinary, SessionProvider, renderSlot }) {
+export function ResearchDesk({ workspaceSession, binding, ctx, legacy, ordinary, SessionProvider, renderSlot }) {
   const [cards, setCards] = useState(null),
     [error, setError] = useState(''),
     [folder, setFolder] = useState(''),
@@ -1217,7 +1220,25 @@ export function ResearchDesk({ binding, ctx, legacy, ordinary, SessionProvider, 
     [selected, setSelected] = useState([])
   const [id, setId] = useState(sessionStorage.getItem('library.currentPaper') || ''),
     [tab, setTab] = useState('速览')
-  const { select: selectAgent } = useAgentPage(folder, id ? '论文对话' : '')
+  const areaKey = 'library.area.' + workspaceSession
+  const fromJournal = /^library-journal-[a-f0-9-]{36}$/.test(workspaceSession)
+  const [journal, setJournal] = useState(() => fromJournal || sessionStorage.getItem(areaKey) === 'journal')
+  const [chat] = useState(() => {
+    if (fromJournal) return workspaceSession
+    const key = areaKey + '.chat'
+    const value = sessionStorage.getItem(key) || 'library-journal-' + crypto.randomUUID()
+    sessionStorage.setItem(key,value)
+    return value
+  })
+  const { select: selectAgent } = useAgentPage(folder, journal ? '日志对话' : id ? '论文对话' : '')
+  function area(value) {
+    sessionStorage.setItem(areaKey, value ? 'journal' : 'papers')
+    setJournal(value)
+  }
+  function openJournal(documentId) {
+    if (documentId) sessionStorage.setItem('library.journal.' + chat + '.id',documentId)
+    area(true)
+  }
   const refresh = useCallback(
     async (force = false) => {
       try {
@@ -1243,11 +1264,13 @@ export function ResearchDesk({ binding, ctx, legacy, ordinary, SessionProvider, 
     return () => clearInterval(t)
   }, [refresh])
   const open = (id, tab) => {
+    area(false)
     setId(id)
     sessionStorage.setItem('library.currentPaper', id)
     setTab(tab)
   }
   const home = (f) => {
+    area(false)
     setStage(f)
     setId('')
     sessionStorage.removeItem('library.currentPaper')
@@ -1283,11 +1306,13 @@ export function ResearchDesk({ binding, ctx, legacy, ordinary, SessionProvider, 
         <nav className="lw-nav" aria-label="论文库导航">
           <small className="rd-over">论文库</small>
           {stages.map((f) => (
-            <button key={f} aria-current={!id && stage === f ? 'page' : undefined} onClick={() => home(f)}>
+            <button key={f} aria-current={!journal && !id && stage === f ? 'page' : undefined} onClick={() => home(f)}>
               {f}
               <small>{cards?.filter((c) => f === stages[0] || c.status === f).length}</small>
             </button>
           ))}
+          <small className="rd-over">研究记录</small>
+          <button aria-current={journal ? 'page' : undefined} onClick={() => openJournal()}>学习日志</button>
           <div className="rd-navfoot">
             <button disabled={!folder} onClick={() => selectAgent('organize')}>
               整理笔记
@@ -1300,7 +1325,9 @@ export function ResearchDesk({ binding, ctx, legacy, ordinary, SessionProvider, 
             {error} <button onClick={() => refresh(true)}>重新加载</button>
           </div>
         )}
-        {id && cards ? (
+        {journal ? (
+          <JournalView {...{binding,chat,ctx,SessionProvider,renderSlot,cards}} openPaper={open}/>
+        ) : id && cards ? (
           <Reading
             key={id}
             {...{
@@ -1315,6 +1342,7 @@ export function ResearchDesk({ binding, ctx, legacy, ordinary, SessionProvider, 
               SessionProvider,
               renderSlot,
               selectAgent,
+              openJournal,
             }}
             root={folder}
           />

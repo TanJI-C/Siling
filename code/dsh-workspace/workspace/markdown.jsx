@@ -1,23 +1,43 @@
 import React, { useMemo } from 'react'
 import MarkdownIt from 'markdown-it'
 import katex from 'katex'
-const md = new MarkdownIt({ html: false })
+import { journalWiki } from './journal-links.mjs'
+const md = new MarkdownIt({ html: false }).use(journalWiki)
 const esc = md.utils.escapeHtml
-md.renderer.rules.link_open = (tokens, i) => {
-  const href = tokens[i].attrGet('href')
-  return /^https?:\/\//i.test(href)
-    ? '<a target="_blank" rel="noreferrer" href="' + esc(href) + '">'
-    : '<span>'
+function journalOpen(env, raw) {
+  const link = env?.journal?.links?.[raw]
+  if (link?.kind === 'asset')
+    return '<a target="_blank" rel="noreferrer" href="' + esc(env.journal.asset(link.id)) + '">'
+  if (link?.kind === 'doc' || link?.kind === 'note')
+    return '<a href="#journal-document" data-journal-ref="' + esc(raw) + '">'
+  return null
 }
-md.renderer.rules.link_close = (tokens, i) => {
-  let n = i
+function openLink(href, env) {
+  return (
+    journalOpen(env, href) ||
+    (/^https?:\/\//i.test(href) ? '<a target="_blank" rel="noreferrer" href="' + esc(href) + '">' : '<span>')
+  )
+}
+md.renderer.rules.link_open = (tokens, i, _, env) => openLink(tokens[i].attrGet('href'), env)
+md.renderer.rules.link_close = (tokens, i, _, env) => {
+  let n = i - 1
   while (n >= 0 && tokens[n].type !== 'link_open') n--
-  return /^https?:\/\//i.test(tokens[n]?.attrGet('href') || '') ? '</a>' : '</span>'
+  return openLink(tokens[n]?.attrGet('href') || '', env) === '<span>' ? '</span>' : '</a>'
+}
+md.renderer.rules.journal_wiki = (tokens, i, _, env) => {
+  const { meta, content } = tokens[i],
+    link = env.journal.links[meta.target]
+  if (meta.image && link?.image)
+    return '<img loading="lazy" alt="' + esc(content) + '" src="' + esc(env.journal.asset(link.id)) + '">'
+  const tag = openLink(meta.target, env)
+  return tag + esc(content) + (tag === '<span>' ? '</span>' : '</a>')
 }
 md.renderer.rules.image = (tokens, i, _, env) => {
   const t = tokens[i],
     path = t.attrGet('src') || '',
-    alt = esc(t.content || '论文插图')
+    alt = esc(t.content || '插图')
+  const img = env.journal?.links?.[path]
+  if (img?.image) return '<img loading="lazy" alt="' + alt + '" src="' + esc(env.journal.asset(img.id)) + '">'
   if (!env?.asset || !path || /[\\:\0]/.test(path) || path.startsWith('/') || path.split('/').includes('..'))
     return alt
   return (
@@ -59,12 +79,15 @@ md.renderer.rules.math = (tokens, i) =>
     trust: false,
     maxSize: 20,
   })
-export function Markdown({ text, asset }) {
+export function Markdown({ text, asset, journal }) {
   const { html, metadata } = useMemo(() => {
     const body = text || '',
       front = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(body)
-    return { html: md.render(front ? body.slice(front[0].length) : body, { asset }), metadata: front?.[1] }
-  }, [text, asset])
+    return {
+      html: md.render(front ? body.slice(front[0].length) : body, { asset, journal }),
+      metadata: front?.[1],
+    }
+  }, [text, asset, journal])
   return (
     <>
       {metadata && (
@@ -73,7 +96,20 @@ export function Markdown({ text, asset }) {
           <pre className="rd-original">{metadata}</pre>
         </details>
       )}
-      <article className="lw-md" dangerouslySetInnerHTML={{ __html: html }} />
+      <article
+        className="lw-md"
+        onClick={
+          journal &&
+          ((event) => {
+            const link = event.target.closest('[data-journal-ref]')
+            if (link) {
+              event.preventDefault()
+              journal.open(journal.links[link.dataset.journalRef])
+            }
+          })
+        }
+        dangerouslySetInnerHTML={{ __html: html }}
+      />
     </>
   )
 }

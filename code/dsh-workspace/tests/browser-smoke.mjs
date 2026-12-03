@@ -1,23 +1,25 @@
 // Run a real DSH Web profile in a temporary home. Its model-free probe is scoped
 // to this test process and exercises the registered tool with the active Agent.
+import { library } from './library-root.mjs'
+import { journalFixture, journalBrowser } from './journal-browser.mjs'
 import { researchFixture, researchBrowser } from './research-browser.mjs'
 import assert from 'node:assert/strict'
 import { queueFixture, queueBrowser } from './queue-browser.mjs'
 import { spawn, execFileSync } from 'node:child_process'
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-const plugin = fileURLToPath(new URL('..', import.meta.url)),
-  library = resolve(plugin, '../..')
+const plugin = fileURLToPath(new URL('..', import.meta.url))
 const dsh = process.env.LIBRARY_DSH_CHECKOUT || join(dirname(library), 'deepseek-harness')
 const { chromium } = createRequire(join(dsh, 'apps/web/package.json'))('playwright')
 const temp = await mkdtemp(join(tmpdir(), 'library-browser-'))
 const research = process.argv.includes('--research')
-const fixture = research
+const journal = process.argv.includes("--journal")
+const fixture = journal ? await journalFixture(temp, library, dsh) : research
   ? await researchFixture(temp, library, dsh)
   : process.argv.includes('--queue')
     ? await queueFixture(temp, library, dsh)
@@ -162,8 +164,11 @@ try {
   await chooser.waitFor()
   await chooser.getByRole('button', { name: 'Library 工作台' }).click()
   await root.locator('.rd-navfoot').waitFor()
-  if (!research) await root.getByRole('button', { name: '历史工作区', exact: true }).click()
-  if (research) {
+  if (!research && !journal) await root.getByRole('button', { name: '历史工作区', exact: true }).click()
+  if (journal) {
+    await journalBrowser(page, root, fixture)
+    assert.deepEqual(errors, [])
+  } else if (research) {
     await researchBrowser(page, root, fixture, library)
     assert.deepEqual(errors, [])
   } else if (fixture) {
