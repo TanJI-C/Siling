@@ -2,11 +2,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Markdown } from './markdown.jsx'
 import { PrimaryConversation } from './agent-workspace.jsx'
 import { IntakeConversation } from './queue-view.jsx'
-import { diffLines } from 'diff'
+import { JournalEditor } from './journal-editor.jsx'
+import { journalBuffer } from './journal-buffer.mjs'
 
 const groups = ['每日日志', '专题笔记', '外部资料']
-const append = (body, text) =>
-  (body ? body + (body.endsWith('\n\n') ? '' : body.endsWith('\n') ? '\n' : '\n\n') : '') + text.trim() + '\n'
 function stored(key) {
   try {
     return JSON.parse(sessionStorage.getItem(key))
@@ -22,17 +21,15 @@ export function JournalView({ binding, chat, ctx, SessionProvider, renderSlot, c
   const [view, setView] = useState(null),
     [error, setError] = useState(''),
     [notice, setNotice] = useState('')
-  const [draft, setDraft] = useState(() => stored(key + '.draft')),
-    [saving, setSaving] = useState(false)
+  const [legacyDraft, setLegacyDraft] = useState(() => stored(key + '.draft'))
+  const [suggestion, setSuggestion] = useState(null),
+    [intent, setIntent] = useState(null)
+  const [preview, setPreview] = useState(() => localStorage.getItem('library.journal.preview') === 'true')
   const [selection, setSelection] = useState(''),
     [topic, setTopic] = useState(''),
     [linking, setLinking] = useState(false)
-  const [note, setNote] = useState(null),
-    [review, setReview] = useState(false)
-  const reader = useRef(null),
-    anchor = useRef(''),
-    sequence = useRef(0),
-    busy = useRef(false)
+  const [note, setNote] = useState(null)
+  const sequence = useRef(0)
   const call = useCallback(
     async (op, data = {}, signal) => {
       const res = await fetch('api/library.journal', {
@@ -48,17 +45,24 @@ export function JournalView({ binding, chat, ctx, SessionProvider, renderSlot, c
     [binding, chat],
   )
   const refresh = useCallback(async () => {
-    const n = ++sequence.current
+    const n = ++sequence.current,
+      started = performance.now()
     try {
       const result = await call('view', { id, query })
       if (n === sequence.current) {
-        setView(result)
+        const buffer = journalBuffer(key, result.doc, call)
+        buffer.observe(result.doc, started)
+        setView({ ...result, buffer })
+        if (!id) {
+          setId(result.doc.id)
+          sessionStorage.setItem(key + '.id', result.doc.id)
+        }
         setError('')
       }
     } catch (e) {
       if (n === sequence.current) setError(e.message)
     }
-  }, [call, id, query])
+  }, [call, id, query, key])
   useEffect(() => {
     refresh()
     const timer = setInterval(() => {
@@ -69,40 +73,27 @@ export function JournalView({ binding, chat, ctx, SessionProvider, renderSlot, c
       sequence.current++
     }
   }, [refresh])
-  const doc = view?.doc
+  const doc = view && (!id || view.doc.id === id) ? view.doc : null
   useEffect(() => {
     if (!doc) return
     const abort = new AbortController()
-    call('context', { id: doc.id, selection }, abort.signal).catch((e) => {
-      if (!abort.signal.aborted) setError(e.message)
-    })
-    return () => abort.abort()
+    const timer = setTimeout(
+      () =>
+        call('context', { id: doc.id, selection }, abort.signal).catch((e) => {
+          if (!abort.signal.aborted) setError(e.message)
+        }),
+      selection ? 100 : 0,
+    )
+    return () => {
+      clearTimeout(timer)
+      abort.abort()
+    }
   }, [call, doc?.id, selection])
-  useEffect(() => {
-    if (draft) sessionStorage.setItem(key + '.draft', JSON.stringify(draft))
-    else sessionStorage.removeItem(key + '.draft')
-  }, [key, draft])
-  useEffect(() => {
-    if (doc && (!id || doc.id === id) && anchor.current) {
-      const target = [...(reader.current?.querySelectorAll('h1,h2,h3,h4,h5,h6') || [])].find(
-        (e) => e.textContent.trim() === anchor.current,
-      )
-      target?.scrollIntoView({ block: 'center' })
-      anchor.current = ''
-    }
-  }, [doc, id])
-  function navigate(next, heading = '') {
-    anchor.current = heading
-    if (next === doc?.id && heading) {
-      const target = [...reader.current.querySelectorAll('h1,h2,h3,h4,h5,h6')].find(
-        (e) => e.textContent.trim() === heading,
-      )
-      target?.scrollIntoView({ block: 'center' })
-      anchor.current = ''
-    }
+  function navigate(next, heading = '', action = {}) {
     sessionStorage.setItem(key + '.id', next)
+    setIntent({ id: next, heading, ...action })
     setId(next)
-    setGroup(next.split('/')[0])
+    setGroup(next.split('/')[0] || groups[0])
     setSelection('')
     setNote(null)
     setLinking(false)
@@ -130,77 +121,23 @@ export function JournalView({ binding, chat, ctx, SessionProvider, renderSlot, c
       },
     [doc, binding, openLink],
   )
-  async function start(target, mode, initial = '', proposal = null) {
-    if (busy.current || draft) return
-    busy.current = true
-    setSaving(true)
-    try {
-      const fresh = (await call('view', { id: target })).doc
-      const stale = proposal && proposal.revision !== fresh.revision
-      navigate(target)
-      setDraft({
-        id: target,
-        base: fresh.body,
-        revision: fresh.revision,
-        mode,
-        text: mode === 'edit' ? fresh.body : initial,
-        proposalId: proposal?.key,
-      })
-      setReview(!!proposal)
-      if (stale) setNotice('原文在提议后有更新，请对照最新正文审阅。')
-    } catch (e) {
-      setNotice(e.message)
-    } finally {
-      busy.current = false
-      setSaving(false)
+  function review(item) {
+    navigate(item.id)
+    setSuggestion(item)
+  }
+  function dismiss(accepted) {
+    if (accepted && suggestion?.legacy) {
+      sessionStorage.removeItem(key + '.draft')
+      setLegacyDraft(null)
     }
+    setSuggestion(null)
   }
-  async function save() {
-    if (busy.current || !draft) return
-    busy.current = true
-    setSaving(true)
-    try {
-      await call('save', {
-        id: draft.id,
-        revision: draft.revision,
-        body: nextBody,
-        proposalId: draft.proposalId,
-      })
-      setDraft(null)
-      setReview(false)
-      navigate(draft.id)
-      setNotice('已保存到原 Markdown 文件')
-      await refresh()
-    } catch (e) {
-      setNotice(e.message)
-      await refresh()
-    } finally {
-      busy.current = false
-      setSaving(false)
-    }
-  }
-  function discard() {
-    setDraft(null)
-    setReview(false)
-    setNotice('')
-  }
-  function capture() {
-    const range = window.getSelection()
-    setSelection(
-      range?.rangeCount && reader.current?.contains(range.getRangeAt(0).commonAncestorContainer)
-        ? range.toString().trim().slice(0, 4000)
-        : '',
-    )
-  }
-  const editing = draft && doc?.id === draft.id
-  const nextBody = draft ? (draft.mode === 'edit' ? draft.text : append(draft.base, draft.text)) : ''
   const related = new Set(
     Object.values(doc?.links || {})
       .filter((x) => x?.kind === 'web')
       .map((x) => x.paper),
   )
   const visible = (view?.rows || []).filter((r) => query.trim() || r.group === group)
-  const controlsDisabled = !!draft || saving
   const task = useMemo(() => ({ id: chat, root: view?.root }), [chat, view?.root])
   return (
     <>
@@ -209,8 +146,8 @@ export function JournalView({ binding, chat, ctx, SessionProvider, renderSlot, c
           <h1>具身学习日志</h1>
           <button
             className="lw-primary"
-            disabled={!view || controlsDisabled}
-            onClick={() => start(view.today, 'append')}
+            disabled={!view}
+            onClick={() => navigate(view.today, '', { kind: 'end' })}
           >
             写今天
           </button>
@@ -229,26 +166,43 @@ export function JournalView({ binding, chat, ctx, SessionProvider, renderSlot, c
           </p>
         )}
         {notice && <p role="status">{notice}</p>}
-        {view?.proposal && !draft && (
+        {legacyDraft && !suggestion && (
           <section className="jr-proposal">
-            <b>助手有一份追加草稿</b> · {view.proposal.id}
-            <button onClick={() => start(view.proposal.id, 'append', view.proposal.text, view.proposal)}>
-              审阅草稿
-            </button>
+            上次有一份未提交的草稿{' '}
+            <button onClick={() => review({ ...legacyDraft, legacy: true })}>查看草稿</button>
             <button
-              onClick={async () => {
-                try {
-                  await call('dismiss', { proposalId: view.proposal.key })
-                  await refresh()
-                } catch (e) {
-                  setNotice(e.message)
-                }
+              onClick={() => {
+                sessionStorage.removeItem(key + '.draft')
+                setLegacyDraft(null)
               }}
             >
-              忽略
+              忽略草稿
             </button>
           </section>
         )}
+        {view?.proposal &&
+          suggestion?.proposalId !== view.proposal.key &&
+          view.buffer.proposalId !== view.proposal.key &&
+          view.buffer.lastAcceptedProposal !== view.proposal.key && (
+            <section className="jr-proposal">
+              <b>助手有一份追加草稿</b> · {view.proposal.id}
+              <button onClick={() => review({ ...view.proposal, proposalId: view.proposal.key })}>
+                审阅草稿
+              </button>
+              <button
+                onClick={async () => {
+                  try {
+                    await call('dismiss', { proposalId: view.proposal.key })
+                    await refresh()
+                  } catch (e) {
+                    setNotice(e.message)
+                  }
+                }}
+              >
+                忽略
+              </button>
+            </section>
+          )}
         <div className="jr-layout">
           <section className="jr-index" aria-label="日志目录">
             <input
@@ -296,73 +250,23 @@ export function JournalView({ binding, chat, ctx, SessionProvider, renderSlot, c
             <section className="jr-reader" aria-label="日志正文">
               <small>{doc.group}</small>
               <h2>{doc.title}</h2>
-              {draft && !editing && (
-                <button onClick={() => navigate(draft.id)}>
-                  继续未保存草稿 · {draft.id.split('/').at(-1)}
-                </button>
-              )}
-              {editing ? (
-                <>
-                  <label>
-                    {draft.mode === 'edit' ? '编辑 Markdown' : '追加内容'}
-                    <textarea
-                      aria-label="日志草稿"
-                      value={draft.text}
-                      onChange={(e) => setDraft({ ...draft, text: e.target.value })}
-                    />
-                  </label>
-                  {doc.revision !== draft.revision && (
-                    <p className="lw-error">
-                      原文件已变化，当前草稿仍保留。
-                      <button
-                        onClick={() => {
-                          setDraft({ ...draft, base: doc.body, revision: doc.revision })
-                          setReview(true)
-                        }}
-                      >
-                        对照最新原文
-                      </button>
-                    </p>
-                  )}
-                  <div className="jr-actions">
-                    <button
-                      className="lw-primary"
-                      disabled={
-                        saving ||
-                        doc.revision !== draft.revision ||
-                        nextBody === draft.base ||
-                        (draft.mode !== 'edit' && !draft.text.trim())
-                      }
-                      onClick={save}
-                    >
-                      确认保存
-                    </button>
-                    <button onClick={() => setReview(!review)}>{review ? '收起差异' : '查看差异'}</button>
-                    <button disabled={saving} onClick={discard}>
-                      取消编辑
-                    </button>
-                  </div>
-                  {review && (
-                    <div className="lw-diff">
-                      {diffLines(draft.base, nextBody).map((line, i) => (
-                        <pre key={i} className={line.added ? 'added' : line.removed ? 'removed' : ''}>
-                          {line.value}
-                        </pre>
-                      ))}
-                    </div>
-                  )}
-                </>
-              ) : (
-                <div className="jr-actions">
-                  <button disabled={controlsDisabled} onClick={() => start(doc.id, 'edit')}>
-                    编辑正文
-                  </button>
-                  {doc.group !== '专题笔记' && (
-                    <button disabled={controlsDisabled || !doc.exists} onClick={() => setLinking(!linking)}>
-                      补到专题
-                    </button>
-                  )}
-                </div>
+              <JournalEditor
+                key={doc.id}
+                buffer={view.buffer}
+                journal={markdown}
+                afterSave={refresh}
+                selectionChanged={setSelection}
+                intent={intent}
+                suggestion={suggestion?.id === doc.id ? suggestion : null}
+                dismiss={dismiss}
+                preview={preview}
+                togglePreview={() => {
+                  localStorage.setItem('library.journal.preview', String(!preview))
+                  setPreview(!preview)
+                }}
+              />
+              {doc.group !== '专题笔记' && doc.exists && (
+                <button onClick={() => setLinking(!linking)}>补到专题</button>
               )}
               {linking && (
                 <div className="jr-actions">
@@ -377,19 +281,19 @@ export function JournalView({ binding, chat, ctx, SessionProvider, renderSlot, c
                   <button
                     disabled={!topic}
                     onClick={() =>
-                      start(
-                        topic,
-                        'append',
-                        (selection ? selection + '\n\n' : '') +
+                      navigate(topic, '', {
+                        kind: 'append',
+                        text:
+                          (selection ? selection + '\n\n' : '') +
                           '来源：[[' +
                           doc.id.slice(0, -3) +
                           '|' +
                           doc.title +
                           ']]',
-                      )
+                      })
                     }
                   >
-                    起草补充
+                    插入到专题
                   </button>
                 </div>
               )}
@@ -400,10 +304,6 @@ export function JournalView({ binding, chat, ctx, SessionProvider, renderSlot, c
                   <Markdown text={note.body} />
                 </section>
               )}
-              <div ref={reader} onMouseUp={capture} onKeyUp={capture}>
-                <Markdown text={doc.body} journal={markdown} />
-              </div>
-              {!doc.body && !editing && <p className="lw-empty">这篇记录还没有正文。</p>}
               {!!doc.backlinks.length && (
                 <section className="jr-related">
                   <h3>引用这篇记录</h3>

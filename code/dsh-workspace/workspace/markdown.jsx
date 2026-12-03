@@ -3,6 +3,14 @@ import MarkdownIt from 'markdown-it'
 import katex from 'katex'
 import { journalWiki } from './journal-links.mjs'
 const md = new MarkdownIt({ html: false }).use(journalWiki)
+// Attach source lines only to blocks in the journal's synchronized preview.
+md.core.ruler.after('block', 'journal_source_lines', (state) => {
+  if (state.env?.lineOffset == null) return
+  for (const token of state.tokens) {
+    if (token.map && token.block && token.nesting >= 0 && token.tag)
+      token.attrSet('data-journal-line', String(token.map[0] + 1 + state.env.lineOffset))
+  }
+})
 const esc = md.utils.escapeHtml
 function journalOpen(env, raw) {
   const link = env?.journal?.links?.[raw]
@@ -79,15 +87,19 @@ md.renderer.rules.math = (tokens, i) =>
     trust: false,
     maxSize: 20,
   })
-export function Markdown({ text, asset, journal }) {
+export function Markdown({ text, asset, journal, sourceLines = false }) {
   const { html, metadata } = useMemo(() => {
     const body = text || '',
       front = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(body)
     return {
-      html: md.render(front ? body.slice(front[0].length) : body, { asset, journal }),
+      html: md.render(front ? body.slice(front[0].length) : body, {
+        asset,
+        journal,
+        lineOffset: sourceLines ? (front?.[0].split('\n').length || 1) - 1 : undefined,
+      }),
       metadata: front?.[1],
     }
-  }, [text, asset, journal])
+  }, [text, asset, journal, sourceLines])
   return (
     <>
       {metadata && (

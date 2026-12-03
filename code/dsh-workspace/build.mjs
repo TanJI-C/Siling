@@ -8,6 +8,7 @@ const result = await build({
   format: 'cjs',
   external: ['react', 'react-dom'],
   write: false,
+  minify: true,
   target: 'es2022',
   legalComments: 'none',
 })
