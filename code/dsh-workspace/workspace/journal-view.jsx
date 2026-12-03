@@ -24,7 +24,6 @@ export function JournalView({ binding, chat, ctx, SessionProvider, renderSlot, c
   const [legacyDraft, setLegacyDraft] = useState(() => stored(key + '.draft'))
   const [suggestion, setSuggestion] = useState(null),
     [intent, setIntent] = useState(null)
-  const [preview, setPreview] = useState(() => localStorage.getItem('library.journal.preview') === 'true')
   const [selection, setSelection] = useState(''),
     [topic, setTopic] = useState(''),
     [linking, setLinking] = useState(false)
@@ -259,11 +258,6 @@ export function JournalView({ binding, chat, ctx, SessionProvider, renderSlot, c
                 intent={intent}
                 suggestion={suggestion?.id === doc.id ? suggestion : null}
                 dismiss={dismiss}
-                preview={preview}
-                togglePreview={() => {
-                  localStorage.setItem('library.journal.preview', String(!preview))
-                  setPreview(!preview)
-                }}
               />
               {doc.group !== '专题笔记' && doc.exists && (
                 <button onClick={() => setLinking(!linking)}>补到专题</button>

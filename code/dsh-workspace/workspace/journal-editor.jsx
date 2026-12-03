@@ -6,7 +6,7 @@ import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language'
 import { tags } from '@lezer/highlight'
 import { diffLines } from 'diff'
-import { Markdown } from './markdown.jsx'
+import { inlineMarkdown, journalLinksChanged, sourceFocus } from './journal-inline.jsx'
 
 const styles = HighlightStyle.define([
   { tag: tags.heading1, class: 'jr-md-h1' },
@@ -22,6 +22,18 @@ const styles = HighlightStyle.define([
 ])
 function format(view, kind) {
   if (!view || view.composing) return false
+  const cell = view.dom.ownerDocument.activeElement
+  if (cell?.matches('.jr-cell-input') && view.dom.contains(cell)) {
+    const { selectionStart: from, selectionEnd: to } = cell
+    const text = cell.value.slice(from, to),
+      marker = kind === 'bold' ? '**' : '*'
+    const insert = kind === 'link' ? '[' + (text || '链接文字') + '](url)' : marker + text + marker
+    cell.setRangeText(insert, from, to, 'end')
+    const start = kind === 'link' ? from + insert.length - 4 : from + marker.length
+    cell.setSelectionRange(start, start + (kind === 'link' ? 3 : to - from))
+    cell.dispatchEvent(new Event('input', { bubbles: true }))
+    return true
+  }
   const { from, to } = view.state.selection.main
   const original = view.state.sliceDoc(from, to)
   const marker = kind === 'bold' ? '**' : '*'
@@ -32,6 +44,7 @@ function format(view, kind) {
   view.dispatch({
     changes: { from, to, insert },
     selection: { anchor, head: anchor + (kind === 'link' ? 3 : to - from) },
+    effects: sourceFocus.of(true),
     userEvent: 'input',
   })
   view.focus()
@@ -44,6 +57,7 @@ function insertAtEnd(view, body) {
   view.dispatch({
     changes: { from: end, insert },
     selection: { anchor: end + insert.length },
+    effects: sourceFocus.of(true),
     scrollIntoView: true,
     userEvent: 'input',
   })
@@ -67,21 +81,11 @@ function jumpTo(view, heading) {
     }
     if (pos > view.state.doc.length) return
   }
-  view.dispatch({ selection: { anchor: pos }, effects: EditorView.scrollIntoView(pos, { y: 'center' }) })
+  view.dispatch({
+    selection: { anchor: pos },
+    effects: [sourceFocus.of(true), EditorView.scrollIntoView(pos, { y: 'center' })],
+  })
   view.focus()
-}
-function followCursor(view, pane) {
-  if (!view || !pane) return
-  const line = view.state.doc.lineAt(view.state.selection.main.head).number
-  let block
-  for (const node of pane.querySelectorAll('[data-journal-line]')) {
-    if (Number(node.dataset.journalLine) > line) break
-    block = node
-  }
-  if (!block) return
-  const rect = block.getBoundingClientRect(),
-    bounds = pane.getBoundingClientRect()
-  if (rect.top < bounds.top || rect.top > bounds.bottom - 36) pane.scrollTop += rect.top - bounds.top - 16
 }
 function Diff({ before, after }) {
   return (
@@ -99,22 +103,10 @@ const descriptions = {
   italic: ['斜体', '⌘/Ctrl+I'],
   link: ['插入链接', '⌘/Ctrl+K'],
 }
-export function JournalEditor({
-  buffer,
-  journal,
-  selectionChanged,
-  intent,
-  suggestion,
-  dismiss,
-  preview,
-  togglePreview,
-  afterSave,
-}) {
+export function JournalEditor({ buffer, journal, selectionChanged, intent, suggestion, dismiss, afterSave }) {
   useSyncExternalStore(buffer.subscribe, buffer.snapshot)
   const editor = useRef(null),
     host = useRef(null),
-    previewPane = useRef(null),
-    frame = useRef(null),
     observedWrite = useRef(buffer.lastWrite),
     handling = useRef(false),
     consumed = useRef(null)
@@ -128,10 +120,6 @@ export function JournalEditor({
     }
   }, [buffer.lastWrite, afterSave])
   useLayoutEffect(() => {
-    if (preview) followCursor(editor.current, previewPane.current)
-  }, [preview])
-
-  useLayoutEffect(() => {
     const view = new EditorView({
       parent: host.current,
       state: EditorState.create({
@@ -144,6 +132,7 @@ export function JournalEditor({
             autocapitalize: 'off',
           }),
           EditorView.lineWrapping,
+          inlineMarkdown({ latest, buffer }),
           markdown({ base: markdownLanguage, completeHTMLTags: false }),
           syntaxHighlighting(styles),
           history(),
@@ -204,10 +193,6 @@ export function JournalEditor({
             if (update.selectionSet || update.docChanged) {
               const { from, to } = update.state.selection.main
               latest.current.selectionChanged(update.state.sliceDoc(from, Math.min(to, from + 4000)))
-              if (previewPane.current) {
-                cancelAnimationFrame(frame.current)
-                frame.current = requestAnimationFrame(() => followCursor(editor.current, previewPane.current))
-              }
             }
           }),
         ],
@@ -227,11 +212,15 @@ export function JournalEditor({
       document.removeEventListener('visibilitychange', visibility)
       buffer.composing = false
       buffer.flush()
-      cancelAnimationFrame(frame.current)
       view.destroy()
       editor.current = null
     }
   }, [buffer])
+
+  const linkSignature = JSON.stringify(journal.links)
+  useLayoutEffect(() => {
+    editor.current.dispatch({ effects: journalLinksChanged.of(null) })
+  }, [linkSignature])
 
   // Applying a disk update must never feed back into the autosave queue or remount a focused editor.
   useLayoutEffect(() => {
@@ -312,9 +301,6 @@ export function JournalEditor({
         <span role="status" aria-live="polite" className="jr-save-state">
           {status}
         </span>
-        <button aria-pressed={preview} onMouseDown={(e) => e.preventDefault()} onClick={togglePreview}>
-          实时预览
-        </button>
       </div>
       {buffer.storageFailed && buffer.dirty && <p role="alert">浏览器暂存空间不足，离开前请核对保存状态。</p>}
       {buffer.error && !buffer.conflict && (
@@ -348,14 +334,20 @@ export function JournalEditor({
           </div>
         </section>
       )}
-      <div className={'jr-panes' + (preview ? ' jr-with-preview' : '')}>
-        <div className="jr-source" ref={host} />
-        {preview && (
-          <section className="jr-live" ref={previewPane} aria-label="Markdown 实时预览">
-            <Markdown text={buffer.text} journal={journal} sourceLines />
-          </section>
-        )}
-      </div>
+      <div
+        className="jr-source"
+        ref={host}
+        onMouseUp={(event) => {
+          const range = event.currentTarget.ownerDocument.getSelection()
+          if (
+            range &&
+            !range.isCollapsed &&
+            event.currentTarget.contains(range.anchorNode) &&
+            event.currentTarget.contains(range.focusNode)
+          )
+            selectionChanged(range.toString().slice(0, 4000))
+        }}
+      />
     </div>
   )
 }

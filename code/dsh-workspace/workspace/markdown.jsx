@@ -3,7 +3,7 @@ import MarkdownIt from 'markdown-it'
 import katex from 'katex'
 import { journalWiki } from './journal-links.mjs'
 const md = new MarkdownIt({ html: false }).use(journalWiki)
-// Attach source lines only to blocks in the journal's synchronized preview.
+// Rendered blocks keep local line numbers for click-to-edit positioning.
 md.core.ruler.after('block', 'journal_source_lines', (state) => {
   if (state.env?.lineOffset == null) return
   for (const token of state.tokens) {
@@ -45,6 +45,9 @@ md.renderer.rules.image = (tokens, i, _, env) => {
     path = t.attrGet('src') || '',
     alt = esc(t.content || '插图')
   const img = env.journal?.links?.[path]
+  if (env.journal && /^https?:\/\//i.test(path)) {
+    return '<img loading="lazy" referrerpolicy="no-referrer" alt="' + alt + '" src="' + esc(path) + '">'
+  }
   if (img?.image) return '<img loading="lazy" alt="' + alt + '" src="' + esc(env.journal.asset(img.id)) + '">'
   if (!env?.asset || !path || /[\\:\0]/.test(path) || path.startsWith('/') || path.split('/').includes('..'))
     return alt
@@ -87,19 +90,66 @@ md.renderer.rules.math = (tokens, i) =>
     trust: false,
     maxSize: 20,
   })
-export function Markdown({ text, asset, journal, sourceLines = false }) {
+const frontmatter = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/
+
+// Index block boundaries once. Rendering including KaTeX and attachments is deferred
+// until CodeMirror mounts the individual block in its viewport.
+export function journalBlocks(text) {
+  const front = frontmatter.exec(text)
+  const offset = front ? front[0].split('\n').length - 1 : 0
+  const env = {},
+    tokens = [],
+    blocks = []
+  if (front) blocks.push({ kind: 'metadata', start: 0, end: front[0].trimEnd().split('\n').length })
+  md.block.parse(front ? text.slice(front[0].length) : text, md, env, tokens)
+  let list = null
+  for (const token of tokens) {
+    if (token.level === 0 && /^(ordered|bullet)_list_open$/.test(token.type)) {
+      list = { next: token.type === 'ordered_list_open' ? Number(token.attrGet('start') || 1) : null }
+    } else if (token.level === 0 && /^(ordered|bullet)_list_close$/.test(token.type)) {
+      list = null
+    } else if (list && token.level === 1 && token.type === 'list_item_open') {
+      blocks.push({
+        kind: 'list_item',
+        start: token.map[0],
+        end: token.map[1],
+        ordinal: list.next == null ? null : list.next++,
+      })
+    } else if (token.level === 0 && token.map && token.type !== 'inline') {
+      blocks.push({ kind: token.type, start: token.map[0], end: token.map[1] })
+    }
+  }
+  if (offset)
+    for (const block of blocks) {
+      if (block.kind !== 'metadata') {
+        block.start += offset
+        block.end += offset
+      }
+    }
+  return { blocks, references: env.references }
+}
+export function journalBlockHTML(source, kind, journal, references, ordinal) {
+  if (kind === 'metadata') return '<pre>' + esc(source) + '</pre>'
+  const env = { journal, references, lineOffset: 0 }
+  if (ordinal != null) {
+    const tokens = md.parse(source, env)
+    if (tokens[0]?.type === 'ordered_list_open') tokens[0].attrSet('start', String(ordinal))
+    return md.renderer.render(tokens, md.options, env)
+  }
+  return md.render(source, env)
+}
+export function Markdown({ text, asset, journal }) {
   const { html, metadata } = useMemo(() => {
     const body = text || '',
-      front = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(body)
+      front = frontmatter.exec(body)
     return {
       html: md.render(front ? body.slice(front[0].length) : body, {
         asset,
         journal,
-        lineOffset: sourceLines ? (front?.[0].split('\n').length || 1) - 1 : undefined,
       }),
       metadata: front?.[1],
     }
-  }, [text, asset, journal, sourceLines])
+  }, [text, asset, journal])
   return (
     <>
       {metadata && (
