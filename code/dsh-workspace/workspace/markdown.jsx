@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react'
+import React, { useId, useMemo } from 'react'
 import MarkdownIt from 'markdown-it'
 import katex from 'katex'
 import { journalWiki } from './journal-links.mjs'
@@ -138,20 +138,47 @@ export function journalBlockHTML(source, kind, journal, references, ordinal) {
   }
   return md.render(source, env)
 }
-export function Markdown({ text, asset, journal }) {
-  const { html, metadata } = useMemo(() => {
+export function Markdown({ text, asset, journal, outline = false }) {
+  const prefix = useId()
+  const { html, metadata, sections } = useMemo(() => {
     const body = text || '',
       front = frontmatter.exec(body)
-    return {
-      html: md.render(front ? body.slice(front[0].length) : body, {
-        asset,
-        journal,
-      }),
-      metadata: front?.[1],
+    const env = { asset, journal }
+    const tokens = md.parse(front ? body.slice(front[0].length) : body, env)
+    const sections = []
+    if (outline) {
+      tokens.forEach((token, index) => {
+        if (token.type !== 'heading_open' || !['h1', 'h2', 'h3'].includes(token.tag)) return
+        const id = prefix + '-section-' + index
+        token.attrSet('id', id)
+        token.attrSet('tabindex', '-1')
+        const title = tokens[index + 1].children?.map((part) => part.content).join('') || tokens[index + 1].content
+        sections.push({ id, title, level: token.tag })
+      })
     }
-  }, [text, asset, journal])
+    return {
+      html: md.renderer.render(tokens, md.options, env),
+      metadata: front?.[1],
+      sections,
+    }
+  }, [text, asset, journal, outline, prefix])
   return (
     <>
+      {sections.length >= 4 && (
+        <details className="lw-outline">
+          <summary>章节目录 · {sections.length}</summary>
+          <nav aria-label="文档章节">
+            {sections.map(({ id, title, level }) => (
+              <button key={id} data-level={level} onClick={(event) => {
+                event.currentTarget.closest('details').open = false
+                const heading = document.getElementById(id)
+                heading?.focus({ preventScroll: true })
+                heading?.scrollIntoView({ block: 'start' })
+              }}>{title}</button>
+            ))}
+          </nav>
+        </details>
+      )}
       {metadata && (
         <details className="rd-block">
           <summary>Metadata</summary>

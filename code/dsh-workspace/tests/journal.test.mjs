@@ -104,6 +104,14 @@ test('journal agent can propose for its own view and GUI alone confirms writes',
     agent = { session: { id: one, cwd: root } }
   await web(one, 'context', { id, selection: '观察' })
   assert.match(context.text({ agent }), /观察/)
+  const snapshot = () => JSON.parse(context.text({ agent }).split('\n').at(-1))
+  const excerpts = [{ id, text: '观察' }, { id: '专题笔记/RL Infra.md', text: '保持预算相同。' }]
+  await web(one, 'context', { id, excerpts, version: 2 })
+  await web(one, 'context', { id, excerpts: [], version: 1 })
+  assert.deepEqual(snapshot(), { id, selection: '', excerpts })
+  assert.match((await web(one, 'context', { id, excerpts: [{ id, text: '字'.repeat(4001) }] })).error, /4000/)
+  assert.deepEqual(snapshot(), { id, selection: '', excerpts })
+  assert.equal(context.text({ agent: { session: { id: two, cwd: root } } }), '')
   await tool.execute({ action: 'propose', text: '新假设' }, { agent })
   const v = await web(one, 'view', { id })
   assert.equal(v.proposal.text, '新假设')

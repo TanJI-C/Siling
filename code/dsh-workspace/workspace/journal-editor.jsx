@@ -7,6 +7,7 @@ import { HighlightStyle, syntaxHighlighting } from '@codemirror/language'
 import { tags } from '@lezer/highlight'
 import { diffLines } from 'diff'
 import { inlineMarkdown, journalLinksChanged, sourceFocus } from './journal-inline.jsx'
+import { excerptLimit } from './journal-excerpts.mjs'
 
 const styles = HighlightStyle.define([
   { tag: tags.heading1, class: 'jr-md-h1' },
@@ -103,7 +104,7 @@ const descriptions = {
   italic: ['斜体', '⌘/Ctrl+I'],
   link: ['插入链接', '⌘/Ctrl+K'],
 }
-export function JournalEditor({ buffer, journal, selectionChanged, intent, suggestion, dismiss, afterSave }) {
+export function JournalEditor({ buffer, journal, selectionChanged, selectionFinished, appendQuote, quoteAdded, children, intent, suggestion, dismiss, afterSave }) {
   useSyncExternalStore(buffer.subscribe, buffer.snapshot)
   const editor = useRef(null),
     host = useRef(null),
@@ -111,8 +112,9 @@ export function JournalEditor({ buffer, journal, selectionChanged, intent, sugge
     handling = useRef(false),
     consumed = useRef(null)
   const latest = useRef(null)
-  latest.current = { selectionChanged, journal }
+  latest.current = { selectionChanged, selectionFinished, journal }
   const [compare, setCompare] = useState(false)
+  const [bubble, setBubble] = useState(null)
   useEffect(() => {
     if (observedWrite.current !== buffer.lastWrite) {
       observedWrite.current = buffer.lastWrite
@@ -190,15 +192,95 @@ export function JournalEditor({ buffer, journal, selectionChanged, intent, sugge
           }),
           EditorView.updateListener.of((update) => {
             if (update.docChanged && !handling.current) buffer.edit(update.state.sliceDoc())
+            if (update.docChanged) {
+              setBubble(null)
+              latest.current.selectionFinished('')
+            }
             if (update.selectionSet || update.docChanged) {
               const { from, to } = update.state.selection.main
-              latest.current.selectionChanged(update.state.sliceDoc(from, Math.min(to, from + 4000)))
+              latest.current.selectionChanged(update.state.sliceDoc(from, to))
             }
           }),
         ],
       }),
     })
     editor.current = view
+    // CodeMirror reports every intermediate range during a drag. Only finish a
+    // quote at gesture end, including when the pointer is released outside the editor.
+    const source = host.current
+    let pointerId = null, extending = false
+    const navigationKey = /^(Arrow(Left|Right|Up|Down)|Home|End|Page(Up|Down))$/
+    function finishSelection(event) {
+      const active = source.ownerDocument.activeElement
+      const range = source.ownerDocument.getSelection()
+      let text = '', rect
+      if (source.contains(active) && active.matches('.jr-cell-input')) {
+        text = active.value.slice(active.selectionStart, active.selectionEnd)
+        rect = active.getBoundingClientRect()
+      } else if (range && !range.isCollapsed) {
+        if (source.contains(range.anchorNode) && source.contains(range.focusNode)) {
+          text = range.toString()
+          const edge = source.ownerDocument.createRange()
+          edge.setStart(range.focusNode, range.focusOffset)
+          edge.collapse(true)
+          rect = edge.getBoundingClientRect()
+          if (!rect.height) rect = range.getRangeAt(0).getBoundingClientRect()
+        }
+      } else if (view.hasFocus) {
+        const { from, to, head } = view.state.selection.main
+        text = view.state.sliceDoc(from, to)
+        if (text) rect = view.coordsAtPos(head)
+      }
+      latest.current.selectionChanged(text)
+      latest.current.selectionFinished(text.trim() ? text : '')
+      if (!text.trim() || text.length > excerptLimit || !rect) {
+        setBubble(null)
+        return
+      }
+      const frame = source.parentElement.getBoundingClientRect()
+      const above = rect.top > Math.max(0, frame.top) + 38
+      const x = event.type === 'pointerup' ? event.clientX : rect.left
+      setBubble({
+        text, above,
+        left: Math.max(2, Math.min(frame.width - 104, x - frame.left - 48)),
+        top: (above ? rect.top - 5 : rect.bottom + 5) - frame.top,
+      })
+    }
+    const pointerDown = (event) => {
+      if (event.isPrimary && event.button === 0) pointerId = event.pointerId
+    }
+    const pointerUp = (event) => {
+      if (event.pointerId !== pointerId) return
+      pointerId = null
+      finishSelection(event)
+    }
+    const pointerCancel = () => { pointerId = null }
+    const keyDown = (event) => {
+      if (event.shiftKey && navigationKey.test(event.key)) extending = true
+    }
+    const keyUp = (event) => {
+      if ((extending && event.key === 'Shift') || (!event.shiftKey && navigationKey.test(event.key)) ||
+          ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a')) {
+        extending = false
+        finishSelection(event)
+      }
+    }
+    const hideBubble = () => setBubble(null)
+    const dismissOutside = (event) => {
+      if (!event.target.closest?.('.jr-quote-bubble')) hideBubble()
+    }
+    const escape = (event) => {
+      if (event.key === 'Escape') hideBubble()
+    }
+    document.addEventListener('pointerdown', dismissOutside, true)
+    document.addEventListener('keydown', escape, true)
+    document.addEventListener('scroll', hideBubble, true)
+    window.addEventListener('resize', hideBubble)
+    source.addEventListener('pointerdown', pointerDown, true)
+    window.addEventListener('pointerup', pointerUp, true)
+    window.addEventListener('pointercancel', pointerCancel, true)
+    source.addEventListener('keydown', keyDown, true)
+    source.addEventListener('keyup', keyUp, true)
     const flush = () => buffer.flush()
     const visibility = () => {
       if (document.hidden) flush()
@@ -207,6 +289,15 @@ export function JournalEditor({ buffer, journal, selectionChanged, intent, sugge
     window.addEventListener('online', flush)
     document.addEventListener('visibilitychange', visibility)
     return () => {
+      document.removeEventListener('pointerdown', dismissOutside, true)
+      document.removeEventListener('keydown', escape, true)
+      document.removeEventListener('scroll', hideBubble, true)
+      window.removeEventListener('resize', hideBubble)
+      source.removeEventListener('pointerdown', pointerDown, true)
+      window.removeEventListener('pointerup', pointerUp, true)
+      window.removeEventListener('pointercancel', pointerCancel, true)
+      source.removeEventListener('keydown', keyDown, true)
+      source.removeEventListener('keyup', keyUp, true)
       window.removeEventListener('pagehide', flush)
       window.removeEventListener('online', flush)
       document.removeEventListener('visibilitychange', visibility)
@@ -298,7 +389,8 @@ export function JournalEditor({ buffer, journal, selectionChanged, intent, sugge
             </button>
           ))}
         </div>
-        <span role="status" aria-live="polite" className="jr-save-state">
+        {children}
+        <span role="status" aria-live="polite" className="jr-save-state" data-pending={buffer.dirty || buffer.sending}>
           {status}
         </span>
       </div>
@@ -334,20 +426,11 @@ export function JournalEditor({ buffer, journal, selectionChanged, intent, sugge
           </div>
         </section>
       )}
-      <div
-        className="jr-source"
-        ref={host}
-        onMouseUp={(event) => {
-          const range = event.currentTarget.ownerDocument.getSelection()
-          if (
-            range &&
-            !range.isCollapsed &&
-            event.currentTarget.contains(range.anchorNode) &&
-            event.currentTarget.contains(range.focusNode)
-          )
-            selectionChanged(range.toString().slice(0, 4000))
-        }}
-      />
+      <div className="jr-source" ref={host} />
+      {bubble && !quoteAdded && <button type="button" className="jr-quote-bubble" data-above={bubble.above}
+        style={{ left: bubble.left, top: bubble.top }}
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={() => { appendQuote(bubble.text); setBubble(null) }}>追加到 Chat</button>}
     </div>
   )
 }

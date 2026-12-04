@@ -676,3 +676,14 @@ Agent results are structured proposals. The review endpoint writes approved note
 through the public notes CLI and marks the associated Markdown queue rows after a
 successful paper-note save. Registered local PDF and image assets are served by
 `GET /api/library.paper-asset`. See the [workspace interface and acceptance report](../code/dsh-workspace/RESEARCH-WORKSPACE.md).
+
+For journal chat, `POST /api/library.journal` with `op: "context"` accepts the
+workspace binding in `session`, journal session in `chat`, current Markdown
+document in `id`, one transient `selection` from that document, and an ordered
+`excerpts` array of manually pinned `{id, text}` pairs. Manual mode sends an
+empty transient selection. Pinning the current selection avoids duplicating it.
+The browser supplies a monotonically increasing integer `version` to protect
+against late snapshots. The plugin validates the entire snapshot before replacing
+the session context. Up to 24 excerpts, 4,000 UTF-16 code units each and 16,000
+in total are accepted. An empty array clears pinned quotes. The transient
+selection retains its own 4,000-unit limit and may be sent by itself.

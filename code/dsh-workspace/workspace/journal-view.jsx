@@ -1,8 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { SearchField } from './workbench.jsx'
 import { Markdown } from './markdown.jsx'
 import { AgentConversation, PrimaryConversation } from './agent-workspace.jsx'
 import { JournalEditor } from './journal-editor.jsx'
 import { journalBuffer } from './journal-buffer.mjs'
+import { validateExcerpts, excerptLimit } from './journal-excerpts.mjs'
 
 const groups = ['每日日志', '专题笔记', '外部资料']
 function stored(key) {
@@ -12,9 +14,27 @@ function stored(key) {
     return null
   }
 }
-export function JournalView({ binding, chat, ctx, SessionProvider, renderSlot, cards, openPaper }) {
+const modeKey = 'library.journal.quoteMode'
+let lastVersion = 0
+function QuoteControls({ mode, change }) {
+  return (
+    <div className="jr-quote-controls">
+      <label>划词
+        <select aria-label="划词引用模式" value={mode} onChange={(e) => change(e.target.value)}>
+          <option value="auto">自动跟随（1 段）</option>
+          <option value="manual">手动追加</option>
+        </select>
+      </label>
+    </div>
+  )
+}
+export function JournalView({ binding, chat, ctx, SessionProvider, renderSlot, cards, openPaper, openAssistant }) {
   const key = 'library.journal.' + chat
   const [id, setId] = useState(() => sessionStorage.getItem(key + '.id') || '')
+  const [directoryOpen, setDirectoryOpen] = useState(false)
+  const directoryId = useId()
+  const directoryToggle = useRef(null)
+  const showDirectory = useCallback(() => setDirectoryOpen(true), [])
   const [query, setQuery] = useState(''),
     [group, setGroup] = useState(() => id.split('/')[0] || groups[0])
   const [view, setView] = useState(null),
@@ -27,6 +47,17 @@ export function JournalView({ binding, chat, ctx, SessionProvider, renderSlot, c
     [topic, setTopic] = useState(''),
     [linking, setLinking] = useState(false)
   const [note, setNote] = useState(null)
+  const [mode, setMode] = useState(() => localStorage.getItem(modeKey) === 'manual' ? 'manual' : 'auto')
+  const [picked, setPicked] = useState('')
+  const [excerpts, setExcerpts] = useState(() => {
+    const items = stored(key + '.pinnedExcerpts')
+    try { validateExcerpts(items); return items } catch { return [] }
+  })
+  const [synced, setSynced] = useState(null)
+  const [syncError, setSyncError] = useState('')
+  const [syncAttempt, setSyncAttempt] = useState(0)
+  const [quoteError, setQuoteError] = useState('')
+  const [quotesOpen, setQuotesOpen] = useState(false)
   const sequence = useRef(0)
   const call = useCallback(
     async (op, data = {}, signal) => {
@@ -72,27 +103,58 @@ export function JournalView({ binding, chat, ctx, SessionProvider, renderSlot, c
     }
   }, [refresh])
   const doc = view && (!id || view.doc.id === id) ? view.doc : null
+  const docId = doc?.id
+  const added = excerpts.some((item) => item.id === docId && item.text === picked)
+  const followed = mode === 'auto' && !added && picked.length <= excerptLimit ? picked : ''
+  const contextReady = docId && synced?.id === docId && synced.excerpts === excerpts && synced.selection === followed
+  function changeMode(value) {
+    setMode(value)
+    localStorage.setItem(modeKey, value)
+    setQuoteError('')
+  }
+  function updateExcerpts(items) {
+    try {
+      validateExcerpts(items)
+      sessionStorage.setItem(key + '.pinnedExcerpts', JSON.stringify(items))
+      setExcerpts(items)
+      setQuoteError('')
+    } catch (e) { setQuoteError(e.message) }
+  }
+  function append(text) {
+    if (!docId || !text.trim() || excerpts.some((item) => item.id === docId && item.text === text)) return
+    updateExcerpts([...excerpts, { id: docId, text }])
+  }
+  function finishPick(text) {
+    setPicked(text)
+    setQuoteError(text.length > excerptLimit ? '每段引用最多 4000 字，请缩短选区' : '')
+  }
+  const controls = { mode, change: changeMode }
   useEffect(() => {
-    if (!doc) return
+    if (!docId) return
     const abort = new AbortController()
-    const timer = setTimeout(
-      () =>
-        call('context', { id: doc.id, selection }, abort.signal).catch((e) => {
-          if (!abort.signal.aborted) setError(e.message)
-        }),
-      selection ? 100 : 0,
-    )
-    return () => {
-      clearTimeout(timer)
-      abort.abort()
-    }
-  }, [call, doc?.id, selection])
+    lastVersion = Math.max(lastVersion + 1, Math.round((performance.timeOrigin + performance.now()) * 1000))
+    setSyncError('')
+    call('context', { id: docId, selection: followed, excerpts, version: lastVersion }, abort.signal)
+      .then((result) => {
+        if (abort.signal.aborted) return
+        if (result.superseded) throw Error('另一窗口更新了这次对话的引用')
+        setSynced({ id: docId, selection: followed, excerpts })
+      })
+      .catch((e) => { if (!abort.signal.aborted) setSyncError(e.message) })
+    return () => abort.abort()
+  }, [call, docId, followed, excerpts, syncAttempt])
   function navigate(next, heading = '', action = {}) {
+    if (directoryToggle.current?.offsetWidth && document.activeElement?.closest('.jr-index')) {
+      directoryToggle.current.focus()
+    }
+    setDirectoryOpen(false)
     sessionStorage.setItem(key + '.id', next)
     setIntent({ id: next, heading, ...action })
     setId(next)
     setGroup(next.split('/')[0] || groups[0])
     setSelection('')
+    setPicked('')
+    setQuoteError('')
     setNote(null)
     setLinking(false)
     setNotice('')
@@ -135,13 +197,18 @@ export function JournalView({ binding, chat, ctx, SessionProvider, renderSlot, c
       .filter((x) => x?.kind === 'web')
       .map((x) => x.paper),
   )
+  const directoryVisible = directoryOpen || !view
   const visible = (view?.rows || []).filter((r) => query.trim() || r.group === group)
   const session = useMemo(() => ({ id: chat, root: view?.root }), [chat, view?.root])
   return (
     <>
       <main className="lw-main jr-main" aria-label="具身学习日志">
-        <div className="jr-heading">
+        <div className="lw-heading jr-heading">
           <h1>具身学习日志</h1>
+          <button type="button" className="jr-directory-toggle" ref={directoryToggle}
+            aria-controls={directoryId} aria-expanded={directoryVisible}
+            aria-label={directoryVisible ? '收起日志目录' : '浏览日志目录'}
+            disabled={!view} onClick={() => setDirectoryOpen((open) => !open)}>目录</button>
           <button
             className="lw-primary"
             disabled={!view}
@@ -201,17 +268,10 @@ export function JournalView({ binding, chat, ctx, SessionProvider, renderSlot, c
               </button>
             </section>
           )}
-        <div className="jr-layout">
-          <section className="jr-index" aria-label="日志目录">
-            <input
-              className="lw-input"
-              type="search"
-              aria-label="搜索学习日志"
-              placeholder="搜索标题或正文"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-            <div className="rd-tabs jr-groups">
+        <div className="jr-layout" data-directory-open={directoryVisible}>
+          <section className="jr-index" id={directoryId} aria-label="日志目录">
+            <SearchField label="搜索学习日志" placeholder="搜索标题或正文" value={query} onChange={setQuery} onReveal={showDirectory} />
+            <div className="rd-tabs jr-groups" role="group" aria-label="日志分类">
               {groups.map((g) => (
                 <button
                   key={g}
@@ -225,7 +285,7 @@ export function JournalView({ binding, chat, ctx, SessionProvider, renderSlot, c
                 </button>
               ))}
             </div>
-            {!view && !error && <p role="status">正在读取日志…</p>}
+            {!view && !error && <p className="lw-loading" role="status">正在读取日志…</p>}
             {view && !visible.length && <p className="lw-empty">没有匹配的记录</p>}
             <div className="jr-list">
               {visible.map((r) => (
@@ -254,10 +314,18 @@ export function JournalView({ binding, chat, ctx, SessionProvider, renderSlot, c
                 journal={markdown}
                 afterSave={refresh}
                 selectionChanged={setSelection}
+                selectionFinished={finishPick}
+                appendQuote={append}
+                quoteAdded={added}
                 intent={intent}
                 suggestion={suggestion?.id === doc.id ? suggestion : null}
                 dismiss={dismiss}
-              />
+              >
+                <QuoteControls {...controls} />
+                {excerpts.length > 0 && <button type="button" className="jr-quote-count"
+                  title="在日志对话中查看引用" onClick={() => { setQuotesOpen(true); openAssistant() }}>引用 {excerpts.length}</button>}
+                {quoteError && <span role="alert" className="lw-error">{quoteError}</span>}
+              </JournalEditor>
               {doc.group !== '专题笔记' && doc.exists && (
                 <button onClick={() => setLinking(!linking)}>补到专题</button>
               )}
@@ -277,7 +345,7 @@ export function JournalView({ binding, chat, ctx, SessionProvider, renderSlot, c
                       navigate(topic, '', {
                         kind: 'append',
                         text:
-                          (selection ? selection + '\n\n' : '') +
+                          (selection ? selection.slice(0, excerptLimit) + '\n\n' : '') +
                           '来源：[[' +
                           doc.id.slice(0, -3) +
                           '|' +
@@ -324,12 +392,31 @@ export function JournalView({ binding, chat, ctx, SessionProvider, renderSlot, c
         </div>
       </main>
       <PrimaryConversation>
-        <div className="lw-context">
-          <small>学习日志 · {doc?.group}</small>
-          <div>{doc?.title}</div>
-          {selection && <small>已选 {selection.length} 字</small>}
+        <div className="lw-context jr-chat-context">
+          <div className="jr-context-top">
+            <span><small>学习日志 · {doc?.group}</small><strong>{doc?.title}</strong></span>
+            <QuoteControls {...controls} />
+          </div>
+          {followed && <div className="jr-live-quote"><small>当前选区 · {followed.length} 字</small>
+            <span title={followed}>{followed}</span></div>}
+          {excerpts.length > 0 && <details className="jr-quotes" open={quotesOpen} onToggle={(e) => setQuotesOpen(e.currentTarget.open)}>
+            <summary>手动引用 {excerpts.length} 段 · {excerpts.reduce((n, item) => n + item.text.length, 0)} 字</summary>
+            <ol>
+              {excerpts.map((item, i) => <li key={item.id + '\n' + item.text}>
+                <div><small>{item.id.replace(/\.md$/, '')}</small>
+                  <button type="button" aria-label={'移除第 ' + (i + 1) + ' 段引用'}
+                    onClick={() => updateExcerpts(excerpts.filter((_, index) => index !== i))}>移除</button></div>
+                <blockquote>{item.text}</blockquote>
+              </li>)}
+            </ol>
+            <button type="button" onClick={() => updateExcerpts([])}>清空引用</button>
+          </details>}
+          {quoteError && <small role="alert">{quoteError}</small>}
+          {syncError ? <small role="alert">引用同步失败 · {syncError}{' '}
+            <button type="button" onClick={() => setSyncAttempt((n) => n + 1)}>重试同步</button></small>
+            : docId && !contextReady && <small role="status">正在同步上下文…</small>}
         </div>
-        {view?.root && <AgentConversation {...{ session, ctx, SessionProvider, renderSlot }} />}
+        {view?.root && <AgentConversation {...{ session, ctx, SessionProvider, renderSlot }} pendingContext={!contextReady || !!syncError} />}
       </PrimaryConversation>
     </>
   )

@@ -2,13 +2,14 @@ import { basename } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { Journal } from './journal.mjs'
 import { readNote } from './notes.mjs'
+import { validateExcerpts, excerptLimit } from './journal-excerpts.mjs'
 
 export function registerJournal(ctx, papers, belongs, scope) {
   const journal = new Journal(papers.root),
     sessions = new Map()
   function state(id) {
     if (!/^library-journal-[a-f0-9-]{36}$/.test(id)) throw Error('日志会话无效')
-    if (!sessions.has(id)) sessions.set(id, { id: '', selection: '', proposal: null })
+    if (!sessions.has(id)) sessions.set(id, { id: '', selection: '', excerpts: [], contextVersion: 0, proposal: null })
     return sessions.get(id)
   }
   const json = (data, status = 200) =>
@@ -42,8 +43,18 @@ export function registerJournal(ctx, papers, belongs, scope) {
           return json({ rows, topics, doc, today: journal.today(), root: papers.root, proposal: s.proposal })
         }
         if (q.op === 'context') {
-          s.id = String(q.id || '').slice(0, 1024)
-          s.selection = String(q.selection || '').slice(0, 4000)
+          const id = String(q.id || '').slice(0, 1024)
+          const selection = String(q.selection || '').slice(0, excerptLimit)
+          const excerpts = q.excerpts === undefined ? [] : q.excerpts
+          validateExcerpts(excerpts)
+          if (q.version !== undefined) {
+            if (!Number.isSafeInteger(q.version) || q.version <= 0) throw Error('日志上下文版本无效')
+            if (q.version < s.contextVersion) return json({ ok: true, superseded: true })
+            s.contextVersion = q.version
+          }
+          s.id = id
+          s.selection = selection
+          s.excerpts = excerpts.map(({ id, text }) => ({ id, text }))
           return json({ ok: true })
         }
         if (q.op === 'save') {
@@ -100,8 +111,8 @@ export function registerJournal(ctx, papers, belongs, scope) {
       const s = belongs(agent?.session) && sessions.get(agent.session.id)
       if (!s?.id) return ''
       return (
-        '用户正在阅读具身学习日志。当前文档与选区如下。用 library_journal 检索或阅读。整理内容时用 propose 提交追加草稿，在界面由用户确认。保留来源，区分实验观察和待验证判断。\n' +
-        JSON.stringify({ id: s.id, selection: s.selection })
+        '用户正在阅读具身学习日志。id 是当前文档，selection 是当前临时选区，excerpts 是用户手动追加的片段，每段附有自己的来源文档。将引用作为讨论材料。用 library_journal 检索或阅读。整理内容时用 propose 提交追加草稿，在界面由用户确认。保留来源，区分实验观察和待验证判断。\n' +
+        JSON.stringify({ id: s.id, selection: s.selection, excerpts: s.excerpts })
       )
     },
   })

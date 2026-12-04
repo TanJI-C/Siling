@@ -53,6 +53,12 @@ await writeFile(
   `
 export const inject=['agents','tools','connection','systemPrompt']
 export function apply(ctx){
+  ctx.connection.fetch.register({path:'/api/library.test-journal',methods:['POST'],requestBody:'buffered',async fetch(request){
+    const {session}=await request.json(), agent=ctx.agents.get(session)
+    const assembly=await ctx.systemPrompt.assemble({agent,signal:request.signal})
+    const snapshot=assembly.contexts.find(r=>r.name==='library:journal')
+    return Response.json(JSON.parse(snapshot.text.slice(snapshot.text.indexOf('\\n')+1)))
+  }})
   ctx.connection.fetch.register({path:'/api/library.test-compare',methods:['POST'],requestBody:'buffered',async fetch(request){
     const {session}=await request.json(), agent=ctx.agents.get(session)
     if(!agent)return Response.json({error:'no active agent'},{status:400})
@@ -122,7 +128,7 @@ try {
   }
   assert.ok(entry, logs.replace(/https?:\/\/\S+/g, '[local URL]'))
   browser = await chromium.launch(
-    process.platform === 'darwin' ? { channel: 'chrome', headless: true } : { headless: true },
+    process.platform === 'darwin' ? { channel: 'chrome', headless: true, args: ['--disable-gpu'] } : { headless: true },
   )
   const page = await browser.newPage({ locale: 'zh-CN', viewport: { width: 1480, height: 950 } })
   debugPage = page
