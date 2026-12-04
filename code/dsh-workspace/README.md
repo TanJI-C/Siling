@@ -2,7 +2,7 @@
 
 ## 使用
 
-在 macOS 上打开同目录的 `打开工作台.command`。也可以在此目录运行 `python3 launch.py`。启动器复用或启动本机 Library API（8787），从相邻已构建的 deepseek-harness 源码启动专用 Web 实例（3081），并用 DSH 生成的入口打开默认浏览器。重开时使用同一启动器。DSH 源码在其他位置时，传入 `--dsh /path/to/deepseek-harness`。
+在 macOS 上打开同目录的 `打开工作台.command`。也可以在此目录运行 `python3 launch.py`。启动器复用或启动本机 Library API（8787），从项目内已构建的 `code/deepseek-harness` 子模块启动专用 Web 实例（3081），并用 DSH 生成的入口打开默认浏览器。重开时使用同一启动器。DSH 源码在其他位置时，传入 `--dsh /path/to/deepseek-harness`。
 
 新会话默认使用 DSH「普通对话」。在新会话首页选择「Library 工作台」即可打开论文库，工作台顶部的「普通对话」可切回原生聊天。可直接检索和勾选论文、阅读原文或进入比较。打开一篇论文后，浮动的研究助手连接该论文自己的持续会话。「研究动作」直接运行 DSH Agent，结果进入对应的主区视图。生成的阅读笔记和比较笔记均可先编辑、查看差异，再确认保存。Agent 使用 DSH 配置的提供商。
 
@@ -81,7 +81,7 @@ Host 工具 `library_reading_queue` 的 `list` 提供当前清单与会话附件
 | Agent → GUI | 工具可以检索、阅读、展示对比、查原文、生成或修订草稿。操作先在 Host 落定，浏览器按修订号刷新；未变化时只返回状态标识。 |
 | 人 → Library | 新建或修订由审阅界面确认。notes CLI 的 request_id 用于重试，更新带预期笔记版本，发生版本冲突时草稿仍然可读。 |
 
-DSH 的原生扩展说明见 [Web Client](../../../deepseek-harness/docs/subsystems/web-client.md)、[Slots](../../../deepseek-harness/docs/subsystems/slots.md) 与 [Conversation Factory](../../../deepseek-harness/packages/client/ui-conversation/README.md)。这些相对链接使用默认的并列检出布局。
+DSH 的原生扩展说明见 [Web Client](../deepseek-harness/docs/subsystems/web-client.md)、[Slots](../deepseek-harness/docs/subsystems/slots.md) 与 [Conversation Factory](../deepseek-harness/packages/client/ui-conversation/README.md)。
 
 ## 运行、验证与边界
 

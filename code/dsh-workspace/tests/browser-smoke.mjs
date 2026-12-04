@@ -8,13 +8,13 @@ import { queueFixture, queueBrowser } from './queue-browser.mjs'
 import { spawn, execFileSync } from 'node:child_process'
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 const plugin = fileURLToPath(new URL('..', import.meta.url))
-const dsh = process.env.LIBRARY_DSH_CHECKOUT || join(dirname(library), 'deepseek-harness')
+const dsh = process.env.LIBRARY_DSH_CHECKOUT || join(library, 'code', 'deepseek-harness')
 const { chromium } = createRequire(join(dsh, 'apps/web/package.json'))('playwright')
 const temp = await mkdtemp(join(tmpdir(), 'library-browser-'))
 const research = process.argv.includes('--research')

@@ -78,7 +78,7 @@ def main():
         raise SystemExit("Select the Library checkout with code/backend using --library.")
     linked = CHECKOUT != library
     args.port = args.port or (3082 if linked else 3081)
-    args.dsh = (args.dsh or library.parent / "deepseek-harness").resolve()
+    args.dsh = (args.dsh or library / "code" / "deepseek-harness").resolve()
     runtime = CHECKOUT / "data/runtime" / (f"dsh-journal-{args.port}" if linked else "dsh-library")
     runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
     log = runtime / f"web-{args.port}.log"
