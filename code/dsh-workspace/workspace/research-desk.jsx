@@ -3,8 +3,9 @@ import { diffLines } from 'diff'
 import { JournalView, PaperJournalLinks } from './journal-view.jsx'
 import { Markdown } from './markdown.jsx'
 import { PrimaryConversation, useAgentPage } from './agent-workspace.jsx'
-import { WorkspaceFrame, SearchField, DocumentDialog } from './workbench.jsx'
-const stages = ['全部论文', '待读', '阅读中', '待审阅', '已归档']
+import { CatalogIcon, Library, useCatalogSearch } from './catalog-view.jsx'
+import { stages } from './catalog-query.mjs'
+import { WorkspaceFrame, DocumentDialog } from './workbench.jsx'
 const tabs = ['速览', '原文', '笔记', '洞察', '相关工作', '比较', '讨论', '历史']
 const pendingSessions = new Map()
 async function retainPaper(ctx, id, root, call) {
@@ -92,101 +93,6 @@ function Load({ value }) {
   ) : !value.data ? (
     <p className="lw-loading" role="status">正在读取…</p>
   ) : null
-}
-function Library({ cards, stage, query, setQuery, tag, setTag, limit, setLimit, position, returnFocus, open, selected, setSelected, compare }) {
-  const heading = useRef(null)
-  useLayoutEffect(() => {
-    const list = heading.current.closest('main')
-    if (returnFocus.current) {
-      const item = list.querySelector('[data-paper="' + CSS.escape(returnFocus.current) + '"]')
-      const target = item || heading.current
-      target.focus({ preventScroll: true })
-      returnFocus.current = null
-    }
-    list.scrollTop = position.current
-    const track = () => { position.current = list.scrollTop }
-    list.addEventListener('scroll', track)
-    return () => list.removeEventListener('scroll', track)
-  }, [position, returnFocus])
-  const tags = [...new Set(cards.flatMap((c) => c.tags))].sort()
-  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
-  const rows = cards.filter(
-    (c) =>
-      (stage === stages[0] || c.status === stage) &&
-      (!tag || c.tags.includes(tag)) &&
-      words.every((w) =>
-        [c.title, c.paperId, c.summary, c.queryHints, ...c.tags, JSON.stringify(c.metadata)]
-          .join(' ')
-          .toLowerCase()
-          .includes(w),
-      ),
-  )
-  return (
-    <>
-      <div className="lw-heading" ref={heading} tabIndex={-1}>
-        <h1>{stage}</h1>
-        <span role="status">{rows.length} 篇论文</span>
-      </div>
-      <div className="rd-filters">
-        <SearchField label="检索论文库" placeholder="搜索论文、研究问题或标签" value={query} onChange={setQuery} />
-        {tags.length > 0 && (
-          <select aria-label="筛选标签" value={tag} onChange={(e) => setTag(e.target.value)}>
-            <option value="">全部标签</option>
-            {tags.map((t) => (
-              <option key={t}>{t}</option>
-            ))}
-          </select>
-        )}
-      </div>
-      {selected.length > 0 && (
-        <div className="rd-selection rd-batch">
-          <span>已选 {selected.length} / 8</span>
-          <button onClick={() => setSelected([])}>清除选择</button>
-          <button disabled={selected.length < 2} onClick={compare}>
-            比较所选（{selected.length}）
-          </button>
-        </div>
-      )}
-      <div className="lw-listhead">
-        <b>论文与研究问题</b>
-        <span>阅读进度</span>
-      </div>
-      {rows.slice(0, limit).map((c) => (
-        <div className="rd-row" key={c.id}>
-          <input
-            type="checkbox"
-            aria-label={'选择 ' + c.title}
-            checked={selected.includes(c.id)}
-            disabled={!selected.includes(c.id) && selected.length >= 8}
-            onChange={(e) =>
-              setSelected(e.target.checked ? [...selected, c.id] : selected.filter((x) => x !== c.id))
-            }
-          />
-          <button className="lw-rowbody" data-paper={c.id} onClick={() => open(c.id, c.status === '待审阅' ? '笔记' : '速览')}>
-            <strong>{c.title}</strong>
-            {c.summary && <span className="lw-excerpt">{c.summary}</span>}
-            <small className="rd-over">
-              {[
-                c.date,
-                c.structured ? 'First Impression' : c.noteCount ? '历史笔记摘录' : '待读材料',
-                c.sourceAvailable ? '有原文材料' : null,
-                c.discussion ? '有讨论' : null,
-                c.tags[0],
-              ]
-                .filter(Boolean)
-                .join(' · ')}
-            </small>
-            {c.tags.length > 1 && <small className="rd-tags">{c.tags.slice(1, 4).join(' · ')}</small>}
-          </button>
-          <span className="rd-status" data-stage={c.status}>{c.status}</span>
-        </div>
-      ))}
-      {!rows.length && <div className="lw-empty" role="status">
-        {query || tag ? <>没有匹配的论文。 <button onClick={() => { setQuery(''); setTag('') }}>清除筛选</button></> : '这个阅读阶段还没有论文。'}
-      </div>}
-      {rows.length > limit && <button onClick={() => setLimit((v) => v + 35)}>显示更多论文</button>}
-    </>
-  )
 }
 function Source({ call, d, asset, where, setWhere, run, withNote }) {
   const [term, setTerm] = useState(''),
@@ -360,6 +266,10 @@ function NoteEditor({ d, call, mutate, run, asset }) {
           {version && <button onClick={() => mutate('edit')}>编辑已有笔记</button>}
           <button onClick={() => run('note')}>{version ? '让 Agent 更新笔记' : '生成研究笔记'}</button>
         </div>
+        {d.card.formatMissing?.length > 0 && <details className="rd-format-note">
+          <summary>笔记有 {d.card.formatMissing.length} 项检索字段待补充</summary>
+          <p>{d.card.formatMissing.join('、')}</p>
+        </details>}
         <Load value={note} />
         <Markdown
           outline text={note.data?.body || '尚无研究笔记。'}
@@ -955,7 +865,8 @@ function Reading({
             ' · r' +
             r.revision +
             (r.queueError ? ' · 勾选失败：' + r.queueError : '') +
-            (r.viewError ? ' · Markdown 导出待修复' : ''),
+            (r.viewError ? ' · Markdown 导出待修复' : '') +
+            (r.formatMissing?.length ? ' · 检索字段待补充：' + r.formatMissing.join('、') : ''),
         )
       await pull()
       refresh()
@@ -1240,7 +1151,6 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
     [folder, setFolder] = useState(''),
     [stage, setStage] = useState(stages[0]),
     [query, setQuery] = useState(''),
-    [tag, setTag] = useState(''),
     [limit, setLimit] = useState(35),
     [selected, setSelected] = useState([])
   const [id, setId] = useState(sessionStorage.getItem('library.currentPaper') || ''),
@@ -1248,7 +1158,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
   const areaKey = 'library.area.' + workspaceSession
   const listPosition = useRef(0)
   const returnFocus = useRef(null)
-  useEffect(() => { setLimit(35) }, [query, stage, tag])
+  useEffect(() => { setLimit(35) }, [query, stage])
   const fromJournal = /^library-journal-[a-f0-9-]{36}$/.test(workspaceSession)
   const [journal, setJournal] = useState(() => fromJournal || sessionStorage.getItem(areaKey) === 'journal')
   const [chat] = useState(() => {
@@ -1258,11 +1168,12 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
     sessionStorage.setItem(key,value)
     return value
   })
-  const { select: selectAgent } = useAgentPage(
+  const { select: selectAgent, registerSearchChat } = useAgentPage(
     folder,
     journal ? '日志对话' : id ? '论文对话' : '',
     journal ? undefined : Boolean(id),
   )
+  const search = useCatalogSearch({ ctx, binding, folder, registerSearchChat })
   function area(value) {
     sessionStorage.setItem(areaKey, value ? 'journal' : 'papers')
     setJournal(value)
@@ -1322,30 +1233,23 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
   }
   return (
     <>
-      <header className="lw-top">
-        <div className="lw-brand">
-          <i aria-hidden="true">L</i>
-          <strong>Library Workspace</strong>
-        </div>
-        <div className="rd-tools">
-          <button onClick={ordinary}>普通对话</button>
-          <button disabled={!folder} onClick={() => selectAgent('add')}>
-            ＋ 导入论文
-          </button>
-        </div>
-      </header>
-      <WorkspaceFrame className="rd-shell">
+      <header className="lw-top rd-catalog-bar">
+        <div className="rd-library-mark" title="论文库" aria-label="论文库"><CatalogIcon name="books" /></div>
         <nav className="lw-nav" aria-label="论文库导航">
-          <small className="rd-over">论文库</small>
           {stages.map((f) => (
             <button key={f} aria-current={!journal && !id && stage === f ? 'page' : undefined} onClick={() => home(f)}>
               {f}
               <small>{cards?.filter((c) => f === stages[0] || c.status === f).length}</small>
             </button>
           ))}
-          <small className="rd-over">研究记录</small>
-          <button aria-current={journal ? 'page' : undefined} onClick={() => openJournal()}>学习日志</button>
+          <button className="rd-nav-section" aria-current={journal ? 'page' : undefined} onClick={() => openJournal()}>学习日志</button>
         </nav>
+        <div className="rd-tools">
+          <button className="rd-ordinary" title="普通对话" aria-label="普通对话" onClick={ordinary}><CatalogIcon name="chat" /></button>
+          <button className="rd-import" aria-label="导入论文" title="导入论文" disabled={!folder} onClick={() => selectAgent('add')}><span aria-hidden="true">＋</span><span>导入论文</span></button>
+        </div>
+      </header>
+      <WorkspaceFrame className="rd-shell">
         {error && (
           <div role="alert" className="lw-error">
             {error} <button onClick={() => refresh(true)}>重新加载</button>
@@ -1374,9 +1278,9 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
             root={folder}
           />
         ) : (
-          <main className="lw-main">
+          <main className="lw-main rd-catalog">
             {cards ? (
-              <Library {...{ cards, stage, query, setQuery, tag, setTag, limit, setLimit, open, selected, setSelected, compare }} position={listPosition} returnFocus={returnFocus} />
+              <Library {...{ cards, stage, query, setQuery, search, limit, setLimit, open, selected, setSelected, compare }} showChat={() => selectAgent('search')} position={listPosition} returnFocus={returnFocus} />
             ) : (
               <p className="lw-loading" role="status">正在读取论文库…</p>
             )}

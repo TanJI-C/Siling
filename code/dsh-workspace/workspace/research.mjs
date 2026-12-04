@@ -4,6 +4,7 @@ import { dirname, join, resolve, basename, extname } from 'node:path'
 import { homedir } from 'node:os'
 import { Readable } from 'node:stream'
 import lockfile from 'proper-lockfile'
+import { registerCatalogSearch } from './catalog-agent.mjs'
 import { PaperCatalog } from './paper-catalog.mjs'
 import { parsePreview } from '../paper-index/index.mjs'
 import { notesCli } from './notes.mjs'
@@ -16,7 +17,7 @@ export const actions = {
   insight: ['提取洞察', '从相关讨论提取一条值得保留的认识，给出类型、判断、依据和出处。'],
   note: [
     '生成研究笔记',
-    '读取论文原文、完整相关讨论（分页至结束）、旧笔记、洞察和相关工作。按 paper-reading-note 模板发布带 Metadata、First Impression、Full Research Note 的完整草稿，区分作者结论、用户评价与待验证假设。',
+    '读取论文原文、完整相关讨论（分页至结束）、旧笔记、洞察和相关工作。按 paper-reading-note 模板发布带 Metadata、First Impression、Full Research Note 的完整草稿。填写 YAML 中的检索摘要、关键词和研究问题，First Impression 八项分别给出实质内容，在 Key Insights 写下洞察及证据。材料不足时标明待核验之处。区分作者结论、用户评价与待验证假设。',
   ],
   delta: [
     '研究增量分析',
@@ -502,6 +503,7 @@ export class Research {
         noteId: n.note_id,
         revision: n.revision,
         comparison,
+        formatMissing: comparison ? [] : parsePreview(body).missing,
         viewError: result.view_error,
       }
       if (!comparison) s.saved = saved
@@ -547,6 +549,7 @@ const cell = {
 }
 export function registerResearch(ctx, papers, belongs, scope) {
   const work = new Research(papers, ctx)
+  registerCatalogSearch(ctx, work, belongs, scope)
   const activeRuns = new Map(),
     planned = new Map(),
     restore = new Map()

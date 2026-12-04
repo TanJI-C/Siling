@@ -3,7 +3,7 @@ import { readFile, realpath, stat } from 'node:fs/promises'
 import { join, resolve, relative, dirname, extname, sep } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { parsePreview } from '../paper-index/index.mjs'
+import { cleanExcerpt, parsePreview } from '../paper-index/index.mjs'
 import { queueCommand } from './queue.mjs'
 import { notesCli } from './notes.mjs'
 
@@ -171,21 +171,28 @@ export class PaperCatalog {
     const r = p.archive[0],
       q = p.queue[0],
       n = p.managed[0]
-    const summary = state.impression || n?.preview?.summary || r?.summary || n?.summary || n?.snippet || ''
+    const preview = n?.preview || r
+    const highlights = { ...preview?.highlights }
+    if (state.impression) highlights.first = cleanExcerpt(state.impression).slice(0, 440)
+    const observations = (state.insights || []).map(({ type, text }) => ({ type, text: cleanExcerpt(text).slice(0, 400) }))
+    const summary = preview?.summary || highlights.first || n?.summary || n?.snippet || ''
     const hasNote = !!(r || n || state.saved || q?.noteIds.length)
     return {
       id: p.id,
       title: p.title,
       paperId: p.paperId,
       tags: [...new Set([...p.tags, ...(state.preview?.tags || [])])],
-      metadata: p.meta,
+      metadata: { ...p.meta, ...n?.preview?.metadata },
+      highlights,
+      observations,
+      formatMissing: preview?.missing || [],
       summary: summary.slice(0, 550),
       structured: !!(state.impression || n?.preview?.structured || r?.structured),
       status: state.draft ? '待审阅' : hasNote || q?.done ? '已归档' : state.started ? '阅读中' : '待读',
       date: q?.date || r?.date?.slice(0, 10) || n?.updated_at?.slice(0, 10) || '',
       queued: !!q,
       done: q?.done,
-      sourceAvailable: !!(p.urls.length || r?.markdownPath || r?.pdfPath || q?.primary.some((m) => m.file)),
+      sourceAvailable: !!(p.urls.length || r?.markdownPath || r?.pdfPath || q?.primary.some((m) => m.file) || p.managed.some((note) => note.sources.some((s) => s.kind === 'file' && /\.pdf$/i.test(s.path)))),
       noteCount: p.archive.length + p.managed.length,
       insightCount: state.insights?.length || 0,
       discussion: !!state.sessionUsed,

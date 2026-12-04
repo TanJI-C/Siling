@@ -445,6 +445,8 @@ First Impression 是完整笔记的唯一主要概览。后续正文应深化其
 
 生成笔记时，需要同时考虑以下检索方式。
 
+工作台从文件开头的 YAML 读取 `title`、`year`、`venue`、`methods`、`research_problems`、`retrieval_summary`、`retrieval_keywords` 和 `retrieval_questions`。使用模板的键名与数据类型。发表年份应有来源，未知写 `null`。保留 `## 1. First Impression` 的八个字段标签，以及 `## 2. Key Insights` 的独立标题。每项下面写下能独立检索的一条具体判断；材料不足时说明缺什么依据。导入已有笔记时，指出原材料缺少的检索字段和可补充的出处，保留用户原有判断。
+
 ## 1. Exact Retrieval：精确检索
 
 通过论文名称、方法名称、模型、Benchmark 和具体技术术语定位论文。

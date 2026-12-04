@@ -5,7 +5,7 @@ import { routeChatFiles, taskTitles } from './queue-view.jsx'
 
 const Agent = createContext(null)
 
-export const libraryChatKind = (id) => /^library-(catalog|add|organize)-[a-f0-9-]{36}$/.exec(id)?.[1]
+export const libraryChatKind = (id) => /^library-(catalog|add|organize|search)-[a-f0-9-]{36}$/.exec(id)?.[1]
 
 export function useAgentPage(root, primaryLabel, defaultOpen) {
   const agent = useContext(Agent)
@@ -60,9 +60,12 @@ export function AgentWorkspace({ legacy, ctx, SessionProvider, renderSlot, histo
     setActive(kind)
     chat.show()
   }
+  function registerSearchChat(id) {
+    setSessions((old) => ({ ...old, search: { id, existing: true } }))
+  }
   const route = (e) => routeChatFiles(e, setFileError)
   return (
-    <Agent.Provider value={{ setPage, primaryHost, select }}>
+    <Agent.Provider value={{ setPage, primaryHost, select, registerSearchChat }}>
       <div
         className={'lw-root' + (legacy ? '' : ' rd-root')}
         data-library-workspace
@@ -80,6 +83,7 @@ export function AgentWorkspace({ legacy, ctx, SessionProvider, renderSlot, histo
             <div className="lw-agent-tabs" role="group" aria-label="助手会话">
               {Object.entries({
                 main: page.primaryLabel || '论文库对话',
+                ...(sessions.search && { search: '检索对话' }),
                 ...taskTitles,
               }).map(([kind, label]) => (
                 <button
@@ -114,12 +118,12 @@ export function AgentWorkspace({ legacy, ctx, SessionProvider, renderSlot, histo
                 data-conversation-kind={kind}
                 hidden={current !== kind}
               >
-                {kind !== 'catalog' && (
+                {Object.hasOwn(taskTitles, kind) && (
                   <div className="lw-task-context">
                     <span>
                       {kind === 'add'
                         ? '发送论文链接、附件或文件路径。'
-                        : '发送笔记与论文，匹配后会标为已读。'}
+                        : '发送笔记与论文。整理后会列出缺少的检索字段，并将匹配的论文标为已读。'}
                     </span>
                     <button type="button" disabled={!page.root} onClick={() => select(kind, true)}>
                       新建会话

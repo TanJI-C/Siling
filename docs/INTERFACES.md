@@ -687,3 +687,16 @@ against late snapshots. The plugin validates the entire snapshot before replacin
 the session context. Up to 24 excerpts, 4,000 UTF-16 code units each and 16,000
 in total are accepted. An empty array clears pinned quotes. The transient
 selection retains its own 4,000-unit limit and may be sent by itself.
+
+The DSH paper catalog cards include bounded note highlights, typed observations,
+and `formatMissing` for the indexed note. The `organize` tool receipt and
+single-paper review `save` receipt return the missing retrieval fields for the
+submitted body. These diagnostics allow partial and historical notes to be saved.
+
+`POST /api/library.catalog-search` accepts `start` with the workspace session,
+a new Library search chat, stage and query. Explicit field filters bound the
+candidate snapshot. Free text is the semantic question. The chat-scoped tool
+`library_catalog_search` pages candidates with `candidates` and accepts ordered
+unique candidate IDs with reasons through `rank`. The originating workspace
+polls `status` for pending, ready (including empty matches), or failed results.
+Search snapshots are kept in Host memory. Native conversation history is retained by DSH.
