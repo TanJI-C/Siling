@@ -1,0 +1,260 @@
+import assert from 'node:assert/strict'
+import { cp, readFile, writeFile, mkdir, readdir } from 'node:fs/promises'
+import { dirname, join, relative } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { queueFixture } from './queue-browser.mjs'
+export async function researchFixture(temp, library, dsh) {
+  const f = await queueFixture(temp, library, dsh)
+  const copy = async (path) => {
+    await mkdir(dirname(join(f.root, path)), { recursive: true })
+    await cp(join(library, path), join(f.root, path), { recursive: true })
+  }
+  await copy('papers/待读/事项/CUA-SEE')
+  await copy('skills/paper-reading-note')
+  const queue = await readFile(join(library, 'papers/待读/待读清单.md'), 'utf8')
+  await writeFile(
+    join(f.root, 'papers/待读/待读清单.md'),
+    '# 待读清单\n\n## 我的清单\n\n' +
+      queue.split('\n').find((l) => l.includes('事项/CUA-SEE/')) +
+      '\n\n## 怎样收一条\n',
+  )
+  for (const group of ['arxiv_2611.01560', 'arxiv_2503.00200', 'arxiv_2607.00272']) {
+    const parent = 'data/output/readings/' + group
+    for (const ver of (await readdir(join(library, parent))).filter((x) => /^20/.test(x)).slice(-2)) {
+      const p = join(parent, ver)
+      await copy(join(p, 'reading.md'))
+      const obj = JSON.parse(await readFile(join(library, p, 'context.json'), 'utf8'))
+      for (const field of ['markdown_path', 'local_markdown_path', 'pdf_path', 'collection_pdf_path']) {
+        if (!obj[field]) continue
+        const loc = relative(library, obj[field])
+        if (loc.startsWith('..')) {
+          delete obj[field]
+          continue
+        }
+        if (field.includes('markdown')) {
+          try {
+            await copy(loc)
+            obj[field] = join(f.root, loc)
+          } catch {
+            delete obj[field]
+          }
+        } else delete obj[field]
+      }
+      await writeFile(join(f.root, p, 'context.json'), JSON.stringify(obj))
+    }
+  }
+  const adapter = pathToFileURL(join(dsh, 'packages/llm/llm/lib/index.js')).href
+  await writeFile(
+    f.provider,
+    (await readFile(new URL('./research-provider.mjs', import.meta.url), 'utf8')).replace(
+      'DSH_LLM_ADAPTER',
+      adapter,
+    ),
+  )
+  return f
+}
+export async function researchBrowser(page, root, f, library) {
+  const main = root.locator('main'),
+    chat = root.locator('.lw-chat'),
+    nav = root.locator('.lw-nav')
+  const btn = (name) => main.getByRole('button', { name, exact: true }),
+    tab = (name) =>
+      main.getByRole('navigation', { name: '论文视图' }).getByRole('button', { name, exact: true })
+  const diag = async (label) => {
+    console.log(label)
+    const error = await root.locator('[role=alert]').allTextContents()
+    assert.deepEqual(error.filter(Boolean), [])
+  }
+  const caption = 'Self-Evolving Evaluation Environments for Computer-Use Agents'
+  const snaps = join(library, 'data/output/dsh-library/research-workspace')
+  await mkdir(snaps, { recursive: true })
+  const snap = (name) => root.screenshot({ path: join(snaps, name + '.png') })
+  const openCurrent = () => main.getByRole('button', { name: new RegExp(caption) }).click()
+  await main.locator('.rd-row').first().waitFor()
+  await snap('01-paper-library')
+  await nav.getByRole('button', { name: /^待读/ }).click()
+  await openCurrent()
+  await root.locator('.lw-chat.lw-floating').waitFor()
+  await chat.getByRole('button', { name: '最小化聊天窗口' }).click()
+  await root.getByRole('button', { name: '唤出研究助手' }).click()
+  await chat.getByRole('button', { name: '停靠到侧栏' }).click()
+  await main.getByLabel('单次任务模型').selectOption({ label: 'Local alternate · 仅此次' })
+  await btn('生成 First Impression').click()
+  await main.getByRole('heading', { name: '阅读依据', exact: true }).waitFor({ timeout: 45000 })
+  await diag('A · First Impression published with real PDF text')
+  async function say(text) {
+    await chat.locator('[data-composer-input]').fill(text)
+    await chat.getByRole('button', { name: '发送消息', exact: true }).click()
+  }
+  const question = '环境变化后，任务难度与成功标准仍然可比吗？'
+  await say(question)
+  await chat
+    .getByText('这是一个待验证的问题。需要核对不同环境的任务难度与成功标准。', { exact: true })
+    .first()
+    .waitFor()
+  await tab('讨论').click()
+  await main.getByText(question, { exact: true }).waitFor()
+  const routes = (await readFile(join(dirname(f.provider), 'routes.jsonl'), 'utf8'))
+    .trim()
+    .split('\n')
+    .map((l) => JSON.parse(l))
+  assert.ok(
+    routes.some((r) => r.model === 'alternate' && r.prompt === '论文研究动作 · First Impression'),
+    JSON.stringify(routes.slice(-5)),
+  )
+  assert.ok(
+    routes.some((r) => r.model === 'queue' && r.prompt === question),
+    JSON.stringify(routes),
+  )
+  await main
+    .locator('.rd-block')
+    .filter({ hasText: question })
+    .getByRole('button', { name: '保存为洞察' })
+    .click()
+  await main.locator('.rd-tabs [aria-current]').filter({ hasText: '洞察' }).waitFor()
+  await btn('编辑洞察').click()
+  await main.getByLabel('判断类型').selectOption('待验证假设')
+  await btn('保存洞察').click()
+  await main.locator('.rd-block .rd-over').filter({ hasText: '待验证假设' }).waitFor()
+  await snap('02-discussion-insight')
+  await btn('生成研究笔记').first().click()
+  await btn('确认保存').waitFor({ timeout: 45000 })
+  await main
+    .locator('.lw-md')
+    .getByText('待验证假设 · ' + question, { exact: true })
+    .waitFor()
+  await btn('编辑').click()
+  const editor = main.getByRole('textbox', { name: '笔记正文' })
+  await editor.fill((await editor.inputValue()) + '\n\n人工核对第一版。')
+  await btn('修改差异').click()
+  await main
+    .locator('.lw-diff')
+    .getByText(/人工核对第一版/)
+    .first()
+    .waitFor()
+  await btn('确认保存').click()
+  await main.getByText(/已保存 note-/).waitFor()
+  await main.locator('.rd-actionbar input:checked').waitFor()
+  assert.match(await readFile(join(f.root, 'papers/待读/待读清单.md'), 'utf8'), /^- \[x\].*研究笔记/m)
+  await diag('A/C · discussion, typed insight, reviewed note and queue status')
+  await tab('相关工作').click()
+  await btn('查找相关论文').click()
+  await main.locator('.rd-block').first().waitFor()
+  await tab('速览').click()
+  await say('查找相关工作')
+  await main.locator('.rd-tabs [aria-current]').filter({ hasText: '相关工作' }).waitFor()
+  await diag('F · GUI and native Agent updated Related Works')
+  await main.getByLabel('执行研究动作').selectOption('delta')
+  await main.locator('.rd-matrix td details').first().waitFor({ timeout: 45000 })
+  const initial = await main.locator('.rd-matrix tbody tr').count()
+  await main.getByLabel('新维度').fill('任务变化')
+  await btn('增加维度').click()
+  await btn('任务变化').click()
+  await btn('深入分析此维度').click()
+  await main
+    .locator('tr')
+    .filter({ hasText: '任务变化' })
+    .locator('td details')
+    .first()
+    .waitFor({ timeout: 45000 })
+  assert.equal(await main.locator('.rd-matrix tbody tr').count(), initial + 1)
+  await main.locator('.rd-matrix td details summary').first().click()
+  await btn('查看来源').first().click()
+  await btn('关闭来源').waitFor()
+  await btn('关闭来源').click()
+  await main.evaluate((n) => (n.scrollTop = 0))
+  await snap('03-comparison')
+  const choose = main.getByLabel('加入比较论文'),
+    extra = await choose.locator('option').last().getAttribute('value')
+  if (extra) {
+    await choose.selectOption(extra)
+    await main.locator('.rd-matrix thead th').nth(4).waitFor()
+    await main.locator('.rd-matrix thead th').last().getByRole('button').click()
+    await main.locator('.rd-matrix thead th').nth(4).waitFor({ state: 'detached' })
+  }
+  await btn('生成比较笔记').click()
+  await btn('确认保存').waitFor({ timeout: 45000 })
+  await btn('确认保存').click()
+  await main.getByText(/已保存比较笔记/).waitFor()
+  await diag('D · automatic comparison, editable axes, cell evidence and synthesis note')
+  await nav.getByRole('button', { name: /^全部论文/ }).click()
+  await main.getByLabel('检索论文库').fill('评测环境')
+  await openCurrent()
+  await tab('笔记').click()
+  await btn('编辑已有笔记').click()
+  await btn('编辑').click()
+  await editor.fill((await editor.inputValue()) + '\n\n第二版补充实验协议。')
+  await btn('修改差异').click()
+  await main.locator('.lw-diff .added').filter({ hasText: '第二版补充实验协议' }).waitFor()
+  await main.locator('.lw-diff .added').last().scrollIntoViewIfNeeded()
+  await snap('04-note-review')
+  await btn('确认保存').click()
+  await main.getByText(/已保存 note-.*r2/).waitFor()
+  await main.getByText('对照历史版本').click()
+  await main.locator('.lw-diff .added').filter({ hasText: '第二版补充实验协议' }).waitFor()
+  await page.reload()
+  await main.getByRole('heading', { name: caption, exact: true }).waitFor()
+  await tab('讨论').click()
+  await main.getByText(question, { exact: true }).waitFor()
+  await say('这次继续核对评测协议。')
+  await tab('原文').click()
+  await main.getByText('PDF 第 1 页', { exact: true }).waitFor()
+  await main.getByLabel('与笔记分屏').check()
+  await main.locator('.rd-split').waitFor()
+  await main.locator('.rd-split section').last().getByText('第二版补充实验协议。', { exact: true }).waitFor()
+  await snap('05-source-note')
+  await nav.getByRole('button', { name: /^全部论文/ }).click()
+  await main.getByLabel('检索论文库').fill('Unified Video Action')
+  await main.locator('.rd-row .lw-rowbody').first().click()
+  await tab('历史').click()
+  await main.getByLabel('查看版本').waitFor()
+  assert.ok((await main.getByLabel('查看版本').locator('option').count()) >= 2)
+  await main.getByText('对照历史版本').click()
+  await main.locator('.lw-diff pre').first().waitFor()
+  await diag(
+    'B/E · mechanism retrieval, saved history/diff, same discussion after reload, original and note split',
+  )
+  await main.getByLabel('执行研究动作').selectOption('deep')
+  await btn('取消任务').click()
+  await main.locator('.rd-task').filter({ hasText: '已取消' }).waitFor()
+  await btn('重试动作').click()
+  await main.getByRole('heading', { name: '深度解读', exact: true }).waitFor({ timeout: 45000 })
+  await diag('Native cancellation and retry in the archived paper session')
+  const paperChat = await root
+    .locator('.lw-chat [data-conversation-session]')
+    .getAttribute('data-conversation-session')
+  // Establish an ordinary DSH workspace and open its native composer. It has
+  // the identical Library cwd, which on its own must not select the research UI.
+  await nav.getByRole('button', { name: '历史工作区' }).click()
+  const connect = root.getByRole('button', { name: '连接 Library 会话' })
+  if (await connect.isVisible()) await connect.click()
+  await root.locator('.lw-chat [data-composer-input]').waitFor()
+  await root.locator('.lw-top').getByRole('button', { name: '普通对话', exact: true }).click()
+  const native = page.locator('[data-conversation-content]').first()
+  const msg = '在普通会话中继续。'
+  await native.locator('[data-composer-input]').fill(msg)
+  await native.getByRole('button', { name: '发送消息', exact: true }).click()
+  await native
+    .getByText('这是一个待验证的问题。需要核对不同环境的任务难度与成功标准。', { exact: true })
+    .first()
+    .waitFor()
+  assert.equal(await root.count(), 0)
+  const chatId = await native.getAttribute('data-conversation-session')
+  await page.reload()
+  await native.getByText(msg, { exact: true }).first().waitFor()
+  assert.equal(await root.count(), 0)
+  const paperRow = page.locator('[data-row-key="session:' + paperChat + '"]')
+  if (!(await paperRow.isVisible())) {
+    const sidebar = page.getByRole('button', { name: '打开侧边栏', exact: true })
+    if (await sidebar.isVisible()) await sidebar.click()
+  }
+  for (const group of await page.locator('[data-row-key^="workspace:"][aria-expanded="false"]').all()) {
+    if (await group.isVisible()) await group.click()
+  }
+  await paperRow.click()
+  await root.locator('main h1').filter({ hasText: 'Unified Video Action' }).waitFor()
+  await page.locator('[data-row-key="session:' + chatId + '"]').click()
+  await native.getByText(msg, { exact: true }).first().waitFor()
+  assert.equal(await root.count(), 0)
+  await diag('New chat, native conversation with Library cwd, reload, paper and ordinary session history')
+}
