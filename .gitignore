@@ -1,8 +1,13 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.ruff_cache/
+.venv/
+node_modules/
 
 # The paper corpus and generated artifacts stay local.
+papers/
+/具身学习日志/
 *.pdf
 *.docx
 *.pptx
@@ -12,17 +17,12 @@ __pycache__/
 *.jpeg
 *.gif
 *.webp
-Papers/
-AI4DB/
-secret/
-Card Cost Estimator/
-DataAgent/
-ICDE/
-NL2SQL/
-PIPE SQL/
-output/
-tmp/
-
+# Keep local research material out of Git while allowing the directory markers below.
+/data/*
+!/data/runtime/
+!/data/processed/
+!/data/user/
+!/data/catalog/
 data/runtime/*
 !data/runtime/.gitkeep
 data/processed/*
@@ -33,3 +33,18 @@ data/catalog/*
 !data/catalog/.gitkeep
 
 .DS_Store
+
+# Local secrets and machine-specific configuration.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.log
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-*
+*.sqlite3-*
+*.db-*
+/{{pkgetc}}/
