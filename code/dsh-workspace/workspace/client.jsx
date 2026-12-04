@@ -3,6 +3,7 @@ import { Markdown } from './markdown.jsx'
 import { ResearchDesk } from './research-desk.jsx'
 import { ReadingList } from './queue-view.jsx'
 import { AgentWorkspace, PrimaryConversation, libraryChatKind, useAgentPage } from './agent-workspace.jsx'
+import { WorkspaceFrame } from './workbench.jsx'
 import { diffLines } from 'diff'
 
 async function request(session, op, options = {}, signal) {
@@ -77,11 +78,11 @@ function Papers({ data, act, busy }) {
             }
           />
           <button className="lw-rowbody" onClick={() => act('read', { id: r.id })}>
+            <strong>{r.title}</strong>
+            <span className="lw-excerpt">{r.summary || r.noteTitle}</span>
             <span className="lw-meta">
               {date(r.date)}　·　{r.structured ? 'First Impression' : '阅读导读'}　·　{r.versions} 份笔记
             </span>
-            <strong>{r.title}</strong>
-            <span className="lw-excerpt">{r.summary || r.noteTitle}</span>
           </button>
         </div>
       ))}
@@ -160,7 +161,7 @@ function Reader({ note, act, state }) {
           </blockquote>
         ))}
       </details>
-      <Markdown text={note.markdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '')} />
+      <Markdown outline text={note.markdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '')} />
     </>
   )
 }
@@ -269,7 +270,7 @@ function Review({ state, act, busy, savedNote }) {
         {savedNote && (
           <>
             <button onClick={() => act('revise')}>修订这份笔记</button>
-            <Markdown text={savedNote.body} />
+            <Markdown outline text={savedNote.body} />
           </>
         )}
       </>
@@ -311,7 +312,7 @@ function Review({ state, act, busy, savedNote }) {
             ))}
           </div>
         ) : (
-          <Markdown text={body} />
+          <Markdown outline text={body} />
         )}
         {draft.sources.map((s) => (
           <div className="lw-file" key={s}>
@@ -353,7 +354,7 @@ function Workbench({ binding, insertQuestion, connect, chat, connected, modern, 
     [extra, setExtra] = useState(null),
     [error, setError] = useState(''),
     [busy, setBusy] = useState(false)
-  useAgentPage(data?.root || '', '工作区对话')
+  useAgentPage(data?.root || '', '工作区对话', true)
   const cache = useRef(new Map()),
     pending = useRef(false),
     alive = useRef(true),
@@ -443,7 +444,7 @@ function Workbench({ binding, insertQuestion, connect, chat, connected, modern, 
           <button onClick={ordinary}>普通对话</button>
         </div>
       </header>
-      <div className="lw-layout">
+      <WorkspaceFrame className="lw-layout">
         <nav className="lw-nav" aria-label="研究工作区">
           <button
             disabled={!data || busy}
@@ -572,7 +573,7 @@ function Workbench({ binding, insertQuestion, connect, chat, connected, modern, 
             )}
           </div>
         </PrimaryConversation>
-      </div>
+      </WorkspaceFrame>
     </>
   )
 }

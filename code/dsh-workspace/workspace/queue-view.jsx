@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
+import { DocumentDialog } from './workbench.jsx'
 
 export function ReadingList({ binding, request, Markdown }) {
   const [rows, setRows] = useState(null),
@@ -150,13 +151,9 @@ export function ReadingList({ binding, request, Markdown }) {
         </React.Fragment>
       ))}
       {note && (
-        <section className="lw-queue-note" role="dialog" aria-label="研究笔记">
-          <header>
-            <strong>{note.title}</strong>
-            <button onClick={() => setNote(null)}>关闭笔记</button>
-          </header>
-          <Markdown text={note.body} />
-        </section>
+        <DocumentDialog label="研究笔记" title={note.title} closeLabel="关闭笔记" close={() => setNote(null)}>
+          <Markdown text={note.body} outline />
+        </DocumentDialog>
       )}
     </>
   )

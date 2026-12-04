@@ -180,6 +180,9 @@ class RenderedBlock extends WidgetType {
   toDOM(view) {
     const dom = document.createElement('div')
     dom.className = 'jr-md-block lw-md'
+    // Let a drag focus the rendered block. Focusing the surrounding editable
+    // content swaps its DOM for Markdown source in the middle of the selection.
+    dom.tabIndex = -1
     dom.dataset.kind = this.kind
     dom.innerHTML = this.html()
     mounted.set(dom, this)
@@ -204,7 +207,7 @@ class RenderedBlock extends WidgetType {
         api = block.api.latest.current
       const selected = dom.ownerDocument.getSelection()?.toString()
       if (pointer && Math.hypot(e.clientX - pointer.x, e.clientY - pointer.y) > 5 && selected) {
-        api.selectionChanged(selected.slice(0, 4000))
+        api.selectionChanged(selected)
         return
       }
       const anchor = e.target.closest('a')
@@ -222,8 +225,8 @@ class RenderedBlock extends WidgetType {
       }
       e.preventDefault()
       const pos = view.posAtDOM(dom) + hitOffset(dom, e, block.source)
-      view.dispatch({ selection: { anchor: pos }, effects: sourceFocus.of(true) })
       view.focus()
+      view.dispatch({ selection: { anchor: pos }, effects: sourceFocus.of(true) })
     }
     return dom
   }
