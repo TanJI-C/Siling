@@ -57,16 +57,38 @@ export async function queueBrowser(page, root, fixture) {
   await root.getByRole('button', { name: '待读清单', exact: true }).click()
   await root.getByRole('heading', { name: '待读清单', exact: true }).waitFor()
   await chat.getByRole('button', { name: '连接 Library 会话' }).click()
-  const parentInput = chat.locator('[data-composer-input]')
+  const mainPane = chat.locator('[data-conversation-kind="main"]')
+  const parentInput = mainPane.locator('[data-composer-input]')
+  const shell = await chat.elementHandle()
+  const tabs = chat.getByRole('group', { name: '助手会话' })
+  async function sameWindow() {
+    assert.equal(await root.locator('.lw-chat').count(), 1)
+    assert.equal(await root.locator('.lw-conversation-pane:visible [data-composer-input]:visible').count(), 1)
+    assert.ok(
+      await shell.evaluate((el) => el === document.querySelector('[data-library-workspace] .lw-chat')),
+    )
+  }
   await parentInput.fill('主会话草稿')
+  let savedSession
   async function submit(kind, file, bytes, prompt) {
-    await chat.getByRole('button', { name: kind, exact: true }).click()
-    const dialog = root.getByRole('dialog', { name: kind + '临时窗口' })
-    const input = dialog.locator('[data-composer-input]')
+    await tabs.getByRole('button', { name: kind, exact: true }).click()
+    const pane = chat.locator('.lw-conversation-pane:visible')
+    const input = pane.locator('[data-composer-input]')
     await input.waitFor()
-    await dialog.getByRole('button', { name: '收起任务' }).click()
-    await chat.getByRole('button', { name: kind, exact: true }).click()
+    const original = await input.elementHandle()
     await input.fill(prompt)
+    await sameWindow()
+    await chat.getByRole('button', { name: '最小化聊天窗口' }).click()
+    await root.getByRole('button', { name: '唤出研究助手' }).click()
+    await tabs.getByRole('button', { name: '工作区对话' }).click()
+    assert.equal(await parentInput.innerText(), '主会话草稿')
+    await tabs.getByRole('button', { name: kind, exact: true }).click()
+    assert.equal(await input.innerText(), prompt)
+    assert.ok(
+      await original.evaluate(
+        (el) => el === document.querySelector('.lw-conversation-pane:not([hidden]) [data-composer-input]'),
+      ),
+    )
     // Chromium pastes the same File objects as a drag/drop or native attachment picker.
     const transfer = await page.evaluateHandle(
       ({ name, data }) => {
@@ -87,11 +109,16 @@ export async function queueBrowser(page, root, fixture) {
           ),
         transfer,
       )
-    await dialog.getByTitle(file, { exact: true }).first().waitFor()
-    assert.equal(await chat.getByTitle(file, { exact: true }).count(), 0)
-    await dialog.getByRole('button', { name: '发送消息', exact: true }).click()
-    await dialog.getByText('测试回合结束', { exact: true }).first().waitFor({ timeout: 25000 })
-    await dialog.getByRole('button', { name: '关闭任务窗口' }).click()
+    await pane.getByTitle(file, { exact: true }).first().waitFor()
+    assert.equal(await mainPane.getByTitle(file, { exact: true }).count(), 0)
+    await pane.getByRole('button', { name: '发送消息', exact: true }).click()
+    await pane.getByText('测试回合结束', { exact: true }).first().waitFor({ timeout: 25000 })
+    savedSession = await pane.locator('[data-conversation-session]').getAttribute('data-conversation-session')
+    await chat.getByRole('button', { name: '最小化聊天窗口' }).click()
+    await root.getByRole('button', { name: '唤出研究助手' }).click()
+    await pane.getByText('测试回合结束', { exact: true }).first().waitFor()
+    await tabs.getByRole('button', { name: '工作区对话' }).click()
+    await sameWindow()
   }
   await submit(
     '新增待读',
@@ -123,11 +150,29 @@ export async function queueBrowser(page, root, fixture) {
   await root.getByText('Fixture Paper', { exact: true }).click()
   const asset = await root.getByRole('link', { name: 'fixture.pdf' }).getAttribute('href')
   const response = await page.request.get(new URL(asset, page.url()).href)
-  assert.equal(response.status(),200)
+  assert.equal(response.status(), 200)
   assert.equal(await response.text(), '%PDF-fixture')
   await root.getByRole('button', { name: '查看研究笔记' }).click()
   await root.getByText('A researcher-authored experiment note.', { exact: true }).waitFor()
   assert.equal(await parentInput.innerText(), '主会话草稿')
   assert.equal(await root.getByRole('checkbox', { name: '已读：Second Paper' }).isChecked(), false)
   assert.match(await readFile(join(fixture.root, 'papers/待读/待读清单.md'), 'utf8'), /^- \[x\].*研究笔记/m)
+  await root.getByRole('button', { name: '关闭笔记' }).click()
+  await tabs.getByRole('button', { name: '整理笔记' }).click()
+  await chat.getByRole('button', { name: '新建会话' }).click()
+  const newTask = chat.locator('.lw-conversation-pane:visible [data-conversation-session]')
+  await newTask.waitFor()
+  assert.notEqual(await newTask.getAttribute('data-conversation-session'), savedSession)
+  await root.locator('.lw-top').getByRole('button', { name: '普通对话' }).click()
+  const historyRow = page.locator('[data-row-key="session:' + savedSession + '"]')
+  const sidebar = page.getByRole('button', { name: '打开侧边栏', exact: true })
+  if (await sidebar.isVisible()) await sidebar.click()
+  for (const group of await page.locator('[data-row-key^="workspace:"][aria-expanded="false"]').all()) {
+    if (await group.isVisible()) await group.click()
+  }
+  await historyRow.click()
+  const restored = chat.locator('.lw-conversation-pane:visible [data-conversation-session]')
+  await restored.getByText('测试回合结束', { exact: true }).first().waitFor()
+  assert.equal(await restored.getAttribute('data-conversation-session'), savedSession)
+  assert.equal(await tabs.getByRole('button', { name: '整理笔记' }).getAttribute('aria-pressed'), 'true')
 }

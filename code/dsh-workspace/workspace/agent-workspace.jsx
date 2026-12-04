@@ -1,14 +1,18 @@
-import React, { createContext, useContext, useLayoutEffect, useRef, useState } from 'react'
+import React, { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { ChatPanel, ChatToggle, useChatWindow } from './chat-panel.jsx'
-import { IntakeConversation, routeChatFiles, taskKind, taskTitles } from './queue-view.jsx'
+import { ChatPanel, useChatWindow } from './chat-panel.jsx'
+import { routeChatFiles, taskTitles } from './queue-view.jsx'
 
 const Agent = createContext(null)
+
+export const libraryChatKind = (id) => /^library-(catalog|add|organize)-[a-f0-9-]{36}$/.exec(id)?.[1]
 
 export function useAgentPage(root, primaryLabel) {
   const agent = useContext(Agent)
   const { setPage } = agent
-  useLayoutEffect(() => { setPage({ root, primaryLabel }) }, [root, primaryLabel, setPage])
+  useLayoutEffect(() => {
+    setPage({ root, primaryLabel })
+  }, [root, primaryLabel, setPage])
   return agent
 }
 
@@ -19,35 +23,38 @@ export function PrimaryConversation({ children }) {
   return primaryHost && createPortal(children, primaryHost)
 }
 
-export function AgentToggle() {
-  const { chat, available } = useContext(Agent)
-  return available && <ChatToggle chat={chat} />
-}
-
-export function AgentWorkspace({ legacy, ctx, SessionProvider, renderSlot, historyTask, children }) {
-  const chat = useChatWindow()
+export function AgentWorkspace({ legacy, ctx, SessionProvider, renderSlot, historyChat, children }) {
   const [page, setPage] = useState({ root: '', primaryLabel: '' })
+  const catalogPage = !page.primaryLabel
+  const chat = useChatWindow(!catalogPage)
   const [primaryHost, setPrimaryHost] = useState(null)
   const [active, setActive] = useState('main')
-  const [tasks, setTasks] = useState({})
+  const [sessions, setSessions] = useState({})
+  const current = active === 'main' && catalogPage ? 'catalog' : active
   const [fileError, setFileError] = useState('')
   const previousHistory = useRef('')
   useLayoutEffect(() => {
-    if (historyTask && historyTask !== previousHistory.current) {
-      const kind = taskKind(historyTask)
-      setTasks((old) => ({ ...old, [kind]: { id: historyTask, existing: true } }))
-      setActive(kind)
+    if (historyChat && historyChat !== previousHistory.current) {
+      const kind = libraryChatKind(historyChat)
+      setSessions((old) => ({ ...old, [kind]: { id: historyChat, existing: true } }))
+      setActive(kind === 'catalog' ? 'main' : kind)
       chat.show()
     }
-    previousHistory.current = historyTask
-  }, [historyTask])
-  const available = Boolean(page.primaryLabel || tasks[active])
+    previousHistory.current = historyChat
+  }, [historyChat])
+  // The catalog entry is available before the list request returns. Connect
+  // on demand, keeping the same native composer while other pages are open.
+  useEffect(() => {
+    if (!chat.open || current !== 'catalog' || !page.root || sessions.catalog) return
+    const catalog = { id: 'library-catalog-' + crypto.randomUUID(), root: page.root }
+    setSessions((old) => (old.catalog ? old : { ...old, catalog }))
+  }, [chat.open, current, page.root, sessions.catalog])
 
   function select(kind, fresh = false) {
-    if (kind !== 'main' && (fresh || !tasks[kind])) {
+    if (kind !== 'main' && (fresh || !sessions[kind])) {
       if (!page.root) return
       const id = 'library-' + kind + '-' + crypto.randomUUID()
-      setTasks((old) => ({ ...old, [kind]: { id, root: page.root } }))
+      setSessions((old) => ({ ...old, [kind]: { id, root: page.root } }))
     }
     setFileError('')
     setActive(kind)
@@ -55,34 +62,125 @@ export function AgentWorkspace({ legacy, ctx, SessionProvider, renderSlot, histo
   }
   const route = (e) => routeChatFiles(e, setFileError)
   return (
-    <Agent.Provider value={{ chat, available, setPage, primaryHost, select }}>
-      <div className={'lw-root' + (legacy ? '' : ' rd-root')} data-library-workspace data-research-desk={legacy ? undefined : true}
-        data-agent-docked={available && chat.docked || undefined}
+    <Agent.Provider value={{ setPage, primaryHost, select }}>
+      <div
+        className={'lw-root' + (legacy ? '' : ' rd-root')}
+        data-library-workspace
+        data-research-desk={legacy ? undefined : true}
+        data-agent-docked={chat.docked || undefined}
         style={{ '--lw-chat': chat.width + 'px' }}
-        onDragEnterCapture={route} onDragOverCapture={route} onDropCapture={route} onPasteCapture={route}>
+        onDragEnterCapture={route}
+        onDragOverCapture={route}
+        onDropCapture={route}
+        onPasteCapture={route}
+      >
         {children}
-        <div className="lw-agent-surface" hidden={!available}>
+        <div className="lw-agent-surface">
           <ChatPanel chat={chat}>
             <div className="lw-agent-tabs" role="group" aria-label="助手会话">
-              {Object.entries({ ...(page.primaryLabel ? { main: page.primaryLabel } : {}), ...taskTitles }).map(([kind, label]) =>
-                <button key={kind} type="button" aria-pressed={active === kind} disabled={kind !== 'main' && !page.root}
-                  onClick={() => select(kind)}>{label}</button>
-              )}
+              {Object.entries({
+                main: page.primaryLabel || '论文库对话',
+                ...taskTitles,
+              }).map(([kind, label]) => (
+                <button
+                  key={kind}
+                  type="button"
+                  aria-pressed={active === kind}
+                  disabled={kind !== 'main' && !page.root}
+                  onClick={() => select(kind)}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
-            {fileError && <p className="lw-error" role="alert">{fileError}</p>}
-            <div ref={setPrimaryHost} className="lw-conversation-pane" data-conversation-kind="main" hidden={active !== 'main'} />
-            {Object.entries(tasks).map(([kind, task]) =>
-              <div key={task.id} className="lw-conversation-pane" data-conversation-kind={kind} hidden={active !== kind}>
-                <div className="lw-task-context">
-                  <span>{kind === 'add' ? '发送论文链接、附件或文件路径。' : '发送笔记与论文，匹配后会标为已读。'}</span>
-                  <button type="button" disabled={!page.root} onClick={() => select(kind, true)}>新建会话</button>
-                </div>
-                <IntakeConversation {...{ ctx, SessionProvider, renderSlot }} task={task} />
-              </div>
+            {fileError && (
+              <p className="lw-error" role="alert">
+                {fileError}
+              </p>
             )}
+            <div
+              ref={setPrimaryHost}
+              className="lw-conversation-pane"
+              data-conversation-kind="main"
+              hidden={current !== 'main'}
+            />
+            {current === 'catalog' && !sessions.catalog && chat.open && (
+              <p role="status">正在连接论文库对话…</p>
+            )}
+            {Object.entries(sessions).map(([kind, session]) => (
+              <div
+                key={session.id}
+                className="lw-conversation-pane"
+                data-conversation-kind={kind}
+                hidden={current !== kind}
+              >
+                {kind !== 'catalog' && (
+                  <div className="lw-task-context">
+                    <span>
+                      {kind === 'add'
+                        ? '发送论文链接、附件或文件路径。'
+                        : '发送笔记与论文，匹配后会标为已读。'}
+                    </span>
+                    <button type="button" disabled={!page.root} onClick={() => select(kind, true)}>
+                      新建会话
+                    </button>
+                  </div>
+                )}
+                <AgentConversation {...{ ctx, SessionProvider, renderSlot, session }} />
+              </div>
+            ))}
           </ChatPanel>
         </div>
       </div>
     </Agent.Provider>
+  )
+}
+
+export function AgentConversation({ session, ctx, SessionProvider, renderSlot }) {
+  const { id, existing, root } = session
+  const [ref, setRef] = useState(null),
+    [error, setError] = useState(''),
+    [attempt, setAttempt] = useState(0)
+  useEffect(() => {
+    let alive = true,
+      hold
+    async function connect() {
+      if (!existing && !ctx.sessions.list.getSnapshot().byId[id]) {
+        const target = await ctx.sessions.create({ sessionId: id, cwd: root })
+        if (target !== id) throw new Error('DSH 未能打开指定会话')
+      }
+      if (!alive) return
+      hold = ctx.sessions.retain(id, { source: 'libraryAgent', facets: { conversation: true } })
+      await hold.ready
+      if (alive) setRef(hold)
+    }
+    connect().catch((e) => {
+      if (alive) setError(e.message)
+    })
+    return () => {
+      alive = false
+      hold?.release()
+    }
+  }, [ctx, id, existing, root, attempt])
+  return (
+    <div className="lw-chat-body">
+      {error ? (
+        <div role="alert">
+          {error}{' '}
+          <button
+            onClick={() => {
+              setError('')
+              setAttempt((v) => v + 1)
+            }}
+          >
+            重试连接
+          </button>
+        </div>
+      ) : ref ? (
+        <SessionProvider session={ref}>{renderSlot('library.agent-chat', {})}</SessionProvider>
+      ) : (
+        <p>正在连接 Agent 会话…</p>
+      )}
+    </div>
   )
 }

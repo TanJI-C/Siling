@@ -2,7 +2,7 @@
 // to this test process and exercises the registered tool with the active Agent.
 import { library } from './library-root.mjs'
 import { journalFixture, journalBrowser } from './journal-browser.mjs'
-import { researchFixture, researchBrowser } from './research-browser.mjs'
+import { researchFixture, researchBrowser, restoreLegacyWorkspace } from './research-browser.mjs'
 import assert from 'node:assert/strict'
 import { queueFixture, queueBrowser } from './queue-browser.mjs'
 import { spawn, execFileSync } from 'node:child_process'
@@ -150,8 +150,48 @@ try {
   await chooser.getByRole('button', { name: '普通对话', exact: true }).click()
   await native.waitFor()
   assert.equal(await root.count(), 0)
-  await chooser.getByRole('button', { name: 'Library 工作台' }).click()
-  await root.locator('.rd-navfoot').waitFor()
+  // Hold the first catalog response so a fast machine cannot mask a missing startup entry.
+  const catalogPattern = '**/api/library.research'
+  let loadCatalog
+  const loading = new Promise((resolve) => {
+    loadCatalog = resolve
+  })
+  const delayList = async (route) => {
+    if (route.request().postDataJSON()?.op === 'list') await loading
+    await route.continue()
+  }
+  await page.route(catalogPattern, delayList, { times: 1 })
+  const launcher = root.getByRole('button', { name: '唤出研究助手' })
+  const navToggle = root.locator('.lw-top').getByRole('button', { name: /^(展开|收起)\s*Agent$/ })
+  const panel = root.getByRole('complementary', { name: '研究助手' })
+  try {
+    await chooser.getByRole('button', { name: 'Library 工作台' }).click()
+    await launcher.waitFor()
+    assert.equal(await navToggle.count(), 0)
+    assert.equal(await panel.count(), 0)
+    await launcher.click()
+    await panel.getByRole('button', { name: '论文库对话', pressed: true }).waitFor()
+    await panel.getByText('正在连接论文库对话…').waitFor()
+  } finally {
+    loadCatalog()
+  }
+  const catalog = panel.locator('[data-conversation-kind="catalog"]')
+  const input = catalog.locator('[data-composer-input]')
+  await input.fill('首次进入论文库的草稿')
+  const catalogId = await catalog
+    .locator('[data-conversation-session]')
+    .getAttribute('data-conversation-session')
+  assert.match(catalogId, /^library-catalog-/)
+  assert.equal(await panel.getByRole('button', { name: '关闭聊天窗口' }).count(), 0)
+  assert.equal(await navToggle.count(), 0)
+  await panel.getByRole('button', { name: '最小化聊天窗口' }).click()
+  await page.waitForFunction(() => document.activeElement?.matches('.lw-chat-launcher'))
+  await page.keyboard.press('Enter')
+  assert.equal(await input.innerText(), '首次进入论文库的草稿')
+  assert.equal(
+    await catalog.locator('[data-conversation-session]').getAttribute('data-conversation-session'),
+    catalogId,
+  )
   // DSH New Session must always lead back to its own blank home, even if it
   // reuses the previous blank workspace Session.
   const newChat = page.getByRole('button', { name: '新会话', exact: true }).first()
@@ -159,12 +199,14 @@ try {
   else await page.keyboard.press(process.platform === 'darwin' ? 'Meta+Alt+n' : 'Control+Alt+n')
   await chooser.waitFor()
   await chooser.getByRole('button', { name: 'Library 工作台' }).click()
-  await root.locator('.rd-navfoot').waitFor()
+  const libraryNav = root.getByRole('navigation', { name: '论文库导航' })
+  await libraryNav.waitFor()
   await root.locator('.lw-top').getByRole('button', { name: '普通对话' }).click()
   await chooser.waitFor()
   await chooser.getByRole('button', { name: 'Library 工作台' }).click()
-  await root.locator('.rd-navfoot').waitFor()
-  if (!research && !journal) await root.getByRole('button', { name: '历史工作区', exact: true }).click()
+  await libraryNav.waitFor()
+  assert.equal(await libraryNav.getByRole('button', { name: /^(整理笔记|历史工作区)$/ }).count(), 0)
+  if (!research && !journal) await restoreLegacyWorkspace(page, root)
   if (journal) {
     await journalBrowser(page, root, fixture)
     assert.deepEqual(errors, [])
@@ -175,7 +217,7 @@ try {
     await queueBrowser(page, root, fixture)
     assert.deepEqual(errors, [])
     console.log(
-      'Passed: isolated native intake windows, uploaded files, Agent turns, queue write, toggles and linked paper note.',
+      'Passed: shared Agent window, isolated native task sessions, uploaded files, Agent turns, queue write, toggles and linked paper note.',
     )
   } else {
     await root.getByRole('textbox', { name: '检索阅读笔记' }).fill('Robo')
@@ -208,7 +250,7 @@ try {
     const main = root.locator('.lw-main')
     assert.ok(await panel.evaluate((el) => el.classList.contains('lw-floating')))
     const freeWidth = (await main.boundingBox()).width
-    const layout = root.locator('.lw-layout')
+    const layout = root.locator('.lw-agent-surface')
     const launcher = root.getByRole('button', { name: '唤出研究助手' })
     const move = panel.getByRole('button', { name: '移动聊天浮窗' })
     const size = panel.getByRole('button', { name: '调整聊天浮窗大小' })
@@ -245,11 +287,7 @@ try {
     assert.deepEqual(await panel.boundingBox(), bounds)
     await panel.getByRole('button', { name: '还原聊天窗口' }).click()
     assert.deepEqual(await panel.boundingBox(), moved)
-    await panel.getByRole('button', { name: '关闭聊天窗口' }).click()
-    await panel.waitFor({ state: 'hidden' })
-    assert.equal(await launcher.count(), 0)
-    await root.getByRole('button', { name: '展开 Agent' }).click()
-    assert.deepEqual(await panel.boundingBox(), moved)
+    assert.equal(await navToggle.count(), 0)
     assert.ok(
       await originalComposer.evaluate(
         (node) => node === document.querySelector('[data-library-workspace] [data-composer-input]'),
@@ -381,15 +419,15 @@ try {
     await sep.focus()
     await sep.press('ArrowLeft')
     assert.notEqual(await sep.getAttribute('aria-valuenow'), before)
-    await root.getByRole('button', { name: '收起 Agent' }).click()
+    await panel.getByRole('button', { name: '最小化聊天窗口' }).click()
     await panel.waitFor({ state: 'hidden' })
-    await root.getByRole('button', { name: '展开 Agent' }).click()
+    await launcher.click()
     await page.setViewportSize({ width: 390, height: 800 })
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth))
     await panel.getByRole('button', { name: '悬浮聊天' }).click()
     const onScreen = async () => {
       const box = await panel.boundingBox(),
-        bounds = await root.locator('.lw-layout').boundingBox()
+        bounds = await root.locator('.lw-agent-surface').boundingBox()
       assert.ok(
         box.x >= bounds.x &&
           box.y >= bounds.y &&
@@ -415,7 +453,7 @@ try {
       'UI diagnostic:',
       await debugPage
         .locator(
-          '.lw-intake,.lw-error,.lw-listhead,.lw-main h1,.lw-main summary,.lw-main button,.lw-chat,.lw-top,[role=dialog]',
+          '.lw-error,.lw-listhead,.lw-main h1,.lw-main summary,.lw-main button,.lw-chat,.lw-top,[role=dialog]',
         )
         .allTextContents()
         .then((v) => v.join(' ').slice(0, 1200)),
@@ -435,5 +473,5 @@ try {
   }
   proc.stdout.destroy()
   proc.stderr.destroy()
-  await rm(temp, { recursive: true, force: true })
+  await rm(temp, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 })
 }

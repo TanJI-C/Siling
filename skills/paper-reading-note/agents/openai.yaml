@@ -1,0 +1,3 @@
+interface:
+  display_name: "论文阅读笔记生成"
+  short_description: "结合论文原文与讨论，生成可检索、可核验、便于跨论文比较的分层研究笔记"

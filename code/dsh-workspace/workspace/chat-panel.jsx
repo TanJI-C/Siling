@@ -15,12 +15,11 @@ function readRect() {
   return null
 }
 
-export function useChatWindow() {
-  const [visibility, setVisibility] = useState('open')
+export function useChatWindow(defaultOpen) {
+  const [userOpen, setOpen] = useState(null)
+  const open = userOpen ?? defaultOpen
   const [mode, setMode] = useState('floating')
   const restoreMode = useRef('floating')
-  const toggle = useRef(null)
-  const open = visibility === 'open'
   const [width, setWidth] = useState(() =>
     clamp(Number(localStorage.getItem('library.chatWidth')) || 350, 250, 620),
   )
@@ -37,36 +36,17 @@ export function useChatWindow() {
       setMode('maximized')
     }
   }
-  function hide(next) {
-    setVisibility(next)
-    toggle.current?.focus()
-  }
-  const show = () => setVisibility('open')
   return {
     mode,
     setMode,
     maximize,
     open,
-    visibility,
-    show,
-    hide,
-    toggle,
+    show: () => setOpen(true),
+    minimize: () => setOpen(false),
     width,
     resizeSidebar,
     docked: open && mode === 'docked',
   }
-}
-
-export function ChatToggle({ chat }) {
-  return (
-    <button
-      ref={chat.toggle}
-      aria-expanded={chat.open}
-      onClick={() => (chat.open ? chat.hide('minimized') : chat.show())}
-    >
-      {chat.open ? '收起 Agent' : '展开 Agent'}
-    </button>
-  )
 }
 
 const paths = {
@@ -76,7 +56,6 @@ const paths = {
   minimize: 'M5 16h14',
   maximize: 'M5 5h14v14H5z',
   restore: 'M8 8V4h12v12h-4 M4 8h12v12H4z',
-  close: 'm6 6 12 12 M18 6 6 18',
 }
 function Icon({ name }) {
   return (
@@ -142,6 +121,7 @@ export function ChatPanel({ chat, children }) {
   const [snap, setSnap] = useState(false)
   const panel = useRef(null)
   const title = useRef(null)
+  const launcher = useRef(null)
   const drag = useRef(null)
   const { mode, docked } = chat
 
@@ -302,13 +282,19 @@ export function ChatPanel({ chat, children }) {
                 onClick={() => chat.setMode(docked ? 'floating' : 'docked')}
               />
             )}
-            <WindowButton icon="minimize" label="最小化聊天窗口" onClick={() => chat.hide('minimized')} />
+            <WindowButton
+              icon="minimize"
+              label="最小化聊天窗口"
+              onClick={() => {
+                chat.minimize()
+                requestAnimationFrame(() => launcher.current?.focus())
+              }}
+            />
             <WindowButton
               icon={mode === 'maximized' ? 'restore' : 'maximize'}
               label={mode === 'maximized' ? '还原聊天窗口' : '最大化聊天窗口'}
               onClick={chat.maximize}
             />
-            <WindowButton icon="close" label="关闭聊天窗口" onClick={() => chat.hide('closed')} />
           </div>
         </header>
         {children}
@@ -329,8 +315,9 @@ export function ChatPanel({ chat, children }) {
             ),
           )}
       </aside>
-      {chat.visibility === 'minimized' && (
+      {!chat.open && (
         <button
+          ref={launcher}
           type="button"
           className="lw-chat-launcher"
           aria-label="唤出研究助手"

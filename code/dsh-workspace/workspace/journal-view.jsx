@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Markdown } from './markdown.jsx'
-import { PrimaryConversation } from './agent-workspace.jsx'
-import { IntakeConversation } from './queue-view.jsx'
+import { AgentConversation, PrimaryConversation } from './agent-workspace.jsx'
 import { JournalEditor } from './journal-editor.jsx'
 import { journalBuffer } from './journal-buffer.mjs'
 
@@ -137,7 +136,7 @@ export function JournalView({ binding, chat, ctx, SessionProvider, renderSlot, c
       .map((x) => x.paper),
   )
   const visible = (view?.rows || []).filter((r) => query.trim() || r.group === group)
-  const task = useMemo(() => ({ id: chat, root: view?.root }), [chat, view?.root])
+  const session = useMemo(() => ({ id: chat, root: view?.root }), [chat, view?.root])
   return (
     <>
       <main className="lw-main jr-main" aria-label="具身学习日志">
@@ -330,7 +329,7 @@ export function JournalView({ binding, chat, ctx, SessionProvider, renderSlot, c
           <div>{doc?.title}</div>
           {selection && <small>已选 {selection.length} 字</small>}
         </div>
-        {view?.root && <IntakeConversation {...{ task, ctx, SessionProvider, renderSlot }} />}
+        {view?.root && <AgentConversation {...{ session, ctx, SessionProvider, renderSlot }} />}
       </PrimaryConversation>
     </>
   )

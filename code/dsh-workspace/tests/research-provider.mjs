@@ -1,4 +1,6 @@
 // The test copies this adapter to a disposable DSH profile, substituting the SDK import.
+import { once } from 'node:events'
+import { existsSync } from 'node:fs'
 import { appendFile } from 'node:fs/promises'
 import { LlmAdapter } from 'DSH_LLM_ADAPTER'
 export const inject = ['llm']
@@ -49,7 +51,7 @@ class TestResearch extends LlmAdapter {
   async resolveModel(provider, model) {
     return { provider, id: model, name: 'Local research workflow test', context: { contextWindow: 512000 } }
   }
-  async *stream({ messages, model }) {
+  async *stream({ messages, model, signal }) {
     let i = messages.findLastIndex((m) => m.role === 'user' && (!m.source || m.source.kind === 'user'))
     if (i < 0) i = messages.findLastIndex((m) => m.role === 'user')
     const prompt = visible(messages[i]),
@@ -59,8 +61,10 @@ class TestResearch extends LlmAdapter {
       new URL('./routes.jsonl', import.meta.url),
       JSON.stringify({ model, prompt: prompt.slice(0, 80) }) + '\n',
     )
-    if (prompt === '论文研究动作 · 深度解读' && !after.length)
-      await new Promise((resolve) => setTimeout(resolve, 1300))
+    if (prompt === '论文研究动作 · 深度解读' && existsSync(new URL('./await-cancel', import.meta.url))) {
+      if (!signal.aborted) await once(signal, 'abort')
+      return
+    }
     const match = prompt.startsWith('论文研究动作 · ')
     const step = results.length,
       kind = decoded(results[0])?.state?.task?.kind,

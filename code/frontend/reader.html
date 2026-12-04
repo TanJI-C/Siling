@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>阅读论文 - Research Library</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body data-page="reader">
+  <header class="site-header">
+    <a class="brand-link" href="/index.html" aria-label="返回每日收件箱">
+      <span class="brand-mark" aria-hidden="true">RL</span>
+      <span><span class="brand-name">Research Library</span><span class="brand-subtitle">本地论文工作台</span></span>
+    </a>
+    <nav class="primary-nav" aria-label="主导航">
+      <a class="nav-link" data-page="inbox" href="/index.html">每日收件箱</a>
+      <a class="nav-link" data-page="search" href="/search.html">全文检索</a>
+      <a class="nav-link" data-page="library" href="/library.html">我的文献库</a>
+      <a class="nav-link" data-page="memory" href="/memory.html">偏好与记忆</a>
+    </nav>
+    <div class="header-actions">
+      <span id="healthBadge" class="status-badge status-neutral" role="status">连接中</span>
+      <button id="refreshButton" class="icon-button" type="button" title="刷新论文" aria-label="刷新论文">↻</button>
+    </div>
+  </header>
+
+  <div class="reader-page">
+    <div id="readerState" class="message info-message" role="status">正在读取论文...</div>
+    <div id="readerError" class="message error-message" role="alert" hidden></div>
+
+    <div id="readerLayout" class="reader-layout" hidden>
+      <section class="reader-main">
+        <header class="reader-header">
+          <a class="reader-back" href="javascript:history.back()">← 返回上一页</a>
+          <p id="readerSource" class="eyebrow">Paper</p>
+          <h1 id="readerTitle" class="reader-title">-</h1>
+          <p id="readerAuthors" class="reader-authors">-</p>
+          <div class="reader-facts">
+            <span id="readerDate">发表时间：-</span>
+            <span id="readerTags">标签：-</span>
+            <span id="readerProcessing" class="status-badge status-neutral">未处理</span>
+          </div>
+        </header>
+
+        <div class="panel reader-toolbar" aria-label="阅读工具栏">
+          <div id="readerMode" class="segmented" role="group" aria-label="阅读视图">
+            <button class="segment-button" type="button" data-mode="pdf" aria-pressed="false">PDF</button>
+            <button class="segment-button active" type="button" data-mode="split" aria-pressed="true">Split</button>
+            <button class="segment-button" type="button" data-mode="markdown" aria-pressed="false">Markdown</button>
+          </div>
+          <span class="toolbar-spacer"></span>
+          <button class="event-trigger secondary-button" type="button" data-event="liked" data-paper-id="" aria-label="喜欢论文">♥ 喜欢</button>
+          <button class="event-trigger secondary-button" type="button" data-event="saved" data-paper-id="" aria-label="收藏论文">▣ 收藏</button>
+          <button class="event-trigger secondary-button" type="button" data-event="starred" data-paper-id="" aria-label="标记重点论文">★ 重点</button>
+          <button id="processButton" class="secondary-button" type="button">▶ 下载并解析</button>
+          <a id="externalPdfLink" class="secondary-button" href="#" target="_blank" rel="noopener" hidden>打开原文 PDF</a>
+        </div>
+
+        <div id="readerGrid" class="reader-grid" data-mode="split">
+          <section id="pdfPane" class="reader-pane" aria-labelledby="pdfHeading">
+            <div class="reader-pane-header">
+              <h2 id="pdfHeading">原始 PDF</h2>
+              <span id="pdfStatus" class="muted">准备加载</span>
+            </div>
+            <iframe id="pdfFrame" class="pdf-frame" title="论文 PDF 阅读器" hidden></iframe>
+            <div id="pdfEmpty" class="pdf-empty">
+              <div><strong>本地 PDF 尚未加载</strong><span id="pdfEmptyText">如果本地 PDF 路由可用，这里会显示原文；也可以打开外部 PDF。</span></div>
+            </div>
+          </section>
+          <section id="markdownPane" class="reader-pane" aria-labelledby="markdownHeading">
+            <div class="reader-pane-header">
+              <h2 id="markdownHeading">Markdown 全文</h2>
+              <span id="markdownMeta" class="muted">尚未加载</span>
+            </div>
+            <div id="markdownState" class="message info-message" role="status" hidden></div>
+            <div id="markdownScroll" class="markdown-scroll">
+              <div id="markdownContent" class="markdown-content" tabindex="0"></div>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <aside class="reader-agent">
+        <section class="panel agent-panel" aria-labelledby="agentHeading">
+          <h2 id="agentHeading">边看边聊</h2>
+          <p>选择 Markdown 中的一段文字，或直接提出整篇论文的问题。</p>
+          <div id="agentSelection" class="agent-selection empty">尚未选择文本。选中文字后会附在问题中。</div>
+          <form id="agentForm" class="agent-form">
+            <label class="sr-only" for="agentQuestion">向 Agent 提问</label>
+            <textarea id="agentQuestion" rows="4" placeholder="例如：这段方法依赖了什么假设？它和我的查询优化问题有什么关系？"></textarea>
+            <button id="agentAsk" class="primary-button full-width" type="submit">✦ 向 Agent 提问</button>
+          </form>
+          <div id="agentError" class="message error-message" role="alert" hidden></div>
+          <div id="agentOutput" class="analysis-output" aria-live="polite">回答会显示在这里，并尽量保留 chunk 与页码引用。</div>
+        </section>
+
+        <section id="readerContext" class="panel reader-context-panel" aria-labelledby="readerContextHeading">
+          <div class="section-header">
+            <div>
+              <h2 id="readerContextHeading">阅读记录</h2>
+              <p class="muted">这些内容会随论文一起提供给 Agent。</p>
+            </div>
+            <button id="readerContextReload" class="icon-button" type="button" title="刷新阅读记录" aria-label="刷新阅读记录">↻</button>
+          </div>
+
+          <details id="readerNotesSection" open>
+            <summary class="context-summary"><span>笔记</span><span id="readerNotesMeta" class="muted">0 条</span></summary>
+            <div class="context-body">
+              <div id="readerNotesList" class="annotation-list"></div>
+              <form id="readerNoteForm" class="annotation-form">
+                <label class="sr-only" for="readerNoteInput">新增笔记</label>
+                <textarea id="readerNoteInput" rows="3" placeholder="记录你的判断、疑问或后续动作"></textarea>
+                <button class="secondary-button" type="submit">保存笔记</button>
+              </form>
+            </div>
+          </details>
+
+          <details id="readerMarksSection" open>
+            <summary class="context-summary"><span>标记</span><span id="readerMarksMeta" class="muted">0 条</span></summary>
+            <div class="context-body">
+              <div id="readerMarksList" class="annotation-list"></div>
+              <form id="readerMarkForm" class="annotation-form annotation-inline-form">
+                <label class="sr-only" for="readerMarkInput">新增标记</label>
+                <input id="readerMarkInput" type="text" placeholder="如：关键假设、可复用方法">
+                <button class="secondary-button" type="submit">添加标记</button>
+              </form>
+            </div>
+          </details>
+
+          <details id="readerHighlightsSection" open>
+            <summary class="context-summary"><span>高亮</span><span id="readerHighlightsMeta" class="muted">0 条</span></summary>
+            <div class="context-body">
+              <div id="readerHighlightsList" class="annotation-list"></div>
+              <p id="readerHighlightHint" class="muted">从正文选择文本后保存高亮。</p>
+            </div>
+          </details>
+
+          <details id="readerInsightSection" open>
+            <summary class="context-summary"><span>结构化洞察</span><span id="readerInsightMeta" class="muted">未提取</span></summary>
+            <div class="context-body">
+              <div id="readerStructuredInsights" class="structured-insights"></div>
+              <form id="readerInsightForm" class="annotation-form">
+                <label class="sr-only" for="readerInsightInput">新增阅读启发</label>
+                <textarea id="readerInsightInput" rows="3" placeholder="补充一条对后续研究有用的启发"></textarea>
+                <div class="annotation-fields">
+                  <input id="readerInsightKeywords" type="text" placeholder="关键词，用逗号分隔">
+                  <input id="readerInsightDomains" type="text" placeholder="领域，用逗号分隔">
+                  <input id="readerInsightMethods" type="text" placeholder="方法，用逗号分隔">
+                </div>
+                <button class="secondary-button" type="submit">保存启发</button>
+              </form>
+            </div>
+          </details>
+          <div id="readerContextMessage" class="message" role="status" hidden></div>
+        </section>
+      </aside>
+    </div>
+  </div>
+
+  <div id="selectionPopover" class="selection-popover" hidden>
+    <span>已选择一段文本</span>
+    <button id="selectionHighlight" type="button">保存高亮</button>
+    <button id="selectionAsk" type="button">带入提问</button>
+  </div>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script src="/common.js" defer></script>
+  <script src="/app.js" defer></script>
+  <script src="/reader.js" defer></script>
+</body>
+</html>

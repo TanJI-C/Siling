@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>我的文献库 - Research Library</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body data-page="library">
+  <header class="site-header">
+    <a class="brand-link" href="/index.html" aria-label="返回每日收件箱">
+      <span class="brand-mark" aria-hidden="true">RL</span>
+      <span><span class="brand-name">Research Library</span><span class="brand-subtitle">本地论文工作台</span></span>
+    </a>
+    <nav class="primary-nav" aria-label="主导航">
+      <a class="nav-link" data-page="inbox" href="/index.html">每日收件箱</a>
+      <a class="nav-link" data-page="search" href="/search.html">全文检索</a>
+      <a class="nav-link active" data-page="library" href="/library.html">我的文献库</a>
+      <a class="nav-link" data-page="memory" href="/memory.html">偏好与记忆</a>
+    </nav>
+    <div class="header-actions">
+      <span id="healthBadge" class="status-badge status-neutral" role="status">连接中</span>
+      <button id="refreshButton" class="icon-button" type="button" title="刷新文献库" aria-label="刷新文献库">↻</button>
+    </div>
+  </header>
+
+  <div class="page-shell">
+    <main class="page-main">
+      <section class="page-intro">
+        <p class="eyebrow">My library</p>
+        <h1 class="page-title">我的文献库</h1>
+        <p class="page-description">按阅读动作筛出值得长期保留的论文，再按领域或标签组织。每日收件箱仍然只负责时间顺序。</p>
+      </section>
+
+      <section class="panel library-toolbar" aria-label="文献库筛选">
+        <div class="library-toolbar-row">
+          <span class="toolbar-label">查看</span>
+          <div id="libraryView" class="segmented" role="group" aria-label="文献状态">
+            <button class="segment-button active" type="button" data-view="all" aria-pressed="true">全部</button>
+            <button class="segment-button" type="button" data-view="saved" aria-pressed="false">收藏</button>
+            <button class="segment-button" type="button" data-view="starred" aria-pressed="false">重点</button>
+            <button class="segment-button" type="button" data-view="downloaded" aria-pressed="false">已下载</button>
+            <button class="segment-button" type="button" data-view="processed" aria-pressed="false">已处理</button>
+          </div>
+        </div>
+        <div class="library-toolbar-row">
+          <span class="toolbar-label">分组</span>
+          <div id="libraryGroupBy" class="segmented" role="group" aria-label="分组方式">
+            <button class="segment-button active" type="button" data-group-by="domain" aria-pressed="true">领域</button>
+            <button class="segment-button" type="button" data-group-by="tag" aria-pressed="false">标签</button>
+          </div>
+          <span class="toolbar-label">排序</span>
+          <select id="librarySort" aria-label="排序方式">
+            <option value="recent" selected>最近更新</option>
+            <option value="published">发表时间</option>
+            <option value="title">标题</option>
+            <option value="domain">领域</option>
+          </select>
+          <span class="toolbar-label">窗口</span>
+          <select id="libraryDays" aria-label="时间窗口">
+            <option value="all" selected>全部</option>
+            <option value="30">最近 30 天</option>
+            <option value="90">最近 90 天</option>
+            <option value="365">最近一年</option>
+          </select>
+          <span class="toolbar-spacer"></span>
+          <button id="libraryReload" class="secondary-button" type="button">↻ 刷新</button>
+        </div>
+        <form id="libraryFilterForm" class="library-toolbar-row" role="search" aria-label="论文字段筛选">
+          <label class="toolbar-label" for="libraryMarked">标记</label>
+          <select id="libraryMarked" aria-label="标记筛选">
+            <option value="all" selected>全部</option>
+            <option value="true">已标记</option>
+            <option value="false">未标记</option>
+          </select>
+          <label class="toolbar-label" for="libraryTags">标签</label>
+          <input id="libraryTags" type="search" autocomplete="off" placeholder="如 query optimization">
+          <label class="toolbar-label" for="libraryKeywords">关键词</label>
+          <input id="libraryKeywords" type="search" autocomplete="off" placeholder="如 learned index">
+          <label class="toolbar-label" for="libraryDomain">领域</label>
+          <input id="libraryDomain" type="search" autocomplete="off" placeholder="如 cs.DB">
+          <label class="toolbar-label" for="libraryMethods">方法</label>
+          <input id="libraryMethods" type="search" autocomplete="off" placeholder="如 transformer">
+          <label class="toolbar-label" for="libraryMarks">标记内容</label>
+          <input id="libraryMarks" type="search" autocomplete="off" placeholder="如 revisit-experiments">
+          <label class="toolbar-label" for="libraryInsights">启发/发现</label>
+          <input id="libraryInsights" type="search" autocomplete="off" placeholder="如 failure mode">
+          <button class="secondary-button" type="submit">应用筛选</button>
+          <button id="libraryClearFilters" class="quiet-button" type="button">清空</button>
+        </form>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <div>
+            <h2 id="libraryHeading">全部论文</h2>
+            <p id="libraryMeta" class="muted">等待加载</p>
+          </div>
+          <span id="libraryLoading" class="muted" hidden>加载中</span>
+        </div>
+        <div id="libraryState" class="message info-message" role="status" hidden></div>
+        <div id="libraryGroups" class="library-groups panel-body" aria-live="polite"></div>
+        <div id="libraryEmpty" class="empty-state" hidden>
+          <span class="empty-symbol" aria-hidden="true">▤</span>
+          <strong>这个视图还没有论文</strong>
+          <span>阅读论文后用收藏、重点或下载标记建立长期文献库。</span>
+        </div>
+        <div id="libraryError" class="message error-message" role="alert" hidden></div>
+        <nav class="pagination" aria-label="文献库分页">
+          <span id="libraryPaginationTotal" class="muted">共 0 篇</span>
+          <label class="toolbar-label" for="libraryPageSize">每页
+            <select id="libraryPageSize" aria-label="每页论文数量">
+              <option value="20" selected>20</option>
+              <option value="30">30</option>
+              <option value="50">50</option>
+            </select>
+          </label>
+          <button id="libraryPrevious" class="secondary-button" type="button" disabled>上一页</button>
+          <span id="libraryPage" class="muted" aria-live="polite">第 1 / 1 页</span>
+          <button id="libraryNext" class="secondary-button" type="button" disabled>下一页</button>
+        </nav>
+      </section>
+    </main>
+
+    <aside class="page-aside">
+      <section class="panel panel-body">
+        <div class="section-header"><h2>分类建议</h2></div>
+        <p class="view-note">收藏和重点适合长期研究脉络；标签分组更适合回看方法、数据集和实验主题。</p>
+        <p class="view-note" style="margin-top:9px">当前后端若未返回分组，页面会根据论文 tags、venue 和 source 在浏览器端补充分组。</p>
+      </section>
+      <section class="panel panel-body">
+        <div class="section-header"><h2>继续探索</h2></div>
+        <div class="side-links">
+          <a class="side-link" href="/search.html">检索 Markdown 全文<span>⌕</span></a>
+          <a class="side-link" href="/memory.html">查看 Agent 偏好<span>↗</span></a>
+        </div>
+      </section>
+    </aside>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script src="/common.js" defer></script>
+  <script src="/app.js" defer></script>
+  <script src="/library.js" defer></script>
+</body>
+</html>

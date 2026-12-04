@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react'
 import { Markdown } from './markdown.jsx'
 import { ResearchDesk } from './research-desk.jsx'
-import { ReadingList, taskKind } from './queue-view.jsx'
-import { AgentWorkspace, AgentToggle, PrimaryConversation, useAgentPage } from './agent-workspace.jsx'
+import { ReadingList } from './queue-view.jsx'
+import { AgentWorkspace, PrimaryConversation, libraryChatKind, useAgentPage } from './agent-workspace.jsx'
 import { diffLines } from 'diff'
 
 async function request(session, op, options = {}, signal) {
@@ -442,14 +442,18 @@ function Workbench({ binding, insertQuestion, connect, chat, connected, modern, 
           <button onClick={modern}>返回论文库</button>
           <button onClick={ordinary}>普通对话</button>
         </div>
-        <AgentToggle />
       </header>
       <div className="lw-layout">
         <nav className="lw-nav" aria-label="研究工作区">
-          <button aria-current={state?.page === 'queue' ? 'page' : undefined} onClick={() => act('queue')}>
+          <button
+            disabled={!data || busy}
+            aria-current={state?.page === 'queue' ? 'page' : undefined}
+            onClick={() => act('queue')}
+          >
             待读清单
           </button>
           <button
+            disabled={!data || busy}
             aria-current={state?.page === 'papers' || state?.page === 'reader' ? 'page' : undefined}
             onClick={() => act('browse')}
           >
@@ -652,7 +656,10 @@ export function apply(ctx) {
           if (
             saved === 'legacy' ||
             saved === 'library' ||
-            (!saved && (/^library-paper-[a-f0-9]{24}$/.test(sessionId) || /^library-journal-[a-f0-9-]{36}$/.test(sessionId) || taskKind(sessionId)))
+            (!saved &&
+              (/^library-paper-[a-f0-9]{24}$/.test(sessionId) ||
+                /^library-journal-[a-f0-9-]{36}$/.test(sessionId) ||
+                libraryChatKind(sessionId)))
           )
             openDesk(sessionId)
         }, [active, sessionId, blank])
@@ -696,18 +703,32 @@ export function apply(ctx) {
         useEffect(() => {
           sessionStorage.setItem(resumeKey, sessionId || guest)
         }, [sessionId])
-        const setView = (value) => {
-          sessionStorage.setItem('library.legacy', String(value))
+        const returnToLibrary = () => {
+          sessionStorage.setItem('library.legacy', 'false')
           if (sessionId && ctx.sessions.list.getSnapshot().byId[sessionId]?.blank === false)
-            localStorage.setItem(modeKey(sessionId), value ? 'legacy' : 'library')
-          setLegacy(value)
+            localStorage.setItem(modeKey(sessionId), 'library')
+          setLegacy(false)
         }
         return (
-          <AgentWorkspace legacy={legacy} ctx={ctx} SessionProvider={props.SessionProvider} renderSlot={props.renderSlot}
-            historyTask={taskKind(sessionId) ? sessionId : ''}>
-            {legacy ? props.renderSlot('library.legacy-page', { modern: () => setView(false) }) : (
-              <ResearchDesk key={sessionId || guest} workspaceSession={sessionId || guest} binding={guest} ctx={ctx} legacy={() => setView(true)}
-                ordinary={() => ordinary(sessionId)} SessionProvider={props.SessionProvider} renderSlot={props.renderSlot} />
+          <AgentWorkspace
+            legacy={legacy}
+            ctx={ctx}
+            SessionProvider={props.SessionProvider}
+            renderSlot={props.renderSlot}
+            historyChat={libraryChatKind(sessionId) ? sessionId : ''}
+          >
+            {legacy ? (
+              props.renderSlot('library.legacy-page', { modern: returnToLibrary })
+            ) : (
+              <ResearchDesk
+                key={sessionId || guest}
+                workspaceSession={sessionId || guest}
+                binding={guest}
+                ctx={ctx}
+                ordinary={() => ordinary(sessionId)}
+                SessionProvider={props.SessionProvider}
+                renderSlot={props.renderSlot}
+              />
             )}
           </AgentWorkspace>
         )

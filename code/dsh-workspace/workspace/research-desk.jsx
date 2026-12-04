@@ -2,7 +2,7 @@ import React, { useState, useRef, useEffect, useCallback } from 'react'
 import { diffLines } from 'diff'
 import { JournalView, PaperJournalLinks } from './journal-view.jsx'
 import { Markdown } from './markdown.jsx'
-import { AgentToggle, PrimaryConversation, useAgentPage } from './agent-workspace.jsx'
+import { PrimaryConversation, useAgentPage } from './agent-workspace.jsx'
 const stages = ['全部论文', '待读', '阅读中', '待审阅', '已归档']
 const tabs = ['速览', '原文', '笔记', '洞察', '相关工作', '比较', '讨论', '历史']
 const pendingSessions = new Map()
@@ -1003,15 +1003,17 @@ function Reading({
     running = task?.status === 'running'
   return (
     <>
-    <main className="lw-main" ref={host}
-      onMouseUp={() => {
-        const sel = window.getSelection()
-        if (sel && !sel.isCollapsed && host.current?.contains(sel.anchorNode)) {
-          const t = sel.toString().trim()
-          if (t) setSelection(t.slice(0, 3000))
-        }
-      }}
-    >
+      <main
+        className="lw-main"
+        ref={host}
+        onMouseUp={() => {
+          const sel = window.getSelection()
+          if (sel && !sel.isCollapsed && host.current?.contains(sel.anchorNode)) {
+            const t = sel.toString().trim()
+            if (t) setSelection(t.slice(0, 3000))
+          }
+        }}
+      >
         {error && (
           <div role="alert" className="lw-error">
             {error} {!hold && <button onClick={() => setAttempt((n) => n + 1)}>重新连接</button>}
@@ -1211,7 +1213,7 @@ function Reading({
     </>
   )
 }
-export function ResearchDesk({ workspaceSession, binding, ctx, legacy, ordinary, SessionProvider, renderSlot }) {
+export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, SessionProvider, renderSlot }) {
   const [cards, setCards] = useState(null),
     [error, setError] = useState(''),
     [folder, setFolder] = useState(''),
@@ -1296,7 +1298,6 @@ export function ResearchDesk({ workspaceSession, binding, ctx, legacy, ordinary,
         </div>
         <div className="rd-tools">
           <button onClick={ordinary}>普通对话</button>
-          <AgentToggle />
           <button disabled={!folder} onClick={() => selectAgent('add')}>
             ＋ 导入论文
           </button>
@@ -1313,12 +1314,6 @@ export function ResearchDesk({ workspaceSession, binding, ctx, legacy, ordinary,
           ))}
           <small className="rd-over">研究记录</small>
           <button aria-current={journal ? 'page' : undefined} onClick={() => openJournal()}>学习日志</button>
-          <div className="rd-navfoot">
-            <button disabled={!folder} onClick={() => selectAgent('organize')}>
-              整理笔记
-            </button>
-            <button onClick={legacy}>历史工作区</button>
-          </div>
         </nav>
         {error && (
           <div role="alert" className="lw-error">

@@ -164,65 +164,19 @@ export function ReadingList({ binding, request, Markdown }) {
 
 export const taskTitles = { add: '新增待读', organize: '整理笔记' }
 
-export const taskKind = (id) => /^library-(add|organize)-[a-f0-9-]{36}$/.exec(id)?.[1]
-
-export function IntakeConversation({ task, ctx, SessionProvider, renderSlot }) {
-  const { id, existing, root } = task
-  const [ref, setRef] = useState(null),
-    [error, setError] = useState(''),
-    [attempt, setAttempt] = useState(0)
-  useEffect(() => {
-    let alive = true,
-      hold
-    async function connect() {
-      if (!existing && !ctx.sessions.list.getSnapshot().byId[id]) {
-        const target = await ctx.sessions.create({ sessionId: id, cwd: root })
-        if (target !== id) throw new Error('DSH 未能打开指定任务会话')
-      }
-      if (!alive) return
-      hold = ctx.sessions.retain(id, { source: 'libraryIntake', facets: { conversation: true } })
-      await hold.ready
-      if (alive) setRef(hold)
-    }
-    connect().catch((e) => {
-      if (alive) setError(e.message)
-    })
-    return () => {
-      alive = false
-      hold?.release()
-    }
-  }, [ctx, id, existing, root, attempt])
-  return (
-    <div className="lw-chat-body">
-      {error ? (
-        <div role="alert">
-          {error}{' '}
-          <button
-            onClick={() => {
-              setError('')
-              setAttempt((v) => v + 1)
-            }}
-          >
-            重试连接
-          </button>
-        </div>
-      ) : ref ? (
-        <SessionProvider session={ref}>{renderSlot('library.agent-chat', {})}</SessionProvider>
-      ) : (
-        <p>正在打开独立 Agent 会话…</p>
-      )}
-    </div>
-  )
-}
-
 export function routeChatFiles(event, setError) {
   const transfer = event.dataTransfer || event.clipboardData
   if (!transfer || !Array.from(transfer.types).includes('Files')) return
+  const area = event.currentTarget.querySelector(
+    '.lw-agent-surface:not([hidden]) .lw-chat:not([hidden]) .lw-conversation-pane:not([hidden])',
+  )
+  if (!area) return
+  if (!area.contains(event.target) && event.target.closest?.('input, textarea, [contenteditable=true]'))
+    return
   event.stopPropagation()
   event.preventDefault()
   if (event.type !== 'drop' && event.type !== 'paste') return
-  const area = event.currentTarget.querySelector('.lw-agent-surface:not([hidden]) .lw-chat:not([hidden]) .lw-conversation-pane:not([hidden])')
-  const picker = area?.querySelector('input[type=file]:enabled')
+  const picker = area.querySelector('input[type=file]:enabled')
   if (!picker) {
     setError('请先打开并连接要接收附件的助手会话')
     return
@@ -231,6 +185,7 @@ export function routeChatFiles(event, setError) {
     setError('请添加文件，或在消息里粘贴目录下的文件路径')
     return
   }
+  setError('')
   picker.files = transfer.files
   picker.dispatchEvent(new Event('change', { bubbles: true }))
 }
