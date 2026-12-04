@@ -91,7 +91,11 @@ export async function researchBrowser(page, root, f, library) {
     const navBox = await nav.boundingBox(), bodyBox = await main.boundingBox()
     assert.ok(navBox.y + navBox.height <= bodyBox.y + 2)
     assert.equal(await nav.evaluate((el) => getComputedStyle(el).flexDirection), 'row')
-    assert.ok(await main.evaluate((el) => el.scrollWidth <= el.clientWidth + 1))
+    // DSH animates its sidebar when the viewport crosses the mobile breakpoint.
+    await page.waitForFunction(() => {
+      const list = document.querySelector('.rd-catalog')
+      return list && list.scrollWidth <= list.clientWidth + 1
+    }, null, { timeout: 2500 })
   }
   await page.setViewportSize({ width: 1173, height: 587 })
   await btn('筛选').click()
