@@ -156,7 +156,7 @@ try {
   await page.goto(entry)
   const root = page.locator('[data-library-workspace]'),
     rows = root.locator('.lw-row')
-  const chooser = page.getByRole('group', { name: '新会话模式' })
+  const chooser = page.locator('[data-conversation-header-leading]').getByRole('group', { name: '切换工作区' })
   await chooser.waitFor()
   const welcome = page.getByRole('button', { name: '继续', exact: true })
   await welcome.waitFor({ timeout: 4000 }).catch(() => {})
@@ -182,7 +182,7 @@ try {
   const navToggle = root.locator('.lw-top').getByRole('button', { name: /^(展开|收起)\s*Agent$/ })
   const panel = root.getByRole('complementary', { name: '研究助手' })
   try {
-    await chooser.getByRole('button', { name: 'Library 工作台' }).click()
+    await chooser.getByRole('button', { name: 'Library', exact: true }).click()
     await launcher.waitFor()
     assert.equal(await navToggle.count(), 0)
     assert.equal(await panel.count(), 0)
@@ -215,12 +215,47 @@ try {
   if (await newChat.isVisible()) await newChat.click()
   else await page.keyboard.press(process.platform === 'darwin' ? 'Meta+Alt+n' : 'Control+Alt+n')
   await chooser.waitFor()
-  await chooser.getByRole('button', { name: 'Library 工作台' }).click()
+  await chooser.getByRole('button', { name: 'Library', exact: true }).click()
   const libraryNav = root.getByRole('navigation', { name: '论文库导航' })
   await libraryNav.waitFor()
   await root.locator('.lw-top').getByRole('button', { name: '普通对话' }).click()
   await chooser.waitFor()
-  await chooser.getByRole('button', { name: 'Library 工作台' }).click()
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.libraryWorkspaceActive || ''), '')
+  // Top-bar WorkspaceSwitcher in ordinary mode switches straight into Library Workspace.
+  await chooser.getByRole('button', { name: 'Library', exact: true }).click()
+  await libraryNav.waitFor()
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.libraryWorkspaceActive || ''), 'true')
+  assert.equal(await page.locator('[data-slot="sidebar"]').isVisible(), false)
+  // Remember last opened workspace across a new tab (empty sessionStorage, preserved localStorage).
+  await page.evaluate(() => sessionStorage.clear())
+  await page.reload()
+  await libraryNav.waitFor()
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.libraryWorkspaceActive || ''), 'true')
+  // Agent Chat in-window Session Drawer + New Session works right inside Library without leaving it.
+  await launcher.click()
+  const beforeCatalogId = await panel
+    .locator('[data-conversation-kind="catalog"] [data-conversation-session]')
+    .getAttribute('data-conversation-session')
+  await panel.getByRole('button', { name: '会话列表', exact: true }).click()
+  const drawer = panel.getByRole('region', { name: '研究助手会话列表' })
+  await drawer.waitFor()
+  await drawer.getByRole('button', { name: '新建论文库对话' }).click()
+  await drawer.waitFor({ state: 'hidden' })
+  await page.waitForFunction(
+    (prev) => {
+      const el = document.querySelector('[data-conversation-kind="catalog"] [data-conversation-session]')
+      return el && el.getAttribute('data-conversation-session') !== prev
+    },
+    beforeCatalogId,
+  )
+  await panel.getByRole('button', { name: '最小化聊天窗口' }).click()
+  // Switching back to ordinary workspace is also remembered across fresh tabs.
+  await root.locator('.lw-top').getByRole('button', { name: '普通对话' }).click()
+  await chooser.waitFor()
+  await page.evaluate(() => sessionStorage.clear())
+  await page.reload()
+  await chooser.waitFor()
+  await chooser.getByRole('button', { name: 'Library', exact: true }).click()
   await libraryNav.waitFor()
   assert.equal(await libraryNav.getByRole('button', { name: /^(整理笔记|历史工作区)$/ }).count(), 0)
   if (!research && !pdfMode && !journal && !news) await restoreLegacyWorkspace(page, root)
@@ -318,11 +353,7 @@ try {
     )
     assert.match(await composer.innerText(), /技术路线/)
 
-    const account = page.getByRole('button', { name: '账号菜单', exact: true })
-    if (!(await account.isVisible()))
-      await page.getByRole('button', { name: '打开侧边栏', exact: true }).click()
-    await account.click()
-    await page.getByRole('menuitem', { name: '设置', exact: true }).click()
+    await root.locator('.lw-top').getByRole('button', { name: '设置', exact: true }).click()
     const settings = page.getByRole('dialog', { name: '设置', exact: true })
     async function checkTheme(dark) {
       await page.waitForFunction((dark) => document.body.hasAttribute('data-ds-dark-theme') === dark, dark)

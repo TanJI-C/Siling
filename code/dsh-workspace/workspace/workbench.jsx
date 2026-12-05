@@ -5,6 +5,112 @@ export function WorkspaceFrame({ className, children }) {
   return <div className="lw-frame"><div className={className}>{children}</div></div>
 }
 
+export function WorkspaceIcon({ kind, size = 14 }) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      {kind === 'library' ? (
+        <path d="M5 4.5h3.5v15H5zm5.2 0h3.6v15h-3.6zm5.3 1.4 3.4-.9 2.6 14.5-3.4.9z" />
+      ) : (
+        <path d="M4.5 5.5h15v10.5H9.5l-5 3.5V5.5Z M8.5 9.5h7 M8.5 12.5h4.5" />
+      )}
+    </svg>
+  )
+}
+
+export function openDshSettings(ctx) {
+  const catalog = ctx?.get?.('shortcuts')?.catalog?.getSnapshot?.()
+  const entry = catalog?.find((row) => row.id === 'settings.open')
+  const binding = entry?.bindings?.[0]
+  const mac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)
+  if (binding) {
+    const mods = new Set(binding.modifiers || [])
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        code: binding.code,
+        key: binding.code === 'Comma' ? ',' : binding.code,
+        metaKey: mods.has('meta') || (mac && mods.has('primary')),
+        ctrlKey: mods.has('ctrl') || (!mac && mods.has('primary')),
+        altKey: mods.has('alt'),
+        shiftKey: mods.has('shift'),
+        bubbles: true,
+        cancelable: true,
+      }),
+    )
+    return
+  }
+  window.dispatchEvent(
+    new KeyboardEvent('keydown', {
+      code: 'Comma',
+      key: ',',
+      metaKey: mac,
+      ctrlKey: !mac,
+      altKey: true,
+      bubbles: true,
+      cancelable: true,
+    }),
+  )
+}
+
+export function SettingsIcon({ size = 14 }) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <circle cx="12" cy="12" r="3" />
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+    </svg>
+  )
+}
+
+export function WorkspaceSwitcher({ active, onOrdinary, onLibrary, compact = false }) {
+  return (
+    <div
+      className={'lw-ws-switch' + (compact ? ' lw-ws-switch-compact' : '')}
+      role="group"
+      aria-label="切换工作区"
+    >
+      <button
+        type="button"
+        className="lw-ws-option"
+        aria-pressed={active === 'ordinary'}
+        title="切换到普通工作区（DSH 原生对话与侧栏）"
+        onClick={active === 'ordinary' ? undefined : onOrdinary}
+      >
+        <WorkspaceIcon kind="ordinary" size={13} />
+        <span>普通对话</span>
+      </button>
+      <button
+        type="button"
+        className="lw-ws-option"
+        aria-pressed={active === 'library'}
+        title="切换到 Library 研究工作区"
+        onClick={active === 'library' ? undefined : onLibrary}
+      >
+        <WorkspaceIcon kind="library" size={13} />
+        <span>Library</span>
+      </button>
+    </div>
+  )
+}
+
 export function DocumentDialog({ label, title, closeLabel, close, children }) {
   const dialog = useRef(null)
   useLayoutEffect(() => {

@@ -371,18 +371,37 @@ export async function researchBrowser(page, root, f, library) {
   }
   await paperRow.click()
   await root.locator('main h1').filter({ hasText: 'Unified Video Action' }).waitFor()
-  await page.locator('[data-row-key="session:' + chatId + '"]').click()
-  await native.getByText(msg, { exact: true }).first().waitFor()
-  assert.equal(await root.count(), 0)
-  await page.locator('[data-row-key="session:' + catalogChat + '"]').click()
+  // In Library mode, DSH native left sidebar is hidden; switch Library sessions via Agent Chat's Session Drawer.
+  assert.equal(await page.locator('[data-slot="sidebar"]').isVisible(), false)
+  await chat.getByRole('button', { name: '会话列表', exact: true }).click()
+  const sessionDrawer = chat.getByRole('region', { name: '研究助手会话列表' })
+  await sessionDrawer.waitFor()
+  await sessionDrawer.locator('[data-library-session-item="' + catalogChat + '"] .lw-session-item-main').click()
   await chat.getByRole('button', { name: '论文库对话', pressed: true }).waitFor()
   await catalog.getByText(catalogQuestion, { exact: true }).first().waitFor()
   assert.equal(
     await catalog.locator('[data-conversation-session]').getAttribute('data-conversation-session'),
     catalogChat,
   )
-  await page.locator('[data-row-key="session:' + generalChat + '"]').click()
+  await chat.getByRole('button', { name: '会话列表', exact: true }).click()
+  await sessionDrawer.waitFor()
+  await sessionDrawer.locator('[data-library-session-item="' + generalChat + '"] .lw-session-item-main').click()
   await generalPane.getByText(generalQuestion, { exact: true }).first().waitFor()
   assert.equal(await generalTab.getAttribute('aria-pressed'), 'true')
-  await diag('New chat, native conversation with Library cwd, reload, paper and ordinary session history')
+  // Create a second independent discussion thread for this paper directly inside Agent Chat.
+  await agentModes.getByRole('button', { name: '论文对话' }).click()
+  await chat.getByRole('button', { name: '新建当前会话', exact: true }).click()
+  await page.waitForFunction(
+    (prev) => {
+      const el = document.querySelector('[data-conversation-kind="main"] [data-conversation-session]')
+      return el && el.getAttribute('data-conversation-session') !== prev
+    },
+    paperChat,
+  )
+  // Switch back to Ordinary workspace via top bar and confirm native sidebar & ordinary chat restore.
+  await root.locator('.lw-top').getByRole('button', { name: '普通对话', exact: true }).click()
+  await page.locator('[data-row-key="session:' + chatId + '"]').click()
+  await native.getByText(msg, { exact: true }).first().waitFor()
+  assert.equal(await root.count(), 0)
+  await diag('New chat, native conversation with Library cwd, reload, paper multi-thread, session drawer and ordinary switch')
 }

@@ -120,7 +120,7 @@ function adjust(start, dx, dy, edge, host) {
   return { x, y, width, height }
 }
 
-export function ChatPanel({ chat, tabs, children }) {
+export function ChatPanel({ chat, leading, tabs, drawer, drawerOpen = false, children }) {
   const [rect, setRect] = useState(readRect)
   const [snap, setSnap] = useState(false)
   const panel = useRef(null)
@@ -144,7 +144,7 @@ export function ChatPanel({ chat, tabs, children }) {
     if (active.fromDock && !active.detached) {
       if (dx > -16) return
       const bounds = host.getBoundingClientRect()
-      const width = rect?.width || 396
+      const width = rect?.width || 436
       active.start = fitRect(
         {
           width,
@@ -283,6 +283,7 @@ export function ChatPanel({ chat, tabs, children }) {
         style={style}
       >
         <header className={tabs ? 'lw-chat-header lw-chat-header-tabbed' : 'lw-chat-header'} {...headerDrag}>
+          {leading}
           <button
             ref={title}
             type="button"
@@ -319,7 +320,12 @@ export function ChatPanel({ chat, tabs, children }) {
             />
           </div>
         </header>
-        {children}
+        <div className="lw-chat-stage">
+          <div className="lw-chat-content" inert={drawerOpen ? '' : undefined}>
+            {children}
+          </div>
+          {drawer}
+        </div>
         {mode === 'floating' &&
           ['n', 's', 'e', 'w', 'nw', 'ne', 'sw', 'se'].map((edge) =>
             edge === 'se' ? (

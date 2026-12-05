@@ -1,8 +1,9 @@
-import React, { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ChatPanel, useChatWindow } from './chat-panel.jsx'
 import { routeChatFiles, taskTitles } from './queue-view.jsx'
 import { PromptPin } from './prompt-inspector.jsx'
+import { SessionDrawer } from './session-drawer.jsx'
 
 const Agent = createContext(null)
 
@@ -12,6 +13,44 @@ const sessionHints = {
   general: '不附带当前页面上下文',
   add: '发送论文链接、附件或文件路径。',
   organize: '发送笔记与论文。整理后会列出缺少的检索字段，并将匹配的论文标为已读。',
+}
+
+const TAB_NEW_LABELS = {
+  catalog: '新建论文库对话',
+  general: '新建自由对话',
+  add: '新建待读任务',
+  organize: '新建整理任务',
+  search: '新建论文库对话',
+}
+
+const TAB_SCOPE_LABELS = {
+  catalog: '仅论文库对话',
+  general: '仅自由对话',
+  add: '仅新增待读',
+  organize: '仅整理笔记',
+  search: '仅检索对话',
+}
+
+function HeaderGlyph({ kind }) {
+  const path =
+    kind === 'sessions'
+      ? 'M3.5 5h17v14h-17z M9 5v14 M5.8 8.5h1.2 M5.8 11.5h1.2 M5.8 14.5h1.2'
+      : 'M12 5v14 M5 12h14'
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      width="14"
+      height="14"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d={path} />
+    </svg>
+  )
 }
 
 export function useAgentPage(root, primaryLabel, defaultOpen, defaultMode) {
@@ -35,16 +74,66 @@ export function PrimaryConversation({ children }) {
   return primaryHost && createPortal(children, primaryHost)
 }
 
-export function AgentWorkspace({ legacy, ctx, SessionProvider, renderSlot, historyChat, children }) {
+export function AgentWorkspace({
+  legacy,
+  ctx,
+  useSessions,
+  useWorkspaces,
+  SessionProvider,
+  renderSlot,
+  historyChat,
+  children,
+}) {
   const [page, setPage] = useState({ root: '', primaryLabel: '', defaultOpen: false, defaultMode: 'floating' })
   const catalogPage = !page.primaryLabel
   const chat = useChatWindow(page.defaultOpen, page.defaultMode)
   const [primaryHost, setPrimaryHost] = useState(null)
   const [active, setActive] = useState('main')
   const [sessions, setSessions] = useState({})
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  const [primaryMeta, setPrimaryMeta] = useState({
+    sessionId: '',
+    kind: 'catalog',
+    paperId: '',
+    scopeLabel: '仅论文库对话',
+    newLabel: '新建论文库对话',
+  })
+  const primaryHandlersRef = useRef({
+    onNewSession: null,
+    onOpenSession: null,
+    paperTitleById: null,
+  })
+  const drawerToggleRef = useRef(null)
   const current = active === 'main' && catalogPage ? 'catalog' : active
   const [fileError, setFileError] = useState('')
   const previousHistory = useRef('')
+
+  const registerPrimary = useCallback((meta, handlers) => {
+    primaryHandlersRef.current = {
+      onNewSession: handlers?.onNewSession || null,
+      onOpenSession: handlers?.onOpenSession || null,
+      paperTitleById: handlers?.paperTitleById || null,
+    }
+    setPrimaryMeta((prev) => {
+      if (
+        prev.sessionId === (meta?.sessionId || '') &&
+        prev.kind === (meta?.kind || 'catalog') &&
+        prev.paperId === (meta?.paperId || '') &&
+        prev.scopeLabel === (meta?.scopeLabel || '') &&
+        prev.newLabel === (meta?.newLabel || '')
+      ) {
+        return prev
+      }
+      return {
+        sessionId: meta?.sessionId || '',
+        kind: meta?.kind || 'catalog',
+        paperId: meta?.paperId || '',
+        scopeLabel: meta?.scopeLabel || '',
+        newLabel: meta?.newLabel || '',
+      }
+    })
+  }, [])
+
   useLayoutEffect(() => {
     if (historyChat && historyChat !== previousHistory.current) {
       const kind = libraryChatKind(historyChat)
@@ -54,6 +143,7 @@ export function AgentWorkspace({ legacy, ctx, SessionProvider, renderSlot, histo
     }
     previousHistory.current = historyChat
   }, [historyChat])
+
   // The catalog entry is available before the list request returns. Connect
   // on demand, keeping the same native composer while other pages are open.
   useEffect(() => {
@@ -62,22 +152,130 @@ export function AgentWorkspace({ legacy, ctx, SessionProvider, renderSlot, histo
     setSessions((old) => (old.catalog ? old : { ...old, catalog }))
   }, [chat.open, current, page.root, sessions.catalog])
 
-  function select(kind, fresh = false) {
-    if (kind !== 'main' && (fresh || !sessions[kind])) {
-      if (!page.root) return
-      const id = 'library-' + kind + '-' + crypto.randomUUID()
-      setSessions((old) => ({ ...old, [kind]: { id, root: page.root } }))
-    }
+  // Close drawer whenever the chat window itself is minimized.
+  useEffect(() => {
+    if (!chat.open) setDrawerOpen(false)
+  }, [chat.open])
+
+  const select = useCallback(
+    (kind, fresh = false) => {
+      if (kind !== 'main' && (fresh || !sessions[kind])) {
+        if (!page.root) return
+        const id = 'library-' + kind + '-' + crypto.randomUUID()
+        setSessions((old) => ({ ...old, [kind]: { id, root: page.root } }))
+      }
+      setFileError('')
+      setActive(kind)
+      chat.show()
+    },
+    [page.root, sessions, chat],
+  )
+
+  const registerSearchChat = useCallback(
+    (id, existing = true) => {
+      setSessions((old) => ({ ...old, search: { id, existing, root: page.root } }))
+    },
+    [page.root],
+  )
+
+  const activeSessionId =
+    current === 'main' ? primaryMeta.sessionId : sessions[current]?.id || ''
+
+  const currentScope =
+    current === 'main'
+      ? {
+          kind: primaryMeta.kind || 'catalog',
+          paperId: primaryMeta.paperId || '',
+          label: primaryMeta.scopeLabel || '',
+        }
+      : {
+          kind: current,
+          paperId: '',
+          label: TAB_SCOPE_LABELS[current] || '',
+        }
+
+  const newActionLabel =
+    current === 'main'
+      ? primaryMeta.newLabel || '新建当前对话'
+      : TAB_NEW_LABELS[current] || '新建对话'
+
+  const handleNewCurrent = useCallback(() => {
+    if (!page.root) return
     setFileError('')
-    setActive(kind)
+    if (current === 'main') {
+      if (primaryHandlersRef.current.onNewSession) {
+        primaryHandlersRef.current.onNewSession()
+        chat.show()
+        return
+      }
+      select('catalog', true)
+      return
+    }
+    const targetKind = current === 'search' ? 'catalog' : current
+    const id = 'library-' + targetKind + '-' + crypto.randomUUID()
+    setSessions((old) => ({ ...old, [targetKind]: { id, root: page.root } }))
+    setActive(targetKind === 'catalog' && catalogPage ? 'main' : targetKind)
     chat.show()
-  }
-  function registerSearchChat(id, existing = true) {
-    setSessions((old) => ({ ...old, search: { id, existing, root: page.root } }))
-  }
+  }, [page.root, current, catalogPage, select, chat])
+
+  const handleNewGeneral = useCallback(() => {
+    if (!page.root) return
+    const id = 'library-general-' + crypto.randomUUID()
+    setSessions((old) => ({ ...old, general: { id, root: page.root } }))
+    setFileError('')
+    setActive('general')
+    chat.show()
+  }, [page.root, chat])
+
+  const handleSelectHistorySession = useCallback(
+    (id, meta) => {
+      setFileError('')
+      if (!meta) return
+      if (['catalog', 'general', 'search', 'add', 'organize'].includes(meta.kind)) {
+        setSessions((old) => ({ ...old, [meta.kind]: { id, existing: true, root: page.root } }))
+        setActive(meta.kind === 'catalog' && catalogPage ? 'main' : meta.kind)
+        chat.show()
+        return
+      }
+      if (primaryHandlersRef.current.onOpenSession) {
+        primaryHandlersRef.current.onOpenSession(id, meta)
+        setActive('main')
+        chat.show()
+      }
+    },
+    [page.root, catalogPage, chat],
+  )
+
+  const handleArchivedCurrent = useCallback(() => {
+    handleNewCurrent()
+  }, [handleNewCurrent])
+
+  const closeDrawer = useCallback(() => {
+    setDrawerOpen(false)
+    requestAnimationFrame(() => drawerToggleRef.current?.focus())
+  }, [])
+
   const route = (e) => routeChatFiles(e, setFileError)
+
+  const tabEntries = {
+    main: page.primaryLabel || '论文库对话',
+    ...(!catalogPage && active === 'catalog' && sessions.catalog ? { catalog: '论文库对话' } : {}),
+    ...(sessions.search ? { search: '检索对话' } : {}),
+    general: '自由对话',
+    ...taskTitles,
+  }
+
   return (
-    <Agent.Provider value={{ setPage, primaryHost, select, registerSearchChat, primaryVisible: chat.open && current === 'main' }}>
+    <Agent.Provider
+      value={{
+        setPage,
+        registerPrimary,
+        primaryHost,
+        select,
+        registerSearchChat,
+        primaryVisible: chat.open && current === 'main',
+      }}
+    >
       <div
         className={'lw-root' + (legacy ? '' : ' rd-root')}
         data-library-workspace
@@ -93,14 +291,36 @@ export function AgentWorkspace({ legacy, ctx, SessionProvider, renderSlot, histo
         <div className="lw-agent-surface">
           <ChatPanel
             chat={chat}
+            drawerOpen={drawerOpen}
+            leading={
+              <div className="lw-chat-leading">
+                <button
+                  ref={drawerToggleRef}
+                  type="button"
+                  className={'lw-window-button lw-session-toggle' + (drawerOpen ? ' is-open' : '')}
+                  aria-label="会话列表"
+                  aria-expanded={drawerOpen}
+                  aria-pressed={drawerOpen}
+                  title={drawerOpen ? '收起会话列表' : '打开 Library 会话列表'}
+                  onClick={() => setDrawerOpen((v) => !v)}
+                >
+                  <HeaderGlyph kind="sessions" />
+                </button>
+                <button
+                  type="button"
+                  className="lw-window-button lw-quick-new"
+                  aria-label="新建当前会话"
+                  title={newActionLabel}
+                  disabled={!page.root}
+                  onClick={handleNewCurrent}
+                >
+                  <HeaderGlyph kind="new" />
+                </button>
+              </div>
+            }
             tabs={
               <div className="lw-agent-tabs" role="group" aria-label="助手会话">
-                {Object.entries({
-                  main: page.primaryLabel || '论文库对话',
-                  ...(sessions.search && { search: '检索对话' }),
-                  general: '自由对话',
-                  ...taskTitles,
-                }).map(([kind, label]) => (
+                {Object.entries(tabEntries).map(([kind, label]) => (
                   <button
                     key={kind}
                     type="button"
@@ -113,6 +333,24 @@ export function AgentWorkspace({ legacy, ctx, SessionProvider, renderSlot, histo
                   </button>
                 ))}
               </div>
+            }
+            drawer={
+              <SessionDrawer
+                open={drawerOpen}
+                onClose={closeDrawer}
+                ctx={ctx}
+                useSessions={useSessions}
+                useWorkspaces={useWorkspaces}
+                activeSessionId={activeSessionId}
+                currentScope={currentScope}
+                newActionLabel={newActionLabel}
+                canCreate={Boolean(page.root)}
+                onNewCurrent={handleNewCurrent}
+                onNewGeneral={handleNewGeneral}
+                onSelectSession={handleSelectHistorySession}
+                onArchivedCurrent={handleArchivedCurrent}
+                paperTitleById={(paperId) => primaryHandlersRef.current.paperTitleById?.(paperId) || ''}
+              />
             }
           >
             {fileError && (
@@ -164,6 +402,8 @@ export function AgentConversation({ session, ctx, SessionProvider, renderSlot, p
   useEffect(() => {
     let alive = true,
       hold
+    setRef(null)
+    setError('')
     async function connect() {
       if (!existing && !ctx.sessions.list.getSnapshot().byId[id]) {
         const target = await ctx.sessions.create({ sessionId: id, cwd: root })

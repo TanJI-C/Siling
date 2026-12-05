@@ -812,7 +812,8 @@ export function JournalView({
   const docId = doc?.id
   const added = excerpts.some((item) => item.id === docId && item.text === picked)
   const followed = mode === 'auto' && !added && picked.length <= excerptLimit ? picked : ''
-  const contextReady = docId && synced?.id === docId && synced.excerpts === excerpts && synced.selection === followed
+  const contextReady =
+    docId && synced?.chat === chat && synced?.id === docId && synced.excerpts === excerpts && synced.selection === followed
   function changeMode(value) {
     setMode(value)
     localStorage.setItem(space.quoteModeKey, value)
@@ -844,7 +845,7 @@ export function JournalView({
       .then((result) => {
         if (abort.signal.aborted) return
         if (result.superseded) throw Error('另一窗口更新了这次对话的引用')
-        setSynced({ id: docId, selection: followed, excerpts })
+        setSynced({ chat, id: docId, selection: followed, excerpts })
       })
       .catch((e) => { if (!abort.signal.aborted) setSyncError(e.message) })
     return () => abort.abort()
@@ -1493,7 +1494,13 @@ export function JournalView({
             <button type="button" onClick={() => setSyncAttempt((n) => n + 1)}>重试同步</button></small>
             : docId && !contextReady && <small role="status">正在同步上下文…</small>}
         </div>
-        {view?.root && <AgentConversation {...{ session, ctx, SessionProvider, renderSlot }} pendingContext={!contextReady || !!syncError} />}
+        {view?.root && (
+          <AgentConversation
+            key={chat}
+            {...{ session, ctx, SessionProvider, renderSlot }}
+            pendingContext={!contextReady || !!syncError}
+          />
+        )}
       </PrimaryConversation>
     </>
   )

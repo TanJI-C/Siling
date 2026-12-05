@@ -166,7 +166,14 @@ export function NewsView({ binding, chat, folder, ctx, SessionProvider, renderSl
           <PromptPin id="news.chat" label="资讯对话 Prompt" />
         </div>
       </div>
-      {connected && <AgentConversation session={{ id: chat, root: folder, existing }} {...{ ctx, SessionProvider, renderSlot }} pendingContext={!report}/>}
+      {connected && (
+        <AgentConversation
+          key={chat}
+          session={{ id: chat, root: folder, existing: false }}
+          {...{ ctx, SessionProvider, renderSlot }}
+          pendingContext={!report}
+        />
+      )}
     </PrimaryConversation>
   </>
 }
