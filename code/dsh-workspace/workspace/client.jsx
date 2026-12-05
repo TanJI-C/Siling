@@ -620,6 +620,14 @@ const isClipSectionRequest = () => {
     return false
   }
 }
+const isMeetingSectionRequest = () => {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    return params.get('section') === 'meeting' || window.location.hash === '#section=meeting'
+  } catch {
+    return false
+  }
+}
 export const inject = ['slots', 'uiWorkspace', 'workspaces', 'layout', 'sessions', 'modelDirectories']
 export function apply(ctx) {
   const guest = browserId()
@@ -657,10 +665,12 @@ export function apply(ctx) {
       previousPanel = current
     }),
   )
-  // Auto-open Quick Clip floating panel (?view=clip) or full Web Workbench on clip tab (#section=clip).
-  if (isClipPopup() || isClipSectionRequest()) {
+  // Auto-open Quick Clip floating panel (?view=clip) or full Web Workbench on clip/meeting tab.
+  if (isClipPopup() || isClipSectionRequest() || isMeetingSectionRequest()) {
     if (isClipSectionRequest()) {
       sessionStorage.setItem('library.pendingSection', 'clip')
+    } else if (isMeetingSectionRequest()) {
+      sessionStorage.setItem('library.pendingSection', 'meeting')
     }
     queueMicrotask(() => {
       try {
@@ -694,6 +704,7 @@ export function apply(ctx) {
         const active = usePanelInfo((s) => s.activePanelId)
         const blank = useSessions((s) => (sessionId ? s.byId[sessionId]?.blank : undefined))
         const seenClipFocus = useRef(null)
+        const seenMeetingFocus = useRef(null)
         useEffect(() => {
           if (active !== null) return
           let alive = true
@@ -713,6 +724,21 @@ export function apply(ctx) {
                 seenClipFocus.current = res.focusSeq
               })
               .catch(() => {})
+            fetch('api/library.meeting', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ session: guest, op: 'recordStatus' }),
+            })
+              .then((r) => (r.ok ? r.json() : null))
+              .then((res) => {
+                if (!alive || !res || typeof res.focusSeq !== 'number') return
+                if (seenMeetingFocus.current !== null && res.focusSeq > seenMeetingFocus.current) {
+                  sessionStorage.setItem('library.pendingSection', 'meeting')
+                  openDesk(sessionId, { restore: true })
+                }
+                seenMeetingFocus.current = res.focusSeq
+              })
+              .catch(() => {})
           }
           checkClipFocus()
           window.addEventListener('focus', checkClipFocus)
@@ -723,8 +749,9 @@ export function apply(ctx) {
         }, [active, sessionId])
         useEffect(() => {
           if (active !== null) return
-          if (isClipPopup() || isClipSectionRequest()) {
+          if (isClipPopup() || isClipSectionRequest() || isMeetingSectionRequest()) {
             if (isClipSectionRequest()) sessionStorage.setItem('library.pendingSection', 'clip')
+            else if (isMeetingSectionRequest()) sessionStorage.setItem('library.pendingSection', 'meeting')
             openDesk(sessionId, { restore: true })
             return
           }
@@ -740,7 +767,7 @@ export function apply(ctx) {
             saved === 'library' ||
             (!saved &&
               (/^library-paper-[a-f0-9]{24}$/.test(sessionId) ||
-                /^library-(journal|notes|news|clip)-[a-f0-9-]{36}$/.test(sessionId) ||
+                /^library-(journal|notes|news|clip|meeting)-[a-f0-9-]{36}$/.test(sessionId) ||
                 libraryChatKind(sessionId)))
           )
             openDesk(sessionId)

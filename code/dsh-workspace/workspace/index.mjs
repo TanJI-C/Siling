@@ -1,6 +1,7 @@
 import { join } from 'node:path'
 import { registerClip } from './clip.mjs'
 import { registerJournal } from './journal-host.mjs'
+import { registerMeeting } from './meeting.mjs'
 import { registerNews } from './news.mjs'
 import { PromptRegistry, registerPrompts } from './prompts.mjs'
 import { registerResearch } from './research.mjs'
@@ -51,6 +52,10 @@ export function apply(ctx) {
     prompts,
   })
   registerClip(ctx, papers, belongs, scope, {
+    prompts,
+    journals: { journal: embodiedJournal, notes: generalNotes },
+  })
+  registerMeeting(ctx, papers, belongs, scope, {
     prompts,
     journals: { journal: embodiedJournal, notes: generalNotes },
   })

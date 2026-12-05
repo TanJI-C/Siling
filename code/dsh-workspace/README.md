@@ -52,12 +52,23 @@ Host 的 `POST /api/library.journal` 与 `GET /api/library.journal-asset` 服务
 
 Host 的 `POST /api/library.clip`、上下文 `library:clip`、工具 `library_clip` 与可编辑 Prompt 槽位 `clip.chat` 服务该功能。
 
+## 会议语音与智能纪要
+
+在「Library 工作台」顶部打开「会议语音」，支持从双轨静默录音、会中打标记、双引擎转写到 DSH Agent 整理与审阅归档的完整闭环：
+
+- **可拖动桌面悬浮栏（集成在 `code/mac-clipper/`）**：随工作台自动拉起的可折叠/可拖动非抢焦悬浮栏，同时集成**会议录音**（双轨系统+麦 / 仅麦 / 仅系统、暂停/继续、双轨实时电平、随手打时间标记）与**片段划取**（一键收划词、收剪贴板、直达工作台），无需新增录音快捷键；系统音频基于 macOS 14.2+ Core Audio Process Tap 免虚拟声卡抓取。
+- **双引擎转写（`workspace/meeting-asr.mjs`）**：同时支持**豆包语音识别 API（火山引擎 `volc.bigasr.auc_turbo` 录音文件极速版）**与**本地离线开源模型**（自动检测本机 `whisper` / `mlx-whisper` / `whisper-cli` 与自定义命令）。默认采用**1× 省费单次转写 + 本地双轨声学能量归属（区分我/对方）**，并可在上传前自动裁剪 >3 秒长静音且无损还原原始录音时间戳；支持切换引擎重新转写而不丢失原录音。
+- **移动硬盘优先归档与自动迁移（`workspace/meeting-storage.mjs`）**：复用 `data/runtime/storage-offload.json` 的卷挂载与 `VolumeUUID` 校验——插入移动硬盘（如 `PSSD`）时录音默认直接归档至外置盘 `<destination>/data/audio-archive/meetings/`；未插盘时先暂存本机 `data/runtime/meetings/`，后续插盘自动（或一键）SHA-256 校验迁移并释放本机空间。`逐字稿.md` 与会议纪要 Markdown 始终保存在本机笔记库，断盘不影响阅读与检索。
+- **DSH Agent 整理与 Diff 审阅**：右侧「会议助手」通过 `library_meeting` 分页读取带时间戳逐字稿与会中标记、检索历史笔记，按 `docs/NOTE_METADATA_SPEC.md`（`type: meeting`）与可编辑 Prompt 槽位 `meeting.minutes` 生成待审阅草稿；确认保存时同步将 `逐字稿.md` 归档至 `<目标库>/attachments/<日期 标题>/` 并写入相对链接。
+
+Host 的 `POST /api/library.meeting`、`POST /api/library.meeting-upload`、`GET /api/library.meeting-asset`、上下文 `library:meeting`、工具 `library_meeting` 与可编辑 Prompt 槽位 `meeting.minutes` 服务该功能。
+
 ## Prompt 与 Skill 管理
 
 在「Library 工作台」顶部打开「Prompt 管理」，可以统一查看和配置全库 Prompt 与 Skill：
 
-- **界面地图与真实界面透视**：按真实排版呈现工作台的 6 个界面（论文库与顶栏、论文详情页、论文比较页、具身学习日志、普通笔记与随手剪藏、每日资讯与研究助手），直接在按钮和面板位置标出全部 18 个 Prompt 热点；选中任意热点可查看「界面触发 → 拼装进模型的 Prompt/上下文/Skill → 注入方式 → 产出落点」4 步流向图，并可点击「去真实界面定位 ↗」或顶栏「开启真实界面透视」在真实页面上亮出可点击 Prompt 标牌，点击标牌即可直达编辑。
-- **可设置 Prompt**：按模块列出全部 18 个当前生效的工作台可编辑 Prompt 槽位，详情页内嵌所在界面的聚焦定位小地图与 4 步流向图（底层通道与代码定位折叠备查）。支持在线修改、对比默认逐行差异与一键恢复默认，自定义覆写保存在 `data/user/prompts/overrides.json` 并对下一次调用立即生效。
+- **界面地图与真实界面透视**：按真实排版呈现工作台的 6 个界面（论文库与顶栏、论文详情页、论文比较页、具身学习日志、普通笔记/随手剪藏/会议语音、每日资讯与研究助手），直接在按钮和面板位置标出全部 19 个 Prompt 热点；选中任意热点可查看「界面触发 → 拼装进模型的 Prompt/上下文/Skill → 注入方式 → 产出落点」4 步流向图，并可点击「去真实界面定位 ↗」或顶栏「开启真实界面透视」在真实页面上亮出可点击 Prompt 标牌，点击标牌即可直达编辑。
+- **可设置 Prompt**：按模块列出全部 19 个当前生效的工作台可编辑 Prompt 槽位，详情页内嵌所在界面的聚焦定位小地图与 4 步流向图（底层通道与代码定位折叠备查）。支持在线修改、对比默认逐行差异与一键恢复默认，自定义覆写保存在 `data/user/prompts/overrides.json` 并对下一次调用立即生效。
 - **注入关系总览**：以全局矩阵展示「功能入口 → 注入通道与位置 → Prompt 槽位 → 关联 Skill」，支持按注入方式筛选和双向跳转。
 - **Skill 与规范**：自动扫描仓库 `skills/`（拆分为 `paper-reading`、`paper-reading-note`、`research-library`、`research-notes`、`source-to-markdown` 5 个职责清晰、零重合的专职 Skill，与 `~/.codex/skills/` 符号链接自动去重并标注联动状态，默认隐藏与 Library 无关的个人全局 Skill），展示每个 Skill 的说明、配套文件列表、被哪些 Prompt 和功能引用，以及在线阅读 `docs/PAPER_READING_GUIDE.md`、`docs/PAPER_NOTE_GUIDE.md`、`docs/PAPER_NOTE_TEMPLATE.md`、`docs/NOTE_METADATA_SPEC.md`、`docs/SINGLE_PAPER_WORKFLOW.md` 等单一权威规范。
 

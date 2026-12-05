@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect, useLayoutEffect, useCallback } from
 import { diffLines } from 'diff'
 import { ClipView, clipApi } from './clip-view.jsx'
 import { JournalView, NOTES_SPACE, PaperJournalLinks } from './journal-view.jsx'
+import { MeetingView, meetingApi } from './meeting-view.jsx'
 import { NewsView } from './news-view.jsx'
 import { PromptsView } from './prompts-view.jsx'
 import { PromptInspectBanner, PromptPin, usePromptInspector } from './prompt-inspector.jsx'
@@ -1808,6 +1809,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
   const fromNotes = /^library-notes-[a-f0-9-]{36}$/.test(workspaceSession)
   const fromNews = /^library-news-[a-f0-9-]{36}$/.test(workspaceSession)
   const fromClip = /^library-clip-[a-f0-9-]{36}$/.test(workspaceSession)
+  const fromMeeting = /^library-meeting-[a-f0-9-]{36}$/.test(workspaceSession)
   const [section, setSection] = useState(() => {
     const pendingSection = sessionStorage.getItem('library.pendingSection')
     if (pendingSection) {
@@ -1822,6 +1824,14 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
       }
       return 'clip'
     }
+    if (window.location.hash === '#section=meeting') {
+      try {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search)
+      } catch {
+        // ignore history error
+      }
+      return 'meeting'
+    }
     return fromJournal
       ? 'journal'
       : fromNotes
@@ -1830,15 +1840,20 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
           ? 'news'
           : fromClip
             ? 'clip'
-            : sessionStorage.getItem(areaKey) || 'papers'
+            : fromMeeting
+              ? 'meeting'
+              : sessionStorage.getItem(areaKey) || 'papers'
   })
   const [clipEnabled, setClipEnabled] = useState(true)
   const [clipCount, setClipCount] = useState(0)
+  const [meetingRecState, setMeetingRecState] = useState({ recording: false, elapsedMs: 0 })
   const lastClipFocusSeq = useRef(null)
+  const lastMeetingFocusSeq = useRef(null)
   const journal = section === 'journal'
   const notes = section === 'notes'
   const news = section === 'news'
   const clip = section === 'clip'
+  const meeting = section === 'meeting'
   const prompts = section === 'prompts'
   const [newsChat] = useState(() => {
     if (fromNews) return workspaceSession
@@ -1863,9 +1878,9 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
   })
   const { select: selectAgent, registerSearchChat, primaryVisible } = useAgentPage(
     folder,
-    news ? '资讯对话' : journal ? '日志对话' : notes ? '笔记对话' : clip ? '剪藏对话' : prompts ? '' : id ? '论文对话' : '',
-    journal || notes || news ? undefined : clip ? true : prompts ? false : Boolean(id),
-    !journal && !notes && !news && !clip && !prompts && id && tab === 'PDF' ? 'docked' : 'floating',
+    news ? '资讯对话' : journal ? '日志对话' : notes ? '笔记对话' : clip ? '剪藏对话' : meeting ? '会议助手' : prompts ? '' : id ? '论文对话' : '',
+    journal || notes || news ? undefined : clip || meeting ? true : prompts ? false : Boolean(id),
+    !journal && !notes && !news && !clip && !meeting && !prompts && id && tab === 'PDF' ? 'docked' : 'floating',
   )
   const search = useCatalogSearch({ ctx, binding, folder, registerSearchChat })
   const inspector = usePromptInspector()
@@ -1946,15 +1961,53 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
           window.dispatchEvent(new CustomEvent('library:clip-focus-input'))
         }, 80)
       }
+      if (window.location.hash === '#section=meeting') {
+        area('meeting')
+        try {
+          window.history.replaceState(null, '', window.location.pathname + window.location.search)
+        } catch {
+          // ignore
+        }
+        setTimeout(() => {
+          window.dispatchEvent(new CustomEvent('library:meeting-updated'))
+        }, 80)
+      }
     }
+    const loadMeetingMeta = () => {
+      meetingApi(binding, 'recordStatus')
+        .then((st) => {
+          if (!alive) return
+          const recActive = Boolean(st.recorder?.reachable && (st.recorder.state === 'recording' || st.recorder.state === 'paused'))
+          setMeetingRecState((prev) =>
+            prev.recording === recActive && Math.abs((prev.elapsedMs || 0) - Number(st.recorder?.elapsedMs || 0)) < 900
+              ? prev
+              : { recording: recActive, elapsedMs: Number(st.recorder?.elapsedMs || 0) },
+          )
+          if (typeof st.focusSeq === 'number') {
+            if (lastMeetingFocusSeq.current !== null && st.focusSeq > lastMeetingFocusSeq.current) {
+              area('meeting')
+              setTimeout(() => window.dispatchEvent(new CustomEvent('library:meeting-updated')), 80)
+            }
+            lastMeetingFocusSeq.current = st.focusSeq
+          }
+        })
+        .catch(() => {})
+    }
+    loadMeetingMeta()
+    const meetingTimer = setInterval(() => {
+      if (!document.hidden) loadMeetingMeta()
+    }, 3000)
     window.addEventListener('library:clip-updated', loadClipMeta)
     window.addEventListener('focus', loadClipMeta)
+    window.addEventListener('focus', loadMeetingMeta)
     window.addEventListener('hashchange', onHash)
     return () => {
       alive = false
       clearInterval(timer)
+      clearInterval(meetingTimer)
       window.removeEventListener('library:clip-updated', loadClipMeta)
       window.removeEventListener('focus', loadClipMeta)
+      window.removeEventListener('focus', loadMeetingMeta)
       window.removeEventListener('hashchange', onHash)
     }
   }, [binding])
@@ -2006,6 +2059,10 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
           area('clip')
           return ''
         }
+        if (nav.section === 'meeting') {
+          area('meeting')
+          return ''
+        }
         if (nav.paper) {
           const targetId = id || cards?.[0]?.id
           if (!targetId) {
@@ -2054,6 +2111,14 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
               {clipCount > 0 && <small>{clipCount}</small>}
             </button>
           )}
+          <button
+            className={meetingRecState.recording ? 'mv-nav-recording' : undefined}
+            aria-current={meeting ? 'page' : undefined}
+            onClick={() => area('meeting')}
+          >
+            会议语音
+            {meetingRecState.recording && <small className="mv-nav-rec-dot">● 录音中</small>}
+          </button>
           <button aria-current={news ? 'page' : undefined} onClick={() => area('news')}>每日资讯</button>
           <button aria-current={prompts ? 'page' : undefined} onClick={() => area('prompts')}>Prompt 管理</button>
         </nav>
@@ -2113,6 +2178,17 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
             onConfigChange={(cfg) => {
               if (cfg) setClipEnabled(cfg.enabled !== false)
             }}
+          />
+        ) : meeting ? (
+          <MeetingView
+            binding={binding}
+            ctx={ctx}
+            SessionProvider={SessionProvider}
+            renderSlot={renderSlot}
+            onOpenJournal={openJournal}
+            onOpenNotes={openNotes}
+            onOpenAssistant={() => selectAgent('main')}
+            onRecordingStateChange={setMeetingRecState}
           />
         ) : journal ? (
           <JournalView key="journal" {...{binding,chat,ctx,SessionProvider,renderSlot,cards}} openPaper={open} openAssistant={() => selectAgent('main')}/>

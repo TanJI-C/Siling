@@ -4,7 +4,7 @@ import PackageDescription
 let package = Package(
     name: "LibraryQuickClip",
     platforms: [
-        .macOS(.v13),
+        .macOS(.v14),
     ],
     products: [
         .library(name: "QuickClipCore", targets: ["QuickClipCore"]),
@@ -24,6 +24,9 @@ let package = Package(
                 .linkedFramework("WebKit"),
                 .linkedFramework("Carbon"),
                 .linkedFramework("ApplicationServices"),
+                .linkedFramework("AVFoundation"),
+                .linkedFramework("CoreAudio"),
+                .linkedFramework("AudioToolbox"),
             ]
         ),
         .testTarget(

@@ -137,15 +137,8 @@ def main():
         elif not webbrowser.open(url):
             raise SystemExit(f"Could not open the system browser. DSH printed its login URL in {log}.")
     if sys.platform == "darwin" and not args.no_clipper:
-        clip_cfg = library / "data/runtime/clips/config.json"
-        clip_enabled = True
-        if clip_cfg.exists():
-            try:
-                clip_enabled = json.loads(clip_cfg.read_text(encoding="utf-8")).get("enabled", True) is not False
-            except (OSError, ValueError):
-                clip_enabled = True
         clipper_app = CHECKOUT / "code/mac-clipper/build/LibraryQuickClip.app"
-        if clip_enabled and clipper_app.is_dir():
+        if clipper_app.is_dir():
             dsh_pid = ""
             if pid_file.exists():
                 dsh_pid = pid_file.read_text(errors="replace").strip()

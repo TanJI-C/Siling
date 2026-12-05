@@ -1,0 +1,634 @@
+import AppKit
+import QuickClipCore
+
+private final class DockPanel: NSPanel {
+    var allowsKeyFocus: Bool = false
+
+    override var canBecomeKey: Bool { allowsKeyFocus }
+    override var canBecomeMain: Bool { false }
+}
+
+private final class RoundedBorderOverlayView: NSView {
+    let cornerRadius: CGFloat
+
+    init(cornerRadius: CGFloat) {
+        self.cornerRadius = cornerRadius
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let inset = bounds.insetBy(dx: 0.5, dy: 0.5)
+        guard inset.width > 0, inset.height > 0 else { return }
+        let path = NSBezierPath(roundedRect: inset, xRadius: cornerRadius - 0.5, yRadius: cornerRadius - 0.5)
+        path.lineWidth = 1.0
+        NSColor.separatorColor.withAlphaComponent(0.45).setStroke()
+        path.stroke()
+    }
+}
+
+private final class LevelBarView: NSView {
+    private var level: CGFloat = 0
+    private let labelText: String
+
+    init(label: String) {
+        self.labelText = label
+        super.init(frame: NSRect(x: 0, y: 0, width: 34, height: 18))
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
+
+    func update(level raw: Double) {
+        let clamped = CGFloat(min(1.0, max(0.0, raw * 4.5)))
+        if abs(clamped - level) > 0.02 || (clamped == 0 && level != 0) {
+            level = clamped
+            needsDisplay = true
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 9.5, weight: .medium),
+            .foregroundColor: NSColor.secondaryLabelColor,
+        ]
+        (labelText as NSString).draw(at: NSPoint(x: 0, y: 3), withAttributes: attrs)
+
+        let trackRect = NSRect(x: 13, y: 6, width: 20, height: 5)
+        let trackPath = NSBezierPath(roundedRect: trackRect, xRadius: 2.5, yRadius: 2.5)
+        NSColor.separatorColor.withAlphaComponent(0.35).setFill()
+        trackPath.fill()
+
+        if level > 0.01 {
+            let fillW = max(3, trackRect.width * level)
+            let fillRect = NSRect(x: trackRect.minX, y: trackRect.minY, width: fillW, height: trackRect.height)
+            let fillPath = NSBezierPath(roundedRect: fillRect, xRadius: 2.5, yRadius: 2.5)
+            (level > 0.85 ? NSColor.systemOrange : NSColor.systemGreen).setFill()
+            fillPath.fill()
+        }
+    }
+}
+
+/// Draggable, collapsible macOS floating mini dock combining Meeting Voice Recording
+/// and Quick Clip (selection / clipboard capture) without stealing window focus.
+final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDelegate {
+    struct Callbacks {
+        let onStartRecording: (RecordingMode) -> Void
+        let onPauseToggle: () -> Void
+        let onStopRecording: () -> Void
+        let onSubmitMarker: (String) -> Void
+        let onClipSelection: () -> Void
+        let onClipClipboard: () -> Void
+        let onOpenMeetingTab: () -> Void
+        let onOpenClipTab: () -> Void
+        let onHideDock: () -> Void
+    }
+
+    private static let cornerRadius: CGFloat = 14
+    private static let originDefaultsKey = "LibraryQuickClip.dockOrigin"
+    private static let collapsedDefaultsKey = "LibraryQuickClip.dockCollapsed"
+
+    private let panel: DockPanel
+    private let containerView: NSView
+    private let effectView: NSVisualEffectView
+    private let borderOverlay: RoundedBorderOverlayView
+    private let callbacks: Callbacks
+
+    private var collapsed: Bool
+    private var markerInputOpen = false
+    private var selectedMode: RecordingMode = .dual
+    private var snapshot: RecordingSnapshot
+    private var previousApp: NSRunningApplication?
+    private var clipCount: Int = 0
+
+    // Main controls
+    private let mainStack = NSStackView()
+    private let collapseBtn = NSButton()
+    private let collapsedLabel = NSTextField(labelWithString: "Library")
+    private let recDotView = NSView()
+
+    // Idle recording controls
+    private let startRecBtn = NSButton()
+    private let modeBtn = NSButton()
+
+    // Active recording controls
+    private let stopRecBtn = NSButton()
+    private let pauseRecBtn = NSButton()
+    private let timerLabel = NSTextField(labelWithString: "00:00")
+    private let micMeter = LevelBarView(label: "麦")
+    private let sysMeter = LevelBarView(label: "系")
+    private let markerBtn = NSButton()
+
+    // Navigation + Quick Clip controls
+    private let openMeetingBtn = NSButton()
+    private let dividerView = NSView()
+    private let clipSelBtn = NSButton()
+    private let clipBoardBtn = NSButton()
+    private let openClipBtn = NSButton()
+
+    // Expandable inline marker input row
+    private let markerRow = NSStackView()
+    private let markerField = NSTextField()
+    private let markerSendBtn = NSButton()
+    private let markerCancelBtn = NSButton()
+
+    var isVisible: Bool { panel.isVisible }
+
+    init(initialSnapshot: RecordingSnapshot, callbacks: Callbacks) {
+        self.snapshot = initialSnapshot
+        self.callbacks = callbacks
+        self.collapsed = UserDefaults.standard.bool(forKey: Self.collapsedDefaultsKey)
+
+        let initRect = NSRect(x: 120, y: 120, width: 470, height: 42)
+        self.panel = DockPanel(
+            contentRect: initRect,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        self.containerView = NSView(frame: initRect)
+        self.effectView = NSVisualEffectView(frame: initRect)
+        self.borderOverlay = RoundedBorderOverlayView(cornerRadius: Self.cornerRadius)
+
+        super.init()
+
+        panel.isFloatingPanel = true
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.isMovableByWindowBackground = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.delegate = self
+
+        containerView.wantsLayer = true
+        containerView.layer?.backgroundColor = NSColor.clear.cgColor
+
+        effectView.material = .hudWindow
+        effectView.blendingMode = .behindWindow
+        effectView.state = .active
+        effectView.maskImage = Self.makeRoundedMaskImage(cornerRadius: Self.cornerRadius)
+        effectView.translatesAutoresizingMaskIntoConstraints = false
+        containerView.addSubview(effectView)
+
+        borderOverlay.translatesAutoresizingMaskIntoConstraints = false
+        containerView.addSubview(borderOverlay)
+
+        NSLayoutConstraint.activate([
+            effectView.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
+            effectView.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
+            effectView.topAnchor.constraint(equalTo: containerView.topAnchor),
+            effectView.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
+            borderOverlay.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
+            borderOverlay.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
+            borderOverlay.topAnchor.constraint(equalTo: containerView.topAnchor),
+            borderOverlay.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
+        ])
+
+        panel.contentView = containerView
+
+        setupControls()
+        restorePositionOrDefault()
+        refreshLayout()
+    }
+
+    private static func makeRoundedMaskImage(cornerRadius r: CGFloat) -> NSImage {
+        let edge = r * 2 + 2
+        let size = NSSize(width: edge, height: edge)
+        let image = NSImage(size: size, flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: r, yRadius: r).fill()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(top: r, left: r, bottom: r, right: r)
+        image.resizingMode = .stretch
+        return image
+    }
+
+    private func stylePillButton(_ btn: NSButton, title: String, symbol: String? = nil, tooltip: String, tint: NSColor? = nil) {
+        btn.title = title
+        btn.toolTip = tooltip
+        btn.bezelStyle = .rounded
+        btn.isBordered = false
+        btn.wantsLayer = true
+        btn.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        btn.contentTintColor = tint ?? .labelColor
+        btn.layer?.cornerRadius = 8
+        btn.layer?.backgroundColor = (tint?.withAlphaComponent(0.14) ?? NSColor.controlBackgroundColor.withAlphaComponent(0.45)).cgColor
+        if let symbol, let img = NSImage(systemSymbolName: symbol, accessibilityDescription: title) {
+            img.isTemplate = true
+            btn.image = img
+            btn.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
+            btn.imageScaling = .scaleProportionallyDown
+        }
+        btn.setContentHuggingPriority(.required, for: .horizontal)
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            btn.heightAnchor.constraint(equalToConstant: 26),
+        ])
+    }
+
+    private func setupControls() {
+        let rootStack = NSStackView()
+        rootStack.orientation = .vertical
+        rootStack.alignment = .leading
+        rootStack.spacing = 6
+        rootStack.edgeInsets = NSEdgeInsets(top: 7, left: 9, bottom: 7, right: 9)
+        rootStack.translatesAutoresizingMaskIntoConstraints = false
+        effectView.addSubview(rootStack)
+        NSLayoutConstraint.activate([
+            rootStack.leadingAnchor.constraint(equalTo: effectView.leadingAnchor),
+            rootStack.trailingAnchor.constraint(equalTo: effectView.trailingAnchor),
+            rootStack.topAnchor.constraint(equalTo: effectView.topAnchor),
+            rootStack.bottomAnchor.constraint(equalTo: effectView.bottomAnchor),
+        ])
+
+        mainStack.orientation = .horizontal
+        mainStack.alignment = .centerY
+        mainStack.spacing = 6
+        mainStack.translatesAutoresizingMaskIntoConstraints = false
+
+        // Collapse / Expand handle
+        stylePillButton(collapseBtn, title: "", symbol: "chevron.left", tooltip: "收起/展开悬浮栏（可拖动悬浮栏任意位置）")
+        collapseBtn.target = self
+        collapseBtn.action = #selector(toggleCollapseAction)
+        collapseBtn.widthAnchor.constraint(equalToConstant: 24).isActive = true
+
+        recDotView.wantsLayer = true
+        recDotView.layer?.cornerRadius = 4
+        recDotView.layer?.backgroundColor = NSColor.systemRed.cgColor
+        recDotView.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            recDotView.widthAnchor.constraint(equalToConstant: 8),
+            recDotView.heightAnchor.constraint(equalToConstant: 8),
+        ])
+
+        collapsedLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+        collapsedLabel.textColor = .labelColor
+
+        // Recording idle buttons
+        stylePillButton(startRecBtn, title: " 录音 ", symbol: "record.circle.fill", tooltip: "开始后台静默会议录音", tint: .systemRed)
+        startRecBtn.target = self
+        startRecBtn.action = #selector(startRecAction)
+
+        stylePillButton(modeBtn, title: " 双轨 ", tooltip: "点击切换录音轨道模式：双轨(系统+麦) / 仅麦 / 仅系统")
+        modeBtn.target = self
+        modeBtn.action = #selector(cycleModeAction)
+
+        // Recording active controls
+        stylePillButton(stopRecBtn, title: " 停止 ", symbol: "stop.fill", tooltip: "停止录音并归档（插盘直存外置盘）", tint: .systemRed)
+        stopRecBtn.target = self
+        stopRecBtn.action = #selector(stopRecAction)
+
+        stylePillButton(pauseRecBtn, title: "", symbol: "pause.fill", tooltip: "暂停 / 继续录音")
+        pauseRecBtn.target = self
+        pauseRecBtn.action = #selector(pauseRecAction)
+        pauseRecBtn.widthAnchor.constraint(equalToConstant: 26).isActive = true
+
+        timerLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
+        timerLabel.textColor = .labelColor
+
+        micMeter.translatesAutoresizingMaskIntoConstraints = false
+        sysMeter.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            micMeter.widthAnchor.constraint(equalToConstant: 34),
+            micMeter.heightAnchor.constraint(equalToConstant: 18),
+            sysMeter.widthAnchor.constraint(equalToConstant: 34),
+            sysMeter.heightAnchor.constraint(equalToConstant: 18),
+        ])
+
+        stylePillButton(markerBtn, title: " 标记 ", symbol: "flag.fill", tooltip: "给当前录音时间点打一条笔记标记", tint: .systemOrange)
+        markerBtn.target = self
+        markerBtn.action = #selector(toggleMarkerInputAction)
+
+        stylePillButton(openMeetingBtn, title: "", symbol: "waveform", tooltip: "打开 Library 工作台「会议语音」页")
+        openMeetingBtn.target = self
+        openMeetingBtn.action = #selector(openMeetingTabAction)
+        openMeetingBtn.widthAnchor.constraint(equalToConstant: 26).isActive = true
+
+        dividerView.wantsLayer = true
+        dividerView.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.6).cgColor
+        dividerView.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            dividerView.widthAnchor.constraint(equalToConstant: 1),
+            dividerView.heightAnchor.constraint(equalToConstant: 18),
+        ])
+
+        // Quick Clip buttons (integrated right into the floating dock)
+        stylePillButton(clipSelBtn, title: " 划词 ", symbol: "scissors", tooltip: "不抢焦点直接静默收集当前选中片段", tint: .systemBlue)
+        clipSelBtn.target = self
+        clipSelBtn.action = #selector(clipSelectionAction)
+
+        stylePillButton(clipBoardBtn, title: " 剪贴板 ", symbol: "doc.on.clipboard", tooltip: "零权限直接收集当前剪贴板内容")
+        clipBoardBtn.target = self
+        clipBoardBtn.action = #selector(clipClipboardAction)
+
+        stylePillButton(openClipBtn, title: " 工作台 ", symbol: "arrow.up.right.square", tooltip: "打开 Library 工作台「随手剪藏」页")
+        openClipBtn.target = self
+        openClipBtn.action = #selector(openClipTabAction)
+
+        for v: NSView in [
+            collapseBtn,
+            recDotView,
+            collapsedLabel,
+            startRecBtn,
+            modeBtn,
+            stopRecBtn,
+            pauseRecBtn,
+            timerLabel,
+            micMeter,
+            sysMeter,
+            markerBtn,
+            openMeetingBtn,
+            dividerView,
+            clipSelBtn,
+            clipBoardBtn,
+            openClipBtn,
+        ] {
+            mainStack.addArrangedSubview(v)
+        }
+
+        // Inline marker input row
+        markerRow.orientation = .horizontal
+        markerRow.alignment = .centerY
+        markerRow.spacing = 6
+        markerRow.translatesAutoresizingMaskIntoConstraints = false
+
+        markerField.placeholderString = "输入此时刻要点，回车打标记（Esc 取消）…"
+        markerField.font = NSFont.systemFont(ofSize: 12.5)
+        markerField.bezelStyle = .roundedBezel
+        markerField.delegate = self
+        markerField.translatesAutoresizingMaskIntoConstraints = false
+        markerField.widthAnchor.constraint(greaterThanOrEqualToConstant: 260).isActive = true
+
+        stylePillButton(markerSendBtn, title: " 记录 ", tooltip: "记录时间标记", tint: .systemOrange)
+        markerSendBtn.target = self
+        markerSendBtn.action = #selector(submitMarkerAction)
+
+        stylePillButton(markerCancelBtn, title: " 取消 ", tooltip: "关闭标记输入框")
+        markerCancelBtn.target = self
+        markerCancelBtn.action = #selector(cancelMarkerAction)
+
+        markerRow.addArrangedSubview(markerField)
+        markerRow.addArrangedSubview(markerSendBtn)
+        markerRow.addArrangedSubview(markerCancelBtn)
+        markerRow.isHidden = true
+
+        rootStack.addArrangedSubview(mainStack)
+        rootStack.addArrangedSubview(markerRow)
+    }
+
+    func show() {
+        ensureOnScreen()
+        panel.invalidateShadow()
+        panel.orderFrontRegardless()
+    }
+
+    func hide() {
+        closeMarkerInput(restoreFocus: false)
+        saveOrigin()
+        panel.orderOut(nil)
+    }
+
+    func update(snapshot next: RecordingSnapshot) {
+        self.snapshot = next
+        if next.state == .idle && markerInputOpen {
+            closeMarkerInput(restoreFocus: false)
+        }
+        refreshLayout()
+    }
+
+    func updateClipCount(_ count: Int) {
+        clipCount = max(0, count)
+        openClipBtn.title = clipCount > 0 ? " 剪藏(\(clipCount)) " : " 工作台 "
+        resizeToFit()
+    }
+
+    private func formatTimer(_ ms: Int) -> String {
+        let total = max(0, ms / 1000)
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        return h > 0 ? String(format: "%02d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s)
+    }
+
+    private func refreshLayout() {
+        let isRecording = snapshot.state == .recording || snapshot.state == .paused
+        let isPaused = snapshot.state == .paused
+
+        if let img = NSImage(
+            systemSymbolName: collapsed ? "chevron.right" : "chevron.left",
+            accessibilityDescription: collapsed ? "展开悬浮栏" : "收起悬浮栏"
+        ) {
+            img.isTemplate = true
+            collapseBtn.image = img
+        }
+
+        recDotView.isHidden = !isRecording
+        recDotView.layer?.backgroundColor = (isPaused ? NSColor.systemOrange : NSColor.systemRed).cgColor
+
+        collapsedLabel.isHidden = !collapsed
+        if collapsed {
+            collapsedLabel.stringValue = isRecording ? formatTimer(snapshot.elapsedMs) : "Library"
+        }
+
+        // Expanded recording controls
+        startRecBtn.isHidden = collapsed || isRecording
+        modeBtn.isHidden = collapsed || isRecording
+        modeBtn.title = " \(selectedMode.label) "
+
+        stopRecBtn.isHidden = collapsed || !isRecording
+        pauseRecBtn.isHidden = collapsed || !isRecording
+        timerLabel.isHidden = collapsed || !isRecording
+        micMeter.isHidden = collapsed || !isRecording || snapshot.mode == .system
+        sysMeter.isHidden = collapsed || !isRecording || snapshot.mode == .mic
+        markerBtn.isHidden = collapsed || !isRecording
+        openMeetingBtn.isHidden = collapsed
+
+        if isRecording {
+            timerLabel.stringValue = formatTimer(snapshot.elapsedMs)
+            micMeter.update(level: snapshot.micLevel)
+            sysMeter.update(level: snapshot.systemLevel)
+            if let img = NSImage(
+                systemSymbolName: isPaused ? "play.fill" : "pause.fill",
+                accessibilityDescription: isPaused ? "继续" : "暂停"
+            ) {
+                img.isTemplate = true
+                pauseRecBtn.image = img
+            }
+        }
+
+        dividerView.isHidden = collapsed
+        clipSelBtn.isHidden = collapsed
+        clipBoardBtn.isHidden = collapsed
+        openClipBtn.isHidden = collapsed
+
+        markerRow.isHidden = collapsed || !isRecording || !markerInputOpen
+        resizeToFit()
+    }
+
+    private func resizeToFit() {
+        effectView.layoutSubtreeIfNeeded()
+        let fitting = effectView.fittingSize
+        let current = panel.frame
+        let newWidth = max(collapsed ? 96 : 360, ceil(fitting.width))
+        let newHeight = max(38, ceil(fitting.height))
+        // Keep top-left anchored when expanding downwards for marker input
+        let newY = current.maxY - newHeight
+        let targetFrame = NSRect(x: current.origin.x, y: newY, width: newWidth, height: newHeight)
+        if abs(targetFrame.width - current.width) > 1 || abs(targetFrame.height - current.height) > 1 {
+            panel.setFrame(targetFrame, display: true, animate: false)
+            borderOverlay.needsDisplay = true
+            panel.invalidateShadow()
+            ensureOnScreen()
+        }
+    }
+
+    private func openMarkerInput() {
+        let front = NSWorkspace.shared.frontmostApplication
+        if let front, front.bundleIdentifier != Bundle.main.bundleIdentifier {
+            previousApp = front
+        }
+        collapsed = false
+        markerInputOpen = true
+        refreshLayout()
+        panel.allowsKeyFocus = true
+        panel.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeFirstResponder(markerField)
+    }
+
+    private func closeMarkerInput(restoreFocus: Bool) {
+        markerInputOpen = false
+        markerField.stringValue = ""
+        panel.allowsKeyFocus = false
+        refreshLayout()
+        if restoreFocus, let prev = previousApp, !prev.isTerminated {
+            prev.activate(options: [])
+        }
+    }
+
+    // MARK: - Actions
+
+    @objc private func toggleCollapseAction() {
+        collapsed.toggle()
+        UserDefaults.standard.set(collapsed, forKey: Self.collapsedDefaultsKey)
+        if collapsed && markerInputOpen {
+            closeMarkerInput(restoreFocus: true)
+        } else {
+            refreshLayout()
+        }
+    }
+
+    @objc private func cycleModeAction() {
+        selectedMode = selectedMode.next
+        refreshLayout()
+    }
+
+    @objc private func startRecAction() {
+        callbacks.onStartRecording(selectedMode)
+    }
+
+    @objc private func pauseRecAction() {
+        callbacks.onPauseToggle()
+    }
+
+    @objc private func stopRecAction() {
+        closeMarkerInput(restoreFocus: false)
+        callbacks.onStopRecording()
+    }
+
+    @objc private func toggleMarkerInputAction() {
+        if markerInputOpen {
+            closeMarkerInput(restoreFocus: true)
+        } else {
+            openMarkerInput()
+        }
+    }
+
+    @objc private func submitMarkerAction() {
+        let text = markerField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        closeMarkerInput(restoreFocus: true)
+        if !text.isEmpty {
+            callbacks.onSubmitMarker(text)
+        }
+    }
+
+    @objc private func cancelMarkerAction() {
+        closeMarkerInput(restoreFocus: true)
+    }
+
+    @objc private func clipSelectionAction() {
+        callbacks.onClipSelection()
+    }
+
+    @objc private func clipClipboardAction() {
+        callbacks.onClipClipboard()
+    }
+
+    @objc private func openMeetingTabAction() {
+        callbacks.onOpenMeetingTab()
+    }
+
+    @objc private func openClipTabAction() {
+        callbacks.onOpenClipTab()
+    }
+
+    // MARK: - NSTextFieldDelegate (Enter submits, Esc cancels)
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            submitMarkerAction()
+            return true
+        }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            cancelMarkerAction()
+            return true
+        }
+        return false
+    }
+
+    // MARK: - Frame Persistence
+
+    func windowDidMove(_ notification: Notification) {
+        saveOrigin()
+    }
+
+    private func saveOrigin() {
+        UserDefaults.standard.set(NSStringFromPoint(panel.frame.origin), forKey: Self.originDefaultsKey)
+    }
+
+    private func restorePositionOrDefault() {
+        if let str = UserDefaults.standard.string(forKey: Self.originDefaultsKey) {
+            let pt = NSPointFromString(str)
+            panel.setFrameOrigin(pt)
+            ensureOnScreen()
+            return
+        }
+        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let x = screen.maxX - panel.frame.width - 24
+        let y = screen.maxY - panel.frame.height - 16
+        panel.setFrameOrigin(NSPoint(x: x, y: y))
+    }
+
+    private func ensureOnScreen() {
+        guard let screen = NSScreen.screens.first(where: { $0.visibleFrame.intersects(panel.frame) }) ?? NSScreen.main else {
+            return
+        }
+        let vis = screen.visibleFrame
+        var origin = panel.frame.origin
+        if origin.x + panel.frame.width > vis.maxX { origin.x = vis.maxX - panel.frame.width - 8 }
+        if origin.x < vis.minX { origin.x = vis.minX + 8 }
+        if origin.y + panel.frame.height > vis.maxY { origin.y = vis.maxY - panel.frame.height - 8 }
+        if origin.y < vis.minY { origin.y = vis.minY + 8 }
+        panel.setFrameOrigin(origin)
+    }
+}
