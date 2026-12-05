@@ -42,7 +42,7 @@ function Hotspot({
 }
 
 function ScreenTopBar({ activeNav, slotsById, activeId, compact, onSelect }) {
-  const items = ['全部', '待读', '在读', '已读', '具身日志', '普通笔记', '每日资讯', 'Prompt 管理']
+  const items = ['全部', '待读', '在读', '已读', '具身日志', '普通笔记', '每日资讯', '深度调研', 'Prompt 管理']
   return (
     <div className="pm-mock-topbar">
       <div className="pm-mock-nav">
@@ -621,6 +621,76 @@ function NewsScreen({ slotsById, activeId, compact, onSelect }) {
   )
 }
 
+function SurveyScreen({ slotsById, activeId, compact, onSelect }) {
+  return (
+    <div className="pm-mock-window" aria-label="深度调研界面示意图">
+      <ScreenTopBar activeNav="深度调研" {...{ slotsById, activeId, compact, onSelect }} />
+      <div className="pm-mock-body pm-mock-body-journal">
+        <aside className="pm-mock-side">
+          <div className="pm-mock-cardline"><b>＋ 新建深度调研</b></div>
+          <div className="pm-mock-cardline"><b>VLA World Models 调研</b><small>12 篇论文 · 已完成</small></div>
+          <div className="pm-mock-cardline"><span>Agentic RL 奖励验证</span><small>8 篇论文 · 草稿</small></div>
+        </aside>
+        <div className="pm-mock-main">
+          <div className="pm-mock-row-between">
+            <strong className="pm-mock-h">Research Landscape &amp; Open Problems</strong>
+            <div className="pm-mock-actionbar">
+              <Hotspot
+                id="survey.report"
+                activeId={activeId}
+                compact={compact}
+                slotsById={slotsById}
+                onSelect={onSelect}
+                className="pm-hotspot-inline"
+                badge="7 章节报告"
+              >
+                开始 / 重新调研
+              </Hotspot>
+              <span className="pm-mock-ghost-btn">归档到专题</span>
+            </div>
+          </div>
+          <div className="pm-mock-tabs">
+            <span className="pm-mock-tab" data-active="true">调研报告</span>
+            <span className="pm-mock-tab">关联论文 12</span>
+          </div>
+          <div className="pm-mock-subpanels">
+            <div className="pm-mock-panel">
+              <div className="pm-mock-panel-head">
+                <span>报告结构（Intuition First）</span>
+              </div>
+              <small>Executive Summary · 研究演进 · 现状与前沿 · 核心瓶颈 · 已有共识 · 评估证据 · 研究机会</small>
+            </div>
+            <div className="pm-mock-panel">
+              <div className="pm-mock-panel-head">
+                <span>论文联动（检索结果直连论文库）</span>
+              </div>
+              <small>自动抽取报告引用论文 → 一键下载 PDF 入库 · 一键生成精读笔记 · 勾选进入论文比较</small>
+            </div>
+          </div>
+        </div>
+        <aside className="pm-mock-assistant">
+          <div className="pm-mock-assistant-head">浮动「研究助手」</div>
+          <Hotspot
+            id="survey.chat"
+            activeId={activeId}
+            compact={compact}
+            slotsById={slotsById}
+            onSelect={onSelect}
+            className="pm-hotspot-block"
+            badge="对话自动注入"
+          >
+            调研对话 · 迭代修订
+          </Hotspot>
+          <div className="pm-mock-chatbox">
+            <div className="pm-mock-ctx-pill">当前调研 + 划词选区 + 本地馆藏工具</div>
+            <p>支持追问某个技术路线、补充检索论文并实时回写主区报告。</p>
+          </div>
+        </aside>
+      </div>
+    </div>
+  )
+}
+
 export function ScreenCanvas({ screenId, slots, activeId, compact = false, onSelect }) {
   const slotsById = useMemo(() => new Map((slots || []).map((s) => [s.id, s])), [slots])
   const props = { slotsById, activeId, compact, onSelect }
@@ -630,6 +700,7 @@ export function ScreenCanvas({ screenId, slots, activeId, compact = false, onSel
   if (screenId === 'journal') return <JournalScreen {...props} />
   if (screenId === 'notes') return <NotesScreen {...props} />
   if (screenId === 'news') return <NewsScreen {...props} />
+  if (screenId === 'survey') return <SurveyScreen {...props} />
   return <CatalogScreen {...props} />
 }
 

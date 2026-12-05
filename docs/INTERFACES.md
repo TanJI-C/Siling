@@ -802,10 +802,10 @@ retained by DSH when opened.
 `POST /api/library.prompts` serves the Library Prompt & Skill management page
 (`code/dsh-workspace/workspace/prompts.mjs`, `prompt-visuals.jsx`,
 `prompt-inspector.jsx`, and `prompts-view.jsx`) with the Library workspace
-session scope. `op: "list"` returns the 17 live editable DSH workspace prompt
-slots (including `paper.chatRead` and `paper.chatExplain`, with `visual`
-screen/pipeline/navigation metadata) and 6 interactive
-workspace `screens` (including `notes` for 普通笔记), the complete feature-to-injection mapping (`injections`),
+session scope. `op: "list"` returns the 20 live editable DSH workspace prompt
+slots (including `paper.chatRead`, `paper.chatExplain`, `clip.chat`, `survey.report`, and `survey.chat`, with `visual`
+screen/pipeline/navigation metadata) and 7 interactive
+workspace `screens` (including `notes` for 普通笔记与随手剪藏 and `survey` for 深度调研), the complete feature-to-injection mapping (`injections`),
 discovered repo Skills (`skills/`, deduplicated against `~/.codex/skills`
 symlinks with reverse references, while filtering out unrelated external global
 skills by default — split into five single-responsibility Skills:
@@ -813,10 +813,10 @@ skills by default — split into five single-responsibility Skills:
 and `source-to-markdown`), and core single-source spec documents (`specs`,
 including `docs/PAPER_READING_GUIDE.md`, `docs/PAPER_NOTE_GUIDE.md`,
 `docs/PAPER_NOTE_TEMPLATE.md`, `docs/NOTE_METADATA_SPEC.md`,
-`docs/SINGLE_PAPER_WORKFLOW.md`, and `AGENTS.md`). `op: "save"` and
+`docs/RESEARCH_SURVEY_GUIDE.md`, `docs/SINGLE_PAPER_WORKFLOW.md`, and `AGENTS.md`). `op: "save"` and
 `op: "reset"` atomically persist or clear user overrides in
 `data/user/prompts/overrides.json` and take effect immediately across runtime
-`systemPrompt.context`, research action `begin`, and `journal-metadata` LLM
+`systemPrompt.context`, research action `begin`, survey `begin`, and `journal-metadata` LLM
 calls. `op: "readFile"` serves path-confined previews of discovered Skill files
 and registered spec documents. `library_research` `op: "skill"` routes each
 action to its dedicated Skill (`paper-reading` for `deep`, `paper-reading-note`
@@ -825,3 +825,24 @@ for `note`/`comparisonNote`/`impression`/`insight`/`delta`, and
 guides (`PAPER_READING_GUIDE.md`, `PAPER_NOTE_GUIDE.md`,
 `PAPER_NOTE_TEMPLATE.md`, and `NOTE_METADATA_SPEC.md`), returning a dedicated
 `type: synthesis` template for `comparisonNote`.
+
+`POST /api/library.survey` serves the Research Landscape & Open Problems Survey
+workspace (`code/dsh-workspace/workspace/survey.mjs`, `survey_paper.py`, and
+`survey-view.jsx`). Survey reports persist under `data/user/surveys/<id>/`
+(`meta.json` + `report.md`, soft-deleted into `data/user/surveys/.trash/`) with
+per-survey persistent DSH sessions (`library-survey-<id>`), context
+`library:survey` (combining `survey.chat` and active `survey.report` run
+instructions), and Agent tool `library_survey` (`context`, `skill`, `catalog`,
+`readPaper`, `listSurveys`, `readSurvey`, `publish`, `addPapers`). Survey
+`detail` merges structured Agent citations and Markdown-extracted paper links
+(arXiv, alphaXiv, Hugging Face Papers, OpenReview, ACL Anthology, DOI, and
+direct PDFs) and enriches them live against `PaperCatalog`. Linkage endpoints
+support one-click PDF download/ingest/parse (`downloadPaper` via
+`survey_paper.py` -> `papers/inbox/<sha256>.pdf` -> public `backend.cli ingest`
+& `process` -> `queueCommand add`), link-only queue add (`queuePaper`), catalog
+preparation (`ensurePaper`, enabling direct one-click paper note / First
+Impression generation via `/api/library.research` and multi-paper comparison
+matrices), Library synthesis note archival (`exportNote` via `notes` CLI), and
+topic note export (`exportJournal` into `具身学习日志/专题笔记/` or
+`普通笔记/专题笔记/`). The authoritative framework lives in
+`docs/RESEARCH_SURVEY_GUIDE.md`.

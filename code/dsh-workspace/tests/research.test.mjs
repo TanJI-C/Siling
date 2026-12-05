@@ -4,7 +4,13 @@ import { mkdir, mkdtemp, writeFile, readFile, realpath, rm, symlink } from 'node
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { PaperIndex } from '../paper-index/index.mjs'
-import { Research, registerResearch, sessionFor } from '../workspace/research.mjs'
+import {
+  Research,
+  paperIdFromSession,
+  registerResearch,
+  resolvePaperSession,
+  sessionFor,
+} from '../workspace/research.mjs'
 import { hash } from '../workspace/paper-catalog.mjs'
 
 test('paper actions fence canceled runs, concurrent edits and evidence paths', async (t) => {
@@ -165,4 +171,86 @@ test('registerResearch cancel op aborts the live agent and marks the task cancel
   const dismissed = await post('dismissTask', { run: started.run })
   assert.equal(dismissed.dismissed, true)
   assert.equal((await post('detail')).state.task, undefined)
+})
+
+test('registerResearch supports multiple paper session threads per paper', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'paper-multi-thread-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const index = new PaperIndex(root)
+  const paperId = hash('arxiv:2505.99999')
+  const primarySid = sessionFor(paperId)
+  const extraSid = `${primarySid}-11111111-2222-3333-4444-555555555555`
+  assert.equal(paperIdFromSession(primarySid), paperId)
+  assert.equal(paperIdFromSession(extraSid), paperId)
+  assert.equal(paperIdFromSession('library-general-11111111-2222-3333-4444-555555555555'), '')
+  assert.equal(resolvePaperSession(paperId, extraSid), extraSid)
+  assert.equal(resolvePaperSession(paperId, 'library-paper-000000000000000000000000'), primarySid)
+
+  const routes = {}
+  const contexts = {}
+  const tools = {}
+  const canceled = []
+  const mockCtx = {
+    connection: { fetch: { register: (r) => { routes[r.path] = r } } },
+    systemPrompt: { context: (c) => { contexts[c.name] = c } },
+    tools: { register: (tool) => { tools[tool.name] = tool } },
+    agents: {
+      get: (sid) => ({ cancel: (reason) => canceled.push({ sid, reason }) }),
+    },
+    sessions: {
+      get: (sid) => (sid === extraSid ? { id: extraSid } : null),
+    },
+    sessionQuery: {
+      listSessions: async () => [{ header: { id: extraSid } }],
+      readSession: async (sid) => ({
+        events:
+          sid === extraSid
+            ? [{ seq: 1, type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: 'extra thread question' }] } }]
+            : [],
+      }),
+    },
+  }
+  const work = new Research(index, mockCtx)
+  work.catalog.items.set(paperId, {
+    id: paperId,
+    title: 'Multi-Thread Paper',
+    paperId: 'arxiv:2505.99999',
+    urls: [],
+    meta: {},
+    tags: [],
+    managed: [],
+    queue: [],
+    archive: [],
+  })
+  work.catalog.expires = Infinity
+  registerResearch(mockCtx, index, () => true, () => {}, undefined, { work })
+
+  const post = async (op, args = {}) =>
+    (
+      await routes['/api/library.research'].fetch(
+        new Request('http://local/api/library.research', {
+          method: 'POST',
+          body: JSON.stringify({ session: 'browser', op, paper: paperId, ...args }),
+        }),
+      )
+    ).json()
+
+  assert.equal((await post('sessionExists', { chat: primarySid })).exists, false)
+  assert.equal((await post('sessionExists', { chat: extraSid })).exists, true)
+
+  const disc = await post('discussion', { chat: extraSid })
+  assert.equal(disc.total, 1)
+  assert.equal(disc.items[0].text, 'extra thread question')
+
+  const started = await post('begin', { kind: 'impression', chat: extraSid })
+  await post('cancel', { run: started.run, chat: extraSid })
+  assert.deepEqual(canceled, [{ sid: extraSid, reason: { kind: 'user' } }])
+
+  const promptText = contexts['library:paper'].text({ agent: { session: { id: extraSid } } })
+  assert.match(promptText, new RegExp(paperId))
+
+  const toolOut = JSON.parse(
+    await tools.library_research.execute({ op: 'discussion' }, { agent: { session: { id: extraSid } } }),
+  )
+  assert.equal(toolOut.items[0].text, 'extra thread question')
 })

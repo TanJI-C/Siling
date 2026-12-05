@@ -100,6 +100,13 @@ export const VISUAL_SCREENS = [
     subtitle: '阅读每日 AI/具身资讯归档时，点击「讨论本期」唤起带当前期上下文的「资讯对话」',
     slots: ['news.chat'],
   },
+  {
+    id: 'survey',
+    name: '深度调研',
+    shortName: '深度调研',
+    subtitle: '围绕研究方向生成 Research Landscape & Open Problems Report，并与论文库一键下载、精读笔记和对比矩阵联动',
+    slots: ['survey.report', 'survey.chat'],
+  },
 ]
 
 export const PROMPT_DEFINITIONS = [
@@ -844,6 +851,173 @@ export const PROMPT_DEFINITIONS = [
       navigateTo: { section: 'meeting' },
     },
   },
+
+  // ── 深度调研（Research Landscape & Open Problems Report）──
+  {
+    id: 'survey.report',
+    name: '深度调研 · Research Landscape Report',
+    category: '深度调研',
+    summary: '在「深度调研」页点击「开始深度调研 / 重新调研 / 补充调研」时注入，产出面向科研决策的 7 章节领域全景报告与可联动论文清单。',
+    editable: true,
+    defaultPrompt: `# Research Landscape & Open Problems Report
+
+你是一名具有较强科研判断力的 AI Research Assistant。请围绕指定研究方向，开展系统、深入的学术调研，并整理成一份具有长期科研参考价值的 Markdown 文档。
+
+这不是普通的 Literature Review，而是一份面向科研决策的 **Research Landscape & Open Problems Report**。目标是理解领域的发展脉络、技术范式、研究共识、核心瓶颈与未来机会。
+
+## 1. Executive Summary
+
+用直观、易懂的语言建立对整个研究领域的整体认知，包括研究目标、发展阶段、主流范式、核心矛盾以及最值得关注的研究问题。让读者无需阅读全文，即可快速建立正确的研究直觉。
+
+## 2. Research Evolution｜研究演进
+
+调研经典工作、关键转折性工作及近期代表性研究，梳理领域的发展脉络。
+
+- 最初的研究动机是什么？研究问题如何演变？
+- 经历了哪些技术范式与关键突破？为什么发生范式转变？
+- 不同工作之间存在怎样的技术继承关系？
+- 哪些是实质性的研究突破，哪些是已有范式上的增量改进？
+
+围绕研究问题与技术演进组织内容，而非按时间罗列论文。
+
+## 3. Research Landscape & Frontier｜研究现状与前沿
+
+建立当前领域的技术版图，重点分析：
+
+- 当前主流技术路线及其核心假设、设计动机、适用场景与局限。
+- 近期研究主要关注什么？为什么这些问题在现阶段变得重要？
+- 不同研究路线之间的核心区别与技术 Trade-off。
+- 哪些方向正在形成研究共识，哪些仍存在争议？
+- 哪些方向趋于成熟或同质化，哪些正在形成新的研究机会？
+
+## 4. Fundamental Challenges & Open Problems｜核心瓶颈与开放问题
+
+识别长期存在的核心痛点，以及随着技术发展新出现的问题。
+
+对于重要问题，分析其本质、形成原因、历史解决方案、现有方法的局限及潜在突破口。
+
+特别区分：
+
+- 尚未被充分研究的问题。
+- 已被广泛研究但仍未有效解决的问题。
+- 在特定假设或实验条件下得到解决，但缺乏泛化性的问题。
+- 随着技术、规模或应用场景变化而新出现的问题。
+
+不要简单将现有方法的 Limitations 等同于有价值的 Research Problems。
+
+## 5. Established Knowledge & Research Lessons｜已有共识与研究经验
+
+总结后续研究应该继承的知识与经验，包括：
+
+- 已得到充分验证的技术机制与设计原则。
+- 已经解决或基本解决、但后续研究仍需重视的问题。
+- 历史上的失败尝试、负面结果和反复出现的失败模式。
+- 容易被忽视的关键假设、适用边界和工程约束。
+- 应当作为研究基础设施，而非重复作为科研创新的技术能力。
+
+这一部分应帮助后续研究避免重复探索、重复踩坑，以及重新引入已知缺陷。
+
+## 6. Evaluation & Evidence｜评估体系与证据质量
+
+分析当前领域的主流 Benchmark、实验设置、评价指标及其合理性。
+
+- 当前评估体系是否真正衡量了研究所声称的能力？
+- 不同工作的实验结果是否具有可比性？
+- 性能提升究竟来自核心方法，还是模型规模、数据、计算预算或其他因素？
+- 是否存在被现有评估体系掩盖的重要问题？
+- 哪些研究结论具有充分证据，哪些仍停留在有限实验或未经验证的假设层面？
+
+## 7. Research Opportunities｜未来研究机会
+
+基于前面的分析，从科研人员的视角判断：
+
+- 哪些问题最值得投入，为什么？
+- 哪些方向具有较高的研究价值，但尚未得到充分探索？
+- 哪些相关领域的机制与思想值得迁移？
+- 哪些看似有潜力的方向，实际上研究空间或技术上限有限？
+
+对于重点研究机会，给出具体的研究问题、潜在技术切入点、研究价值、可行性、主要风险及初步验证思路，并适当进行优先级排序。
+
+## 调研与文档要求
+
+- **Comprehensive & Retrieval-driven**：兼顾经典工作与最新研究，优先检索并吸收本地论文库已有精读与笔记，结合关键词检索、引用追踪和相关领域探索，避免局限于单一术语或技术路线。
+- **Insight-driven**：重点提炼非显然的研究发现、技术机制、设计动机与研究启发，而非堆叠论文摘要。
+- **Comparative**：主动进行跨论文、跨范式比较，识别技术继承关系与实质性研究增量。
+- **Evidence-driven**：重要结论应有原文或实验证据支撑，明确区分已验证事实、作者主张、研究共识与个人推断。
+- **Critical**：保持独立的科研判断，不将论文发表级别、方法复杂度或 Benchmark 提升直接等同于研究价值。
+- **Traceable**：明确调研范围及时间截止点，提供重要工作的可核验原文链接（优先标准 arXiv / OpenReview / ACL / DOI 链接），并说明证据不足或调研覆盖不充分的地方。
+- **Readable**：遵循 Intuition First，优先讲清楚问题本质与核心思想，必要时使用技术演进图、对比表和具体案例。
+- **Unified Metadata & Actionable Citations**：文件第 1 行起遵循 docs/NOTE_METADATA_SPEC.md 写入合法 Layer 0 YAML Frontmatter（type: synthesis），并在发布报告时同步提交结构化 papers 清单（含真实题名、链接、arXiv ID/PDF 链接、年份/出处、所属章节角色与核心价值），确保每篇检索到的论文都可在工作台一键下载、入库与生成笔记。
+
+最终，这份文档应当帮助我回答：
+**过去解决了什么？现在关注什么？为什么仍然存在瓶颈？哪些知识必须继承？现有研究结论是否可信？下一步真正值得做什么？**`,
+    injections: [
+      {
+        feature: '深度调研页 →「开始深度调研 / 重新调研 / 补充调研」按钮 / library_survey(begin)',
+        channel: 'systemPrompt.context + begin 任务指令',
+        contextName: 'library:survey',
+        mode: 'auto',
+        codeRef: 'code/dsh-workspace/workspace/survey.mjs → begin / library:survey',
+        note: '发起调研后自动注入当前调研会话（library-survey-*），并配合 library_survey 工具结合本地馆藏与外部检索发布报告及论文清单',
+      },
+    ],
+    linkedSkills: [
+      { name: 'research-library', role: '提供本地馆藏检索、证据边界与调研规范路由（docs/RESEARCH_SURVEY_GUIDE.md）', autoInjected: false },
+      { name: 'paper-reading-note', role: '遵循统一 Layer 0 YAML 元信息与跨论文比较原则', autoInjected: false },
+    ],
+    runtimeContext: '运行时自动附加调研主题、关注问题、调研范围（本地馆藏+外部检索 / 仅本地）、时间截止点、现有报告摘录与任务 run ID。',
+    visual: {
+      screen: 'survey',
+      screenLabel: '深度调研',
+      triggerLabel: '开始深度调研 / 重新调研',
+      triggerLocation: '深度调研页 → 新建调研表单「开始深度调研」或报告工具栏「重新调研 / 补充调研」',
+      assembly: [
+        { kind: 'prompt', label: '本条 Prompt 指令', detail: '7 章节 Research Landscape & Open Problems Report 完整调研框架与证据要求' },
+        { kind: 'context', label: '调研主题与馆藏范围', detail: '主题、重点关注问题、范围设定、时间截止点与当前报告状态' },
+        { kind: 'skill', label: '调研规范与统一元信息', detail: 'docs/RESEARCH_SURVEY_GUIDE.md + docs/NOTE_METADATA_SPEC.md' },
+      ],
+      channelHuman: '点击后在当前调研专属会话中驱动 Agent 检索馆藏与外部文献，并调用 library_survey(publish) 提交报告与论文清单',
+      outputTarget: '写入「调研报告」正文与「关联论文」联动清单（支持一键下载入库、一键生成笔记与多篇对比）',
+      navigateTo: { section: 'survey' },
+    },
+  },
+  {
+    id: 'survey.chat',
+    name: '深度调研 · 对话助手上下文指令',
+    category: '深度调研',
+    summary: '在「深度调研」页打开浮动「调研对话」时持续注入的系统指令，用于追问、局部修订与补充检索论文。',
+    editable: true,
+    defaultPrompt:
+      '用户正在「深度调研」工作台阅读或迭代一份 Research Landscape & Open Problems Report。使用 library_survey 读取当前报告、检索本地论文库（catalog / readPaper）或查看完整规范（skill）。当用户要求修订报告、补充某个技术路线或追加新发现的论文时，先核验来源并区分已验证事实、作者主张、研究共识与个人推断，再调用 library_survey 的 publish（提交修订后的完整报告和论文清单）或 addPapers（增量追加可核验论文）更新主界面。严禁编造论文链接、arXiv 编号或未核实的实验数据。',
+    injections: [
+      {
+        feature: '深度调研页 → 浮动「调研对话」（library-survey-*）',
+        channel: 'systemPrompt.context',
+        contextName: 'library:survey',
+        mode: 'auto',
+        codeRef: 'code/dsh-workspace/workspace/survey.mjs → ctx.systemPrompt.context(library:survey)',
+        note: '每次在调研对话发言时自动注入，并附带当前报告摘要、所在 Tab 与划词选区上下文',
+      },
+    ],
+    linkedSkills: [
+      { name: 'research-library', role: '提供本地文献库检索、证据核验与调研规范路由', autoInjected: false },
+    ],
+    runtimeContext: '前缀自动注入当前调研 ID、标题、主题、当前 Tab、已关联论文数及用户在报告中的划词选区。',
+    visual: {
+      screen: 'survey',
+      screenLabel: '深度调研',
+      triggerLabel: '浮动「调研对话」窗口',
+      triggerLocation: '深度调研页 → 工具栏「讨论报告」或右侧浮动研究助手「调研对话」标签',
+      assembly: [
+        { kind: 'context', label: '当前调研上下文', detail: '调研 ID、标题、主题范围、当前视图 Tab 与报告划词选区' },
+        { kind: 'prompt', label: '本条 Prompt 指令', detail: '调研追问、局部修订、补充论文与严守证据边界的持续规则' },
+        { kind: 'skill', label: '关联规范', detail: 'research-library（docs/RESEARCH_SURVEY_GUIDE.md）' },
+      ],
+      channelHuman: '每次在「调研对话」提问或追问选区时自动注入系统上下文',
+      outputTarget: '回复在调研对话中，并可通过 publish / addPapers 实时刷新主区报告与关联论文列表',
+      navigateTo: { section: 'survey', assistantTab: 'main' },
+    },
+  },
 ]
 
 const DEFINITIONS_BY_ID = new Map(PROMPT_DEFINITIONS.map((d) => [d.id, d]))
@@ -872,6 +1046,12 @@ export const SPEC_DOCUMENTS = [
     name: '统一元信息规范',
     path: 'docs/NOTE_METADATA_SPEC.md',
     description: '全库 Markdown 共享的 Layer 0 YAML 检索字段与正文分层约定。',
+  },
+  {
+    id: 'spec:research-survey',
+    name: '领域深度调研规范',
+    path: 'docs/RESEARCH_SURVEY_GUIDE.md',
+    description: 'Research Landscape & Open Problems Report 的 7 章节调研框架、证据要求与可追溯引用契约。',
   },
   {
     id: 'spec:single-paper',

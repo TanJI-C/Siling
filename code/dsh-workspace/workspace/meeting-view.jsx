@@ -529,6 +529,8 @@ function MinutesReviewCard({ meeting, binding, busy, onSave, onDismiss }) {
 export function MeetingView({
   binding,
   ctx,
+  chatOverride = '',
+  onActiveChatChange,
   SessionProvider,
   renderSlot,
   onOpenJournal,
@@ -901,9 +903,14 @@ export function MeetingView({
     })
   }, [meeting?.transcript, meeting?.speakers, transcriptQuery])
 
+  const activeChatId = chatOverride || meeting?.chatSessionId || ''
+  useEffect(() => {
+    if (activeChatId) onActiveChatChange?.(activeChatId)
+  }, [activeChatId, onActiveChatChange])
+
   const chatSession = useMemo(
-    () => (meeting?.chatSessionId && root ? { id: meeting.chatSessionId, root } : null),
-    [meeting?.chatSessionId, root],
+    () => (activeChatId && root ? { id: activeChatId, root } : null),
+    [activeChatId, root],
   )
 
   const extDrive = config?.externalDrive

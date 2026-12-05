@@ -5,6 +5,7 @@ import { registerMeeting } from './meeting.mjs'
 import { registerNews } from './news.mjs'
 import { PromptRegistry, registerPrompts } from './prompts.mjs'
 import { registerResearch } from './research.mjs'
+import { registerSurvey } from './survey.mjs'
 import { Workspace } from './state.mjs'
 import { queueCommand, registerQueue } from './queue.mjs'
 
@@ -37,8 +38,8 @@ export function apply(ctx) {
   const prompts = new PromptRegistry(papers.root)
   void prompts.loadOverrides().catch(() => {})
   registerPrompts(ctx, prompts, scope)
-  const embodiedJournal = registerJournal(ctx, papers, belongs, scope, { prompts })
-  const generalNotes = registerJournal(ctx, papers, belongs, scope, {
+  const embodiedSpace = registerJournal(ctx, papers, belongs, scope, { prompts })
+  const notesSpace = registerJournal(ctx, papers, belongs, scope, {
     folder: '普通笔记',
     label: '普通笔记',
     apiPath: '/api/library.notes',
@@ -53,14 +54,18 @@ export function apply(ctx) {
   })
   registerClip(ctx, papers, belongs, scope, {
     prompts,
-    journals: { journal: embodiedJournal, notes: generalNotes },
+    journals: { journal: embodiedSpace, notes: notesSpace },
   })
   registerMeeting(ctx, papers, belongs, scope, {
     prompts,
-    journals: { journal: embodiedJournal, notes: generalNotes },
+    journals: { journal: embodiedSpace, notes: notesSpace },
   })
   registerNews(ctx, papers, belongs, scope, prompts)
-  registerResearch(ctx, papers, belongs, scope, prompts)
+  const researchWork = registerResearch(ctx, papers, belongs, scope, prompts)
+  registerSurvey(ctx, papers, belongs, scope, prompts, {
+    work: researchWork,
+    journals: { journal: embodiedSpace.journal, notes: notesSpace.journal },
+  })
   registerQueue(ctx, papers, belongs, prompts)
   ctx.connection.fetch.register({
     path: '/api/library.workspace',

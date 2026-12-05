@@ -84,7 +84,11 @@ const empty = () => ({
   related: [],
   comparison: { papers: [], dimensions: [], cells: [] },
 })
+export const PAPER_SESSION_RE = /^library-paper-([a-f0-9]{24})(?:-[a-f0-9-]{36})?$/
+export const paperIdFromSession = (sid) => PAPER_SESSION_RE.exec(String(sid || ''))?.[1] || ''
 export const sessionFor = (id) => 'library-paper-' + id
+export const resolvePaperSession = (paperId, chat = '') =>
+  chat && paperIdFromSession(chat) === paperId ? chat : sessionFor(paperId)
 const owner = randomUUID()
 const unchanged = Symbol('unchanged')
 export class Research {
@@ -190,10 +194,10 @@ export class Research {
       ),
     }
   }
-  async discussion(id, offset = 0) {
+  async discussion(id, offset = 0, chat = '') {
     let events
     try {
-      ;({ events } = await this.ctx.sessionQuery.readSession(sessionFor(id)))
+      ;({ events } = await this.ctx.sessionQuery.readSession(resolvePaperSession(id, chat)))
     } catch (e) {
       if (e.code === 'SESSION_QUERY_SESSION_NOT_FOUND') return { items: [], total: 0 }
       throw e
@@ -316,7 +320,7 @@ export class Research {
     const p = this.catalog.get(q.paper),
       id = p.id
     if (q.op === 'sessionExists') {
-      const sid = sessionFor(id),
+      const sid = resolvePaperSession(id, q.chat),
         live = this.ctx.sessions.get(sid)
       if (live) return { exists: true }
       const records = await this.ctx.sessionQuery.listSessions()
@@ -410,7 +414,7 @@ export class Research {
       return { ok: true, bound: saved.relPath, url: saved.url }
     }
     if (q.op === 'skill') return this.skill(q.kind)
-    if (q.op === 'discussion') return this.discussion(id, q.offset)
+    if (q.op === 'discussion') return this.discussion(id, q.offset, q.chat)
     if (q.op === 'history') return this.catalog.history(p)
     if (q.op === 'savedComparison') {
       const { savedComparison } = await this.state(id)
@@ -775,22 +779,23 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
         )
           throw Error('未开放的工作台操作')
         let override
+        const targetSid = q.paper ? resolvePaperSession(q.paper, q.chat) : ''
         if (q.op === 'begin' && q.model) {
           if (!q.model.provider || !q.model.model) throw Error('请选择有效的任务模型')
-          const agent = ctx.agents.get(sessionFor(q.paper))
+          const agent = ctx.agents.get(targetSid)
           if (!agent?.model.current()) throw Error('请先在研究助手中选择默认模型')
           override = { provider: bounded(q.model.provider, 180), model: bounded(q.model.model, 180) }
         }
         const result = await work.apply(q)
         if (q.op === 'begin')
-          planned.set(sessionFor(q.paper), {
+          planned.set(targetSid, {
             id: result.run,
             kind: q.kind,
             instruction: result.instruction,
             override,
           })
         if ((q.op === 'cancel' || q.op === 'fail') && q.run) {
-          const sid = sessionFor(q.paper)
+          const sid = targetSid
           if (planned.get(sid)?.id === q.run) planned.delete(sid)
           if (activeRuns.get(sid) === q.run) activeRuns.delete(sid)
           if (q.op === 'cancel' && result?.canceled) ctx.agents?.get?.(sid)?.cancel?.({ kind: 'user' })
@@ -900,8 +905,8 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
     interpolate: false,
     text: ({ agent }) => {
       const sid = agent?.session?.id || '',
-        id = sid.slice(14)
-      if (!sid.startsWith('library-paper-') || !belongs(agent.session)) return ''
+        id = paperIdFromSession(sid)
+      if (!id || !belongs(agent.session)) return ''
       return (
         '当前独立论文工作台 ' +
         id +
@@ -948,14 +953,14 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
     output: { schema: { type: 'string' }, render: (_args, v) => [{ type: 'text', text: v }] },
     async execute(q, { agent }) {
       const sid = agent?.session?.id || ''
+      const id = paperIdFromSession(sid)
       if (
         !belongs(agent?.session) ||
-        !/^library-paper-[a-f0-9]{24}$/.test(sid) ||
+        !id ||
         ![...shared, 'publish'].includes(q.op)
       )
         throw Error('请在论文工作区执行')
-      const id = sid.slice(14)
-      const result = await work.apply({ ...q, paper: id }, true)
+      const result = await work.apply({ ...q, paper: id, chat: sid }, true)
       if (q.op === 'begin') {
         activeRuns.set(sid, result.run)
         planned.set(sid, { id: result.run, kind: q.kind, instruction: result.instruction })
@@ -978,7 +983,8 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
     }
   })
   ctx.on?.('session/event', (session, e) => {
-    if (!/^library-paper-[a-f0-9]{24}$/.test(session.id) || !belongs(session)) return
+    const paperId = paperIdFromSession(session?.id)
+    if (!paperId || !belongs(session)) return
     if (e.type === 'user/message') {
       const text = e.data.content?.find((x) => x.type === 'text')?.text || ''
       const match = /^\[Library Research Action\] \w+ ([a-f0-9-]{36})/.exec(text)
@@ -989,9 +995,8 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
         activeRuns.set(session.id, planned.get(session.id).id)
       else if (match) activeRuns.set(session.id, match[1])
       else if (!e.data.source || e.data.source.kind === 'user') {
-        const id = session.id.slice(14)
         void work
-          .change(id, (s) => {
+          .change(paperId, (s) => {
             s.sessionUsed = true
             s.started = true
           })
@@ -1014,7 +1019,8 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
       planned.delete(session.id)
       void work
         .apply({
-          paper: session.id.slice(14),
+          paper: paperId,
+          chat: session.id,
           op: e.data.reason?.kind === 'aborted' ? 'cancel' : 'fail',
           run,
           error:
@@ -1026,4 +1032,5 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
         .catch(() => {})
     }
   })
+  return work
 }

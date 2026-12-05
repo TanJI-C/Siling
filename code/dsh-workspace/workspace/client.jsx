@@ -5,7 +5,7 @@ import { ResearchDesk } from './research-desk.jsx'
 import { ReadingList } from './queue-view.jsx'
 import { AgentWorkspace, PrimaryConversation, libraryChatKind, useAgentPage } from './agent-workspace.jsx'
 import { PromptInspectorProvider } from './prompt-inspector.jsx'
-import { WorkspaceFrame } from './workbench.jsx'
+import { SettingsIcon, WorkspaceFrame, WorkspaceIcon, WorkspaceSwitcher, openDshSettings } from './workbench.jsx'
 import { diffLines } from 'diff'
 
 async function request(session, op, options = {}, signal) {
@@ -351,7 +351,7 @@ function Review({ state, act, busy, savedNote }) {
     </>
   )
 }
-function Workbench({ binding, insertQuestion, connect, chat, connected, modern, ordinary }) {
+function Workbench({ binding, ctx, insertQuestion, connect, chat, connected, modern, ordinary }) {
   const [data, setData] = useState(null),
     [extra, setExtra] = useState(null),
     [error, setError] = useState(''),
@@ -440,11 +440,19 @@ function Workbench({ binding, insertQuestion, connect, chat, connected, modern, 
     <>
       <header className="lw-top">
         <div className="lw-brand">
-          <i aria-hidden="true">L</i>
+          <WorkspaceSwitcher active="library" onOrdinary={ordinary} onLibrary={() => {}} compact />
           <strong>Library Workspace</strong>
           <button onClick={modern}>返回论文库</button>
-          <button onClick={ordinary}>普通对话</button>
         </div>
+        <button
+          type="button"
+          className="lw-top-icon-btn"
+          aria-label="设置"
+          title="DSH 设置（主题、模型、快捷键）"
+          onClick={() => openDshSettings(ctx)}
+        >
+          <SettingsIcon size={15} />
+        </button>
       </header>
       <WorkspaceFrame className="lw-layout">
         <nav className="lw-nav" aria-label="研究工作区">
@@ -633,53 +641,142 @@ export function apply(ctx) {
   const guest = browserId()
   const panel = 'library-workspace'
   const resumeKey = 'library.workspace.resume'
+  const lastModeKey = 'library.workspace.lastMode'
   const modeKey = (id) => 'library.workspace.mode.' + id
+  const PAPER_SESSION_RE = /^library-paper-([a-f0-9]{24})(?:-[a-f0-9-]{36})?$/
+  const readLastMode = () => {
+    try {
+      return localStorage.getItem(lastModeKey)
+    } catch {
+      return null
+    }
+  }
+  const saveLastMode = (mode) => {
+    if (isClipPopup()) return
+    try {
+      localStorage.setItem(lastModeKey, mode)
+    } catch {
+      // ignore storage error
+    }
+  }
+  const syncShellChrome = (active) => {
+    if (active) document.documentElement.dataset.libraryWorkspaceActive = 'true'
+    else delete document.documentElement.dataset.libraryWorkspaceActive
+  }
   // A blank Session can be reused by DSH's New Session command. Only restore
   // its desk on a page reload, never just because its id was seen before.
   let resume = sessionStorage.getItem(resumeKey)
-  const openDesk = (id, { restore = false } = {}) => {
+  const wantsInitialLibrary =
+    isClipPopup() || isClipSectionRequest() || isMeetingSectionRequest() || readLastMode() === 'library'
+  let autoRestored = !wantsInitialLibrary
+  const openDesk = (id, { restore = false, remember = true } = {}) => {
     resume = null
+    autoRestored = true
     if (!restore) {
-      const paper = /^library-paper-([a-f0-9]{24})$/.exec(id || '')
-      if (paper) sessionStorage.setItem('library.currentPaper', paper[1])
-      else sessionStorage.removeItem('library.currentPaper')
+      const paper = PAPER_SESSION_RE.exec(id || '')
+      if (paper) {
+        sessionStorage.setItem('library.currentPaper', paper[1])
+        sessionStorage.setItem('library.paperChat.' + paper[1], id)
+      } else sessionStorage.removeItem('library.currentPaper')
       sessionStorage.setItem('library.legacy', String(localStorage.getItem(modeKey(id)) === 'legacy'))
     }
+    if (remember) saveLastMode('library')
     sessionStorage.setItem(resumeKey, id || guest)
+    syncShellChrome(true)
     ctx.layout.selectPanel(panel)
   }
   const ordinary = (id) => {
     resume = null
+    autoRestored = true
     sessionStorage.removeItem(resumeKey)
+    sessionStorage.removeItem('library.legacy')
+    saveLastMode('ordinary')
     if (id) localStorage.setItem(modeKey(id), 'chat')
+    syncShellChrome(false)
     ctx.layout.selectPanel(null)
   }
   let previousPanel = ctx.layout.panelInfo.getSnapshot().activePanelId
-  ctx.effect(() =>
-    ctx.layout.panelInfo.subscribe(() => {
+  syncShellChrome(previousPanel === panel || wantsInitialLibrary)
+  ctx.effect(() => {
+    const unsubscribe = ctx.layout.panelInfo.subscribe(() => {
       const current = ctx.layout.panelInfo.getSnapshot().activePanelId
+      syncShellChrome(current === panel)
       if (previousPanel === panel && current !== panel) {
         resume = null
         sessionStorage.removeItem(resumeKey)
+        if (current === null) saveLastMode('ordinary')
+      } else if (current === panel) {
+        autoRestored = true
+        saveLastMode('library')
       }
       previousPanel = current
-    }),
-  )
-  // Auto-open Quick Clip floating panel (?view=clip) or full Web Workbench on clip/meeting tab.
-  if (isClipPopup() || isClipSectionRequest() || isMeetingSectionRequest()) {
+    })
+    return () => {
+      unsubscribe()
+      syncShellChrome(false)
+    }
+  })
+  // Auto-open Quick Clip floating panel (?view=clip), clip/meeting tab (#section=clip|meeting),
+  // or restore the user's last opened Library workspace across reloads/new tabs.
+  if (wantsInitialLibrary) {
     if (isClipSectionRequest()) {
       sessionStorage.setItem('library.pendingSection', 'clip')
     } else if (isMeetingSectionRequest()) {
       sessionStorage.setItem('library.pendingSection', 'meeting')
     }
-    queueMicrotask(() => {
+    const tryAutoOpen = () => {
+      if (autoRestored) return true
       try {
+        syncShellChrome(true)
         ctx.layout.selectPanel(panel)
+        autoRestored = true
+        return true
       } catch {
-        // ModeEntry effect also opens the panel as fallback
+        return false
+      }
+    }
+    queueMicrotask(() => {
+      if (!tryAutoOpen()) {
+        const off = ctx.slots.subscribe('main', () => {
+          if (tryAutoOpen()) off()
+        })
+        ctx.effect(() => off)
       }
     })
   }
+  // Persistent top-bar switcher inside ordinary DSH conversations (both blank hero and active chats).
+  ctx.slots.inject('conversation.header.leading', () =>
+    ctx.slots.register(
+      { name: 'conversation.header.leading' },
+      function OrdinaryWorkspaceSwitcher({ useSessions }) {
+        const sessionId = useSessions(
+          (s) => Object.values(s.byId).find((row) => row.retainedBy?.mainView > 0)?.id,
+        )
+        return (
+          <WorkspaceSwitcher
+            active="ordinary"
+            onOrdinary={() => {}}
+            onLibrary={() => openDesk(sessionId, { restore: true })}
+            compact
+          />
+        )
+      },
+    ),
+  )
+  // Also expose Library Workspace inside DSH's native sidebar panel list (visible in Ordinary / Plugins / Schedules).
+  ctx.slots.inject('sidebar.panellist', () =>
+    ctx.slots.register(
+      {
+        name: 'sidebar.panellist',
+        id: panel,
+        order: -10,
+        label: 'Library 工作台',
+      },
+      function LibrarySidebarPanelIcon({ size = 16 }) {
+        return <WorkspaceIcon kind="library" size={size} />
+      },
+    ),
+  )
   // Leave the built-in main.conversation completely owned by DSH. Its home
   // frame supplies the mode chooser alongside the native composer and picker.
   ctx.slots.inject('conversation.hero.frame', () =>
@@ -755,6 +852,10 @@ export function apply(ctx) {
             openDesk(sessionId, { restore: true })
             return
           }
+          if (!autoRestored) {
+            openDesk(sessionId, { restore: true })
+            return
+          }
           if (sessionId && !ctx.sessions.retainInfo(sessionId).getSnapshot().retainedBy.mainView) return
           if (resume === (sessionId || guest)) {
             openDesk(sessionId, { restore: true })
@@ -766,31 +867,13 @@ export function apply(ctx) {
             saved === 'legacy' ||
             saved === 'library' ||
             (!saved &&
-              (/^library-paper-[a-f0-9]{24}$/.test(sessionId) ||
-                /^library-(journal|notes|news|clip|meeting)-[a-f0-9-]{36}$/.test(sessionId) ||
+              (PAPER_SESSION_RE.test(sessionId) ||
+                /^library-(journal|notes|news|clip|meeting|survey)-[a-f0-9-]{36}$/.test(sessionId) ||
                 libraryChatKind(sessionId)))
           )
             openDesk(sessionId)
         }, [active, sessionId, blank])
-        if (!hero || active !== null) return null
-        return (
-          <div className="lw-modebar" role="group" aria-label="新会话模式">
-            <button
-              aria-pressed="true"
-              onClick={(e) =>
-                e.currentTarget
-                  .closest('[data-conversation-content]')
-                  ?.querySelector('[data-composer-input]')
-                  ?.focus()
-              }
-            >
-              普通对话
-            </button>
-            <button aria-pressed="false" onClick={() => openDesk(sessionId)}>
-              Library 工作台
-            </button>
-          </div>
-        )
+        return null
       },
     ),
   )
@@ -838,6 +921,8 @@ export function apply(ctx) {
             <AgentWorkspace
               legacy={legacy}
               ctx={ctx}
+              useSessions={props.useSessions}
+              useWorkspaces={props.useWorkspaces}
               SessionProvider={props.SessionProvider}
               renderSlot={props.renderSlot}
               historyChat={libraryChatKind(sessionId) ? sessionId : ''}
@@ -909,6 +994,7 @@ export function apply(ctx) {
         }, [connected, blank, sessionId])
         return (
           <Workbench
+            ctx={ctx}
             ordinary={() => ordinary(sessionId)}
             modern={props.modern}
             key={connected ? sessionId : guest}
