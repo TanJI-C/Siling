@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sqlite3
 import sys
 import uuid
@@ -13,6 +14,132 @@ from zoneinfo import ZoneInfo
 
 from backend.evolution.store import SQLiteStore
 from .service import NoteError, NotesService, STATES, TYPES
+
+FRONTMATTER_RE = re.compile(r"^\ufeff?---[ \t]*\r?\n(?:(.*?)\r?\n)?---[ \t]*(?:\r?\n|$)", re.DOTALL)
+DOC_TYPE_TO_NOTE_TYPE = {
+    "paper": "paper",
+    "idea": "idea",
+    "discussion": "discussion",
+    "knowledge": "knowledge",
+    "synthesis": "synthesis",
+    "topic": "synthesis",
+    "meeting": "discussion",
+    "daily_log": "discussion",
+    "reference": "discussion",
+}
+
+
+def _unquote_scalar(raw: str) -> str | None:
+    value = raw.strip()
+    if not value or value.lower() in {"null", "~"}:
+        return None
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        try:
+            decoded = json.loads(value)
+            return decoded if isinstance(decoded, str) else str(decoded)
+        except json.JSONDecodeError:
+            return value[1:-1]
+    if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
+        return value[1:-1].replace("''", "'")
+    return value
+
+
+def _parse_flow_list(raw: str) -> list[str]:
+    inner = raw.strip()[1:-1].strip()
+    if not inner:
+        return []
+    items: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    escaped = False
+    for ch in inner:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if quote == '"' and ch == "\\":
+            buf.append(ch)
+            escaped = True
+            continue
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            buf.append(ch)
+        elif ch == ",":
+            parsed = _unquote_scalar("".join(buf))
+            if parsed:
+                items.append(parsed)
+            buf = []
+        else:
+            buf.append(ch)
+    parsed = _unquote_scalar("".join(buf))
+    if parsed:
+        items.append(parsed)
+    return items
+
+
+def _parse_frontmatter(text: str) -> tuple[dict[str, object], str]:
+    match = FRONTMATTER_RE.match(text)
+    if not match:
+        return {}, text
+    block = match.group(1) or ""
+    body_without_fm = text[match.end():]
+    data: dict[str, object] = {}
+    lines = block.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        key_match = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*)[ \t]*:[ \t]*(.*)$", line)
+        if not key_match:
+            i += 1
+            continue
+        key, rest = key_match.group(1), key_match.group(2).strip()
+        i += 1
+        if rest in {">", ">-", ">+", "|", "|-", "|+"}:
+            folded = rest.startswith(">")
+            chunks: list[str] = []
+            while i < len(lines) and (not lines[i].strip() or lines[i][0] in (" ", "\t")):
+                chunks.append(lines[i].strip())
+                i += 1
+            joined = (" ".join(c for c in chunks if c) if folded else "\n".join(chunks)).strip()
+            data[key] = joined or None
+        elif rest.startswith("[") and rest.endswith("]"):
+            data[key] = _parse_flow_list(rest)
+        elif rest == "":
+            items: list[str] = []
+            while i < len(lines):
+                sub = lines[i]
+                if not sub.strip():
+                    i += 1
+                    continue
+                item_match = re.match(r"^[ \t]+-[ \t]+(.*)$", sub)
+                if item_match:
+                    parsed = _unquote_scalar(item_match.group(1))
+                    if parsed:
+                        items.append(parsed)
+                    i += 1
+                    continue
+                if sub[0] in (" ", "\t"):
+                    i += 1
+                    continue
+                break
+            data[key] = items if items else None
+        else:
+            data[key] = _unquote_scalar(rest)
+    return data, body_without_fm
+
+
+def _meta_list(meta: dict[str, object], key: str) -> list[str]:
+    value = meta.get(key)
+    if isinstance(value, list):
+        return [str(x).strip() for x in value if isinstance(x, str) and x.strip()]
+    if isinstance(value, str) and value.strip():
+        return [value.strip()]
+    return []
 
 
 def configure(subparsers) -> None:
@@ -47,6 +174,10 @@ def configure(subparsers) -> None:
     show = sub.add_parser("show")
     show.add_argument("note_id")
     show.add_argument("--revision", type=int)
+    read = sub.add_parser("read", help="Read note content for an application without regenerating Markdown views")
+    read.add_argument("note_ids", nargs="+")
+    read.add_argument("--revision", type=int)
+    read.add_argument("--max-chars", type=int, help="Return at most this many body characters per note")
     history = sub.add_parser("history")
     history.add_argument("note_id")
     sub.add_parser("overview")
@@ -60,7 +191,7 @@ def configure(subparsers) -> None:
     capture = sub.add_parser("import-markdown", help="Preview/capture a source Markdown file without moving it")
     capture.add_argument("--file", type=Path, required=True)
     capture.add_argument("--title")
-    capture.add_argument("--type", choices=TYPES, default="discussion")
+    capture.add_argument("--type", choices=TYPES, default=None)
     capture.add_argument("--topic", action="append", default=[])
     capture.add_argument("--paper-id", action="append", default=[])
     capture.add_argument("--apply", action="store_true")
@@ -77,6 +208,17 @@ def execute(args, service: NotesService) -> dict:
         return service.search(args.query, **{key: getattr(args, key) for key in (
             "type", "state", "topic", "project", "tag", "paper_id", "deleted", "limit", "offset"
         )})
+    if command == "read":
+        if args.max_chars is not None and args.max_chars < 0:
+            raise NoteError("invalid_input", "max-chars must be non-negative")
+        items = []
+        for note_id in args.note_ids:
+            note = service.get(note_id, args.revision)
+            body = note["body"]
+            excerpt = body[:args.max_chars]
+            items.append({key: note[key] for key in ("note_id", "revision", "title", "sources")} |
+                         {"body": excerpt, "truncated": len(excerpt) < len(body)})
+        return {"items": items}
     if command == "show":
         return service.show(args.note_id, args.revision)
     if command == "history":
@@ -116,11 +258,37 @@ def execute(args, service: NotesService) -> dict:
             return {"applied": False, "status": "already_imported" if same else "source_changed_review_required",
                     "note_id": current["note_id"], "revision": current["revision"],
                     "path": str(service.views / f"{current['note_id']}.md"), "source_path": str(path)}
-        lines = body.splitlines()
-        title = args.title or next((x.lstrip("# ").strip() for x in lines if x.strip()), path.stem)[:100]
-        fields = {"title": title, "body": body, "type": args.type, "state": "draft", "topics": args.topic,
-                  "paper_ids": args.paper_id, "sources": [{"kind": "file", "path": str(path), "label": path.name}],
-                  "authorship": "imported", "origin": {"channel": "file_import", "source_sha256": content_hash}}
+        meta, content_body = _parse_frontmatter(body)
+        lines = content_body.splitlines()
+        meta_title = " ".join(meta.get("title").split()) if isinstance(meta.get("title"), str) else ""
+        title = (
+            args.title
+            or meta_title
+            or next((x.lstrip("# ").strip() for x in lines if x.strip()), path.stem)
+        )[:100]
+        raw_type = meta.get("type") if isinstance(meta.get("type"), str) else ""
+        note_type = args.type or DOC_TYPE_TO_NOTE_TYPE.get(raw_type.strip().lower(), "discussion")
+        meta_summary = meta.get("retrieval_summary") or meta.get("summary")
+        summary = meta_summary.strip() if isinstance(meta_summary, str) else ""
+        topics = list(dict.fromkeys([*args.topic, *_meta_list(meta, "topics")]))
+        tags = list(dict.fromkeys(_meta_list(meta, "tags")))
+        paper_ids = list(dict.fromkeys(args.paper_id))
+        yaml_paper_id = meta.get("paper_id") if isinstance(meta.get("paper_id"), str) else ""
+        if yaml_paper_id and yaml_paper_id not in paper_ids and service.store.get_paper(yaml_paper_id) is not None:
+            paper_ids.append(yaml_paper_id)
+        fields = {
+            "title": title,
+            "summary": summary,
+            "body": body,
+            "type": note_type,
+            "state": "draft",
+            "topics": topics,
+            "tags": tags,
+            "paper_ids": paper_ids,
+            "sources": [{"kind": "file", "path": str(path), "label": path.name}],
+            "authorship": "imported",
+            "origin": {"channel": "file_import", "source_sha256": content_hash},
+        }
         if not args.apply:
             return {"applied": False, "status": "preview", "source_key": source_key, "fields": fields}
         return {"applied": True, **service.create(fields, request_id=args.request_id, source_key=source_key,

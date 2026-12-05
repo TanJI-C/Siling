@@ -1,13 +1,17 @@
 ---
+type: paper
 title: null
 short_title: null
 title_aliases: []
+paper_id: null
 authors: []
 paper_url: null
 code_url: null
 first_public_date: null
 venue: null
 year: null
+updated_at: null
+topics: []
 tags: []
 methods: []
 tasks: []

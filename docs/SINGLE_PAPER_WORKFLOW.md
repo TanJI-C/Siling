@@ -57,7 +57,7 @@ Codex 按问题、方法、实验、局限阅读正文，长文分批读取。�
 
 ## 4. 解读与交付
 
-默认中文，先给直观解释，再展开问题、贡献、方法、实验设置与结果、局限、研究启发。
+默认中文，严格遵循 [论文深度导读指南](PAPER_READING_GUIDE.md)（对应 `paper-reading` Skill）展开；先直观理解再进入严谨细节。
 按内容区分「论文事实」「模型推断」「待验证问题」；结论附真实 `paper_id`、
 `chunk_id` 和可用页码，没有页码时明确说明，不虚构定位。
 
@@ -65,8 +65,13 @@ Codex 按问题、方法、实验、局限阅读正文，长文分批读取。�
 论文自定义的任务、指标、模块等明确标注，不视为行业通用词。原文未给全称时不猜，
 必要时用小例子解释输入输出或指标意义。每篇解读及最终摘要均能独立读懂。
 
-笔记开头同时提供「原文」「官方 PDF」（可用时）和「本地 Markdown 正文」链接，
-本地链接使用真实文件的绝对路径；缺失项明确标注，不用笔记或 JSON 冒充正文。
+笔记开头按 [统一 Markdown 笔记格式与元信息规范](NOTE_METADATA_SPEC.md) 写入合法的
+Layer 0 YAML Frontmatter（`type: paper`，带已核实的 `paper_id`、`title`、
+`retrieval_summary`、`retrieval_keywords`、`retrieval_questions`、`research_problems` 等；
+未知标量填 `null`，未知列表填 `[]`），并在正文开头同时提供「原文」「官方 PDF」（可用时）
+和「本地 Markdown 正文」链接，本地链接使用真实文件的绝对路径；缺失项明确标注，不用笔记或
+JSON 冒充正文。生成完整精读归档笔记时，遵循 [论文精读笔记写作规范](PAPER_NOTE_GUIDE.md) 与 [论文精读笔记模板](PAPER_NOTE_TEMPLATE.md)（对应 `paper-reading-note` Skill），保留
+`## 1. First Impression` 与 `## 2. Key Insights` 分层结构。
 完整解读保存至 `data/output/readings/<safe-paper-id>/<北京时间日期时间含微秒>/reading.md`。
 `safe-paper-id` 将非字母数字及 `._-` 字符替换成 `_`，使用同一目录内元数据核对身份。
 创建全新运行目录，冲突时加随机后缀。后续解读保留历史版本。
