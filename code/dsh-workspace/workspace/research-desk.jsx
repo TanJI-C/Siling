@@ -4,6 +4,7 @@ import { ClipView, clipApi } from './clip-view.jsx'
 import { JournalView, NOTES_SPACE, PaperJournalLinks } from './journal-view.jsx'
 import { NewsView } from './news-view.jsx'
 import { PromptsView } from './prompts-view.jsx'
+import { SurveyView } from './survey-view.jsx'
 import { PromptInspectBanner, PromptPin, usePromptInspector } from './prompt-inspector.jsx'
 import { Markdown } from './markdown.jsx'
 import { PrimaryConversation, useAgentPage } from './agent-workspace.jsx'
@@ -1808,6 +1809,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
   const fromNotes = /^library-notes-[a-f0-9-]{36}$/.test(workspaceSession)
   const fromNews = /^library-news-[a-f0-9-]{36}$/.test(workspaceSession)
   const fromClip = /^library-clip-[a-f0-9-]{36}$/.test(workspaceSession)
+  const fromSurvey = /^library-survey-([a-f0-9-]{36})$/.exec(workspaceSession)
   const [section, setSection] = useState(() => {
     const pendingSection = sessionStorage.getItem('library.pendingSection')
     if (pendingSection) {
@@ -1830,7 +1832,9 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
           ? 'news'
           : fromClip
             ? 'clip'
-            : sessionStorage.getItem(areaKey) || 'papers'
+            : fromSurvey
+              ? 'survey'
+              : sessionStorage.getItem(areaKey) || 'papers'
   })
   const [clipEnabled, setClipEnabled] = useState(true)
   const [clipCount, setClipCount] = useState(0)
@@ -1839,6 +1843,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
   const notes = section === 'notes'
   const news = section === 'news'
   const clip = section === 'clip'
+  const survey = section === 'survey'
   const prompts = section === 'prompts'
   const [newsChat] = useState(() => {
     if (fromNews) return workspaceSession
@@ -1863,9 +1868,9 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
   })
   const { select: selectAgent, registerSearchChat, primaryVisible } = useAgentPage(
     folder,
-    news ? '资讯对话' : journal ? '日志对话' : notes ? '笔记对话' : clip ? '剪藏对话' : prompts ? '' : id ? '论文对话' : '',
-    journal || notes || news ? undefined : clip ? true : prompts ? false : Boolean(id),
-    !journal && !notes && !news && !clip && !prompts && id && tab === 'PDF' ? 'docked' : 'floating',
+    survey ? '调研对话' : news ? '资讯对话' : journal ? '日志对话' : notes ? '笔记对话' : clip ? '剪藏对话' : prompts ? '' : id ? '论文对话' : '',
+    journal || notes || news || survey ? undefined : clip ? true : prompts ? false : Boolean(id),
+    !journal && !notes && !news && !clip && !survey && !prompts && id && tab === 'PDF' ? 'docked' : 'floating',
   )
   const search = useCatalogSearch({ ctx, binding, folder, registerSearchChat })
   const inspector = usePromptInspector()
@@ -2006,6 +2011,11 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
           area('clip')
           return ''
         }
+        if (nav.section === 'survey') {
+          area('survey')
+          if (nav.assistantTab) setTimeout(() => selectAgent(nav.assistantTab), 80)
+          return ''
+        }
         if (nav.paper) {
           const targetId = id || cards?.[0]?.id
           if (!targetId) {
@@ -2023,17 +2033,21 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
       },
     })
   }, [inspector, id, cards, stage, selectAgent, search])
-  async function compare() {
+  async function compareByIds(paperIds) {
+    if (!Array.isArray(paperIds) || paperIds.length < 2) return
     try {
       await api(binding, 'matrix', {
-        paper: selected[0],
-        papers: selected,
+        paper: paperIds[0],
+        papers: paperIds,
         dimensions: ['研究问题', '技术机制', '实验协议与依据', '实质增量与局限'],
       })
-      open(selected[0], '比较')
+      open(paperIds[0], '比较')
     } catch (e) {
       setError(e.message)
     }
+  }
+  async function compare() {
+    await compareByIds(selected)
   }
   return (
     <>
@@ -2055,6 +2069,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
             </button>
           )}
           <button aria-current={news ? 'page' : undefined} onClick={() => area('news')}>每日资讯</button>
+          <button aria-current={survey ? 'page' : undefined} onClick={() => area('survey')}>深度调研</button>
           <button aria-current={prompts ? 'page' : undefined} onClick={() => area('prompts')}>Prompt 管理</button>
         </nav>
         <div className="rd-tools">
@@ -2098,6 +2113,21 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
               else home(stages[0])
               inspector.startInspect()
             }}
+          />
+        ) : survey ? (
+          <SurveyView
+            binding={binding}
+            folder={folder}
+            ctx={ctx}
+            SessionProvider={SessionProvider}
+            renderSlot={renderSlot}
+            initialSurveyId={fromSurvey?.[1] || ''}
+            openPaper={open}
+            openJournal={openJournal}
+            openNotes={openNotes}
+            refreshCatalog={refresh}
+            comparePapers={compareByIds}
+            openAssistant={() => selectAgent('main')}
           />
         ) : news ? (
           <NewsView {...{binding,folder,ctx,SessionProvider,renderSlot,primaryVisible}} chat={newsChat} existing={fromNews} discuss={() => selectAgent('main')}/>
