@@ -1,0 +1,4 @@
+interface:
+  display_name: "资料与会议整理成 Markdown"
+  short_description: "完整转写图文表格，按场次归并会议材料，提炼有出处的科研判断并保留行动项"
+  default_prompt: "用 $source-to-markdown 把这些资料整理成 Markdown，保留图表；同场会议合写一份纪要，科研讨论保留关键论据、未决问题和行动项。"

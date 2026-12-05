@@ -314,6 +314,20 @@ class NotesCLITests(unittest.TestCase):
         self.assertEqual(value["ok"], ok)
         return value["data"] if ok else value["error"]
 
+    def test_content_reads_batch_and_pin_revisions_without_rebuilding_views(self):
+        ids = [self.run_cli("create", "--file", "-", input=json.dumps(
+            {"title": title, "body": title + "正文", "type": "paper"}
+        ))["note"]["note_id"] for title in ("甲", "乙")]
+        self.run_cli("append", ids[0], "--revision", "1", "--file", "-", input="更新")
+        path = Path(self.run_cli("show", ids[0])["path"])
+        path.unlink()
+        items = self.run_cli("read", *ids, "--max-chars", "1")["items"]
+        self.assertEqual([(n["note_id"], n["body"], n["truncated"]) for n in items],
+                         [(ids[0], "甲", True), (ids[1], "乙", True)])
+        old = self.run_cli("read", ids[0], "--revision", "1")["items"][0]
+        self.assertEqual((old["body"], old["revision"], old["truncated"]), ("甲正文", 1, False))
+        self.assertFalse(path.exists())
+
     def test_chat_capture_find_append_undo_export_and_custom_db_isolation(self):
         result = self.run_cli("create", "--file", "-", "--request-id", "capture",
                               input=json.dumps({"title": "聊天里的知识点", "body": "原始解释", "type": "knowledge"}))
@@ -347,6 +361,41 @@ class NotesCLITests(unittest.TestCase):
         self.assertEqual(changed["status"], "source_changed_review_required")
         self.assertEqual(self.run_cli("overview")["total"], 1)
         self.assertIn("现有内容", self.run_cli("show", first["note"]["note_id"])["note"]["body"])
+
+    def test_markdown_import_extracts_unified_frontmatter_metadata(self):
+        source = self.root / "ContactHarness.md"
+        source.write_text(
+            "---\n"
+            "type: paper\n"
+            "title: \"Contact Harness: Enabling VLM Agents\"\n"
+            "paper_id: \"arxiv:2611.29377\"\n"
+            "topics:\n"
+            "  - \"具身智能体与机器人操作\"\n"
+            "tags: [embodied_ai, contact_control]\n"
+            "retrieval_summary: >-\n"
+            "  用文本 Skill 与笛卡尔阻抗控制支撑冻结 VLM 完成接触密集操作。\n"
+            "  核心边界在于消融口径与观测预算差异。\n"
+            "---\n\n"
+            "## 1. First Impression\n\n**Problem**\n接触操作。\n",
+            encoding="utf-8",
+        )
+        preview = self.run_cli("import-markdown", "--file", str(source))
+        self.assertFalse(preview["applied"])
+        fields = preview["fields"]
+        self.assertEqual(fields["title"], "Contact Harness: Enabling VLM Agents")
+        self.assertEqual(fields["type"], "paper")
+        self.assertEqual(fields["topics"], ["具身智能体与机器人操作"])
+        self.assertEqual(fields["tags"], ["embodied_ai", "contact_control"])
+        self.assertIn("笛卡尔阻抗控制", fields["summary"])
+        self.assertEqual(fields["paper_ids"], [])
+        applied = self.run_cli("import-markdown", "--file", str(source), "--topic", "额外主题", "--apply")
+        self.assertTrue(applied["applied"])
+        note = applied["note"]
+        self.assertEqual(note["type"], "paper")
+        self.assertEqual(note["topics"], ["额外主题", "具身智能体与机器人操作"])
+        self.assertEqual(note["tags"], ["embodied_ai", "contact_control"])
+        self.assertIn("笛卡尔阻抗控制", note["summary"])
+        self.assertTrue(note["body"].startswith("---\n"))
 
 
 if __name__ == "__main__":

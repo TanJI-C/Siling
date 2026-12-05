@@ -1,6 +1,8 @@
 # 正文与聊天呈现
 
-## 正文规则
+## 统一元信息与正文规则
+
+向仓库生成独立 Markdown 笔记（或将论文精读 / 专题综述写入笔记库）时，遵循 `docs/NOTE_METADATA_SPEC.md` 的 Layer 0 统一元信息契约：使用 `snake_case` YAML Frontmatter，至少保持 `type`、`title`、`topics`、`tags`、`research_problems`、`retrieval_summary`、`retrieval_keywords`、`retrieval_questions` 键名稳定；存入 `notes` CLI 时同步填写 `summary`（对应 `retrieval_summary`）、`topics`、`tags`、`paper_ids` 与 `sources`。
 
 标题用清楚的问题或概念；临时讨论可加日期。保存事实、推演和当时未解决的问题，不把“以后可以试试”改写为“已验证有效”。没有内容的模板栏目直接省略。
 

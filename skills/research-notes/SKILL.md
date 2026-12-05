@@ -40,7 +40,7 @@ python3 /Users/tanji/.codex/skills/research-notes/scripts/notes.py --help
 2. 新建时选类型：待验证的新方案用 `idea`，推演过程用 `discussion`，能独立解释的概念用 `knowledge`，围绕已识别论文的解读用 `paper`，跨笔记综合用 `synthesis`。来不及整理可直接 `inbox`；已形成清楚正文可 `organized`，不能因此宣称观点已核验。
 3. 用 `overview` 和必要的 `search` 复用已有主题/项目名称。不要为了保存要求用户先分类；信息不足的维度留空。只有明确更新意图才更新相似笔记，不因主题相同覆盖旧记录。
 4. 更新先 `show`，使用完整 note_id 与当前 revision。代词指向本轮刚保存的笔记时直接采用；跨轮先搜索。确有多个同样合理的目标时给 2–3 个候选问一句，不猜测覆盖。
-5. 使用合适的正文结构，参考 [写作与聊天回执](references/writing.md)。正文是整理后的独立文章，不是工具日志；用户原话、模型推断、论文证据适当地分开。正文不重复写顶层标题，标题由视图生成。
+5. 使用合适的正文结构，参考 [写作与聊天回执](references/writing.md) 与全库统一规范 `docs/NOTE_METADATA_SPEC.md`。正文是整理后的独立文章，不是工具日志；用户原话、模型推断、论文证据适当地分开。普通笔记正文不重复写顶层标题，标题由视图生成；论文笔记或导出独立 `.md` 时保持统一 Layer 0 YAML Frontmatter 键名，并把 `retrieval_summary`、`topics`、`tags`、`paper_ids` 同步填入 JSON 字段。
 6. 将字段写入 `data/tmp/` 下唯一 JSON 输入文件，通过 `create/update` 保存；补充正文用 `append` 的 Markdown 文件。用文件工具或正确的 shell 引用，不能把用户正文直接拼入 shell。每次写操作分配一个 request_id，重试复用该 ID 和同一份输入；独立操作用新 ID。
 7. 检查返回 `ok`、`saved`、实际路径与版本。如果 `view_error`，正文已保存，说明阅读视图失败并尝试一次 `rebuild`；不要重建重复笔记。失败时保留输入与现有笔记，给出具体失败步骤。
 8. 仅在成功后给简短回执，使用真实文件绝对路径链接。长文可用 `open_in_codex` 打开真实笔记；普通保存不强制抢占用户面板。

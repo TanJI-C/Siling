@@ -26,7 +26,8 @@ Before a cross-module change, read:
 - `docs/ARCHITECTURE.md` for data flow and ownership;
 - `docs/INTERFACES.md` for backend/API contracts;
 - `docs/DIRECTORY_STRUCTURE.md` for storage layout;
-- `skills/research-library/SKILL.md` for the local paper-reading contract.
+- `skills/research-library/SKILL.md` for local library responsibilities, safety
+  boundaries, and doc/skill routing.
 
 The worktree is intentionally in progress at handoff and contains existing
 uncommitted user changes. Treat them as user-owned: inspect `git diff` before
@@ -36,8 +37,30 @@ worktree.
 ## Single-Paper Reading
 
 When a user sends a new paper PDF or link for explanation or import, follow
-`docs/SINGLE_PAPER_WORKFLOW.md`. Use Codex for reading and interpretation,
-existing CLI interfaces for preparation, and independent local reading notes.
+`docs/SINGLE_PAPER_WORKFLOW.md` and `docs/PAPER_READING_GUIDE.md` (via
+`skills/paper-reading/`). Use Codex for reading and interpretation, existing
+CLI interfaces for preparation, and independent local reading notes.
+
+## Unified Markdown Note Format & Metadata
+
+All Agent-summarized or Agent-generated Markdown notes across this repository
+(paper reading notes, `具身学习日志/` topic/meeting/reference/daily notes,
+research notes, and synthesis reports) must follow
+`docs/NOTE_METADATA_SPEC.md`:
+- Include valid `snake_case` Layer 0 YAML Frontmatter at line 1 using the
+  shared retrieval fields (`type`, `title`, `topics`, `tags`,
+  `research_problems`, `retrieval_summary`, `retrieval_keywords`,
+  `retrieval_questions`, etc.) plus type-specific extensions.
+- Keep a single authoritative document per concern and reference it rather than
+  repeating rules:
+  - 5-section deep paper reading: `docs/PAPER_READING_GUIDE.md` (used by
+    `skills/paper-reading/`);
+  - Full layered paper reading notes & cross-paper comparisons:
+    `docs/PAPER_NOTE_GUIDE.md` + `docs/PAPER_NOTE_TEMPLATE.md` (used by
+    `skills/paper-reading-note/`).
+- Different topics and document types keep their own appropriate body
+  structure while preserving evidence boundaries (`Source facts` /
+  `Model inferences` / `Unverified questions`) and progressive retrieval.
 
 ## Personal Reading Queue
 

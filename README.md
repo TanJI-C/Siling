@@ -262,6 +262,8 @@ reports, paper lists, and reason-aware “少看” feedback; grouped/collapsibl
 library views with insight and
 annotation filters; PDF processing and Markdown/chunk reading; likes, saves,
 marks, notes, highlights, and per-paper structured insights; cross-paper
-idea/insight discussion; and scoped editable preference memory. The CodeX skill
-is in `skills/research-library/` and uses the same API/CLI contracts for
-grounded paper conversations.
+idea/insight discussion; and scoped editable preference memory. The repository
+skills live under `skills/`: `research-library` covers local API/CLI operations
+and routing, `paper-reading` points to `docs/PAPER_READING_GUIDE.md`, and
+`paper-reading-note` points to `docs/PAPER_NOTE_GUIDE.md` and
+`docs/PAPER_NOTE_TEMPLATE.md`.
