@@ -585,6 +585,8 @@ function DirectSaveDrawer({ binding, basket, busy, onQuickSave, onClose }) {
 export function ClipView({
   binding,
   ctx,
+  chatOverride = '',
+  onActiveChatChange,
   SessionProvider,
   renderSlot,
   compact = false,
@@ -769,9 +771,13 @@ export function ClipView({
     else if (receipt.target === 'journal') onOpenJournal?.(receipt.id)
   }
 
+  const resolvedChatId = chatOverride || basket?.chatSessionId || ''
+  useEffect(() => {
+    if (resolvedChatId) onActiveChatChange?.(resolvedChatId)
+  }, [resolvedChatId, onActiveChatChange])
   const chatSession = useMemo(
-    () => (basket?.chatSessionId && root ? { id: basket.chatSessionId, root } : null),
-    [basket?.chatSessionId, root],
+    () => (resolvedChatId && root ? { id: resolvedChatId, root } : null),
+    [resolvedChatId, root],
   )
 
   return (
