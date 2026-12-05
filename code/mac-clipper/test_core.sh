@@ -7,9 +7,9 @@ rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
 
 SDK_PATH="$(xcrun --show-sdk-path)"
-TARGET="arm64-apple-macosx13.0"
+TARGET="arm64-apple-macosx14.2"
 if [[ "$(uname -m)" == "x86_64" ]]; then
-  TARGET="x86_64-apple-macosx13.0"
+  TARGET="x86_64-apple-macosx14.2"
 fi
 
 VFS_FLAGS=()
@@ -45,6 +45,8 @@ CORE_SOURCES=(
   "$SCRIPT_DIR/Sources/QuickClipCore/SourceDetector.swift"
   "$SCRIPT_DIR/Sources/QuickClipCore/ClipboardSnapshot.swift"
   "$SCRIPT_DIR/Sources/QuickClipCore/DshClient.swift"
+  "$SCRIPT_DIR/Sources/QuickClipCore/MeetingRecorder.swift"
+  "$SCRIPT_DIR/Sources/QuickClipCore/RecorderBridgeServer.swift"
 )
 
 swiftc \
@@ -69,6 +71,9 @@ swiftc \
   "$SCRIPT_DIR/Tests/QuickClipCoreTests/QuickClipCoreTests.swift" \
   -framework AppKit \
   -framework ApplicationServices \
+  -framework AVFoundation \
+  -framework CoreAudio \
+  -framework AudioToolbox \
   -o "$OUT_DIR/QuickClipCoreTests"
 
 "$OUT_DIR/QuickClipCoreTests"

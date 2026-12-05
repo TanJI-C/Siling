@@ -10,6 +10,7 @@ const KIND_META = {
   notes: { label: '笔记', titleFallback: '笔记对话' },
   news: { label: '资讯', titleFallback: '资讯对话' },
   clip: { label: '剪藏', titleFallback: '剪藏对话' },
+  meeting: { label: '会议', titleFallback: '会议助手' },
   survey: { label: '调研', titleFallback: '深度调研' },
   search: { label: '检索', titleFallback: '检索对话' },
   add: { label: '待读', titleFallback: '新增待读' },
@@ -28,7 +29,7 @@ export function classifyLibrarySession(id) {
     }
   }
   const m =
-    /^library-(catalog|general|journal|notes|news|clip|survey|search|add|organize)-([a-f0-9-]{36})$/.exec(id)
+    /^library-(catalog|general|journal|notes|news|clip|meeting|survey|search|add|organize)-([a-f0-9-]{36})$/.exec(id)
   if (!m) return null
   return {
     kind: m[1],

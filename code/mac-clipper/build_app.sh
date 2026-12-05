@@ -14,9 +14,9 @@ rm -rf "$OBJ_DIR"
 mkdir -p "$OBJ_DIR" "$MACOS_DIR"
 
 SDK_PATH="$(xcrun --show-sdk-path)"
-TARGET="arm64-apple-macosx13.0"
+TARGET="arm64-apple-macosx14.2"
 if [[ "$(uname -m)" == "x86_64" ]]; then
-  TARGET="x86_64-apple-macosx13.0"
+  TARGET="x86_64-apple-macosx14.2"
 fi
 
 VFS_FLAGS=()
@@ -53,12 +53,15 @@ CORE_SOURCES=(
   "$SCRIPT_DIR/Sources/QuickClipCore/SourceDetector.swift"
   "$SCRIPT_DIR/Sources/QuickClipCore/ClipboardSnapshot.swift"
   "$SCRIPT_DIR/Sources/QuickClipCore/DshClient.swift"
+  "$SCRIPT_DIR/Sources/QuickClipCore/MeetingRecorder.swift"
+  "$SCRIPT_DIR/Sources/QuickClipCore/RecorderBridgeServer.swift"
 )
 
 APP_SOURCES=(
   "$SCRIPT_DIR/Sources/QuickClipApp/HotKeyManager.swift"
   "$SCRIPT_DIR/Sources/QuickClipApp/ToastHUD.swift"
   "$SCRIPT_DIR/Sources/QuickClipApp/FloatingPanel.swift"
+  "$SCRIPT_DIR/Sources/QuickClipApp/FloatingDock.swift"
   "$SCRIPT_DIR/Sources/QuickClipApp/AppDelegate.swift"
   "$SCRIPT_DIR/Sources/QuickClipApp/main.swift"
 )
@@ -91,6 +94,9 @@ swiftc \
   -framework WebKit \
   -framework Carbon \
   -framework ApplicationServices \
+  -framework AVFoundation \
+  -framework CoreAudio \
+  -framework AudioToolbox \
   -o "$MACOS_DIR/${APP_NAME}"
 
 chmod +x "$MACOS_DIR/${APP_NAME}"
@@ -104,7 +110,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
   <key>CFBundleDevelopmentRegion</key>
   <string>zh_CN</string>
   <key>CFBundleDisplayName</key>
-  <string>Library 随手剪藏</string>
+  <string>Library 悬浮助手</string>
   <key>CFBundleExecutable</key>
   <string>LibraryQuickClip</string>
   <key>CFBundleIdentifier</key>
@@ -120,7 +126,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
   <key>CFBundleVersion</key>
   <string>1</string>
   <key>LSMinimumSystemVersion</key>
-  <string>13.0</string>
+  <string>14.2</string>
   <key>LSUIElement</key>
   <true/>
   <key>NSAppTransportSecurity</key>
@@ -129,7 +135,11 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <true/>
   </dict>
   <key>NSAppleEventsUsageDescription</key>
-  <string>Library 随手剪藏需要读取浏览器当前标签页 URL，以便在收集的讨论片段中保留来源链接。</string>
+  <string>Library 悬浮助手需要读取浏览器当前标签页 URL，以便在收集的讨论片段中保留来源链接。</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Library 悬浮助手需要访问麦克风，用于录制您在会议讨论中的发言音轨。</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>Library 悬浮助手需要系统音频录制权限，用于免虚拟声卡抓取线上会议对方的语音音轨。</string>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>

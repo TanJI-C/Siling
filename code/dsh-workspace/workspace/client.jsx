@@ -628,6 +628,14 @@ const isClipSectionRequest = () => {
     return false
   }
 }
+const isMeetingSectionRequest = () => {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    return params.get('section') === 'meeting' || window.location.hash === '#section=meeting'
+  } catch {
+    return false
+  }
+}
 export const inject = ['slots', 'uiWorkspace', 'workspaces', 'layout', 'sessions', 'modelDirectories']
 export function apply(ctx) {
   const guest = browserId()
@@ -659,7 +667,7 @@ export function apply(ctx) {
   // its desk on a page reload, never just because its id was seen before.
   let resume = sessionStorage.getItem(resumeKey)
   const wantsInitialLibrary =
-    isClipPopup() || isClipSectionRequest() || readLastMode() === 'library'
+    isClipPopup() || isClipSectionRequest() || isMeetingSectionRequest() || readLastMode() === 'library'
   let autoRestored = !wantsInitialLibrary
   const openDesk = (id, { restore = false, remember = true } = {}) => {
     resume = null
@@ -708,11 +716,13 @@ export function apply(ctx) {
       syncShellChrome(false)
     }
   })
-  // Auto-open Quick Clip floating panel (?view=clip), clip tab (#section=clip),
+  // Auto-open Quick Clip floating panel (?view=clip), clip/meeting tab (#section=clip|meeting),
   // or restore the user's last opened Library workspace across reloads/new tabs.
   if (wantsInitialLibrary) {
     if (isClipSectionRequest()) {
       sessionStorage.setItem('library.pendingSection', 'clip')
+    } else if (isMeetingSectionRequest()) {
+      sessionStorage.setItem('library.pendingSection', 'meeting')
     }
     const tryAutoOpen = () => {
       if (autoRestored) return true
@@ -791,6 +801,7 @@ export function apply(ctx) {
         const active = usePanelInfo((s) => s.activePanelId)
         const blank = useSessions((s) => (sessionId ? s.byId[sessionId]?.blank : undefined))
         const seenClipFocus = useRef(null)
+        const seenMeetingFocus = useRef(null)
         useEffect(() => {
           if (active !== null) return
           let alive = true
@@ -810,6 +821,21 @@ export function apply(ctx) {
                 seenClipFocus.current = res.focusSeq
               })
               .catch(() => {})
+            fetch('api/library.meeting', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ session: guest, op: 'recordStatus' }),
+            })
+              .then((r) => (r.ok ? r.json() : null))
+              .then((res) => {
+                if (!alive || !res || typeof res.focusSeq !== 'number') return
+                if (seenMeetingFocus.current !== null && res.focusSeq > seenMeetingFocus.current) {
+                  sessionStorage.setItem('library.pendingSection', 'meeting')
+                  openDesk(sessionId, { restore: true })
+                }
+                seenMeetingFocus.current = res.focusSeq
+              })
+              .catch(() => {})
           }
           checkClipFocus()
           window.addEventListener('focus', checkClipFocus)
@@ -820,8 +846,9 @@ export function apply(ctx) {
         }, [active, sessionId])
         useEffect(() => {
           if (active !== null) return
-          if (isClipPopup() || isClipSectionRequest()) {
+          if (isClipPopup() || isClipSectionRequest() || isMeetingSectionRequest()) {
             if (isClipSectionRequest()) sessionStorage.setItem('library.pendingSection', 'clip')
+            else if (isMeetingSectionRequest()) sessionStorage.setItem('library.pendingSection', 'meeting')
             openDesk(sessionId, { restore: true })
             return
           }
@@ -841,7 +868,7 @@ export function apply(ctx) {
             saved === 'library' ||
             (!saved &&
               (PAPER_SESSION_RE.test(sessionId) ||
-                /^library-(journal|notes|news|clip|survey)-[a-f0-9-]{36}$/.test(sessionId) ||
+                /^library-(journal|notes|news|clip|meeting|survey)-[a-f0-9-]{36}$/.test(sessionId) ||
                 libraryChatKind(sessionId)))
           )
             openDesk(sessionId)
