@@ -766,14 +766,24 @@ single-paper review `save` receipt return the missing retrieval fields for the
 submitted body. These diagnostics allow partial and historical notes to be saved.
 
 `POST /api/library.catalog-search` accepts `start` with the workspace session,
-a new Library search chat, stage and query. Explicit field filters bound the
-candidate snapshot. Free text is the semantic question. The chat-scoped tool
-`library_catalog_search` pages candidates with `candidates` and accepts ordered
-unique candidate IDs with reasons through `rank`. The originating workspace
-polls `status` for pending, ready (including empty matches), canceled, or failed
-results, and may send `cancel` to abort an in-flight search agent and fence late
-rankings. Search snapshots are kept in Host memory. Native conversation history
-is retained by DSH.
+a Library search chat ID, stage, query, and optional `strategy`
+(`auto` | `hierarchical` | `compact`). Explicit field filters bound the
+candidate snapshot; free text is the semantic question. When `ctx.llm` resolves
+a direct route, the Host runs structured retrieval directly (1-pass deduplicated
+compact digest when ≤80 candidates and ≤28k chars under `auto`, or two-stage
+hierarchical L1 index coarse screening → selective L2 detail fine ranking for
+larger scopes or explicit `hierarchical`), avoiding full coding-agent session
+overhead and reporting live phase/token/latency `stats`. Clicking
+"查看检索对话" lazily creates/connects the DSH chat session with the ranked
+search context injected via `library:catalog-search`. The chat-scoped tool
+`library_catalog_search` exposes `index` (compact L1 rows, up to 80/page),
+`details` (batch deduplicated L2 notes by short or full IDs), `candidates`
+(deduplicated fallback), and `rank` (accepting short or full IDs with Chinese
+reasons). The originating workspace polls `status` for pending, ready
+(including empty matches), canceled, or failed results, and may send `cancel`
+to abort an in-flight direct LLM stream or agent turn and fence late rankings.
+Search snapshots are kept in Host memory; native conversation history is
+retained by DSH when opened.
 
 `POST /api/library.prompts` serves the Library Prompt & Skill management page
 (`code/dsh-workspace/workspace/prompts.mjs`, `prompt-visuals.jsx`,
