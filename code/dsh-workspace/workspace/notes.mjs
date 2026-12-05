@@ -35,7 +35,7 @@ export function notesCli(root, args, storage, payload) {
       },
     )
     child.stdin.on('error', () => {})
-    child.stdin.end(payload ? JSON.stringify(payload) : undefined)
+    child.stdin.end(payload === undefined ? undefined : typeof payload === 'string' ? payload : JSON.stringify(payload))
   })
 }
 

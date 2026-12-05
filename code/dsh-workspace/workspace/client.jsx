@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react'
 import { Markdown } from './markdown.jsx'
+import { ClipView } from './clip-view.jsx'
 import { ResearchDesk } from './research-desk.jsx'
 import { ReadingList } from './queue-view.jsx'
 import { AgentWorkspace, PrimaryConversation, libraryChatKind, useAgentPage } from './agent-workspace.jsx'
@@ -603,6 +604,22 @@ const browserId = () => {
   }
   return id
 }
+const isClipPopup = () => {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    return params.get('view') === 'clip' || window.location.hash === '#library-clip'
+  } catch {
+    return false
+  }
+}
+const isClipSectionRequest = () => {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    return params.get('section') === 'clip' || window.location.hash === '#section=clip'
+  } catch {
+    return false
+  }
+}
 export const inject = ['slots', 'uiWorkspace', 'workspaces', 'layout', 'sessions', 'modelDirectories']
 export function apply(ctx) {
   const guest = browserId()
@@ -640,6 +657,19 @@ export function apply(ctx) {
       previousPanel = current
     }),
   )
+  // Auto-open Quick Clip floating panel (?view=clip) or full Web Workbench on clip tab (#section=clip).
+  if (isClipPopup() || isClipSectionRequest()) {
+    if (isClipSectionRequest()) {
+      sessionStorage.setItem('library.pendingSection', 'clip')
+    }
+    queueMicrotask(() => {
+      try {
+        ctx.layout.selectPanel(panel)
+      } catch {
+        // ModeEntry effect also opens the panel as fallback
+      }
+    })
+  }
   // Leave the built-in main.conversation completely owned by DSH. Its home
   // frame supplies the mode chooser alongside the native composer and picker.
   ctx.slots.inject('conversation.hero.frame', () =>
@@ -663,8 +693,41 @@ export function apply(ctx) {
       function ModeEntry({ hero, sessionId, useSessions, usePanelInfo }) {
         const active = usePanelInfo((s) => s.activePanelId)
         const blank = useSessions((s) => (sessionId ? s.byId[sessionId]?.blank : undefined))
+        const seenClipFocus = useRef(null)
         useEffect(() => {
           if (active !== null) return
+          let alive = true
+          const checkClipFocus = () => {
+            fetch('api/library.clip', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ session: guest, op: 'view' }),
+            })
+              .then((r) => (r.ok ? r.json() : null))
+              .then((res) => {
+                if (!alive || !res || typeof res.focusSeq !== 'number') return
+                if (seenClipFocus.current !== null && res.focusSeq > seenClipFocus.current) {
+                  sessionStorage.setItem('library.pendingSection', 'clip')
+                  openDesk(sessionId, { restore: true })
+                }
+                seenClipFocus.current = res.focusSeq
+              })
+              .catch(() => {})
+          }
+          checkClipFocus()
+          window.addEventListener('focus', checkClipFocus)
+          return () => {
+            alive = false
+            window.removeEventListener('focus', checkClipFocus)
+          }
+        }, [active, sessionId])
+        useEffect(() => {
+          if (active !== null) return
+          if (isClipPopup() || isClipSectionRequest()) {
+            if (isClipSectionRequest()) sessionStorage.setItem('library.pendingSection', 'clip')
+            openDesk(sessionId, { restore: true })
+            return
+          }
           if (sessionId && !ctx.sessions.retainInfo(sessionId).getSnapshot().retainedBy.mainView) return
           if (resume === (sessionId || guest)) {
             openDesk(sessionId, { restore: true })
@@ -677,7 +740,7 @@ export function apply(ctx) {
             saved === 'library' ||
             (!saved &&
               (/^library-paper-[a-f0-9]{24}$/.test(sessionId) ||
-                /^library-(journal|notes|news)-[a-f0-9-]{36}$/.test(sessionId) ||
+                /^library-(journal|notes|news|clip)-[a-f0-9-]{36}$/.test(sessionId) ||
                 libraryChatKind(sessionId)))
           )
             openDesk(sessionId)
@@ -727,6 +790,21 @@ export function apply(ctx) {
           if (sessionId && ctx.sessions.list.getSnapshot().byId[sessionId]?.blank === false)
             localStorage.setItem(modeKey(sessionId), 'library')
           setLegacy(false)
+        }
+        if (isClipPopup()) {
+          return (
+            <PromptInspectorProvider>
+              <div className="lw-root qc-popup-root" data-library-workspace data-clip-popup="true">
+                <ClipView
+                  binding={guest}
+                  ctx={ctx}
+                  SessionProvider={props.SessionProvider}
+                  renderSlot={props.renderSlot}
+                  compact
+                />
+              </div>
+            </PromptInspectorProvider>
+          )
         }
         return (
           <PromptInspectorProvider>

@@ -88,10 +88,10 @@ export const VISUAL_SCREENS = [
   },
   {
     id: 'notes',
-    name: '普通笔记',
+    name: '普通笔记与随手剪藏',
     shortName: '普通笔记',
-    subtitle: '通用学习笔记、面试复习与跨方向专题，复用统一 YAML 元信息与独立「笔记对话」',
-    slots: ['notes.chat'],
+    subtitle: '通用学习笔记、跨端随手剪藏收集篮与独立「笔记/剪藏对话」',
+    slots: ['notes.chat', 'clip.chat'],
   },
   {
     id: 'news',
@@ -754,6 +754,47 @@ export const PROMPT_DEFINITIONS = [
       channelHuman: '点击「讨论本期」或在「资讯对话」提问时自动注入系统上下文',
       outputTarget: '在右侧浮动「资讯对话」中围绕本期日报回答追问与对比分析',
       navigateTo: { section: 'news', assistantTab: 'main' },
+    },
+  },
+  {
+    id: 'clip.chat',
+    name: '随手剪藏 · 跨端讨论整理指令',
+    category: '日志与笔记助手',
+    summary: '在「随手剪藏」浮窗或工作台标签页中与 Agent 整理跨端 AI 讨论片段时自动注入。',
+    editable: true,
+    defaultPrompt: [
+      '当前处于 Library「随手剪藏」工作窗，用户正在收集来自 Codex / Antigravity / Claude Code / ChatGPT 等来源的讨论片段，并希望整理为长期笔记或补充到已有笔记。',
+      '1. 收集篮里的 clips 是跨端讨论摘录，不是已核验的论文事实；整理时清晰区分「原讨论摘录」「用户补充判断」「模型推论」与「待验证问题」。',
+      '2. 保留 clips 中有价值的 Markdown 表格、代码块与 LaTeX 公式，避免压平结构。',
+      '3. 若用户想补充到已有笔记或避免重复建篇，先调用 library_clip(action: "search_notes") 检索，再用 library_clip(action: "read_note") 阅读原文。',
+      '4. 产出最终草稿或追加内容时，调用 library_clip(action: "propose") 提交到界面供用户审阅与切换落点（普通笔记 / 具身学习日志 / 研究笔记库），不要在用户确认前声称已保存。新建笔记遵循 docs/NOTE_METADATA_SPEC.md，附带统一 Layer 0 YAML Frontmatter。',
+    ].join('\n'),
+    injections: [
+      {
+        feature: '随手剪藏浮窗 / 工作台「随手剪藏」页（library-clip-*）',
+        channel: 'systemPrompt.context',
+        contextName: 'library:clip',
+        mode: 'auto',
+        codeRef: 'code/dsh-workspace/workspace/clip.mjs → ctx.systemPrompt.context(library:clip)',
+        note: '运行时自动注入当前收集篮所有片段的 Markdown、来源 App/URL、用户批注与偏好落点',
+      },
+    ],
+    linkedSkills: [
+      { name: 'research-notes', role: '跨聊天研究笔记分类与结构规范', autoInjected: false },
+    ],
+    runtimeContext: '运行时自动附带收集篮 ID、偏好落点/分类、所有剪藏片段（含来源、特征标签与完整 Markdown）以及待审阅提案状态。',
+    visual: {
+      screen: 'notes',
+      screenLabel: '普通笔记与随手剪藏',
+      triggerLabel: '随手剪藏 · Agent 整理',
+      triggerLocation: '系统快捷键唤出的随手剪藏浮窗 / 顶栏「随手剪藏」→ 嵌入式 Agent 对话',
+      assembly: [
+        { kind: 'prompt', label: '本条 Prompt 指令', detail: '跨端讨论摘录整理原则、表格/公式保留与 propose 审阅流程' },
+        { kind: 'context', label: '收集篮片段快照', detail: '逐条片段的 Markdown、来源 App/URL、个人批注与当前偏好落点' },
+      ],
+      channelHuman: '在随手剪藏窗口的 Agent 对话中发送整理或补充指令时自动注入',
+      outputTarget: '生成新建笔记草稿或已有笔记追加 Diff，确认后落盘到普通笔记 / 具身学习日志 / 研究笔记库',
+      navigateTo: { section: 'clip' },
     },
   },
 ]

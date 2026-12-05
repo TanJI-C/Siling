@@ -1,0 +1,165 @@
+import AppKit
+import Foundation
+
+public struct CapturedClipPayload: Codable, Equatable, Sendable {
+    public var html: String
+    public var text: String
+    public var appName: String
+    public var bundleId: String
+    public var windowTitle: String
+    public var url: String
+    public var capturedAt: String
+
+    public init(
+        html: String = "",
+        text: String = "",
+        appName: String = "",
+        bundleId: String = "",
+        windowTitle: String = "",
+        url: String = "",
+        capturedAt: String = ISO8601DateFormatter().string(from: Date())
+    ) {
+        self.html = html
+        self.text = text
+        self.appName = appName
+        self.bundleId = bundleId
+        self.windowTitle = windowTitle
+        self.url = url
+        self.capturedAt = capturedAt
+    }
+
+    public var isEmpty: Bool {
+        html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
+public struct ClipboardSnapshot {
+    public let items: [[NSPasteboard.PasteboardType: Data]]
+
+    public static func capture(from pasteboard: NSPasteboard = .general) -> ClipboardSnapshot {
+        var captured: [[NSPasteboard.PasteboardType: Data]] = []
+        for item in pasteboard.pasteboardItems ?? [] {
+            var map: [NSPasteboard.PasteboardType: Data] = [:]
+            for type in item.types {
+                if let data = item.data(forType: type) {
+                    map[type] = data
+                }
+            }
+            if !map.isEmpty {
+                captured.append(map)
+            }
+        }
+        return ClipboardSnapshot(items: captured)
+    }
+
+    public func restore(to pasteboard: NSPasteboard = .general) {
+        pasteboard.clearContents()
+        guard !items.isEmpty else { return }
+        var restored: [NSPasteboardItem] = []
+        for map in items {
+            let item = NSPasteboardItem()
+            for (type, data) in map {
+                item.setData(data, forType: type)
+            }
+            restored.append(item)
+        }
+        pasteboard.writeObjects(restored)
+    }
+
+    /// Reads both rich HTML (`public.html`) and plain UTF-8 text from the pasteboard.
+    public static func readRichContent(from pasteboard: NSPasteboard = .general) -> (html: String, text: String) {
+        let htmlType = NSPasteboard.PasteboardType.html
+        let htmlString: String
+        if let str = pasteboard.string(forType: htmlType) {
+            htmlString = str
+        } else if let data = pasteboard.data(forType: htmlType),
+                  let str = String(data: data, encoding: .utf8) {
+            htmlString = str
+        } else {
+            htmlString = ""
+        }
+
+        let plainText = pasteboard.string(forType: .string) ?? ""
+        return (htmlString, plainText)
+    }
+}
+
+public enum SelectionCapturer {
+    /// Posts a synthetic Cmd+C via a private CGEventSource so physically held Option/Shift keys
+    /// from the global shortcut (e.g. Option+Cmd+C) do not bleed into the copy shortcut.
+    public static func simulateCommandC() {
+        let source = CGEventSource(stateID: .privateState)
+        let keyCodeC: CGKeyCode = 8 // kVK_ANSI_C
+        guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCodeC, keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCodeC, keyDown: false) else {
+            return
+        }
+        keyDown.flags = .maskCommand
+        keyUp.flags = .maskCommand
+        keyDown.post(tap: .cgAnnotatedSessionEventTap)
+        keyUp.post(tap: .cgAnnotatedSessionEventTap)
+    }
+
+    /// Captures the currently selected text/HTML from the frontmost app without clobbering
+    /// the user's clipboard. Returns `nil` if nothing changed (no active selection).
+    public static func captureCurrentSelection(
+        sourceMeta: SourceContext,
+        timeoutMs: Int = 320,
+        completion: @escaping (CapturedClipPayload?) -> Void
+    ) {
+        let pasteboard = NSPasteboard.general
+        let saved = ClipboardSnapshot.capture(from: pasteboard)
+        let beforeCount = pasteboard.changeCount
+
+        // Brief delay lets the user release/settle Option+Cmd modifiers before synthetic Cmd+C
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
+            simulateCommandC()
+
+            let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
+            func poll() {
+                if pasteboard.changeCount != beforeCount {
+                    let rich = ClipboardSnapshot.readRichContent(from: pasteboard)
+                    let payload = CapturedClipPayload(
+                        html: rich.html,
+                        text: rich.text,
+                        appName: sourceMeta.appName,
+                        bundleId: sourceMeta.bundleId,
+                        windowTitle: sourceMeta.windowTitle,
+                        url: sourceMeta.url
+                    )
+                    // Restore user's original clipboard shortly after reading
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                        saved.restore(to: pasteboard)
+                    }
+                    completion(payload.isEmpty ? nil : payload)
+                    return
+                }
+                if Date() >= deadline {
+                    completion(nil)
+                    return
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) {
+                    poll()
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) {
+                poll()
+            }
+        }
+    }
+
+    /// Directly reads the current clipboard (HTML + plain text) without simulating Cmd+C.
+    public static func captureCurrentClipboard(sourceMeta: SourceContext) -> CapturedClipPayload? {
+        let rich = ClipboardSnapshot.readRichContent(from: .general)
+        let payload = CapturedClipPayload(
+            html: rich.html,
+            text: rich.text,
+            appName: sourceMeta.appName,
+            bundleId: sourceMeta.bundleId,
+            windowTitle: sourceMeta.windowTitle,
+            url: sourceMeta.url
+        )
+        return payload.isEmpty ? nil : payload
+    }
+}

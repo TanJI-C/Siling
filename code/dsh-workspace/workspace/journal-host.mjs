@@ -272,4 +272,5 @@ export function registerJournal(ctx, papers, belongs, scope, options = {}) {
       return JSON.stringify({ id: doc.id, status: '待界面审阅' })
     },
   })
+  return { journal, metaManager }
 }

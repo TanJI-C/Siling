@@ -1,0 +1,332 @@
+import AppKit
+import Foundation
+import QuickClipCore
+
+private var passed = 0
+private var failed = 0
+
+private func check(_ condition: @autoclosure () -> Bool, _ message: String, file: String = #file, line: Int = #line) {
+    if !condition() {
+        fputs("  FAIL (\(file):\(line)): \(message)\n", stderr)
+        failed += 1
+    }
+}
+
+private func runTest(_ name: String, _ body: () throws -> Void) {
+    let beforeFail = failed
+    do {
+        try body()
+    } catch {
+        fputs("  ERROR in \(name): \(error)\n", stderr)
+        failed += 1
+    }
+    if failed == beforeFail {
+        passed += 1
+        print("✔ \(name)")
+    } else {
+        print("✖ \(name)")
+    }
+}
+
+runTest("parseLatestLoginURL extracts the newest loopback token URL for matching port") {
+    let log = """
+    [boot] starting dsh web
+    dsh web: http://127.0.0.1:3082/?token=OLD_TOKEN_111111
+    [restart] reloading
+    dsh web: http://127.0.0.1:3082/?token=NEW_TOKEN_abcdef123456
+    """
+    let url = ClipperConfig.parseLatestLoginURL(from: log, port: 3082)
+    check(url?.absoluteString == "http://127.0.0.1:3082/?token=NEW_TOKEN_abcdef123456", "expected latest 3082 URL")
+    check(ClipperConfig.parseLatestLoginURL(from: log, port: 3081) == nil, "should not match wrong port")
+}
+
+runTest("detectPaths resolves linked git worktree to main Library root and saves config") {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("quickclip-test-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let mainRepo = tempDir.appendingPathComponent("Library", isDirectory: true)
+    let worktree = mainRepo.appendingPathComponent(".worktrees/quick-clip", isDirectory: true)
+    try FileManager.default.createDirectory(at: mainRepo.appendingPathComponent("code/backend"), withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: worktree.appendingPathComponent("code/dsh-workspace"), withIntermediateDirectories: true)
+    try "#!/usr/bin/env python3\n".write(
+        to: worktree.appendingPathComponent("code/dsh-workspace/launch.py"),
+        atomically: true,
+        encoding: .utf8
+    )
+    try "gitdir: ../../.git/worktrees/quick-clip\n".write(
+        to: worktree.appendingPathComponent(".git"),
+        atomically: true,
+        encoding: .utf8
+    )
+
+    let detected = ClipperConfig.detectPaths(from: worktree.appendingPathComponent("code/mac-clipper/build").path)
+    check(URL(fileURLWithPath: detected.checkout).standardizedFileURL.path == worktree.standardizedFileURL.path, "checkout mismatch")
+    check(URL(fileURLWithPath: detected.library).standardizedFileURL.path == mainRepo.standardizedFileURL.path, "library root mismatch")
+
+    let cfg = ClipperConfig(workspaceCheckout: detected.checkout, libraryRoot: detected.library, port: 3082)
+    let cfgFile = tempDir.appendingPathComponent("config.json")
+    try cfg.save(to: cfgFile)
+    let loaded = ClipperConfig.loadSavedConfig(from: cfgFile)
+    check(loaded == cfg, "config round-trip failed")
+    check(cfg.isLinkedWorktree, "expected linked worktree")
+}
+
+runTest("offline queue persists multiple rich clip payloads safely") {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("quickclip-queue-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let cfg = ClipperConfig(
+        workspaceCheckout: tempDir.path,
+        libraryRoot: tempDir.path,
+        port: 3089,
+        autoStartWorkspace: false
+    )
+    let client = DshClient(config: cfg)
+
+    let p1 = CapturedClipPayload(
+        html: "<table><tr><th>A</th></tr><tr><td>1</td></tr></table>",
+        text: "A 1",
+        appName: "Google Chrome",
+        bundleId: "com.google.Chrome",
+        windowTitle: "ChatGPT",
+        url: "https://chatgpt.com/c/1"
+    )
+    let p2 = CapturedClipPayload(
+        html: "",
+        text: "Claude Code terminal output",
+        appName: "Ghostty",
+        bundleId: "com.mitchellh.ghostty"
+    )
+
+    try client.enqueueOffline(p1)
+    try client.enqueueOffline(p2)
+    let items = client.readOfflineQueue()
+    check(items.count == 2, "expected 2 queued items, got \(items.count)")
+    check(items.first == p1, "first queued item mismatch")
+    check(items.last == p2, "second queued item mismatch")
+}
+
+runTest("ClipboardSnapshot reads public.html + plain text and restores original clipboard") {
+    let pb = NSPasteboard.withUniqueName()
+    defer { pb.releaseGlobally() }
+
+    pb.clearContents()
+    let originalItem = NSPasteboardItem()
+    originalItem.setString("original clipboard text", forType: .string)
+    pb.writeObjects([originalItem])
+
+    let snapshot = ClipboardSnapshot.capture(from: pb)
+
+    pb.clearContents()
+    let richItem = NSPasteboardItem()
+    richItem.setString("<table><tr><th>Col</th></tr><tr><td>Val</td></tr></table>", forType: .html)
+    richItem.setString("Col Val", forType: .string)
+    pb.writeObjects([richItem])
+
+    let rich = ClipboardSnapshot.readRichContent(from: pb)
+    check(rich.html.contains("<table>"), "HTML table not read from pasteboard")
+    check(rich.text == "Col Val", "plain text not read from pasteboard")
+
+    snapshot.restore(to: pb)
+    check(pb.string(forType: .string) == "original clipboard text", "original plain text not restored")
+    check(pb.string(forType: .html) == nil, "stale HTML should not remain after restore")
+}
+
+runTest("DshClient exchanges loopback token cookie, posts rich HTML clip to real registerClip, and flushes offline queue") {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("quickclip-e2e-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    // Locate workspace clip.mjs relative to this test file
+    let thisFile = URL(fileURLWithPath: #filePath)
+    let repoRoot = thisFile.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let clipModuleURL = repoRoot.appendingPathComponent("code/dsh-workspace/workspace/clip.mjs")
+    check(FileManager.default.fileExists(atPath: clipModuleURL.path), "clip.mjs not found at \(clipModuleURL.path)")
+
+    // Spin up a real loopback Node server wrapping registerClip with DSH-identical 303 Set-Cookie auth
+    let serverScript = """
+    import { createServer } from 'node:http'
+    import { registerClip } from '\(clipModuleURL.path)'
+    let clipHandler
+    registerClip(
+      {
+        connection: { fetch: { register: (r) => { if (r.path === '/api/library.clip') clipHandler = r.fetch } } },
+        systemPrompt: { context() {} },
+        tools: { register() {} },
+      },
+      { root: '\(tempDir.path)' },
+      () => true,
+      (s) => s,
+      { storageDir: '\(tempDir.path)/clips' },
+    )
+    const token = 'TEST_TOKEN_12345'
+    const cookieVal = 'dsh_owner=VALID_COOKIE_XYZ'
+    const server = createServer(async (req, res) => {
+      const url = new URL(req.url, 'http://127.0.0.1')
+      if (req.method === 'GET' && url.pathname === '/' && url.searchParams.get('token') === token) {
+        res.writeHead(303, {
+          Location: './',
+          'Set-Cookie': cookieVal + '; Path=/; HttpOnly; SameSite=Strict',
+        })
+        res.end()
+        return
+      }
+      if (req.headers.cookie !== cookieVal) {
+        res.writeHead(401)
+        res.end('unauthorized')
+        return
+      }
+      if (req.method === 'POST' && url.pathname === '/api/library.clip') {
+        const chunks = []
+        for await (const c of req) chunks.push(c)
+        const body = Buffer.concat(chunks).toString('utf8')
+        const out = await clipHandler(new Request('http://127.0.0.1/api/library.clip', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body,
+        }))
+        res.writeHead(out.status, { 'Content-Type': 'application/json' })
+        res.end(await out.text())
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    server.listen(0, '127.0.0.1', () => {
+      console.log('PORT:' + server.address().port)
+    })
+    """
+
+    let scriptFile = tempDir.appendingPathComponent("server.mjs")
+    try serverScript.write(to: scriptFile, atomically: true, encoding: .utf8)
+
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+    proc.arguments = ["node", scriptFile.path]
+    let outPipe = Pipe()
+    proc.standardOutput = outPipe
+    proc.standardError = FileHandle.standardError
+    try proc.run()
+    defer {
+        proc.terminate()
+        proc.waitUntilExit()
+    }
+
+    var port = 0
+    var buf = ""
+    let deadline = Date().addingTimeInterval(5)
+    while Date() < deadline && port == 0 {
+        let data = outPipe.fileHandleForReading.availableData
+        if let chunk = String(data: data, encoding: .utf8) {
+            buf += chunk
+            if let range = buf.range(of: "PORT:") {
+                let tail = buf[range.upperBound...].split(separator: "\n").first ?? ""
+                if let parsed = Int(tail.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                    port = parsed
+                }
+            }
+        }
+    }
+    check(port > 0, "failed to start test loopback Node server")
+
+    let cfg = ClipperConfig(
+        workspaceCheckout: tempDir.path,
+        libraryRoot: tempDir.path,
+        port: port,
+        autoStartWorkspace: false
+    )
+    try FileManager.default.createDirectory(at: cfg.runtimeDirectory, withIntermediateDirectories: true)
+    try "dsh web: http://127.0.0.1:\(port)/?token=TEST_TOKEN_12345\n".write(
+        to: cfg.webLogURL,
+        atomically: true,
+        encoding: .utf8
+    )
+
+    let client = DshClient(config: cfg)
+    let sema = DispatchSemaphore(value: 0)
+    var asyncError: Error?
+    var addResp: ClipAddResponse?
+    var flushedCount = 0
+
+    Task {
+        do {
+            let clip = CapturedClipPayload(
+                html: "<table><thead><tr><th>模型</th><th>表现</th></tr></thead><tbody><tr><td>VLA</td><td>强</td></tr></tbody></table>",
+                text: "模型 表现 VLA 强",
+                appName: "Google Chrome",
+                bundleId: "com.google.Chrome",
+                windowTitle: "ChatGPT - Robot Policy",
+                url: "https://chatgpt.com/c/test-e2e"
+            )
+            addResp = try await client.addClip(clip)
+            try client.enqueueOffline(CapturedClipPayload(
+                html: "",
+                text: "第二条离线补充片段",
+                appName: "Codex"
+            ))
+            flushedCount = await client.flushOfflineQueue()
+        } catch {
+            asyncError = error
+        }
+        sema.signal()
+    }
+
+    let waited = sema.wait(timeout: .now() + 8)
+    check(waited == .success, "async E2E HTTP check timed out")
+    check(asyncError == nil, "unexpected E2E error: \(String(describing: asyncError))")
+    check(addResp?.label == "ChatGPT", "expected ChatGPT label, got \(String(describing: addResp?.label))")
+    check(addResp?.features.contains("table") == true, "expected table feature preserved")
+    check(addResp?.count == 1, "expected count == 1")
+    check(flushedCount == 1, "expected 1 offline clip flushed")
+    check(client.readOfflineQueue().isEmpty, "offline queue should be empty after flush")
+    check(client.isPortListening(), "expected loopback port to report listening while server runs")
+}
+
+runTest("DoubleTapDetector handles Cmd+C x2, Cmd+X x2, auto-repeat, timeout, and triple-tap safely") {
+    let det = DoubleTapDetector(thresholdMs: 420)
+
+    // Single Cmd+C -> none; second Cmd+C within 200ms -> trigger; third tap -> reset (none)
+    check(det.handleKeyDown(keyCode: 8, commandOnly: true, isAutoRepeat: false, timestamp: 10.0) == .none, "tap 1 C")
+    check(det.handleKeyDown(keyCode: 8, commandOnly: true, isAutoRepeat: true, timestamp: 10.1) == .none, "autorepeat ignored")
+    check(det.handleKeyDown(keyCode: 8, commandOnly: true, isAutoRepeat: false, timestamp: 10.2) == .doubleCommandC, "tap 2 C triggers")
+    check(det.handleKeyDown(keyCode: 8, commandOnly: true, isAutoRepeat: false, timestamp: 10.35) == .none, "tap 3 C starts fresh")
+
+    // Slow Cmd+C (>420ms) does not fire
+    check(det.handleKeyDown(keyCode: 8, commandOnly: true, isAutoRepeat: false, timestamp: 11.0) == .none, "slow C should not fire")
+
+    // Interleaved Cmd+C then Cmd+X cancels C and arms X
+    check(det.handleKeyDown(keyCode: 7, commandOnly: true, isAutoRepeat: false, timestamp: 11.1) == .none, "tap 1 X")
+    check(det.handleKeyDown(keyCode: 7, commandOnly: true, isAutoRepeat: false, timestamp: 11.35) == .doubleCommandX, "tap 2 X triggers")
+
+    // Extra modifiers (e.g. Shift+Cmd+X) reset state and do not trigger
+    check(det.handleKeyDown(keyCode: 7, commandOnly: true, isAutoRepeat: false, timestamp: 12.0) == .none, "arm X")
+    check(det.handleKeyDown(keyCode: 7, commandOnly: false, isAutoRepeat: false, timestamp: 12.1) == .none, "extra modifier cancels")
+    check(det.handleKeyDown(keyCode: 7, commandOnly: true, isAutoRepeat: false, timestamp: 12.2) == .none, "must re-arm after cancel")
+}
+
+runTest("parseCLIArgs and webClipSectionURL bind DSH lifecycle and preserve #section=clip") {
+    let base = ClipperConfig(workspaceCheckout: "/tmp/wt", libraryRoot: "/tmp/lib", port: 3081)
+    let parsed = ClipperConfig.parseCLIArgs(
+        ["LibraryQuickClip", "--port", "3082", "--dsh-pid", "12345", "--follow-dsh", "--mode", "web"],
+        base: base
+    )
+    check(parsed.config.port == 3082, "port override")
+    check(parsed.dshPid == 12345, "dsh pid")
+    check(parsed.config.followDshLifecycle == true, "followDshLifecycle")
+    check(parsed.config.autoStartWorkspace == false, "autoStart disabled when following DSH")
+    check(parsed.config.openMode == "web", "web openMode")
+
+    let login = URL(string: "http://127.0.0.1:3082/?token=ABC")!
+    check(
+        parsed.config.webClipSectionURL(loginURL: login).absoluteString == "http://127.0.0.1:3082/?token=ABC#section=clip",
+        "section hash appended"
+    )
+}
+
+print("Swift QuickClipCore tests: \(passed) passed, \(failed) failed")
+exit(failed == 0 ? 0 : 1)

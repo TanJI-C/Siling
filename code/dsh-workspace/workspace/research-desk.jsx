@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react'
 import { diffLines } from 'diff'
+import { ClipView, clipApi } from './clip-view.jsx'
 import { JournalView, NOTES_SPACE, PaperJournalLinks } from './journal-view.jsx'
 import { NewsView } from './news-view.jsx'
 import { PromptsView } from './prompts-view.jsx'
@@ -1806,12 +1807,38 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
   const fromJournal = /^library-journal-[a-f0-9-]{36}$/.test(workspaceSession)
   const fromNotes = /^library-notes-[a-f0-9-]{36}$/.test(workspaceSession)
   const fromNews = /^library-news-[a-f0-9-]{36}$/.test(workspaceSession)
-  const [section, setSection] = useState(() =>
-    fromJournal ? 'journal' : fromNotes ? 'notes' : fromNews ? 'news' : sessionStorage.getItem(areaKey) || 'papers',
-  )
+  const fromClip = /^library-clip-[a-f0-9-]{36}$/.test(workspaceSession)
+  const [section, setSection] = useState(() => {
+    const pendingSection = sessionStorage.getItem('library.pendingSection')
+    if (pendingSection) {
+      sessionStorage.removeItem('library.pendingSection')
+      return pendingSection
+    }
+    if (window.location.hash === '#section=clip') {
+      try {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search)
+      } catch {
+        // ignore history error
+      }
+      return 'clip'
+    }
+    return fromJournal
+      ? 'journal'
+      : fromNotes
+        ? 'notes'
+        : fromNews
+          ? 'news'
+          : fromClip
+            ? 'clip'
+            : sessionStorage.getItem(areaKey) || 'papers'
+  })
+  const [clipEnabled, setClipEnabled] = useState(true)
+  const [clipCount, setClipCount] = useState(0)
+  const lastClipFocusSeq = useRef(null)
   const journal = section === 'journal'
   const notes = section === 'notes'
   const news = section === 'news'
+  const clip = section === 'clip'
   const prompts = section === 'prompts'
   const [newsChat] = useState(() => {
     if (fromNews) return workspaceSession
@@ -1836,9 +1863,9 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
   })
   const { select: selectAgent, registerSearchChat, primaryVisible } = useAgentPage(
     folder,
-    news ? '资讯对话' : journal ? '日志对话' : notes ? '笔记对话' : prompts ? '' : id ? '论文对话' : '',
-    journal || notes || news ? undefined : prompts ? false : Boolean(id),
-    !journal && !notes && !news && !prompts && id && tab === 'PDF' ? 'docked' : 'floating',
+    news ? '资讯对话' : journal ? '日志对话' : notes ? '笔记对话' : clip ? '剪藏对话' : prompts ? '' : id ? '论文对话' : '',
+    journal || notes || news ? undefined : clip ? true : prompts ? false : Boolean(id),
+    !journal && !notes && !news && !clip && !prompts && id && tab === 'PDF' ? 'docked' : 'floating',
   )
   const search = useCatalogSearch({ ctx, binding, folder, registerSearchChat })
   const inspector = usePromptInspector()
@@ -1881,6 +1908,56 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
     }, 6500)
     return () => clearInterval(t)
   }, [refresh])
+  useEffect(() => {
+    let alive = true
+    const loadClipMeta = () => {
+      clipApi(binding, 'view')
+        .then((res) => {
+          if (!alive || res.unchanged) return
+          if (res.config) setClipEnabled(res.config.enabled !== false)
+          setClipCount(res.basket?.items?.length || 0)
+          if (typeof res.focusSeq === 'number') {
+            if (lastClipFocusSeq.current !== null && res.focusSeq > lastClipFocusSeq.current) {
+              area('clip')
+              setTimeout(() => {
+                window.dispatchEvent(new CustomEvent('library:clip-updated'))
+                window.dispatchEvent(new CustomEvent('library:clip-focus-input'))
+              }, 80)
+            }
+            lastClipFocusSeq.current = res.focusSeq
+          }
+        })
+        .catch(() => {})
+    }
+    loadClipMeta()
+    const timer = setInterval(() => {
+      if (!document.hidden) loadClipMeta()
+    }, 3500)
+    const onHash = () => {
+      if (window.location.hash === '#section=clip') {
+        area('clip')
+        try {
+          window.history.replaceState(null, '', window.location.pathname + window.location.search)
+        } catch {
+          // ignore
+        }
+        setTimeout(() => {
+          window.dispatchEvent(new CustomEvent('library:clip-updated'))
+          window.dispatchEvent(new CustomEvent('library:clip-focus-input'))
+        }, 80)
+      }
+    }
+    window.addEventListener('library:clip-updated', loadClipMeta)
+    window.addEventListener('focus', loadClipMeta)
+    window.addEventListener('hashchange', onHash)
+    return () => {
+      alive = false
+      clearInterval(timer)
+      window.removeEventListener('library:clip-updated', loadClipMeta)
+      window.removeEventListener('focus', loadClipMeta)
+      window.removeEventListener('hashchange', onHash)
+    }
+  }, [binding])
   const open = (nextId, nextTab) => {
     area('papers')
     setId(nextId)
@@ -1925,6 +2002,10 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
           if (nav.assistantTab) setTimeout(() => selectAgent(nav.assistantTab), 80)
           return ''
         }
+        if (nav.section === 'clip') {
+          area('clip')
+          return ''
+        }
         if (nav.paper) {
           const targetId = id || cards?.[0]?.id
           if (!targetId) {
@@ -1967,10 +2048,34 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
           ))}
           <button className="rd-nav-section" aria-current={journal ? 'page' : undefined} onClick={() => openJournal()}>具身日志</button>
           <button aria-current={notes ? 'page' : undefined} onClick={() => openNotes()}>普通笔记</button>
+          {(clipEnabled || clip) && (
+            <button aria-current={clip ? 'page' : undefined} onClick={() => area('clip')}>
+              随手剪藏
+              {clipCount > 0 && <small>{clipCount}</small>}
+            </button>
+          )}
           <button aria-current={news ? 'page' : undefined} onClick={() => area('news')}>每日资讯</button>
           <button aria-current={prompts ? 'page' : undefined} onClick={() => area('prompts')}>Prompt 管理</button>
         </nav>
         <div className="rd-tools">
+          <button
+            className="qc-nav-toggle"
+            aria-pressed={clipEnabled}
+            title={clipEnabled ? '点击关闭「随手剪藏」入口（可随时重新开启）' : '点击开启「随手剪藏」跨端划词笔记功能'}
+            onClick={async () => {
+              const next = !clipEnabled
+              try {
+                const res = await clipApi(binding, 'config', { enabled: next })
+                setClipEnabled(res.config.enabled)
+                if (!next && clip) area('papers')
+                else if (next) area('clip')
+              } catch (e) {
+                setError(e.message)
+              }
+            }}
+          >
+            {clipEnabled ? '剪藏: 开' : '剪藏: 关'}
+          </button>
           <button className="rd-ordinary" title="普通对话" aria-label="普通对话" onClick={ordinary}><CatalogIcon name="chat" /></button>
           <button className="rd-import" aria-label="导入论文" title="导入论文" disabled={!folder} onClick={() => selectAgent('add')}><span aria-hidden="true">＋</span><span>导入论文</span></button>
           <PromptPin id="queue.add" label="导入待读" />
@@ -1996,6 +2101,19 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
           />
         ) : news ? (
           <NewsView {...{binding,folder,ctx,SessionProvider,renderSlot,primaryVisible}} chat={newsChat} existing={fromNews} discuss={() => selectAgent('main')}/>
+        ) : clip ? (
+          <ClipView
+            binding={binding}
+            ctx={ctx}
+            SessionProvider={SessionProvider}
+            renderSlot={renderSlot}
+            onOpenNotes={openNotes}
+            onOpenJournal={openJournal}
+            onOpenAssistant={() => selectAgent('main')}
+            onConfigChange={(cfg) => {
+              if (cfg) setClipEnabled(cfg.enabled !== false)
+            }}
+          />
         ) : journal ? (
           <JournalView key="journal" {...{binding,chat,ctx,SessionProvider,renderSlot,cards}} openPaper={open} openAssistant={() => selectAgent('main')}/>
         ) : notes ? (
