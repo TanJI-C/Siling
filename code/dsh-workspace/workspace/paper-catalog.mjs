@@ -3,7 +3,7 @@ import { readFile, realpath, stat } from 'node:fs/promises'
 import { join, resolve, relative, dirname, extname, sep } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { parsePreview } from '../paper-index/index.mjs'
+import { cleanExcerpt, parsePreview } from '../paper-index/index.mjs'
 import { queueCommand } from './queue.mjs'
 import { notesCli } from './notes.mjs'
 
@@ -49,6 +49,26 @@ const titleTerms = (text) =>
           !['the', 'for', 'with', 'and', 'are', 'from', 'that', 'based', '研究', '论文', '方法'].includes(t),
       ),
   )
+async function pdfText(path, first = 1, last) {
+  const range = last ? ['-f', String(first), '-l', String(last)] : []
+  const { stdout } = await run('pdftotext', ['-layout', ...range, path, '-'], {
+    timeout: 30000, maxBuffer: 20 * 1024 * 1024,
+  })
+  const pages = stdout.split('\f')
+  if (!pages.at(-1)?.trim()) pages.pop()
+  return pages.map((text, i) => ({
+    at: first + i, locator: 'PDF 第 ' + (first + i) + ' 页', text: text.trim(),
+  }))
+}
+
+async function markdownUnits(path) {
+  const lines = (await readFile(path, 'utf8')).split(/\r?\n/)
+  return Array.from({ length: Math.ceil(lines.length / 32) }, (_, i) => ({
+    at: i + 1, locator: `行 ${i * 32 + 1}–${Math.min(lines.length, (i + 1) * 32)}`,
+    text: lines.slice(i * 32, i * 32 + 32).join('\n'),
+  }))
+}
+
 export class PaperCatalog {
   constructor(index) {
     this.index = index
@@ -56,13 +76,24 @@ export class PaperCatalog {
     this.items = new Map()
     this.extractions = new Map()
     this.previews = new Map()
+    this.noteBodies = new Map()
+    this.invalidations = 0
+  }
+  invalidate() {
+    this.expires = 0
+    this.invalidations++
   }
   async refresh(force = false) {
     if (this.loading) return this.loading
     if (!force && Date.now() < this.expires) return
-    this.loading = this.scan().finally(() => {
-      this.loading = null
-    })
+    this.loading = (async () => {
+      let started
+      do {
+        started = this.invalidations
+        await this.scan()
+      } while (started !== this.invalidations)
+      this.expires = Date.now() + 4500
+    })().finally(() => { this.loading = null })
     return this.loading
   }
   async scan() {
@@ -134,7 +165,6 @@ export class PaperCatalog {
       JSON.stringify([this.index.generation, queue, notes.map((n) => [n.note_id, n.revision])]),
     )
     this.items = items
-    this.expires = Date.now() + 4500
   }
   async managedNotes() {
     const result = []
@@ -147,18 +177,24 @@ export class PaperCatalog {
       result.push(...page.items)
       if (result.length >= page.total || !page.items.length) break
     }
-    for (const n of result) {
-      let v = this.previews.get(n.note_id)
-      if (v?.rev !== n.revision) {
-        const { note } = await notesCli(this.root, ['show', n.note_id], {})
-        v = {
+    const missing = result.filter((n) => this.previews.get(n.note_id)?.rev !== n.revision)
+    for (let start = 0; start < missing.length; start += 16) {
+      const ids = missing.slice(start, start + 16).map((n) => n.note_id)
+      const { items } = await notesCli(this.root, ['read', ...ids, '--max-chars', '65000'], {})
+      for (const note of items) {
+        this.previews.set(note.note_id, {
           rev: note.revision,
-          preview: parsePreview(note.body.slice(0, 65000)),
-          sources: note.sources || [],
-        }
-        this.previews.set(n.note_id, v)
+          preview: parsePreview(note.body),
+          sources: note.sources,
+        })
+        if (!note.truncated) this.rememberNote(note)
       }
-      Object.assign(n, v)
+    }
+    const active = new Set(result.map((n) => n.note_id))
+    for (const id of this.previews.keys()) if (!active.has(id)) this.previews.delete(id)
+    for (const n of result) {
+      const { sources, preview } = this.previews.get(n.note_id)
+      Object.assign(n, { sources, preview })
     }
     return result
   }
@@ -171,21 +207,28 @@ export class PaperCatalog {
     const r = p.archive[0],
       q = p.queue[0],
       n = p.managed[0]
-    const summary = state.impression || n?.preview?.summary || r?.summary || n?.summary || n?.snippet || ''
+    const preview = n?.preview || r
+    const highlights = { ...preview?.highlights }
+    if (state.impression) highlights.first = cleanExcerpt(state.impression).slice(0, 440)
+    const observations = (state.insights || []).map(({ type, text }) => ({ type, text: cleanExcerpt(text).slice(0, 400) }))
+    const summary = preview?.summary || highlights.first || n?.summary || n?.snippet || ''
     const hasNote = !!(r || n || state.saved || q?.noteIds.length)
     return {
       id: p.id,
       title: p.title,
       paperId: p.paperId,
       tags: [...new Set([...p.tags, ...(state.preview?.tags || [])])],
-      metadata: p.meta,
+      metadata: { ...p.meta, ...n?.preview?.metadata },
+      highlights,
+      observations,
+      formatMissing: preview?.missing || [],
       summary: summary.slice(0, 550),
       structured: !!(state.impression || n?.preview?.structured || r?.structured),
       status: state.draft ? '待审阅' : hasNote || q?.done ? '已归档' : state.started ? '阅读中' : '待读',
       date: q?.date || r?.date?.slice(0, 10) || n?.updated_at?.slice(0, 10) || '',
       queued: !!q,
       done: q?.done,
-      sourceAvailable: !!(p.urls.length || r?.markdownPath || r?.pdfPath || q?.primary.some((m) => m.file)),
+      sourceAvailable: !!(p.urls.length || r?.markdownPath || r?.pdfPath || q?.primary.some((m) => m.file) || p.managed.some((note) => note.sources.some((s) => s.kind === 'file' && /\.pdf$/i.test(s.path)))),
       noteCount: p.archive.length + p.managed.length,
       insightCount: state.insights?.length || 0,
       discussion: !!state.sessionUsed,
@@ -278,39 +321,55 @@ export class PaperCatalog {
       path = src.markdown || src.pdf
     if (!path) return { items: [], total: 0, url: src.url, status: '本地正文尚未登记', kind: 'external' }
     const info = await stat(path),
-      stamp = info.mtimeMs + ':' + info.size
+      stamp = [info.mtimeMs, info.ctimeMs, info.size, info.ino].join(':')
     let entry = this.extractions.get(path)
     if (entry?.stamp !== stamp) {
-      let units
-      if (src.markdown) {
-        const lines = (await readFile(path, 'utf8')).split(/\r?\n/)
-        units = Array.from({ length: Math.ceil(lines.length / 32) }, (_, i) => ({
-          at: i + 1,
-          locator: `行 ${i * 32 + 1}–${Math.min(lines.length, (i + 1) * 32)}`,
-          text: lines.slice(i * 32, i * 32 + 32).join('\n'),
-        }))
-      } else {
-        const { stdout } = await run('pdftotext', ['-layout', path, '-'], {
-          timeout: 30000,
-          maxBuffer: 20 * 1024 * 1024,
-        })
-        const pages = stdout.split('\f')
-        if (!pages.at(-1)?.trim()) pages.pop()
-        units = pages.map((text, i) => ({
-          at: i + 1,
-          locator: 'PDF 第 ' + (i + 1) + ' 页',
-          text: text.trim(),
-        }))
-      }
-      entry = { stamp, units }
-      if (this.extractions.size >= 8) this.extractions.delete(this.extractions.keys().next().value)
+      entry = { stamp, pages: new Map() }
+      if (!this.extractions.has(path) && this.extractions.size >= 8)
+        this.extractions.delete(this.extractions.keys().next().value)
       this.extractions.set(path, entry)
     }
-    let items = query
-      ? entry.units.filter((v) => norm(v.text).includes(norm(query))).slice(0, 6)
-      : entry.units.slice(Math.max(0, section - 1), Math.max(0, section - 1) + 1)
+    let items, total
+    const term = norm(query)
+    if (!src.markdown && !entry.all) {
+      entry.count ??= run('pdfinfo', [path], { timeout: 10000, env: { ...process.env, LC_ALL: 'C' } })
+        .then(({ stdout }) => Number(/^Pages:\s+(\d+)/m.exec(stdout)?.[1]) || null)
+        .catch(() => null)
+      total = await entry.count
+      if (total && !query) {
+        if (section > total) items = []
+        else {
+          const first = section - ((section - 1) % 8)
+          if (!entry.pages.has(first)) {
+            if (entry.pages.size >= 4) entry.pages.delete(entry.pages.keys().next().value)
+            const batch = pdfText(path, first, Math.min(first + 7, total)).catch((error) => {
+              if (entry.pages.get(first) === batch) entry.pages.delete(first)
+              throw error
+            })
+            entry.pages.set(first, batch)
+          }
+          items = (await entry.pages.get(first)).filter((unit) => unit.at === section)
+        }
+      } else if (total && entry.pages.has(1)) {
+        const prefix = await entry.pages.get(1)
+        const hits = prefix.filter((unit) => norm(unit.text).includes(term)).slice(0, 6)
+        // Results must be the first six matching pages in document order.
+        if (hits.length === 6 || prefix.length === total) items = hits
+      }
+    }
+    // Full-text searches and readers without pdfinfo use the original whole-document path.
+    if (!items) {
+      entry.all ??= (src.markdown ? markdownUnits(path) : pdfText(path)).catch((error) => {
+        entry.all = null
+        throw error
+      })
+      const units = await entry.all
+      total = units.length
+      items = query ? units.filter((v) => norm(v.text).includes(term)).slice(0, 6)
+        : units.slice(Math.max(0, section - 1), Math.max(0, section - 1) + 1)
+    }
     return {
-      total: entry.units.length,
+      total,
       kind: src.markdown ? 'markdown' : 'pdf',
       source: relative(this.root, path),
       url: src.url,
@@ -324,12 +383,23 @@ export class PaperCatalog {
       status: items.some((u) => u.text.trim()) ? '' : '当前页没有可提取的文本',
     }
   }
+  rememberNote(note) {
+    if (note.body.length > 65000) return
+    const key = note.note_id + ':' + note.revision
+    if (!this.noteBodies.has(key) && this.noteBodies.size >= 32)
+      this.noteBodies.delete(this.noteBodies.keys().next().value)
+    this.noteBodies.set(key, { id: note.note_id, revision: note.revision, title: note.title, body: note.body })
+  }
   async note(p, version) {
     if (version?.startsWith('db:')) {
       const [, id, rev] = version.split(':')
       if (!p.managed.some((n) => n.note_id === id) && !p.queue.some((q) => q.noteIds.includes(id)))
         throw Error('笔记不属于当前论文')
-      const { note } = await notesCli(this.root, ['show', id, ...(rev ? ['--revision', rev] : [])], {})
+      const revision = rev || p.managed.find((n) => n.note_id === id)?.revision
+      const cached = this.noteBodies.get(id + ':' + revision)
+      if (cached) return { ...cached, version }
+      const { items: [note] } = await notesCli(this.root, ['read', id, ...(rev ? ['--revision', rev] : [])], {})
+      this.rememberNote(note)
       return { id: note.note_id, revision: note.revision, title: note.title, body: note.body, version }
     }
     const row = p.archive.find((r) => r.id === version)
@@ -344,7 +414,12 @@ export class PaperCatalog {
       date: r.date,
     }))
     for (const n of p.managed) {
-      const { items } = await notesCli(this.root, ['history', n.note_id], {})
+      const preview = this.previews.get(n.note_id)
+      let items = preview?.history
+      if (!items) {
+        items = n.revision === 1 ? [n] : (await notesCli(this.root, ['history', n.note_id], {})).items
+        if (preview) preview.history = items
+      }
       for (const h of items)
         versions.push({
           value: `db:${n.note_id}:${h.revision}`,

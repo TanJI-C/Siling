@@ -1,5 +1,6 @@
 import { join } from 'node:path'
 import { registerJournal } from './journal-host.mjs'
+import { registerNews } from './news.mjs'
 import { registerResearch } from './research.mjs'
 import { Workspace } from './state.mjs'
 import { queueCommand, registerQueue } from './queue.mjs'
@@ -31,6 +32,17 @@ export function apply(ctx) {
     throw new Error('请连接 Library 工作目录中的 DSH 会话')
   }
   registerJournal(ctx, papers, belongs, scope)
+  registerJournal(ctx, papers, belongs, scope, {
+    folder: '普通笔记',
+    label: '普通笔记',
+    apiPath: '/api/library.notes',
+    assetPath: '/api/library.notes-asset',
+    sessionPrefix: 'library-notes-',
+    contextName: 'library:notes',
+    contextOrder: 128,
+    toolName: 'library_notes',
+  })
+  registerNews(ctx, papers, belongs, scope)
   registerResearch(ctx, papers, belongs, scope)
   registerQueue(ctx, papers, belongs)
   ctx.connection.fetch.register({
@@ -83,10 +95,12 @@ export function apply(ctx) {
     required: true,
     interpolate: false,
     text: ({ agent }) => {
-      if (!belongs(agent?.session) || !work.states.has(agent.session.id)) return ''
+      const session = agent?.session
+      if (!belongs(session) || session.id.startsWith('library-general-') || !work.states.has(session.id))
+        return ''
       return (
         '当前 Library 工作台的界面上下文（用户选区，不是论文证据）。使用 library_workspace 检索、读取原文片段或将比较结果展示到主界面；区分笔记摘录、推断和待验证问题。\n' +
-        JSON.stringify(work.context(agent.session.id))
+        JSON.stringify(work.context(session.id))
       )
     },
   })

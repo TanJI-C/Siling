@@ -516,21 +516,38 @@ function Workbench({ binding, insertQuestion, connect, chat, connected, modern, 
         </main>
         <PrimaryConversation>
           {data && (
-            <div className="lw-context">
-              <b>当前上下文</b>
-              <span>
-                {
+            <div className="lw-context lw-context-compact">
+              <div className="lw-context-line">
+                <b>当前上下文</b>
+                <span
+                  className="lw-context-title"
+                  title={[
+                    {
+                      papers: '阅读档案',
+                      reader: '阅读笔记',
+                      compare: '论文比较',
+                      draft: '笔记审阅',
+                      queue: '待读清单',
+                    }[state.page],
+                    state.query,
+                    state.selected.length > 0 ? selectedTitles(data, cache.current).join(' / ') : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                >
                   {
-                    papers: '阅读档案',
-                    reader: '阅读笔记',
-                    compare: '论文比较',
-                    draft: '笔记审阅',
-                    queue: '待读清单',
-                  }[state.page]
-                }
-                {state.query ? ' · ' + state.query : ''}
-              </span>
-              {state.selected.length > 0 && <small>{selectedTitles(data, cache.current).join(' / ')}</small>}
+                    {
+                      papers: '阅读档案',
+                      reader: '阅读笔记',
+                      compare: '论文比较',
+                      draft: '笔记审阅',
+                      queue: '待读清单',
+                    }[state.page]
+                  }
+                  {state.query ? ' · ' + state.query : ''}
+                  {state.selected.length > 0 ? ' · ' + selectedTitles(data, cache.current).join(' / ') : ''}
+                </span>
+              </div>
             </div>
           )}
           {connected && data && (state.selected.length >= 2 || state.page === 'reader') && (
@@ -659,7 +676,7 @@ export function apply(ctx) {
             saved === 'library' ||
             (!saved &&
               (/^library-paper-[a-f0-9]{24}$/.test(sessionId) ||
-                /^library-journal-[a-f0-9-]{36}$/.test(sessionId) ||
+                /^library-(journal|notes|news)-[a-f0-9-]{36}$/.test(sessionId) ||
                 libraryChatKind(sessionId)))
           )
             openDesk(sessionId)

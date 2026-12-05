@@ -1,10 +1,12 @@
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react'
 import { diffLines } from 'diff'
-import { JournalView, PaperJournalLinks } from './journal-view.jsx'
+import { JournalView, NOTES_SPACE, PaperJournalLinks } from './journal-view.jsx'
+import { NewsView } from './news-view.jsx'
 import { Markdown } from './markdown.jsx'
 import { PrimaryConversation, useAgentPage } from './agent-workspace.jsx'
-import { WorkspaceFrame, SearchField, DocumentDialog } from './workbench.jsx'
-const stages = ['全部论文', '待读', '阅读中', '待审阅', '已归档']
+import { CatalogIcon, Library, useCatalogSearch } from './catalog-view.jsx'
+import { stages } from './catalog-query.mjs'
+import { WorkspaceFrame, DocumentDialog } from './workbench.jsx'
 const tabs = ['速览', '原文', '笔记', '洞察', '相关工作', '比较', '讨论', '历史']
 const pendingSessions = new Map()
 async function retainPaper(ctx, id, root, call) {
@@ -93,100 +95,14 @@ function Load({ value }) {
     <p className="lw-loading" role="status">正在读取…</p>
   ) : null
 }
-function Library({ cards, stage, query, setQuery, tag, setTag, limit, setLimit, position, returnFocus, open, selected, setSelected, compare }) {
-  const heading = useRef(null)
-  useLayoutEffect(() => {
-    const list = heading.current.closest('main')
-    if (returnFocus.current) {
-      const item = list.querySelector('[data-paper="' + CSS.escape(returnFocus.current) + '"]')
-      const target = item || heading.current
-      target.focus({ preventScroll: true })
-      returnFocus.current = null
-    }
-    list.scrollTop = position.current
-    const track = () => { position.current = list.scrollTop }
-    list.addEventListener('scroll', track)
-    return () => list.removeEventListener('scroll', track)
-  }, [position, returnFocus])
-  const tags = [...new Set(cards.flatMap((c) => c.tags))].sort()
-  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
-  const rows = cards.filter(
-    (c) =>
-      (stage === stages[0] || c.status === stage) &&
-      (!tag || c.tags.includes(tag)) &&
-      words.every((w) =>
-        [c.title, c.paperId, c.summary, c.queryHints, ...c.tags, JSON.stringify(c.metadata)]
-          .join(' ')
-          .toLowerCase()
-          .includes(w),
-      ),
+function SplitNote({ call, d, asset }) {
+  const draft = d.state.draft?.body
+  const note = useLoad(
+    () => (draft || !d.latest ? Promise.resolve({ body: draft }) : call('note', { version: d.latest })),
+    [call, draft, d.latest, d.latestRevision],
   )
-  return (
-    <>
-      <div className="lw-heading" ref={heading} tabIndex={-1}>
-        <h1>{stage}</h1>
-        <span role="status">{rows.length} 篇论文</span>
-      </div>
-      <div className="rd-filters">
-        <SearchField label="检索论文库" placeholder="搜索论文、研究问题或标签" value={query} onChange={setQuery} />
-        {tags.length > 0 && (
-          <select aria-label="筛选标签" value={tag} onChange={(e) => setTag(e.target.value)}>
-            <option value="">全部标签</option>
-            {tags.map((t) => (
-              <option key={t}>{t}</option>
-            ))}
-          </select>
-        )}
-      </div>
-      {selected.length > 0 && (
-        <div className="rd-selection rd-batch">
-          <span>已选 {selected.length} / 8</span>
-          <button onClick={() => setSelected([])}>清除选择</button>
-          <button disabled={selected.length < 2} onClick={compare}>
-            比较所选（{selected.length}）
-          </button>
-        </div>
-      )}
-      <div className="lw-listhead">
-        <b>论文与研究问题</b>
-        <span>阅读进度</span>
-      </div>
-      {rows.slice(0, limit).map((c) => (
-        <div className="rd-row" key={c.id}>
-          <input
-            type="checkbox"
-            aria-label={'选择 ' + c.title}
-            checked={selected.includes(c.id)}
-            disabled={!selected.includes(c.id) && selected.length >= 8}
-            onChange={(e) =>
-              setSelected(e.target.checked ? [...selected, c.id] : selected.filter((x) => x !== c.id))
-            }
-          />
-          <button className="lw-rowbody" data-paper={c.id} onClick={() => open(c.id, c.status === '待审阅' ? '笔记' : '速览')}>
-            <strong>{c.title}</strong>
-            {c.summary && <span className="lw-excerpt">{c.summary}</span>}
-            <small className="rd-over">
-              {[
-                c.date,
-                c.structured ? 'First Impression' : c.noteCount ? '历史笔记摘录' : '待读材料',
-                c.sourceAvailable ? '有原文材料' : null,
-                c.discussion ? '有讨论' : null,
-                c.tags[0],
-              ]
-                .filter(Boolean)
-                .join(' · ')}
-            </small>
-            {c.tags.length > 1 && <small className="rd-tags">{c.tags.slice(1, 4).join(' · ')}</small>}
-          </button>
-          <span className="rd-status" data-stage={c.status}>{c.status}</span>
-        </div>
-      ))}
-      {!rows.length && <div className="lw-empty" role="status">
-        {query || tag ? <>没有匹配的论文。 <button onClick={() => { setQuery(''); setTag('') }}>清除筛选</button></> : '这个阅读阶段还没有论文。'}
-      </div>}
-      {rows.length > limit && <button onClick={() => setLimit((v) => v + 35)}>显示更多论文</button>}
-    </>
-  )
+  return note.data ? <Markdown outline text={note.data.body || '尚无阅读笔记'}
+    asset={asset + (d.latest ? '&version=' + encodeURIComponent(d.latest) : '')} /> : <Load value={note} />
 }
 function Source({ call, d, asset, where, setWhere, run, withNote }) {
   const [term, setTerm] = useState(''),
@@ -194,7 +110,6 @@ function Source({ call, d, asset, where, setWhere, run, withNote }) {
     [pdf, setPdf] = useState(false),
     [offset, setOffset] = useState(0)
   const res = useLoad(() => call('source', { section: where, query, offset }), [call, where, query, offset])
-  const note = useLoad(() => (withNote ? call('note') : Promise.resolve({})), [withNote, call, d.latest])
   return (
     <>
       <div className="rd-tools">
@@ -315,14 +230,7 @@ function Source({ call, d, asset, where, setWhere, run, withNote }) {
         {withNote && (
           <section>
             <h3>研究笔记</h3>
-            {note.data ? (
-              <Markdown
-                outline text={d.state.draft?.body || note.data.body || '尚无阅读笔记'}
-                asset={asset + (d.latest ? '&version=' + encodeURIComponent(d.latest) : '')}
-              />
-            ) : (
-              <Load value={note} />
-            )}
+            <SplitNote {...{ call, d, asset }} />
           </section>
         )}
       </div>
@@ -338,12 +246,46 @@ function Source({ call, d, asset, where, setWhere, run, withNote }) {
     </>
   )
 }
-function NoteEditor({ d, call, mutate, run, asset }) {
+function ActionButton({
+  active,
+  busyAny,
+  disabled,
+  canceling,
+  label,
+  stopLabel = '停止',
+  className = '',
+  onRun,
+  onCancel,
+}) {
+  if (active) {
+    return (
+      <button
+        type="button"
+        className={(className ? className + ' ' : '') + 'lw-stop-btn'}
+        disabled={canceling}
+        onClick={onCancel}
+      >
+        {canceling ? '停止中…' : stopLabel}
+      </button>
+    )
+  }
+  return (
+    <button
+      type="button"
+      className={className || undefined}
+      disabled={disabled || busyAny}
+      onClick={onRun}
+    >
+      {label}
+    </button>
+  )
+}
+function NoteEditor({ d, call, mutate, action, asset }) {
   const draft = d.state.draft
   const version = draft?.version || d.latest
   const note = useLoad(
     () => (version ? call('note', { version }) : Promise.resolve({ body: '' })),
-    [call, version, d.state.saved?.revision],
+    [call, version, d.latestRevision],
   )
   const buffer = 'library.review.' + draft?.id
   const [body, setBody] = useState(() => sessionStorage.getItem(buffer) ?? draft?.body ?? ''),
@@ -358,8 +300,21 @@ function NoteEditor({ d, call, mutate, run, asset }) {
       <>
         <div className="rd-tools">
           {version && <button onClick={() => mutate('edit')}>编辑已有笔记</button>}
-          <button onClick={() => run('note')}>{version ? '让 Agent 更新笔记' : '生成研究笔记'}</button>
+          <ActionButton
+            active={action.active?.kind === 'note'}
+            busyAny={action.busyAny}
+            disabled={action.disabled}
+            canceling={action.canceling}
+            label={version ? '让 Agent 更新笔记' : '生成研究笔记'}
+            stopLabel={version ? '停止更新' : '停止生成'}
+            onRun={() => action.run('note', '', { trigger: 'note-tab' })}
+            onCancel={action.cancel}
+          />
         </div>
+        {d.card.formatMissing?.length > 0 && <details className="rd-format-note">
+          <summary>笔记有 {d.card.formatMissing.length} 项检索字段待补充</summary>
+          <p>{d.card.formatMissing.join('、')}</p>
+        </details>}
         <Load value={note} />
         <Markdown
           outline text={note.data?.body || '尚无研究笔记。'}
@@ -421,10 +376,11 @@ function NoteEditor({ d, call, mutate, run, asset }) {
   )
 }
 function History({ call, d, asset }) {
-  const h = useLoad(() => call('history'), [call, d.state.saved?.revision])
+  const h = useLoad(() => call('history'), [call, d.stamp])
   const [version, setVersion] = useState(''),
     [base, setBase] = useState(''),
-    [comparison, setComparison] = useState(false)
+    [comparison, setComparison] = useState(false),
+    [diffOpen, setDiffOpen] = useState(false)
   const synthesis = useLoad(
     () => (comparison ? call('savedComparison') : Promise.resolve({})),
     [call, comparison, d.state.savedComparison?.revision],
@@ -432,7 +388,7 @@ function History({ call, d, asset }) {
   const v = version || h.data?.[0]?.value,
     prev = base || h.data?.[1]?.value
   const current = useLoad(() => (v ? call('note', { version: v }) : Promise.resolve({})), [v, call])
-  const prior = useLoad(() => (prev ? call('note', { version: prev }) : Promise.resolve({})), [prev, call])
+  const prior = useLoad(() => (diffOpen && prev ? call('note', { version: prev }) : Promise.resolve({})), [diffOpen, prev, call])
   return (
     <>
       <Load value={h} />
@@ -451,7 +407,7 @@ function History({ call, d, asset }) {
             </label>
           </div>
           {h.data.length > 1 && (
-            <details className="rd-block">
+            <details className="rd-block" onToggle={(e) => setDiffOpen(e.currentTarget.open)}>
               <summary>对照历史版本</summary>
               <select aria-label="对照版本" value={prev} onChange={(e) => setBase(e.target.value)}>
                 {h.data.map((i) => (
@@ -460,7 +416,8 @@ function History({ call, d, asset }) {
                   </option>
                 ))}
               </select>
-              <Diff before={prior.data?.body} after={current.data?.body} />
+              {diffOpen && (prior.data?.body != null && current.data?.body != null
+                ? <Diff before={prior.data.body} after={current.data.body} /> : <Load value={prior} />)}
             </details>
           )}
           <Load value={current} />
@@ -485,7 +442,7 @@ function History({ call, d, asset }) {
     </>
   )
 }
-function Insights({ d, selection, call, mutate, cards, run }) {
+function Insights({ d, selection, call, mutate, cards, action }) {
   const [editing, setEditing] = useState(null),
     [merging, setMerging] = useState([])
   const blank = () => ({
@@ -503,7 +460,16 @@ function Insights({ d, selection, call, mutate, cards, run }) {
     <>
       <div className="rd-tools">
         <button onClick={() => setEditing(blank())}>记录洞察</button>
-        <button onClick={() => run('insight')}>从讨论提取洞察</button>
+        <ActionButton
+          active={action.active?.kind === 'insight'}
+          busyAny={action.busyAny}
+          disabled={action.disabled}
+          canceling={action.canceling}
+          label="从讨论提取洞察"
+          stopLabel="停止提取"
+          onRun={() => action.run('insight', '', { trigger: 'insight-extract' })}
+          onCancel={action.cancel}
+        />
       </div>
       {editing && (
         <form
@@ -620,14 +586,21 @@ function Insights({ d, selection, call, mutate, cards, run }) {
                 选择合并
               </label>
             )}
-            <button
-              onClick={async () => {
-                await call('context', { view: '洞察', selection: i.text + ' ' + i.evidence })
-                run('verify')
-              }}
-            >
-              核验这一判断
-            </button>
+            <ActionButton
+              active={action.active?.kind === 'verify' && action.active?.trigger === 'insight:' + i.id}
+              busyAny={action.busyAny}
+              disabled={action.disabled}
+              canceling={action.canceling}
+              label="核验这一判断"
+              stopLabel="停止核验"
+              onRun={() =>
+                action.run('verify', '', {
+                  trigger: 'insight:' + i.id,
+                  before: () => call('context', { view: '洞察', selection: i.text + ' ' + i.evidence }),
+                })
+              }
+              onCancel={action.cancel}
+            />
           </div>
         </section>
       ))}
@@ -637,7 +610,7 @@ function Insights({ d, selection, call, mutate, cards, run }) {
     </>
   )
 }
-function Comparison({ d, cards, mutate, call, run, open }) {
+function Comparison({ d, cards, mutate, call, action, open }) {
   const m = d.state.comparison
   const [dim, setDim] = useState(''),
     [selected, setSelected] = useState(''),
@@ -664,10 +637,28 @@ function Comparison({ d, cards, mutate, call, run, open }) {
   return (
     <>
       <div className="rd-tools">
-        <button onClick={() => run('delta')}>
-          {m.papers.length ? '分析当前比较' : '检索相关工作并分析'}
-        </button>
-        {m.cells.length > 0 && <button onClick={() => run('comparisonNote')}>生成比较笔记</button>}
+        <ActionButton
+          active={action.active?.kind === 'delta' && !action.active?.dimension}
+          busyAny={action.busyAny}
+          disabled={action.disabled}
+          canceling={action.canceling}
+          label={m.papers.length ? '分析当前比较' : '检索相关工作并分析'}
+          stopLabel="停止分析"
+          onRun={() => action.run('delta', '', { trigger: 'delta-all' })}
+          onCancel={action.cancel}
+        />
+        {m.cells.length > 0 && (
+          <ActionButton
+            active={action.active?.kind === 'comparisonNote'}
+            busyAny={action.busyAny}
+            disabled={action.disabled}
+            canceling={action.canceling}
+            label="生成比较笔记"
+            stopLabel="停止生成"
+            onRun={() => action.run('comparisonNote', '', { trigger: 'comparison-note' })}
+            onCancel={action.cancel}
+          />
+        )}
       </div>
       {m.papers.length > 0 && (
         <>
@@ -794,7 +785,16 @@ function Comparison({ d, cards, mutate, call, run, open }) {
               >
                 移除维度
               </button>
-              <button onClick={() => run('delta', selected)}>深入分析此维度</button>
+              <ActionButton
+                active={action.active?.kind === 'delta' && action.active?.dimension === selected}
+                busyAny={action.busyAny}
+                disabled={action.disabled}
+                canceling={action.canceling}
+                label="深入分析此维度"
+                stopLabel="停止分析"
+                onRun={() => action.run('delta', selected, { trigger: 'delta-dim:' + selected })}
+                onCancel={action.cancel}
+              />
               <button
                 disabled={!m.cells.some((c) => c.dimension === selected)}
                 onClick={() => {
@@ -870,6 +870,7 @@ function Reading({
   renderSlot,
   selectAgent,
   openJournal,
+  openNotes,
   back,
 }) {
   const call = useCallback((op, opts = {}) => api(binding, op, { ...opts, paper: id }), [binding, id])
@@ -877,7 +878,11 @@ function Reading({
     [error, setError] = useState(''),
     [hold, setHold] = useState(null),
     [attempt, setAttempt] = useState(0),
-    [busy, setBusy] = useState(false)
+    [pendingAction, setPendingAction] = useState(null),
+    [canceling, setCanceling] = useState(false)
+  const pendingRef = useRef(null),
+    triggerRef = useRef(null),
+    cancelRequestedRef = useRef(false)
   const [selection, setSelection] = useState(''),
     [where, setWhere] = useState(1),
     [split, setSplit] = useState(false),
@@ -955,7 +960,8 @@ function Reading({
             ' · r' +
             r.revision +
             (r.queueError ? ' · 勾选失败：' + r.queueError : '') +
-            (r.viewError ? ' · Markdown 导出待修复' : ''),
+            (r.viewError ? ' · Markdown 导出待修复' : '') +
+            (r.formatMissing?.length ? ' · 检索字段待补充：' + r.formatMissing.join('、') : ''),
         )
       await pull()
       refresh()
@@ -965,57 +971,119 @@ function Reading({
       return false
     }
   }
+  const task = d?.state.task,
+    running = task?.status === 'running'
   const noModel =
     !!hold && models.data?.status === 'ready' && !models.data.groups.some((g) => g.models.length)
-  async function run(kind, dimension) {
+  async function run(kind, dimension = '', opts = {}) {
+    const { trigger = '', before } = opts
     if (noModel) {
       setError('请先在 DSH 设置的模型页配置可用提供商，再执行研究动作。')
       return
     }
-    if (!hold || busy) return
-    setBusy(true)
+    if (!hold || pendingRef.current || running) return
+    cancelRequestedRef.current = false
+    const currentAction = { kind, dimension: dimension || '', trigger, runId: '' }
+    pendingRef.current = currentAction
+    setPendingAction(currentAction)
     setError('')
     let runId
     try {
-      const { run, prompt } = await call('begin', {
+      if (before) await before()
+      if (cancelRequestedRef.current) return
+      const { run: nextRun, prompt } = await call('begin', {
         kind,
-        dimension,
+        dimension: dimension || undefined,
         model: model ? JSON.parse(model) : null,
       })
       setModel('')
-      runId = run
+      runId = nextRun
+      currentAction.runId = nextRun
+      triggerRef.current = { runId: nextRun, trigger, kind, dimension: dimension || '' }
+      setPendingAction({ ...currentAction })
+      if (cancelRequestedRef.current) {
+        await call('cancel', { run: nextRun }).catch(() => {})
+        await pull().catch(() => {})
+        return
+      }
       const result = await hold.binding.session.prompt(
         [{ type: 'text', text: prompt }],
         'queue',
         undefined,
-        run,
+        nextRun,
       )
       if (result?.ok === false) throw Error(result.error?.message || 'DSH 未接收任务，请在研究助手中选择模型')
+      if (cancelRequestedRef.current) {
+        await hold.binding.session.cancel().catch(() => {})
+        await call('cancel', { run: nextRun }).catch(() => {})
+      }
       await pull()
       refresh()
     } catch (e) {
-      if (runId) await call('fail', { run: runId, error: e.message }).catch(() => {})
-      setError(e.message)
-      selectAgent('main')
-      await pull().catch(() => {})
+      if (!cancelRequestedRef.current) {
+        if (runId) await call('fail', { run: runId, error: e.message }).catch(() => {})
+        setError(e.message)
+        selectAgent('main')
+        await pull().catch(() => {})
+      }
     } finally {
-      setBusy(false)
+      if (pendingRef.current === currentAction) {
+        pendingRef.current = null
+        setPendingAction(null)
+      }
+      if (cancelRequestedRef.current) {
+        cancelRequestedRef.current = false
+        setCanceling(false)
+      }
     }
   }
   async function cancel() {
+    if (canceling) return
+    cancelRequestedRef.current = true
+    setCanceling(true)
+    setError('')
+    const targetRun = pendingRef.current
+      ? pendingRef.current.runId
+      : d?.state?.task?.status === 'running'
+        ? d.state.task.id
+        : ''
+    if (!targetRun) return
     try {
-      const res = await hold?.binding.session.cancel()
-      if (res?.ok === false) throw Error(res.error?.message || '取消失败')
-      await mutate('cancel', { run: d.state.task.id })
+      await hold?.binding?.session?.cancel?.().catch(() => {})
+      await mutate('cancel', { run: targetRun })
     } catch (e) {
       setError(e.message)
+    } finally {
+      if (!pendingRef.current) {
+        cancelRequestedRef.current = false
+        setCanceling(false)
+      }
     }
   }
   const record = async (text, source, type) => {
     if (await mutate('insight', { insight: { type, text, source, include: true } })) setTab('洞察')
   }
-  const task = d?.state.task,
-    running = task?.status === 'running'
+  const active = pendingAction
+    ? {
+        kind: pendingAction.kind,
+        dimension: pendingAction.dimension || '',
+        trigger: pendingAction.trigger || '',
+      }
+    : running
+      ? {
+          kind: task.kind,
+          dimension: task.dimension || '',
+          trigger: triggerRef.current?.runId === task.id ? triggerRef.current.trigger : '',
+        }
+      : null
+  const busyAny = !!active
+  const actionDisabled = !hold || noModel
+  const actionControl = { active, busyAny, disabled: actionDisabled, canceling, run, cancel }
+  const primaryKind = d?.impression ? 'note' : 'impression'
+  const primaryActive =
+    !!active &&
+    active.kind === primaryKind &&
+    (!active.trigger || active.trigger === 'primary' || active.trigger === 'note-tab')
   return (
     <>
       <main
@@ -1049,26 +1117,42 @@ function Reading({
             <h1 className="rd-title">{d.card.title}</h1>
             <div className="rd-actionbar">
               {d.card.status === '待读' && <button onClick={() => mutate('start')}>开始阅读</button>}
-              <button
+              <ActionButton
                 className="lw-primary"
-                disabled={!hold || running || busy || noModel}
-                onClick={() => run(d.impression ? 'note' : 'impression')}
-              >
-                {d.impression ? '生成研究笔记' : '生成 First Impression'}
-              </button>
-              <select
-                aria-label="执行研究动作"
-                disabled={!hold || running || busy || noModel}
-                value=""
-                onChange={(e) => run(e.target.value)}
-              >
-                <option value="">研究动作…</option>
-                {Object.entries(d.actions).map(([k, v]) => (
-                  <option key={k} value={k}>
-                    {v}
-                  </option>
-                ))}
-              </select>
+                active={primaryActive}
+                busyAny={busyAny}
+                disabled={actionDisabled}
+                canceling={canceling}
+                label={d.impression ? '生成研究笔记' : '生成 First Impression'}
+                stopLabel="停止生成"
+                onRun={() => run(primaryKind, '', { trigger: 'primary' })}
+                onCancel={cancel}
+              />
+              {active && !primaryActive ? (
+                <button
+                  type="button"
+                  className="lw-stop-btn"
+                  aria-label={'停止' + (d.actions[active.kind] || '研究动作')}
+                  disabled={canceling}
+                  onClick={cancel}
+                >
+                  {canceling ? '停止中…' : '停止 · ' + (d.actions[active.kind] || '研究动作')}
+                </button>
+              ) : (
+                <select
+                  aria-label="执行研究动作"
+                  disabled={actionDisabled || busyAny}
+                  value=""
+                  onChange={(e) => e.target.value && run(e.target.value, '', { trigger: 'dropdown' })}
+                >
+                  <option value="">研究动作…</option>
+                  {Object.entries(d.actions).map(([k, v]) => (
+                    <option key={k} value={k}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              )}
               {models.data?.groups?.some((g) => g.models.length) && (
                 <select aria-label="单次任务模型" value={model} onChange={(e) => setModel(e.target.value)}>
                   <option value="">使用会话模型</option>
@@ -1099,19 +1183,29 @@ function Reading({
                 要使用 AI 研究动作，请在 DSH 设置中配置模型。
               </p>
             )}
-            {task && task.status !== 'done' && (
-              <p className="rd-task" role="status" data-running={running}>
-                {d.actions[task.kind]} ·{' '}
-                {running ? '执行中' : task.status === 'canceled' ? '已取消' : '执行失败'}　{task.error}{' '}
-                {running ? (
-                  <button onClick={cancel}>取消任务</button>
-                ) : (
-                  <button disabled={!hold} onClick={() => run(task.kind, task.dimension)}>
-                    重试动作
-                  </button>
-                )}
-              </p>
-            )}
+            {task && task.status !== 'done' && (() => {
+              const taskRunning = running || pendingAction?.trigger === 'retry'
+              return (
+                <p className="rd-task" role="status" data-running={taskRunning}>
+                  {d.actions[task.kind]} ·{' '}
+                  {taskRunning ? '执行中' : task.status === 'canceled' ? '已取消' : '执行失败'}　
+                  {taskRunning ? '' : task.error}{' '}
+                  {taskRunning ? (
+                    <button type="button" className="lw-stop-btn" disabled={canceling} onClick={cancel}>
+                      {canceling ? '停止中…' : '取消任务'}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={actionDisabled || busyAny}
+                      onClick={() => run(task.kind, task.dimension, { trigger: 'retry' })}
+                    >
+                      重试动作
+                    </button>
+                  )}
+                </p>
+              )
+            })()}
             <nav className="rd-tabs" aria-label="论文视图">
               {tabs.map((v) => (
                 <button key={v} aria-current={tab === v ? 'page' : undefined} onClick={() => setTab(v)}>
@@ -1124,14 +1218,22 @@ function Reading({
               <div className="rd-selection">
                 <span>选区 · {selection.slice(0, 72)}</span>
                 <button onClick={() => setTab('洞察')}>记录选区</button>
-                <button
-                  onClick={() => {
+                <ActionButton
+                  active={
+                    active?.kind === 'verify' &&
+                    (!active.trigger || active.trigger === 'selection-verify' || active.trigger === 'dropdown')
+                  }
+                  busyAny={busyAny}
+                  disabled={actionDisabled}
+                  canceling={canceling}
+                  label="核验"
+                  stopLabel="停止核验"
+                  onRun={() => {
                     selectAgent('main')
-                    run('verify')
+                    run('verify', '', { trigger: 'selection-verify' })
                   }}
-                >
-                  核验
-                </button>
+                  onCancel={cancel}
+                />
                 <button onClick={() => setSelection('')} aria-label="清除选区">
                   ×
                 </button>
@@ -1145,7 +1247,7 @@ function Reading({
                 ) : (
                   <p>尚无速览。可直接阅读原文，或运行 First Impression 建立第一印象。</p>
                 )}
-                <PaperJournalLinks binding={binding} paper={d.card.paperId} open={openJournal}/>
+                <PaperJournalLinks binding={binding} paper={d.card.paperId} open={openJournal} openNotes={openNotes}/>
                 {Object.keys(d.card.metadata).length > 0 && (
                   <dl className="rd-meta">
                     {Object.entries(d.card.metadata).map(([k, v]) => (
@@ -1180,8 +1282,8 @@ function Reading({
                 <Source {...{ call, d, asset, where, setWhere, run }} withNote={split} />
               </>
             )}
-            {tab === '笔记' && <NoteEditor {...{ d, call, mutate, run, asset }} />}
-            {tab === '洞察' && <Insights {...{ d, selection, call, mutate, cards, run }} />}
+            {tab === '笔记' && <NoteEditor {...{ d, call, mutate, asset }} action={actionControl} />}
+            {tab === '洞察' && <Insights {...{ d, selection, call, mutate, cards }} action={actionControl} />}
             {tab === '相关工作' && (
               <>
                 <form
@@ -1211,17 +1313,24 @@ function Reading({
                 ))}
               </>
             )}
-            {tab === '比较' && <Comparison {...{ d, cards, mutate, call, run, open }} />}
+            {tab === '比较' && <Comparison {...{ d, cards, mutate, call, open }} action={actionControl} />}
             {tab === '历史' && <History {...{ call, d, asset }} />}
             {tab === '讨论' && <Discussion {...{ call, d, record, selectAgent }} />}
           </>
         )}
       </main>
       <PrimaryConversation>
-        <div className="lw-context">
-          <small>本篇论文 · {tab}</small>
-          <div>{d?.card.title}</div>
-          {selection && <small>当前选区 · {selection.slice(0, 60)}{selection.length > 60 ? '…' : ''}</small>}
+        <div className="lw-context lw-context-compact">
+          <div className="lw-context-line">
+            <small className="lw-context-tag">{tab}</small>
+            <strong className="lw-context-title" title={d?.card.title}>{d?.card.title}</strong>
+          </div>
+          {selection && (
+            <div className="lw-context-quote" title={selection}>
+              <small>选区</small>
+              <span>{selection.slice(0, 80)}{selection.length > 80 ? '…' : ''}</span>
+            </div>
+          )}
         </div>
         <div className="lw-chat-body">
           {hold ? (
@@ -1240,7 +1349,6 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
     [folder, setFolder] = useState(''),
     [stage, setStage] = useState(stages[0]),
     [query, setQuery] = useState(''),
-    [tag, setTag] = useState(''),
     [limit, setLimit] = useState(35),
     [selected, setSelected] = useState([])
   const [id, setId] = useState(sessionStorage.getItem('library.currentPaper') || ''),
@@ -1248,9 +1356,23 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
   const areaKey = 'library.area.' + workspaceSession
   const listPosition = useRef(0)
   const returnFocus = useRef(null)
-  useEffect(() => { setLimit(35) }, [query, stage, tag])
+  useEffect(() => { setLimit(35) }, [query, stage])
   const fromJournal = /^library-journal-[a-f0-9-]{36}$/.test(workspaceSession)
-  const [journal, setJournal] = useState(() => fromJournal || sessionStorage.getItem(areaKey) === 'journal')
+  const fromNotes = /^library-notes-[a-f0-9-]{36}$/.test(workspaceSession)
+  const fromNews = /^library-news-[a-f0-9-]{36}$/.test(workspaceSession)
+  const [section, setSection] = useState(() =>
+    fromJournal ? 'journal' : fromNotes ? 'notes' : fromNews ? 'news' : sessionStorage.getItem(areaKey) || 'papers',
+  )
+  const journal = section === 'journal'
+  const notes = section === 'notes'
+  const news = section === 'news'
+  const [newsChat] = useState(() => {
+    if (fromNews) return workspaceSession
+    const key = areaKey + '.newsChat'
+    const value = sessionStorage.getItem(key) || 'library-news-' + crypto.randomUUID()
+    sessionStorage.setItem(key, value)
+    return value
+  })
   const [chat] = useState(() => {
     if (fromJournal) return workspaceSession
     const key = areaKey + '.chat'
@@ -1258,18 +1380,30 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
     sessionStorage.setItem(key,value)
     return value
   })
-  const { select: selectAgent } = useAgentPage(
+  const [notesChat] = useState(() => {
+    if (fromNotes) return workspaceSession
+    const key = areaKey + '.notesChat'
+    const value = sessionStorage.getItem(key) || 'library-notes-' + crypto.randomUUID()
+    sessionStorage.setItem(key, value)
+    return value
+  })
+  const { select: selectAgent, registerSearchChat, primaryVisible } = useAgentPage(
     folder,
-    journal ? '日志对话' : id ? '论文对话' : '',
-    journal ? undefined : Boolean(id),
+    news ? '资讯对话' : journal ? '日志对话' : notes ? '笔记对话' : id ? '论文对话' : '',
+    journal || notes || news ? undefined : Boolean(id),
   )
+  const search = useCatalogSearch({ ctx, binding, folder, registerSearchChat })
   function area(value) {
-    sessionStorage.setItem(areaKey, value ? 'journal' : 'papers')
-    setJournal(value)
+    sessionStorage.setItem(areaKey, value)
+    setSection(value)
   }
   function openJournal(documentId) {
     if (documentId) sessionStorage.setItem('library.journal.' + chat + '.id',documentId)
-    area(true)
+    area('journal')
+  }
+  function openNotes(documentId) {
+    if (documentId) sessionStorage.setItem('library.notes.' + notesChat + '.id', documentId)
+    area('notes')
   }
   const refresh = useCallback(
     async (force = false) => {
@@ -1278,16 +1412,18 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
         setCards(v.cards)
         setFolder(v.root)
         setError('')
-        if (id && !v.cards.some((c) => c.id === id)) {
-          setId('')
-          sessionStorage.removeItem('library.currentPaper')
-        }
       } catch (e) {
         setError(e.message)
       }
     },
-    [binding, id],
+    [binding],
   )
+  useEffect(() => {
+    if (cards && id && !cards.some((c) => c.id === id)) {
+      setId('')
+      sessionStorage.removeItem('library.currentPaper')
+    }
+  }, [cards, id])
   useEffect(() => {
     refresh()
     const t = setInterval(() => {
@@ -1296,14 +1432,14 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
     return () => clearInterval(t)
   }, [refresh])
   const open = (id, tab) => {
-    area(false)
+    area('papers')
     setId(id)
     sessionStorage.setItem('library.currentPaper', id)
     setTab(tab)
   }
   const home = (f) => {
     if (f !== stage) listPosition.current = 0
-    area(false)
+    area('papers')
     setStage(f)
     setId('')
     sessionStorage.removeItem('library.currentPaper')
@@ -1322,37 +1458,36 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
   }
   return (
     <>
-      <header className="lw-top">
-        <div className="lw-brand">
-          <i aria-hidden="true">L</i>
-          <strong>Library Workspace</strong>
-        </div>
-        <div className="rd-tools">
-          <button onClick={ordinary}>普通对话</button>
-          <button disabled={!folder} onClick={() => selectAgent('add')}>
-            ＋ 导入论文
-          </button>
-        </div>
-      </header>
-      <WorkspaceFrame className="rd-shell">
+      <header className="lw-top rd-catalog-bar">
+        <div className="rd-library-mark" title="论文库" aria-label="论文库"><CatalogIcon name="books" /></div>
         <nav className="lw-nav" aria-label="论文库导航">
-          <small className="rd-over">论文库</small>
           {stages.map((f) => (
-            <button key={f} aria-current={!journal && !id && stage === f ? 'page' : undefined} onClick={() => home(f)}>
+            <button key={f} aria-current={section === 'papers' && !id && stage === f ? 'page' : undefined} onClick={() => home(f)}>
               {f}
               <small>{cards?.filter((c) => f === stages[0] || c.status === f).length}</small>
             </button>
           ))}
-          <small className="rd-over">研究记录</small>
-          <button aria-current={journal ? 'page' : undefined} onClick={() => openJournal()}>学习日志</button>
+          <button className="rd-nav-section" aria-current={journal ? 'page' : undefined} onClick={() => openJournal()}>具身日志</button>
+          <button aria-current={notes ? 'page' : undefined} onClick={() => openNotes()}>普通笔记</button>
+          <button aria-current={news ? 'page' : undefined} onClick={() => area('news')}>每日资讯</button>
         </nav>
+        <div className="rd-tools">
+          <button className="rd-ordinary" title="普通对话" aria-label="普通对话" onClick={ordinary}><CatalogIcon name="chat" /></button>
+          <button className="rd-import" aria-label="导入论文" title="导入论文" disabled={!folder} onClick={() => selectAgent('add')}><span aria-hidden="true">＋</span><span>导入论文</span></button>
+        </div>
+      </header>
+      <WorkspaceFrame className="rd-shell">
         {error && (
           <div role="alert" className="lw-error">
             {error} <button onClick={() => refresh(true)}>重新加载</button>
           </div>
         )}
-        {journal ? (
-          <JournalView {...{binding,chat,ctx,SessionProvider,renderSlot,cards}} openPaper={open} openAssistant={() => selectAgent('main')}/>
+        {news ? (
+          <NewsView {...{binding,folder,ctx,SessionProvider,renderSlot,primaryVisible}} chat={newsChat} existing={fromNews} discuss={() => selectAgent('main')}/>
+        ) : journal ? (
+          <JournalView key="journal" {...{binding,chat,ctx,SessionProvider,renderSlot,cards}} openPaper={open} openAssistant={() => selectAgent('main')}/>
+        ) : notes ? (
+          <JournalView key="notes" {...{binding,ctx,SessionProvider,renderSlot,cards}} chat={notesChat} space={NOTES_SPACE} openPaper={open} openAssistant={() => selectAgent('main')}/>
         ) : id && cards ? (
           <Reading
             key={id}
@@ -1369,14 +1504,15 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
               renderSlot,
               selectAgent,
               openJournal,
+              openNotes,
             }}
             back={() => { returnFocus.current = id; home(stage) }}
             root={folder}
           />
         ) : (
-          <main className="lw-main">
+          <main className="lw-main rd-catalog">
             {cards ? (
-              <Library {...{ cards, stage, query, setQuery, tag, setTag, limit, setLimit, open, selected, setSelected, compare }} position={listPosition} returnFocus={returnFocus} />
+              <Library {...{ cards, stage, query, setQuery, search, limit, setLimit, open, selected, setSelected, compare }} showChat={() => selectAgent('search')} position={listPosition} returnFocus={returnFocus} />
             ) : (
               <p className="lw-loading" role="status">正在读取论文库…</p>
             )}

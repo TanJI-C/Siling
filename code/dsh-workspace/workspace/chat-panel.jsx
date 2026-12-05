@@ -116,7 +116,7 @@ function adjust(start, dx, dy, edge, host) {
   return { x, y, width, height }
 }
 
-export function ChatPanel({ chat, children }) {
+export function ChatPanel({ chat, tabs, children }) {
   const [rect, setRect] = useState(readRect)
   const [snap, setSnap] = useState(false)
   const panel = useRef(null)
@@ -180,6 +180,7 @@ export function ChatPanel({ chat, children }) {
         const box = panel.current.getBoundingClientRect()
         drag.current = {
           id: e.pointerId,
+          target: e.currentTarget,
           edge,
           start: measure(),
           original: rect,
@@ -192,16 +193,17 @@ export function ChatPanel({ chat, children }) {
         e.currentTarget.setPointerCapture(e.pointerId)
       },
       onPointerMove(e) {
-        if (drag.current?.id === e.pointerId) updateDrag(e, drag.current)
+        if (drag.current?.id === e.pointerId && drag.current.target === e.currentTarget)
+          updateDrag(e, drag.current)
       },
       onPointerUp(e) {
-        end(e, true)
+        if (drag.current?.target === e.currentTarget) end(e, true)
       },
       onPointerCancel(e) {
-        end(e, false)
+        if (drag.current?.target === e.currentTarget) end(e, false)
       },
       onLostPointerCapture(e) {
-        end(e, false)
+        if (drag.current?.target === e.currentTarget) end(e, false)
       },
       onKeyDown(e) {
         const delta = arrows[e.key]
@@ -212,6 +214,21 @@ export function ChatPanel({ chat, children }) {
         save(next)
       },
     }
+  }
+  const headerMove = controls('move')
+  const isInteractive = (target) =>
+    target instanceof Element && Boolean(target.closest('button, a, input, select, textarea, [role="button"]'))
+  const headerDrag = {
+    onPointerDown(e) {
+      if (!isInteractive(e.target)) headerMove.onPointerDown(e)
+    },
+    onPointerMove: headerMove.onPointerMove,
+    onPointerUp: headerMove.onPointerUp,
+    onPointerCancel: headerMove.onPointerCancel,
+    onLostPointerCapture: headerMove.onLostPointerCapture,
+    onDoubleClick(e) {
+      if (!isInteractive(e.target)) chat.maximize()
+    },
   }
   const style =
     mode === 'floating' && rect
@@ -261,19 +278,20 @@ export function ChatPanel({ chat, children }) {
         className={'lw-chat lw-' + mode}
         style={style}
       >
-        <header>
+        <header className={tabs ? 'lw-chat-header lw-chat-header-tabbed' : 'lw-chat-header'} {...headerDrag}>
           <button
             ref={title}
             type="button"
             className="lw-drag"
             aria-label="移动聊天浮窗"
-            title={docked ? '向左拖出侧栏' : '拖动标题移动窗口，拖至右边缘停靠'}
+            title={docked ? '研究助手 · 向左拖出侧栏' : '研究助手 · 拖动移动窗口，拖至右边缘停靠'}
             onDoubleClick={chat.maximize}
             {...controls('move')}
           >
             <Icon name="chat" />
-            研究助手
+            <span className="lw-drag-label">研究助手</span>
           </button>
+          {tabs}
           <div className="lw-window-actions">
             {mode !== 'maximized' && (
               <WindowButton

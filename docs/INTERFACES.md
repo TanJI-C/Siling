@@ -680,7 +680,11 @@ The Codex-first workflow is documented in `CODEX_WORKFLOW.md`.
 ## DSH paper research workspace
 
 The DSH owner Web profile serves `POST /api/library.research` for paper-scoped
-catalog, reading, comparison and review operations. The DSH tool
+catalog, reading, comparison and review operations. Paper `detail` includes
+`latestRevision` when the selected note has a managed revision, so an open
+reader can reload that edition after an update. PDF `source` returns original
+one-based page numbers for single-page reads and up to six full-text matches
+in document order. The DSH tool
 `library_research` uses the same Research service for paper sessions. Published
 Agent results are structured proposals. The review endpoint writes approved notes
 through the public notes CLI and marks the associated Markdown queue rows after a
@@ -697,3 +701,75 @@ against late snapshots. The plugin validates the entire snapshot before replacin
 the session context. Up to 24 excerpts, 4,000 UTF-16 code units each and 16,000
 in total are accepted. An empty array clears pinned quotes. The transient
 selection retains its own 4,000-unit limit and may be sent by itself.
+
+The journal UI calls `POST /api/library.journal` with `op: "delete"`, the
+workspace binding, journal chat, indexed document `id` and saved `revision`.
+The Host checks the revision under the editor's directory lock and moves the
+Markdown into a unique folder under `具身学习日志/.trash/`. Success returns
+`{id, trashPath}` with a path relative to the journal root. A missing document
+or stale revision returns HTTP 400.
+
+Journal documents strip any leading `# <title>` H1 that duplicates the filename
+title (including date-prefixed filenames) from the edited body so the header
+title is the single title surface. `POST /api/library.journal` also supports:
+
+- `op: "create"` with `group`, `title`, and optional `body`: atomically creates a new `.md` document under one of the configured groups (`每日日志` / `专题笔记` / `外部资料`) with duplicate and path-character validation.
+- `op: "rename"` with `id`, `revision` (or `bodyRevision`), and `title`:
+  validates the filename, renames the `.md` file atomically inside the same
+  group folder, cleans any old duplicate leading H1, rewrites matching Obsidian
+  wikilinks and relative Markdown links across other journal files (skipping
+  code blocks and inline code), and updates active journal chat contexts.
+- `op: "saveMeta"` with `id` and `metadata`: persists unified Layer 0 YAML
+  frontmatter fields (`type`, `title`, `retrieval_summary`, `retrieval_keywords`,
+  `tags`, `topics`, `research_problems`, `entities`, and `retrieval_questions`,
+  matching `docs/NOTE_METADATA_SPEC.md` and `research-library`; legacy aliases
+  `summary`/`keywords`/`questions` remain accepted on read and migrate to the
+  canonical keys on write, while unrelated frontmatter keys are preserved and the
+  body editor stays free of raw YAML) with `meta_generator: "manual"` and
+  `meta_source_hash`.
+- `op: "generateMeta"` with `id` and optional `force`: generates structured
+  retrieval metadata from the current note body via DSH `ctx.llm` (falling back
+  to project `.env` `LIBRARY_LLM_*` and, on manual requests without existing
+  LLM metadata, deterministic local extraction marked `local-fallback`). Saving
+  a note body (`op: "save"`) also schedules a debounced background auto-refresh
+  using `bodyRevision` so frontmatter updates never trigger body edit conflicts.
+- `op: "cancelMeta"` with `id`: aborts any in-flight or queued metadata
+  generation for that document without falling back or writing partial results,
+  returning `{id, canceled, metaJob}`.
+- `op: "batchMeta"` with `mode: "missing-or-stale" | "missing" | "all" | "cancel"`:
+  runs or cancels background metadata generation across journal notes; `view`
+  reports `metaJob`, `metaBatch`, and `metaStats`, and journal search indexes
+  both metadata fields and body text.
+
+The same journal engine is registered a second time for general notes stored
+under `普通笔记/` (`每日日志/`, `专题笔记/`, `外部资料/`, `attachments/`,
+`.trash/`) via `POST /api/library.notes`, `GET /api/library.notes-asset`,
+session prefix `library-notes-*`, context `library:notes`, and Agent tool `library_notes`. Paper
+backlinks (`PaperJournalLinks`) aggregate matching paper URL references from
+both `具身学习日志/` and `普通笔记/`.
+
+The DSH daily news panel uses `POST /api/library.news` with a Library session
+binding. `list` combines paginated public `GET /api/daily-reports` summaries with
+local Codex report editions, reading marks, source health and the matching
+project automation's schedule. `read` takes an ISO date, version (default
+`archive`), news chat ID and increasing sequence, and binds a successful read
+to that chat. `mark` sets an explicit boolean `read` or `starred` field for the
+date. Successful list and edition reads may be reused for up to 30 seconds.
+An explicit `force: true` bypasses that cache. A successful mark invalidates the
+catalog. The session-scoped Agent tool `library_daily_news` can list dates or read
+an excerpt with an offset. Schedule changes use the Codex local task editor.
+
+The DSH paper catalog cards include bounded note highlights, typed observations,
+and `formatMissing` for the indexed note. The `organize` tool receipt and
+single-paper review `save` receipt return the missing retrieval fields for the
+submitted body. These diagnostics allow partial and historical notes to be saved.
+
+`POST /api/library.catalog-search` accepts `start` with the workspace session,
+a new Library search chat, stage and query. Explicit field filters bound the
+candidate snapshot. Free text is the semantic question. The chat-scoped tool
+`library_catalog_search` pages candidates with `candidates` and accepts ordered
+unique candidate IDs with reasons through `rank`. The originating workspace
+polls `status` for pending, ready (including empty matches), canceled, or failed
+results, and may send `cancel` to abort an in-flight search agent and fence late
+rankings. Search snapshots are kept in Host memory. Native conversation history
+is retained by DSH.

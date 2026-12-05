@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -71,6 +72,7 @@ def main():
     parser.add_argument("--library", type=Path, help="Library corpus and API source")
     parser.add_argument("--dsh", type=Path, help="Built deepseek-harness checkout")
     parser.add_argument("--port", type=int)
+    parser.add_argument("--restart", action="store_true", help="Stop the existing DSH web process on this port before launching")
     parser.add_argument("--no-open", action="store_true")
     args = parser.parse_args()
     library = (args.library or library_root()).resolve()
@@ -93,6 +95,25 @@ def main():
         api_proc = start([sys.executable, "-u", "-m", "backend.cli", "web", "--host", "127.0.0.1", "--port", "8787"],
                          library, {**env, "PYTHONPATH": str(library/"code")}, backend_log)
         wait_for(lambda: healthy(api + "/api/health"), api_proc, "Library API", backend_log)
+    pid_file = runtime / f"web-{args.port}.pid"
+    if args.restart and pid_file.exists():
+        old_pid = None
+        try:
+            old_pid = int(pid_file.read_text().strip())
+        except ValueError:
+            old_pid = None
+        if old_pid:
+            try:
+                os.killpg(old_pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                try:
+                    os.kill(old_pid, signal.SIGTERM)
+                except OSError:
+                    pass
+            for _ in range(30):
+                if not entry(log, args.port):
+                    break
+                time.sleep(0.2)
     url = entry(log,args.port)
     if not url:
         if not (args.dsh/"apps/cli").is_dir() or not shutil.which("pnpm", path=env["PATH"]):

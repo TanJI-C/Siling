@@ -95,3 +95,28 @@ test('opening today or composing text does not create a file; a lost success res
   assert.equal(buffer.dirty, false)
   assert.equal(buffer.revision, 'r1')
 })
+test('background frontmatter metadata update does not cause false body conflict while typing', async () => {
+  const storage = memory()
+  const writes = []
+  let remote = { id: 'topic.md', body: 'original body', revision: 'raw-r0', bodyRevision: 'body-r0' }
+  const call = async (op, input) => {
+    if (op === 'view') return { doc: remote }
+    assert.equal(input.revision, remote.bodyRevision)
+    writes.push(input)
+    remote = { ...remote, body: input.body, revision: 'raw-r2', bodyRevision: 'body-r2' }
+    return remote
+  }
+  const buffer = new JournalBuffer('journal-meta', remote, call, storage)
+  buffer.edit('original body + typing')
+  // Simulate background metadata generation updating YAML frontmatter (raw revision changes, bodyRevision unchanged).
+  remote = { ...remote, revision: 'raw-r1' }
+  buffer.observe(remote, performance.now())
+  assert.equal(buffer.conflict ?? null, null)
+  assert.equal(buffer.revision, 'raw-r1')
+  assert.equal(buffer.text, 'original body + typing')
+  await buffer.flush()
+  assert.equal(writes.length, 1)
+  assert.equal(buffer.dirty, false)
+  assert.equal(buffer.revision, 'raw-r2')
+  assert.equal(buffer.bodyRevision, 'body-r2')
+})

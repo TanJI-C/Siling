@@ -190,6 +190,7 @@ class ReadingQueue:
             "papers",
             "docs",
             "具身学习日志",
+            "普通笔记",
             "data/processed/documents",
             "data/output/readings",
             "data/user/notes/attachments",
