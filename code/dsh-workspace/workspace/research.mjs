@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, writeFile, rename, open } from 'node:fs/promises'
-import { dirname, join, resolve, basename, extname } from 'node:path'
+import { dirname, join, resolve, relative, basename, extname, sep } from 'node:path'
 import { homedir } from 'node:os'
 import { Readable } from 'node:stream'
 import lockfile from 'proper-lockfile'
@@ -10,6 +10,15 @@ import { parsePreview } from '../paper-index/index.mjs'
 import { notesCli } from './notes.mjs'
 import { queueCommand } from './queue.mjs'
 import { PromptRegistry, SYNTHESIS_NOTE_TEMPLATE } from './prompts.mjs'
+import {
+  PDF_ALLOWED_ROOTS,
+  deriveDownloadUrl,
+  downloadPdfForPaper,
+  filterPdfCandidates,
+  getPdfBboxIndex,
+  resolvePdfjsAsset,
+  savePdfBytesForPaper,
+} from './pdf-binding.mjs'
 
 export const actions = {
   impression: ['First Impression', '提炼研究问题、核心直觉、机制、证据与局限，发布简明 Markdown。'],
@@ -34,6 +43,32 @@ const bounded = (v, n = 20000) =>
   String(v ?? '')
     .trim()
     .slice(0, n)
+const EXCERPT_LIMIT = 4000
+const EXCERPT_MAX_COUNT = 24
+const EXCERPT_TOTAL_LIMIT = 16000
+function normalizePaperExcerpts(raw) {
+  if (raw === undefined) return undefined
+  if (!Array.isArray(raw)) throw Error('论文引用格式无效')
+  if (raw.length > EXCERPT_MAX_COUNT) throw Error(`已达到 ${EXCERPT_MAX_COUNT} 段引用，请先移除部分引用`)
+  let total = 0
+  const out = []
+  for (const item of raw) {
+    if (!item || typeof item.text !== 'string' || !item.text.trim()) throw Error('引用缺少文字内容')
+    const text = item.text.trim()
+    if (text.length > EXCERPT_LIMIT) throw Error(`每段引用最多 ${EXCERPT_LIMIT} 字，请缩短选区`)
+    total += text.length
+    const page = Number(item.page)
+    const block = Number(item.block)
+    out.push({
+      text,
+      ...(Number.isInteger(page) && page > 0 ? { page } : {}),
+      ...(Number.isInteger(block) && block > 0 ? { block } : {}),
+      ...(typeof item.source === 'string' && item.source.trim() ? { source: item.source.trim().slice(0, 120) } : {}),
+    })
+  }
+  if (total > EXCERPT_TOTAL_LIMIT) throw Error(`引用总长最多 ${EXCERPT_TOTAL_LIMIT} 字，请先移除部分引用`)
+  return out
+}
 const list = (v, n) => (Array.isArray(v) ? v.slice(0, n) : [])
 const required = (s, label) => {
   if (!s) throw Error('缺少' + label)
@@ -103,18 +138,35 @@ export class Research {
     const stamp = s.rev + '/' + this.catalog.fingerprint
     if (previous === stamp) return { unchanged: true }
     const c = this.catalog.card(p, s),
-      src = await this.catalog.sources(p)
+      src = await this.catalog.sources(p, s)
     if (s.task?.status === 'running' && s.task.owner !== owner)
       s.task = { ...s.task, status: 'failed', error: '服务已重启，可以重试这个动作' }
     const latest = p.managed[0],
       archive = p.archive[0]
     this.context.set(p.id, { ...this.context.get(p.id), title: p.title })
+    const [chatRead, chatExplain, chatVerify] = await Promise.all([
+      this.prompts.getText('paper.chatRead').catch(() => ''),
+      this.prompts.getText('paper.chatExplain').catch(() => ''),
+      this.prompts.getText('paper.verify').catch(() => ''),
+    ])
     return {
       stamp,
       card: c,
       state: s,
       session: sessionFor(p.id),
-      src: { pdf: !!src.pdf, markdown: !!src.markdown, url: src.url },
+      src: {
+        pdf: !!src.pdf,
+        pdfPath: src.pdfRelPath,
+        pdfSource: src.pdfSource,
+        markdown: !!src.markdown,
+        url: src.url,
+        downloadUrl: deriveDownloadUrl(p),
+      },
+      chatPrompts: {
+        read: chatRead,
+        explain: chatExplain,
+        verify: chatVerify,
+      },
       latest: s.saved ? 'db:' + s.saved.noteId : latest ? 'db:' + latest.note_id : archive?.id,
       latestRevision: s.saved
         ? p.managed.find((n) => n.note_id === s.saved.noteId)?.revision ?? s.saved.revision
@@ -272,14 +324,29 @@ export class Research {
     }
     if (q.op === 'detail') return this.detail(p, q.stamp)
     if (q.op === 'context') {
-      if (!agent)
+      if (!agent) {
+        const prev = this.context.get(id) || {}
+        if (q.contextVersion !== undefined) {
+          if (!Number.isSafeInteger(q.contextVersion) || q.contextVersion <= 0) throw Error('论文上下文版本无效')
+          if (q.contextVersion < (prev.contextVersion || 0)) return { ok: true, superseded: true }
+        }
+        const excerpts = normalizePaperExcerpts(q.excerpts)
+        const pageNum = Number(q.page)
+        const selPage = Number(q.selectionPage)
+        const selBlock = Number(q.selectionBlock)
         this.context.set(id, {
           title: p.title,
           view: bounded(q.view, 80),
-          selection: bounded(q.selection, 3000),
+          ...(Number.isInteger(pageNum) && pageNum > 0 ? { page: pageNum } : prev.page ? { page: prev.page } : {}),
+          selection: bounded(q.selection, EXCERPT_LIMIT),
+          ...(Number.isInteger(selPage) && selPage > 0 ? { selectionPage: selPage } : {}),
+          ...(Number.isInteger(selBlock) && selBlock > 0 ? { selectionBlock: selBlock } : {}),
+          excerpts: excerpts !== undefined ? excerpts : prev.excerpts || [],
           dimension: bounded(q.dimension, 80),
           version: bounded(q.version, 80),
+          contextVersion: q.contextVersion ?? prev.contextVersion ?? 0,
         })
+      }
       if (!agent) return { ok: true }
       const detail = await this.detail(p),
         s = detail.state
@@ -297,6 +364,50 @@ export class Research {
         latest: detail.latest,
         state: slim,
       }
+    }
+    if (q.op === 'pdfIndex') {
+      const s = await this.state(id)
+      const src = await this.catalog.sources(p, s)
+      if (!src.pdf) return { engine: 'none', numPages: 0, pages: [] }
+      const index = await getPdfBboxIndex(this.root, src.pdf)
+      return index || { engine: 'none', numPages: 0, pages: [] }
+    }
+    if (q.op === 'pdfCandidates') {
+      const s = await this.state(id)
+      const src = await this.catalog.sources(p, s)
+      return {
+        bound: src.pdfRelPath,
+        boundSource: src.pdfSource,
+        downloadUrl: deriveDownloadUrl(p),
+        items: filterPdfCandidates(this.catalog.pdfInventory, q.query || '', src.pdf),
+      }
+    }
+    if (q.op === 'pdfBind') {
+      if (q.clear) {
+        await this.change(id, (s) => {
+          delete s.pdfBinding
+        })
+        this.catalog.invalidate()
+        return { ok: true, bound: null }
+      }
+      const rawPath = bounded(q.path, 1024)
+      if (!rawPath) throw Error('请选择要绑定的本地 PDF 路径')
+      const resolved = await this.catalog.safe(rawPath, ['.pdf'], PDF_ALLOWED_ROOTS)
+      if (!resolved) throw Error('所选 PDF 不存在或不在允许的文献目录内')
+      const relPath = relative(this.root, resolved).split(sep).join('/')
+      await this.change(id, (s) => {
+        s.pdfBinding = { path: relPath, updatedAt: new Date().toISOString() }
+      })
+      this.catalog.invalidate()
+      return { ok: true, bound: relPath }
+    }
+    if (q.op === 'pdfDownload') {
+      const saved = await downloadPdfForPaper(this.root, p, bounded(q.url, 1024))
+      await this.change(id, (s) => {
+        s.pdfBinding = { path: saved.relPath, sourceUrl: saved.url, updatedAt: new Date().toISOString() }
+      })
+      this.catalog.invalidate()
+      return { ok: true, bound: saved.relPath, url: saved.url }
     }
     if (q.op === 'skill') return this.skill(q.kind)
     if (q.op === 'discussion') return this.discussion(id, q.offset)
@@ -316,11 +427,14 @@ export class Research {
       if (q.op === 'source') {
         const query = bounded(q.query, 300),
           section = Math.max(1, Math.floor(Number(q.section) || 1))
+        const targetState = target.id === id ? s : await this.state(target.id)
+        const preferPdf = q.format === 'pdf' || (agent && q.format !== 'markdown')
         const result = await this.catalog.original(
           target,
           section,
           query,
           Math.max(0, Math.floor(Number(q.offset) || 0)),
+          { state: targetState, preferPdf },
         )
         if (query && target.archive[0]?.paperId)
           result.evidence = await this.catalog.index.evidence(target.archive[0].id, query)
@@ -427,6 +541,12 @@ export class Research {
           error: bounded(q.error, 500),
         })
         return { rev: s.rev + 1, canceled: q.op === 'cancel' }
+      }
+      if (q.op === 'dismissTask') {
+        if (!s.task || s.task.status === 'running') return unchanged
+        if (q.run && s.task.id !== q.run) return unchanged
+        delete s.task
+        return { rev: s.rev + 1, dismissed: true }
       }
       if (q.op === 'edit') {
         if (s.draft) throw Error('已有待审稿')
@@ -646,6 +766,11 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
             'sessionExists',
             'start',
             'merge',
+            'pdfIndex',
+            'pdfCandidates',
+            'pdfBind',
+            'pdfDownload',
+            'dismissTask',
           ].includes(q.op)
         )
           throw Error('未开放的工作台操作')
@@ -686,7 +811,8 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
         scope(q.get('session'))
         await work.catalog.refresh()
         const p = work.catalog.get(q.get('paper')),
-          src = await work.catalog.sources(p)
+          s = await work.state(p.id),
+          src = await work.catalog.sources(p, s)
         let path = src.pdf,
           mime = 'application/pdf'
         if (q.has('image')) {
@@ -722,6 +848,51 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
       }
     },
   })
+  ctx.connection.fetch.register({
+    path: '/api/library.paper-pdf-upload',
+    methods: ['POST'],
+    requestBody: 'streaming',
+    async fetch(req) {
+      try {
+        const q = new URL(req.url).searchParams
+        scope(q.get('session'))
+        await work.catalog.refresh()
+        const p = work.catalog.get(q.get('paper'))
+        const name = q.get('name') || p.title + '.pdf'
+        const buf = Buffer.from(await req.arrayBuffer())
+        const saved = await savePdfBytesForPaper(work.root, p, name, buf)
+        await work.change(p.id, (s) => {
+          s.pdfBinding = { path: saved.relPath, uploaded: true, updatedAt: new Date().toISOString() }
+        })
+        work.catalog.invalidate()
+        return json({ ok: true, bound: saved.relPath })
+      } catch (e) {
+        return json({ error: e.message }, 400)
+      }
+    },
+  })
+  ctx.connection.fetch.register({
+    path: '/api/library.pdfjs-asset',
+    methods: ['GET'],
+    requestBody: 'buffered',
+    async fetch(req) {
+      try {
+        const q = new URL(req.url).searchParams
+        scope(q.get('session'))
+        const { filePath, mime } = await resolvePdfjsAsset(q.get('kind'), q.get('file'))
+        const bytes = await readFile(filePath)
+        return new Response(bytes, {
+          headers: {
+            'Content-Type': mime,
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'private, max-age=86400',
+          },
+        })
+      } catch (e) {
+        return json({ error: e.message }, 404)
+      }
+    },
+  })
   ctx.systemPrompt.context({
     name: 'library:paper',
     order: 128,
@@ -744,7 +915,7 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
   ctx.tools.register({
     name: 'library_research',
     description:
-      'Read or operate this paper workspace. Use context for paper, selected text, current run and matrix IDs. Read source by section or literal query, note by version/offset, preview of related target, discussion by offset, skill by kind. related/matrix/insight update GUI directly. begin a named action in this same turn. publish a structured result with its run ID. Notes must be complete layered Markdown. Matrix cell evidence must name its original source or the gap. Never save a reviewed note on behalf of the reviewer.',
+      'Read or operate this paper workspace. Use context for paper, selected text/excerpts (with PDF page/block), current run and matrix IDs. Read source by section (page) or literal query (PDF pages include [pX-bY] block IDs for clickable PDF citations `[第 X 页](https://pdf.local/cite?p=X&b=Y)`), note by version/offset, preview of related target, discussion by offset, skill by kind. related/matrix/insight update GUI directly. begin a named action in this same turn. publish a structured result with its run ID. Notes must be complete layered Markdown. Matrix cell evidence must name its original source or the gap. Never save a reviewed note on behalf of the reviewer.',
     parameters: {
       type: 'object',
       required: ['op'],
@@ -752,6 +923,7 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
       properties: {
         op: { type: 'string', enum: [...shared, 'publish'] },
         kind: { type: 'string', enum: Object.keys(actions) },
+        format: { type: 'string', enum: ['pdf', 'markdown'] },
         target: str,
         query: str,
         version: str,

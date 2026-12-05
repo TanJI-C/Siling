@@ -14,12 +14,17 @@ const sessionHints = {
   organize: '发送笔记与论文。整理后会列出缺少的检索字段，并将匹配的论文标为已读。',
 }
 
-export function useAgentPage(root, primaryLabel, defaultOpen) {
+export function useAgentPage(root, primaryLabel, defaultOpen, defaultMode) {
   const agent = useContext(Agent)
   const { setPage } = agent
   useLayoutEffect(() => {
-    setPage((previous) => ({ root, primaryLabel, defaultOpen: defaultOpen ?? previous.defaultOpen }))
-  }, [root, primaryLabel, defaultOpen, setPage])
+    setPage((previous) => ({
+      root,
+      primaryLabel,
+      defaultOpen: defaultOpen ?? previous.defaultOpen,
+      defaultMode: defaultMode ?? 'floating',
+    }))
+  }, [root, primaryLabel, defaultOpen, defaultMode, setPage])
   return agent
 }
 
@@ -31,9 +36,9 @@ export function PrimaryConversation({ children }) {
 }
 
 export function AgentWorkspace({ legacy, ctx, SessionProvider, renderSlot, historyChat, children }) {
-  const [page, setPage] = useState({ root: '', primaryLabel: '', defaultOpen: false })
+  const [page, setPage] = useState({ root: '', primaryLabel: '', defaultOpen: false, defaultMode: 'floating' })
   const catalogPage = !page.primaryLabel
-  const chat = useChatWindow(page.defaultOpen)
+  const chat = useChatWindow(page.defaultOpen, page.defaultMode)
   const [primaryHost, setPrimaryHost] = useState(null)
   const [active, setActive] = useState('main')
   const [sessions, setSessions] = useState({})
