@@ -67,8 +67,8 @@ export function AgentWorkspace({ legacy, ctx, SessionProvider, renderSlot, histo
     setActive(kind)
     chat.show()
   }
-  function registerSearchChat(id) {
-    setSessions((old) => ({ ...old, search: { id, existing: true } }))
+  function registerSearchChat(id, existing = true) {
+    setSessions((old) => ({ ...old, search: { id, existing, root: page.root } }))
   }
   const route = (e) => routeChatFiles(e, setFileError)
   return (

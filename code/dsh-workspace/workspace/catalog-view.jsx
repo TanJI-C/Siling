@@ -38,14 +38,55 @@ async function searchApi(session, op, chat, options = {}, signal) {
   if (!response.ok) throw Error(data.error || '无法连接检索会话')
   return data
 }
+const STRATEGY_LABELS = {
+  auto: '智能分层',
+  hierarchical: '粗筛→细筛',
+  compact: '单轮精简',
+}
+
+function formatSearchStats(run) {
+  const s = run?.stats
+  if (!s) return ''
+  const parts = []
+  if (s.strategy === 'hierarchical') {
+    const flow =
+      s.shortlisted > 0
+        ? `粗筛 ${s.total}→${s.shortlisted}${s.inspected ? `（细查 ${s.inspected}）` : ''}→命中 ${run.matches?.length ?? 0}`
+        : `粗筛 ${s.total}→0`
+    parts.push(flow)
+  } else if (s.strategy === 'compact') {
+    parts.push(`单轮精简 ${s.total}→${run.matches?.length ?? 0}`)
+  }
+  if (s.calls) parts.push(`${s.calls} 轮`)
+  if (s.totalTokens) {
+    const k = s.totalTokens >= 1000 ? `${(s.totalTokens / 1000).toFixed(1)}k` : String(s.totalTokens)
+    parts.push(`${k} tok`)
+  }
+  if (s.durationMs) parts.push(`${(s.durationMs / 1000).toFixed(1)}s`)
+  return parts.join(' · ')
+}
+
+function pendingStatusText(run) {
+  const s = run?.stats
+  if (run?.phase === 'coarse') return `正在粗筛 ${s?.total ?? ''} 篇论文索引…`
+  if (run?.phase === 'fine')
+    return `粗筛命中 ${s?.shortlisted ?? 0} 篇，正在细查 ${s?.inspected ?? s?.shortlisted ?? 0} 篇详细笔记…`
+  if (run?.phase === 'ranking') return `正在精简语义排序 ${s?.total ?? ''} 篇候选论文…`
+  return 'Agent 正在检索候选论文…'
+}
+
 export function useCatalogSearch({ ctx, binding, folder, registerSearchChat }) {
   const [mode, setMode] = useState('local'),
+    [strategy, setStrategy] = useState(() => sessionStorage.getItem('library.searchStrategy') || 'auto'),
     [run, setRun] = useState(null),
     [stopping, setStopping] = useState(false)
   const latest = useRef(null),
     activeRun = useRef(null),
     activeHold = useRef(null),
     canceledChats = useRef(new Set())
+  useEffect(() => {
+    sessionStorage.setItem('library.searchStrategy', strategy)
+  }, [strategy])
   useEffect(
     () => () => {
       latest.current = null
@@ -53,7 +94,12 @@ export function useCatalogSearch({ ctx, binding, folder, registerSearchChat }) {
     },
     [],
   )
-  async function start(query, stage) {
+  function openChat() {
+    const current = activeRun.current
+    if (!current?.chat) return
+    registerSearchChat(current.chat, !!current.sessionCreated)
+  }
+  async function start(query, stage, chosenStrategy = strategy) {
     const previous = activeRun.current
     if (previous && ['connecting', 'pending'].includes(previous.status)) {
       canceledChats.current.add(previous.chat)
@@ -64,12 +110,29 @@ export function useCatalogSearch({ ctx, binding, folder, registerSearchChat }) {
     }
     const chat = 'library-search-' + crypto.randomUUID()
     latest.current = chat
-    const state = { query, stage, chat, status: 'connecting', started: false, connected: false }
+    const state = {
+      query,
+      stage,
+      chat,
+      strategy: chosenStrategy,
+      status: 'connecting',
+      started: false,
+      connected: false,
+      sessionCreated: false,
+    }
     activeRun.current = state
     const update = (v) => {
       if (latest.current !== chat) return
       Object.assign(state, v)
-      setRun({ query, stage, chat, connected: state.connected, ...v })
+      setRun({
+        query,
+        stage,
+        chat,
+        strategy: chosenStrategy,
+        connected: state.connected,
+        sessionCreated: state.sessionCreated,
+        ...v,
+      })
     }
     const isCanceled = () => canceledChats.current.has(chat)
     update({ status: 'connecting' })
@@ -77,28 +140,50 @@ export function useCatalogSearch({ ctx, binding, folder, registerSearchChat }) {
       started = false,
       registered = false
     try {
+      // Fast path: try lightweight direct structured retrieval on the Host (zero coding-agent prompt overhead).
+      let directStart = null
+      try {
+        directStart = await searchApi(binding, 'start', chat, { query, stage, strategy: chosenStrategy })
+      } catch (e) {
+        if (!/检索会话未连接/.test(e.message)) throw e
+      }
+      if (directStart?.mode === 'direct') {
+        started = true
+        state.started = true
+        registered = true
+        state.connected = true
+        if (isCanceled() || latest.current !== chat) {
+          await searchApi(binding, 'cancel', chat).catch(() => {})
+          return
+        }
+        update({ ...directStart, connected: true, sessionCreated: false })
+        return
+      }
+
+      // Fallback path: native DSH Agent session (used when direct ctx.llm route is unavailable).
       if ((await ctx.sessions.create({ sessionId: chat, cwd: folder })) !== chat)
         throw Error('无法新建检索会话')
+      state.sessionCreated = true
       if (isCanceled() || latest.current !== chat) return
       hold = ctx.sessions.retain(chat, { source: 'librarySearch', facets: { conversation: true } })
       activeHold.current = { chat, hold }
       await hold.ready
       if (isCanceled() || latest.current !== chat) return
-      registerSearchChat(chat)
+      registerSearchChat(chat, true)
       registered = true
       state.connected = true
       const directory = await ctx.modelDirectories.directoryFor(chat).load()
       if (isCanceled() || latest.current !== chat) return
       if (directory.status === 'ready' && !directory.groups.some((g) => g.models.length))
         throw Error('请先在 DSH 模型设置中配置提供商，再开始 Agent 检索。')
-      await searchApi(binding, 'start', chat, { query, stage })
+      await searchApi(binding, 'start', chat, { query, stage, strategy: chosenStrategy, mode: 'agent' })
       started = true
       state.started = true
       if (isCanceled() || latest.current !== chat) {
         await searchApi(binding, 'cancel', chat).catch(() => {})
         return
       }
-      update({ status: 'pending', connected: true })
+      update({ status: 'pending', connected: true, sessionCreated: true })
       const receipt = await hold.binding.session.prompt(
         [{ type: 'text', text: '检索论文库 · ' + query }],
         'queue',
@@ -125,7 +210,7 @@ export function useCatalogSearch({ ctx, binding, folder, registerSearchChat }) {
   async function cancel() {
     const current = activeRun.current
     if (!current || !['connecting', 'pending'].includes(current.status) || stopping) return
-    const { chat, query, stage, started, connected } = current
+    const { chat, query, stage, started, connected, sessionCreated } = current
     canceledChats.current.add(chat)
     setStopping(true)
     try {
@@ -137,12 +222,12 @@ export function useCatalogSearch({ ctx, binding, folder, registerSearchChat }) {
       }
       if (latest.current === chat) {
         current.status = 'canceled'
-        setRun({ query, stage, chat, status: 'canceled', connected })
+        setRun({ query, stage, chat, status: 'canceled', connected, sessionCreated })
       }
     } catch (e) {
       if (latest.current === chat) {
         current.status = 'failed'
-        setRun({ query, stage, chat, status: 'failed', error: e.message, connected })
+        setRun({ query, stage, chat, status: 'failed', error: e.message, connected, sessionCreated })
       }
     } finally {
       setStopping(false)
@@ -160,8 +245,10 @@ export function useCatalogSearch({ ctx, binding, folder, registerSearchChat }) {
         result = { status: 'failed', error: e.message }
       }
       if (ac.signal.aborted || latest.current !== run.chat) return
-      if (result.status === 'pending') timer = setTimeout(poll, 750)
-      else {
+      if (result.status === 'pending') {
+        setRun((old) => (old?.chat === run.chat ? { ...old, ...result } : old))
+        timer = setTimeout(poll, 450)
+      } else {
         if (activeRun.current?.chat === run.chat) activeRun.current.status = result.status
         setRun((old) => (old?.chat === run.chat ? { ...old, ...result } : old))
       }
@@ -172,7 +259,7 @@ export function useCatalogSearch({ ctx, binding, folder, registerSearchChat }) {
       clearTimeout(timer)
     }
   }, [binding, run?.chat, run?.status])
-  return { mode, setMode, run, start, cancel, stopping }
+  return { mode, setMode, strategy, setStrategy, run, start, cancel, openChat, stopping }
 }
 
 function PaperRow({ card: c, open, selected, setSelected, reason, preview, setPreview }) {
@@ -490,6 +577,22 @@ export function Library({
             <CatalogIcon name="filters" />
             筛选{parsed.filters.length > 0 && ' · ' + parsed.filters.length}
           </button>
+          {agent && (
+            <select
+              className="rd-search-strategy"
+              aria-label="检索策略"
+              title="智能分层：小库单轮精简、大库自动两阶段粗筛→细筛"
+              value={search.strategy}
+              disabled={pending}
+              onChange={(e) => search.setStrategy(e.target.value)}
+            >
+              {Object.entries(STRATEGY_LABELS).map(([key, label]) => (
+                <option key={key} value={key}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          )}
           {agent &&
             (pending ? (
               <button
@@ -522,14 +625,28 @@ export function Library({
       )}
       {run && (
         <div className="rd-search-state" role="status">
-          <span>
-            {pending
-              ? 'Agent 正在检索候选论文…'
-              : run.status === 'canceled'
-                ? '已停止检索'
-                : run.error || '已按语义相关性排序'}
-          </span>
-          {run.connected && <button onClick={showChat}>查看检索对话</button>}
+          <div className="rd-search-state-text">
+            <span>
+              {pending
+                ? pendingStatusText(run)
+                : run.status === 'canceled'
+                  ? '已停止检索'
+                  : run.error || '已按语义相关性排序'}
+            </span>
+            {run.status === 'ready' && formatSearchStats(run) && (
+              <small className="rd-search-meta">{formatSearchStats(run)}</small>
+            )}
+          </div>
+          {run.connected && (
+            <button
+              onClick={() => {
+                search.openChat?.()
+                showChat()
+              }}
+            >
+              查看检索对话
+            </button>
+          )}
         </div>
       )}
       {selected.length > 0 && (
