@@ -19,7 +19,7 @@ CHECKOUT = PLUGIN.parents[1]
 
 
 def library_root():
-    if (CHECKOUT / "code/backend").is_dir():
+    if (CHECKOUT / "code/backend").is_dir() and (CHECKOUT / "papers").is_dir():
         return CHECKOUT
     common = subprocess.check_output(
         ["git", "-C", str(CHECKOUT), "rev-parse", "--path-format=absolute", "--git-common-dir"],

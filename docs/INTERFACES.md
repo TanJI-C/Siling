@@ -680,16 +680,30 @@ The Codex-first workflow is documented in `CODEX_WORKFLOW.md`.
 ## DSH paper research workspace
 
 The DSH owner Web profile serves `POST /api/library.research` for paper-scoped
-catalog, reading, comparison and review operations. Paper `detail` includes
-`latestRevision` when the selected note has a managed revision, so an open
-reader can reload that edition after an update. PDF `source` returns original
-one-based page numbers for single-page reads and up to six full-text matches
-in document order. The DSH tool
+catalog, reading, PDF binding/indexing, comparison and review operations. Paper
+`detail` includes `latestRevision` when the selected note has a managed
+revision, `src` (`pdf`, `pdfPath`, `pdfSource`, `markdown`, `url`,
+`downloadUrl`), and live resolved `chatPrompts` (`read`, `explain`, `verify`).
+`PaperCatalog` resolves local PDFs in priority order: manual `pdfBinding` stored
+in `data/user/research-workspace/<id>.json`, archive/queue/note paths,
+`data/processed/documents/`, and automatic arXiv ID / title matching across
+`papers/**` without moving corpus files. `op: "pdfCandidates"`, `op: "pdfBind"`,
+`op: "pdfDownload"`, and `POST /api/library.paper-pdf-upload` manage manual PDF
+binding, upload (saved under `data/user/paper-pdfs/`), and arXiv/PDF downloads.
+`op: "pdfIndex"` returns cached PyMuPDF (`fitz`) page blocks and normalized
+bounding boxes (`[x0, y0, x1, y1]`); PDF `source` reads return `[pX-bY]`
+block-indexed page text when PyMuPDF is available (falling back to `pdftotext`)
+so Agent Chat citations (`[第 X 页](https://pdf.local/cite?p=X&b=Y&q=...)`)
+intercept locally in the workspace to scroll and highlight exact bounding boxes
+and TextLayer spans. `op: "context"` also accepts PDF `page`, `selectionPage`,
+`selectionBlock`, monotonic `contextVersion`, and up to 24 pinned `excerpts`
+(4,000 chars each, 16,000 total). Registered local PDF/image assets are served
+by `GET /api/library.paper-asset`, and local `pdfjs-dist` worker/CMap/font/WASM
+assets are served via `GET /api/library.pdfjs-asset`. The DSH tool
 `library_research` uses the same Research service for paper sessions. Published
 Agent results are structured proposals. The review endpoint writes approved notes
 through the public notes CLI and marks the associated Markdown queue rows after a
-successful paper-note save. Registered local PDF and image assets are served by
-`GET /api/library.paper-asset`. See the [workspace interface and acceptance report](../code/dsh-workspace/RESEARCH-WORKSPACE.md).
+successful paper-note save. See the [workspace interface and acceptance report](../code/dsh-workspace/RESEARCH-WORKSPACE.md).
 
 For journal chat, `POST /api/library.journal` with `op: "context"` accepts the
 workspace binding in `session`, journal session in `chat`, current Markdown
@@ -788,8 +802,9 @@ retained by DSH when opened.
 `POST /api/library.prompts` serves the Library Prompt & Skill management page
 (`code/dsh-workspace/workspace/prompts.mjs`, `prompt-visuals.jsx`,
 `prompt-inspector.jsx`, and `prompts-view.jsx`) with the Library workspace
-session scope. `op: "list"` returns the 15 live editable DSH workspace prompt
-slots (with `visual` screen/pipeline/navigation metadata) and 6 interactive
+session scope. `op: "list"` returns the 17 live editable DSH workspace prompt
+slots (including `paper.chatRead` and `paper.chatExplain`, with `visual`
+screen/pipeline/navigation metadata) and 6 interactive
 workspace `screens` (including `notes` for 普通笔记), the complete feature-to-injection mapping (`injections`),
 discovered repo Skills (`skills/`, deduplicated against `~/.codex/skills`
 symlinks with reverse references, while filtering out unrelated external global

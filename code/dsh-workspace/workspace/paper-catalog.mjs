@@ -6,6 +6,13 @@ import { promisify } from 'node:util'
 import { cleanExcerpt, parsePreview } from '../paper-index/index.mjs'
 import { queueCommand } from './queue.mjs'
 import { notesCli } from './notes.mjs'
+import {
+  PDF_ALLOWED_ROOTS,
+  autoMatchLocalPdf,
+  formatIndexedPageText,
+  getPdfBboxIndex,
+  scanLocalPdfs,
+} from './pdf-binding.mjs'
 
 const run = promisify(execFile)
 export const hash = (value) => createHash('sha256').update(value).digest('hex').slice(0, 24)
@@ -77,6 +84,7 @@ export class PaperCatalog {
     this.extractions = new Map()
     this.previews = new Map()
     this.noteBodies = new Map()
+    this.pdfInventory = null
     this.invalidations = 0
   }
   invalidate() {
@@ -97,11 +105,13 @@ export class PaperCatalog {
     return this.loading
   }
   async scan() {
-    const [queue, notes] = await Promise.all([
+    const [queue, notes, , pdfInventory] = await Promise.all([
       queueCommand(this.root, { op: 'list' }),
       this.managedNotes(),
       this.index.refresh(),
+      scanLocalPdfs(this.root).catch(() => ({ items: [], byArxiv: new Map(), byNormName: new Map() })),
     ])
+    this.pdfInventory = pdfInventory
     const items = new Map(),
       aliases = new Map(),
       titles = new Map()
@@ -162,7 +172,12 @@ export class PaperCatalog {
       p.paperId ||= n.paper_ids[0]
     }
     this.fingerprint = hash(
-      JSON.stringify([this.index.generation, queue, notes.map((n) => [n.note_id, n.revision])]),
+      JSON.stringify([
+        this.index.generation,
+        queue,
+        notes.map((n) => [n.note_id, n.revision]),
+        pdfInventory.items.map((item) => item.relPath),
+      ]),
     )
     this.items = items
   }
@@ -213,6 +228,13 @@ export class PaperCatalog {
     const observations = (state.insights || []).map(({ type, text }) => ({ type, text: cleanExcerpt(text).slice(0, 400) }))
     const summary = preview?.summary || highlights.first || n?.summary || n?.snippet || ''
     const hasNote = !!(r || n || state.saved || q?.noteIds.length)
+    const hasPdf = Boolean(
+      state.pdfBinding?.path ||
+        p.archive.some((a) => a.pdfPath) ||
+        p.queue.some((item) => item.primary.some((m) => /\.pdf$/i.test(m.file || ''))) ||
+        p.managed.some((note) => note.sources.some((s) => s.kind === 'file' && /\.pdf$/i.test(s.path))) ||
+        autoMatchLocalPdf(p, this.pdfInventory),
+    )
     return {
       id: p.id,
       title: p.title,
@@ -228,7 +250,8 @@ export class PaperCatalog {
       date: q?.date || r?.date?.slice(0, 10) || n?.updated_at?.slice(0, 10) || '',
       queued: !!q,
       done: q?.done,
-      sourceAvailable: !!(p.urls.length || r?.markdownPath || r?.pdfPath || q?.primary.some((m) => m.file) || p.managed.some((note) => note.sources.some((s) => s.kind === 'file' && /\.pdf$/i.test(s.path)))),
+      hasPdf,
+      sourceAvailable: !!(p.urls.length || r?.markdownPath || hasPdf || q?.primary.some((m) => m.file)),
       noteCount: p.archive.length + p.managed.length,
       insightCount: state.insights?.length || 0,
       discussion: !!state.sessionUsed,
@@ -275,27 +298,45 @@ export class PaperCatalog {
       return null
     return (await stat(file)).isFile() ? file : null
   }
-  async sources(p) {
-    let markdown, pdf
+  async sources(p, state = null) {
+    let markdown, pdf, pdfSource = null
+    if (state?.pdfBinding?.path) {
+      const manual = await this.safe(state.pdfBinding.path, ['.pdf'], PDF_ALLOWED_ROOTS)
+      if (manual) {
+        pdf = manual
+        pdfSource = 'manual'
+      }
+    }
     for (const r of p.archive) {
       markdown ||= await this.safe(
         r.markdownPath,
         ['.md', '.txt'],
         ['data/processed/documents', dirname(r.source)],
       )
-      pdf ||= await this.safe(
-        r.pdfPath,
-        ['.pdf'],
-        ['papers', 'data/processed/documents', 'data/output/readings'],
-      )
+      if (!pdf) {
+        const found = await this.safe(
+          r.pdfPath,
+          ['.pdf'],
+          ['papers', 'data/processed/documents', 'data/output/readings'],
+        )
+        if (found) {
+          pdf = found
+          pdfSource = 'archive'
+        }
+      }
       if (markdown && pdf) break
     }
     for (const q of p.queue) {
       for (const [index, m] of q.primary.entries()) {
-        if (!pdf && m.file?.toLowerCase().endsWith('.pdf'))
-          pdf = await queueCommand(this.root, { op: 'material', id: q.id, group: 'primary', index }).catch(
+        if (!pdf && m.file?.toLowerCase().endsWith('.pdf')) {
+          const found = await queueCommand(this.root, { op: 'material', id: q.id, group: 'primary', index }).catch(
             () => null,
           )
+          if (found) {
+            pdf = found
+            pdfSource = 'queue'
+          }
+        }
         if (!markdown && /\.(md|txt)$/i.test(m.file || ''))
           markdown = await queueCommand(this.root, {
             op: 'material',
@@ -307,19 +348,68 @@ export class PaperCatalog {
     }
     for (const note of p.managed) {
       for (const src of note.sources)
-        if (src.kind === 'file')
-          pdf ||= await this.safe(
+        if (!pdf && src.kind === 'file') {
+          const found = await this.safe(
             src.path,
             ['.pdf'],
-            ['papers', 'data/processed/documents', 'data/output/readings', 'data/user/notes/attachments'],
+            PDF_ALLOWED_ROOTS,
           )
+          if (found) {
+            pdf = found
+            pdfSource = 'note'
+          }
+        }
     }
-    return { markdown, pdf, url: p.urls[0] || null }
+    if (!pdf) {
+      const matched = autoMatchLocalPdf(p, this.pdfInventory)
+      if (matched) {
+        const found = await this.safe(matched.path, ['.pdf'], PDF_ALLOWED_ROOTS)
+        if (found) {
+          pdf = found
+          pdfSource = matched.source
+        }
+      }
+    }
+    const pdfRelPath = pdf ? relative(this.root, pdf).split(sep).join('/') : null
+    return { markdown, pdf, pdfSource, pdfRelPath, url: p.urls[0] || null }
   }
-  async original(p, section = 1, query = '', offset = 0) {
-    const src = await this.sources(p),
-      path = src.markdown || src.pdf
+  async original(p, section = 1, query = '', offset = 0, options = {}) {
+    const { state = null, preferPdf = false } = options || {}
+    const src = await this.sources(p, state)
+    const usePdf = Boolean(src.pdf && (preferPdf || !src.markdown))
+    const path = usePdf ? src.pdf : src.markdown || src.pdf
     if (!path) return { items: [], total: 0, url: src.url, status: '本地正文尚未登记', kind: 'external' }
+    const term = norm(query)
+    if (usePdf) {
+      const bboxIndex = await getPdfBboxIndex(this.root, path)
+      if (bboxIndex?.pages?.length) {
+        const units = bboxIndex.pages.map((entry) => ({
+          at: entry.page,
+          locator: 'PDF 第 ' + entry.page + ' 页',
+          text: formatIndexedPageText(entry),
+          blockCount: entry.blocks.length,
+        }))
+        const total = bboxIndex.numPages || units.length
+        const selected = query
+          ? units.filter((u) => norm(u.text).includes(term)).slice(0, 6)
+          : units.slice(Math.max(0, section - 1), Math.max(0, section - 1) + 1)
+        return {
+          total,
+          kind: 'pdf',
+          indexed: true,
+          source: relative(this.root, path).split(sep).join('/'),
+          url: src.url,
+          paperId: p.paperId,
+          items: selected.map((u) => ({
+            ...u,
+            offset,
+            length: u.text.length,
+            text: u.text.slice(offset, offset + 14000),
+          })),
+          status: selected.some((u) => u.text.trim()) ? '' : '当前页没有可提取的文本',
+        }
+      }
+    }
     const info = await stat(path),
       stamp = [info.mtimeMs, info.ctimeMs, info.size, info.ino].join(':')
     let entry = this.extractions.get(path)
@@ -330,8 +420,7 @@ export class PaperCatalog {
       this.extractions.set(path, entry)
     }
     let items, total
-    const term = norm(query)
-    if (!src.markdown && !entry.all) {
+    if (usePdf && !entry.all) {
       entry.count ??= run('pdfinfo', [path], { timeout: 10000, env: { ...process.env, LC_ALL: 'C' } })
         .then(({ stdout }) => Number(/^Pages:\s+(\d+)/m.exec(stdout)?.[1]) || null)
         .catch(() => null)
@@ -359,7 +448,7 @@ export class PaperCatalog {
     }
     // Full-text searches and readers without pdfinfo use the original whole-document path.
     if (!items) {
-      entry.all ??= (src.markdown ? markdownUnits(path) : pdfText(path)).catch((error) => {
+      entry.all ??= (!usePdf ? markdownUnits(path) : pdfText(path)).catch((error) => {
         entry.all = null
         throw error
       })
@@ -370,7 +459,7 @@ export class PaperCatalog {
     }
     return {
       total,
-      kind: src.markdown ? 'markdown' : 'pdf',
+      kind: usePdf ? 'pdf' : 'markdown',
       source: relative(this.root, path),
       url: src.url,
       paperId: p.paperId,
