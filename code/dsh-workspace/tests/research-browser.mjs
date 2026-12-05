@@ -10,7 +10,13 @@ export async function researchFixture(temp, library, dsh) {
     await cp(join(library, path), join(f.root, path), { recursive: true })
   }
   await copy('papers/待读/事项/CUA-SEE')
+  await copy('skills/paper-reading')
   await copy('skills/paper-reading-note')
+  await copy('skills/research-library')
+  await copy('docs/PAPER_READING_GUIDE.md')
+  await copy('docs/PAPER_NOTE_GUIDE.md')
+  await copy('docs/PAPER_NOTE_TEMPLATE.md')
+  await copy('docs/NOTE_METADATA_SPEC.md')
   const queue = await readFile(join(library, 'papers/待读/待读清单.md'), 'utf8')
   await writeFile(
     join(f.root, 'papers/待读/待读清单.md'),
@@ -86,6 +92,38 @@ export async function researchBrowser(page, root, f, library) {
   await searchBox.fill('no-matching-paper-7f19')
   await main.getByRole('button', { name: '清除筛选' }).click()
   await main.locator('.rd-row').first().waitFor()
+  for (const width of [1173, 1680, 410]) {
+    await page.setViewportSize({ width, height: 587 })
+    const navBox = await nav.boundingBox(), bodyBox = await main.boundingBox()
+    assert.ok(navBox.y + navBox.height <= bodyBox.y + 2)
+    assert.equal(await nav.evaluate((el) => getComputedStyle(el).flexDirection), 'row')
+    assert.ok(await main.evaluate((el) => el.scrollWidth <= el.clientWidth + 1))
+  }
+  await page.setViewportSize({ width: 1173, height: 587 })
+  await btn('筛选').click()
+  await main.getByLabel('筛选字段').selectOption('status')
+  await main.getByLabel('筛选值').selectOption('待读')
+  assert.equal(await main.locator('.rd-row').count(), 1)
+  await btn('清除筛选').click()
+  await btn('筛选').click()
+  const noted = main.locator('.rd-row').filter({ hasText: '已归档' }).first()
+  await noted.hover()
+  await main.getByRole('complementary', { name: '笔记速览' }).waitFor()
+  await main.locator('.rd-preview dd').first().waitFor()
+  await page.keyboard.press('Escape')
+  await main.locator('.rd-preview').waitFor({ state: 'hidden' })
+  await btn('Agent 检索').click()
+  await searchBox.fill('status:待读 怎样比较工具在界面变化前后的表现')
+  await btn('开始检索').click()
+  await main.getByText('已按语义相关性排序', { exact: true }).waitFor({ timeout: 30000 })
+  assert.equal(await main.locator('.rd-row').count(), 1)
+  await main.getByText('该文讨论评测任务随环境变化的问题。').waitFor()
+  await btn('查看检索对话').click()
+  await chat.locator('[data-conversation-kind="search"]:visible [data-composer-input]').waitFor()
+  await chat.getByRole('button', { name: '论文库对话' }).click()
+  await chat.getByRole('button', { name: '最小化聊天窗口' }).click()
+  await btn('关键词').click()
+  await searchBox.fill('')
   await page.setViewportSize(initialSize)
   await snap('01-paper-library')
   await root.getByRole('button', { name: '唤出研究助手' }).click()
@@ -105,6 +143,13 @@ export async function researchBrowser(page, root, f, library) {
   const agentModes = chat.getByRole('group', { name: '助手会话' })
   const intakeDraft = chat.locator('[data-conversation-kind="add"] [data-composer-input]')
   await intakeDraft.fill('待补充论文附件')
+  const generalTab = agentModes.getByRole('button', { name: '自由对话', exact: true })
+  const generalPane = chat.locator('[data-conversation-kind="general"]')
+  const generalInput = generalPane.locator('[data-composer-input]')
+  await generalTab.click()
+  await generalInput.fill('自由对话草稿')
+  await agentModes.getByRole('button', { name: '新增待读' }).click()
+  assert.equal(await intakeDraft.innerText(), '待补充论文附件')
   await chat.getByRole('button', { name: '停靠到侧栏' }).click()
   await chat.getByRole('button', { name: '最小化聊天窗口' }).click()
   await root.getByRole('button', { name: '唤出研究助手' }).click()
@@ -115,8 +160,20 @@ export async function researchBrowser(page, root, f, library) {
   await root.getByRole('button', { name: /导入论文/ }).click()
   assert.equal(await intakeDraft.innerText(), '待补充论文附件')
   await nav.getByRole('button', { name: /^待读/ }).click()
+  await generalTab.click()
   await openCurrent()
-  assert.equal(await intakeDraft.innerText(), '待补充论文附件')
+  assert.equal(await generalTab.getAttribute('aria-pressed'), 'true')
+  assert.equal(await generalInput.innerText(), '自由对话草稿')
+  const generalQuestion = '请解释什么是闰年。'
+  await generalInput.fill(generalQuestion)
+  await generalPane.getByRole('button', { name: '发送消息', exact: true }).click()
+  await generalPane
+    .getByText('这是一个待验证的问题。需要核对不同环境的任务难度与成功标准。', { exact: true })
+    .first()
+    .waitFor()
+  const generalChat = await generalPane
+    .locator('[data-conversation-session]')
+    .getAttribute('data-conversation-session')
   await agentModes.getByRole('button', { name: '论文对话' }).click()
   assert.ok(await shell.evaluate((el) => el === document.querySelector('.lw-chat')))
   await root.locator('.lw-chat.lw-floating').waitFor()
@@ -148,9 +205,11 @@ export async function researchBrowser(page, root, f, library) {
     JSON.stringify(routes.slice(-5)),
   )
   assert.ok(
-    routes.some((r) => r.model === 'queue' && r.prompt === question),
+    routes.some((r) => r.model === 'queue' && r.prompt === question && r.paperContext),
     JSON.stringify(routes),
   )
+  assert.ok(routes.some((r) => r.prompt === generalQuestion && r.paperContext === false))
+  assert.equal(await main.getByText(generalQuestion, { exact: true }).count(), 0)
   await main
     .locator('.rd-block')
     .filter({ hasText: question })
@@ -247,6 +306,12 @@ export async function researchBrowser(page, root, f, library) {
   await say('这次继续核对评测协议。')
   await tab('原文').click()
   await main.getByText('PDF 第 1 页', { exact: true }).waitFor()
+  if (await btn('下一段').isEnabled()) {
+    await btn('下一段').click()
+    await main.getByText('PDF 第 2 页', { exact: true }).waitFor()
+    await btn('上一段').click()
+    await main.getByText('PDF 第 1 页', { exact: true }).waitFor()
+  }
   await main.getByLabel('与笔记分屏').check()
   await main.locator('.rd-split').waitFor()
   await main.locator('.rd-split section').last().getByText('第二版补充实验协议。', { exact: true }).waitFor()
@@ -316,5 +381,8 @@ export async function researchBrowser(page, root, f, library) {
     await catalog.locator('[data-conversation-session]').getAttribute('data-conversation-session'),
     catalogChat,
   )
+  await page.locator('[data-row-key="session:' + generalChat + '"]').click()
+  await generalPane.getByText(generalQuestion, { exact: true }).first().waitFor()
+  assert.equal(await generalTab.getAttribute('aria-pressed'), 'true')
   await diag('New chat, native conversation with Library cwd, reload, paper and ordinary session history')
 }

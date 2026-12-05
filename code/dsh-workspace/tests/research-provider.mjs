@@ -30,8 +30,7 @@ function decoded(m) {
       x.items ||
       x.title ||
       x.body ||
-      x.name === 'paper-reading' ||
-      x.name === 'paper-reading-note'
+      ['research-library', 'paper-reading', 'paper-reading-note'].includes(x.name)
     )
       return x
     for (const v of Object.values(x)) {
@@ -59,7 +58,10 @@ class TestResearch extends LlmAdapter {
       results = after.filter((m) => m.role === 'tool')
     await appendFile(
       new URL('./routes.jsonl', import.meta.url),
-      JSON.stringify({ model, prompt: prompt.slice(0, 80) }) + '\n',
+      JSON.stringify({
+        model, prompt: prompt.slice(0, 80),
+        paperContext: messages.some((m) => stringify(m.content).includes('当前独立论文工作台')),
+      }) + '\n',
     )
     if (prompt === '论文研究动作 · 深度解读' && existsSync(new URL('./await-cancel', import.meta.url))) {
       if (!signal.aborted) await once(signal, 'abort')
@@ -71,7 +73,15 @@ class TestResearch extends LlmAdapter {
       run = decoded(results[0])?.state?.task?.id
     let call,
       text = '已更新论文工作区。'
-    if (match) {
+    const search = prompt.startsWith('检索论文库 · ')
+    if (search) {
+      if (!step) call = { action: 'candidates' }
+      else if (step === 1) {
+        const { items } = decoded(results[0])
+        if (items.length !== 1 || items[0].status !== '待读') throw Error('Agent 检索范围未正确约束')
+        call = { action: 'rank', matches: [{ id: items[0].id, reason: '该文讨论评测任务随环境变化的问题。' }] }
+      }
+    } else if (match) {
       const context = decoded(results[0]),
         source = decoded(results[1]),
         discussion = decoded(results[3])
@@ -166,14 +176,15 @@ class TestResearch extends LlmAdapter {
     else if (!prompt.includes('相关工作'))
       text = '这是一个待验证的问题。需要核对不同环境的任务难度与成功标准。'
     if (call) {
+      const name = search ? 'library_catalog_search' : 'library_research'
       const args = JSON.stringify(call),
         id = 'research-' + i + '-' + step
       yield { type: 'block-start', index: 0, blockType: 'tool-call' }
-      yield { type: 'tool-call-delta', index: 0, id, name: 'library_research', argumentsDelta: args }
+      yield { type: 'tool-call-delta', index: 0, id, name, argumentsDelta: args }
       yield {
         type: 'block-end',
         index: 0,
-        block: { type: 'tool-call', id, name: 'library_research', arguments: args },
+        block: { type: 'tool-call', id, name, arguments: args },
       }
       yield { type: 'finish', reason: { kind: 'tool-calls' } }
     } else {

@@ -4,25 +4,66 @@ import { dirname, join, resolve, basename, extname } from 'node:path'
 import { homedir } from 'node:os'
 import { Readable } from 'node:stream'
 import lockfile from 'proper-lockfile'
+import { registerCatalogSearch } from './catalog-agent.mjs'
 import { PaperCatalog } from './paper-catalog.mjs'
 import { parsePreview } from '../paper-index/index.mjs'
 import { notesCli } from './notes.mjs'
 import { queueCommand } from './queue.mjs'
 
+const SYNTHESIS_NOTE_TEMPLATE = `---
+type: synthesis
+title: null
+short_title: null
+title_aliases: []
+date: null
+updated_at: null
+topics: []
+tags: []
+research_problems: []
+method_families: []
+comparison_axes: []
+entities: []
+related_papers: []
+related_notes: []
+sources: []
+retrieval_summary: null
+retrieval_keywords: []
+retrieval_questions: []
+---
+
+## 1. 核心比较结论（First Impression）
+
+- **比较问题**：这组论文共同围绕什么核心问题？
+- **技术分歧**：各条路线最本质的设计差异是什么？
+- **关键证据与条件差异**：哪些结果在对齐条件下可比，哪些受数据/Backbone/Harness/预算混淆？
+- **研究启发与缺口**：当前最值得继续验证的假设或未解决瓶颈是什么？
+
+## 2. 对比矩阵与维度拆解
+
+## 3. 逐篇机制与证据边界
+
+## 4. 跨论文研究增量与局限
+
+## 5. 待验证问题与后续方向
+`
+
 export const actions = {
   impression: ['First Impression', '提炼研究问题、核心直觉、机制、证据与局限，发布简明 Markdown。'],
-  deep: ['深度解读', '按用户选区或问题解释输入输出、机制和实验，分别标记来源事实、推断和未决问题。'],
+  deep: ['深度解读', '按单一权威规范 docs/PAPER_READING_GUIDE.md 深入导读论文（结合用户选区或问题），分别标记来源事实、推断和未决问题。'],
   verify: ['核验依据', '围绕选区或洞察寻找支持与反证，列出可复查的原文定位和证据缺口。'],
   insight: ['提取洞察', '从相关讨论提取一条值得保留的认识，给出类型、判断、依据和出处。'],
   note: [
     '生成研究笔记',
-    '读取论文原文、完整相关讨论（分页至结束）、旧笔记、洞察和相关工作。按 paper-reading-note 模板发布带 Metadata、First Impression、Full Research Note 的完整草稿，区分作者结论、用户评价与待验证假设。',
+    '读取论文原文、完整相关讨论（分页至结束）、旧笔记、洞察和相关工作。按 docs/PAPER_NOTE_GUIDE.md、docs/PAPER_NOTE_TEMPLATE.md 与 docs/NOTE_METADATA_SPEC.md 发布带 Layer 0 YAML Metadata（type: paper）、First Impression、Full Research Note 的完整草稿。材料不足时标明待核验之处，区分作者结论、用户评价与待验证假设。',
   ],
   delta: [
     '研究增量分析',
     '逐篇阅读比较对象的轻量索引，按需核对原文或笔记。按指定 dimensions 发布 cells，逐格写明 paper、dimension、text、evidence 和可定位的 section 或 version。核对训练数据、基准、评测协议，缺少证据时明确指出。',
   ],
-  comparisonNote: ['生成比较笔记', '综合当前比较矩阵、证据、讨论及洞察，形成可独立阅读的跨论文综合笔记。'],
+  comparisonNote: [
+    '生成比较笔记',
+    '综合当前比较矩阵、证据、讨论及洞察，按全库统一元信息规范（docs/NOTE_METADATA_SPEC.md）形成带 Layer 0 YAML Frontmatter（type: synthesis，含 title、topics、tags、related_papers、research_problems、method_families、comparison_axes、retrieval_summary、retrieval_keywords、retrieval_questions）的跨论文综合笔记。',
+  ],
 }
 const types = ['论文结论', '实验发现', '用户评价', '模型推断', '待验证假设']
 const bounded = (v, n = 20000) =>
@@ -110,6 +151,9 @@ export class Research {
       session: sessionFor(p.id),
       src: { pdf: !!src.pdf, markdown: !!src.markdown, url: src.url },
       latest: s.saved ? 'db:' + s.saved.noteId : latest ? 'db:' + latest.note_id : archive?.id,
+      latestRevision: s.saved
+        ? p.managed.find((n) => n.note_id === s.saved.noteId)?.revision ?? s.saved.revision
+        : latest?.revision,
       impression: s.impression || latest?.preview?.impression || archive?.impression || c.summary,
       actions: Object.fromEntries(Object.entries(actions).map(([k, v]) => [k, v[0]])),
       types,
@@ -158,20 +202,56 @@ export class Research {
   }
   async skill(kind) {
     if (!Object.hasOwn(actions, kind)) throw Error('未知研究动作')
-    const name = kind === 'note' || kind === 'comparisonNote' ? 'paper-reading-note' : 'paper-reading'
-    for (const base of [join(this.root, 'skills'), join(homedir(), '.codex/skills')]) {
-      try {
-        const body = await readFile(join(base, name, 'SKILL.md'), 'utf8')
-        const template =
-          name === 'paper-reading-note'
-            ? await readFile(join(base, name, 'assets/note-template.md'), 'utf8').catch(() => '')
-            : ''
-        return { name, body, template }
-      } catch (e) {
-        if (e.code !== 'ENOENT') throw e
+    const docsDir = join(this.root, 'docs')
+    const [spec, readingGuide, noteGuide, noteTemplate] = await Promise.all([
+      readFile(join(docsDir, 'NOTE_METADATA_SPEC.md'), 'utf8').catch(() => ''),
+      readFile(join(docsDir, 'PAPER_READING_GUIDE.md'), 'utf8').catch(() => ''),
+      readFile(join(docsDir, 'PAPER_NOTE_GUIDE.md'), 'utf8').catch(() => ''),
+      readFile(join(docsDir, 'PAPER_NOTE_TEMPLATE.md'), 'utf8').catch(() => ''),
+    ])
+    const bases = [
+      join(this.root, 'skills'),
+      join(homedir(), '.codex/skills'),
+    ]
+    const loadSkillDir = async (name) => {
+      for (const base of bases) {
+        try {
+          const dir = join(base, name)
+          const body = await readFile(join(dir, 'SKILL.md'), 'utf8')
+          return { name, dir, body }
+        } catch (e) {
+          if (e.code !== 'ENOENT' && e.code !== 'EACCES' && e.code !== 'EPERM') throw e
+        }
+      }
+      return null
+    }
+    const targetSkill =
+      kind === 'deep'
+        ? 'paper-reading'
+        : ['note', 'comparisonNote', 'impression', 'insight', 'delta'].includes(kind)
+          ? 'paper-reading-note'
+          : 'research-library'
+    const found = (await loadSkillDir(targetSkill)) || (await loadSkillDir('research-library'))
+    if (!found) throw Error(`未安装 ${targetSkill} Skill`)
+    if (kind === 'note' || kind === 'comparisonNote') {
+      const template = kind === 'comparisonNote' ? SYNTHESIS_NOTE_TEMPLATE : noteTemplate
+      return {
+        name: found.name,
+        body: found.body,
+        prompt: noteGuide,
+        readingPrompt: readingGuide,
+        template,
+        spec,
       }
     }
-    throw Error('未安装 ' + name + ' Skill')
+    return {
+      name: found.name,
+      body: found.body,
+      readingPrompt: readingGuide,
+      prompt: kind === 'deep' || kind === 'verify' ? readingGuide || noteGuide : noteGuide,
+      template: '',
+      spec,
+    }
   }
   insight(s, input) {
     if (!types.includes(input.type)) throw Error('请选择洞察类型')
@@ -208,7 +288,13 @@ export class Research {
     return s.comparison
   }
   async apply(q, agent = false) {
-    await this.catalog.refresh(q.op === 'refresh')
+    // The first screen can use the catalog row just displayed in the list.
+    // The stamped detail poll waits for reindexing, as do source reads and edits.
+    const entering = !agent && (q.op === 'sessionExists' || q.op === 'context' || (q.op === 'detail' && !q.stamp))
+    const recent = this.catalog.items.has(q.paper) && this.catalog.expires > Date.now() - 6500
+    const scan = this.catalog.refresh(q.op === 'refresh')
+    if (entering && recent) scan.catch(() => { this.catalog.expires = 0 })
+    else await scan
     if (['list', 'refresh'].includes(q.op)) return { root: this.root, cards: await this.cards() }
     const p = this.catalog.get(q.paper),
       id = p.id
@@ -253,7 +339,7 @@ export class Research {
     if (q.op === 'savedComparison') {
       const { savedComparison } = await this.state(id)
       if (!savedComparison) throw Error('没有已保存的比较笔记')
-      const { note } = await notesCli(this.root, ['show', savedComparison.noteId], {})
+      const { items: [note] } = await notesCli(this.root, ['read', savedComparison.noteId], {})
       return { body: note.body, title: note.title, revision: note.revision }
     }
     if (['source', 'note', 'preview'].includes(q.op)) {
@@ -285,7 +371,7 @@ export class Research {
     if (q.op === 'mark') {
       if (!p.queue.length || typeof q.done !== 'boolean') throw Error('没有匹配的待读条目')
       for (const row of p.queue) await queueCommand(this.root, { op: 'mark', id: row.id, done: q.done })
-      this.catalog.expires = 0
+      this.catalog.invalidate()
       return { ok: true }
     }
     if (q.op === 'save') return this.save(p, q)
@@ -360,7 +446,7 @@ export class Research {
         s.sessionUsed = true
         const instruction =
           actions[q.kind][1] +
-          ' 通过 library_research 读取 context、skill、source，按需读取 discussion、note、preview。对纯链接论文可按已配置的 DSH 获取能力核对原文；材料不可访问时如实报告。用 publish 将结果提交到当前 run。'
+          '\n通过 library_research 读取 context、skill、source，按需读取 discussion、note、preview。对纯链接论文可按已配置的 DSH 获取能力核对原文；材料不可访问时如实报告。用 publish 将结果提交到当前 run。'
         return {
           run,
           prompt:
@@ -374,7 +460,7 @@ export class Research {
           status: q.op === 'cancel' ? 'canceled' : 'failed',
           error: bounded(q.error, 500),
         })
-        return
+        return { rev: s.rev + 1, canceled: q.op === 'cancel' }
       }
       if (q.op === 'edit') {
         if (s.draft) throw Error('已有待审稿')
@@ -464,6 +550,7 @@ export class Research {
       const body = required(bounded(q.body, 260000), '审阅正文')
       const comparison = d.kind === 'comparisonNote'
       const targets = comparison ? s.comparison.papers.map((id) => this.catalog.get(id)) : [p]
+      const preview = parsePreview(body)
       const fields = {
         body,
         title: comparison
@@ -474,6 +561,9 @@ export class Research {
               .slice(0, 200)
           : p.title,
       }
+      if (preview.summary) fields.summary = preview.summary
+      if (preview.rawTags?.length) fields.tags = preview.rawTags
+      if (preview.topics?.length) fields.topics = preview.topics
       const cmd = d.base ? ['update', d.base.id, '--revision', String(d.base.revision)] : ['create']
       if (!d.base)
         Object.assign(fields, {
@@ -502,6 +592,7 @@ export class Research {
         noteId: n.note_id,
         revision: n.revision,
         comparison,
+        formatMissing: comparison ? [] : parsePreview(body).missing,
         viewError: result.view_error,
       }
       if (!comparison) s.saved = saved
@@ -511,7 +602,7 @@ export class Research {
       focus(s, '历史')
       return saved
     })
-    this.catalog.expires = 0
+    this.catalog.invalidate()
     if (!receipt.comparison) {
       try {
         for (const q of p.queue)
@@ -520,7 +611,7 @@ export class Research {
         return { ...receipt, queueError: e.message }
       }
     }
-    this.catalog.expires = 0
+    this.catalog.invalidate()
     return receipt
   }
 }
@@ -545,8 +636,9 @@ const cell = {
   required: ['paper', 'dimension', 'text', 'evidence'],
   properties: { paper: str, dimension: str, text: str, evidence: str, section: num, version: str },
 }
-export function registerResearch(ctx, papers, belongs, scope) {
-  const work = new Research(papers, ctx)
+export function registerResearch(ctx, papers, belongs, scope, options = {}) {
+  const work = options.work || new Research(papers, ctx)
+  registerCatalogSearch(ctx, work, belongs, scope)
   const activeRuns = new Map(),
     planned = new Map(),
     restore = new Map()
@@ -606,6 +698,12 @@ export function registerResearch(ctx, papers, belongs, scope) {
             instruction: result.instruction,
             override,
           })
+        if ((q.op === 'cancel' || q.op === 'fail') && q.run) {
+          const sid = sessionFor(q.paper)
+          if (planned.get(sid)?.id === q.run) planned.delete(sid)
+          if (activeRuns.get(sid) === q.run) activeRuns.delete(sid)
+          if (q.op === 'cancel' && result?.canceled) ctx.agents?.get?.(sid)?.cancel?.({ kind: 'user' })
+        }
         return json(result)
       } catch (e) {
         return json({ error: e.message }, 400)

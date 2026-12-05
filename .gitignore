@@ -8,6 +8,7 @@ node_modules/
 # The paper corpus and generated artifacts stay local.
 papers/
 /具身学习日志/
+/普通笔记/
 *.pdf
 *.docx
 *.pptx

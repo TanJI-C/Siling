@@ -2,6 +2,7 @@
 // to this test process and exercises the registered tool with the active Agent.
 import { library } from './library-root.mjs'
 import { journalFixture, journalBrowser } from './journal-browser.mjs'
+import { newsFixture, newsBrowser } from './news-browser.mjs'
 import { researchFixture, researchBrowser, restoreLegacyWorkspace } from './research-browser.mjs'
 import assert from 'node:assert/strict'
 import { queueFixture, queueBrowser } from './queue-browser.mjs'
@@ -19,7 +20,8 @@ const { chromium } = createRequire(join(dsh, 'apps/web/package.json'))('playwrig
 const temp = await mkdtemp(join(tmpdir(), 'library-browser-'))
 const research = process.argv.includes('--research')
 const journal = process.argv.includes("--journal")
-const fixture = journal ? await journalFixture(temp, library, dsh) : research
+const news = process.argv.includes('--news')
+const fixture = news ? await newsFixture(temp, library, dsh) : journal ? await journalFixture(temp, library, dsh) : research
   ? await researchFixture(temp, library, dsh)
   : process.argv.includes('--queue')
     ? await queueFixture(temp, library, dsh)
@@ -53,6 +55,12 @@ await writeFile(
   `
 export const inject=['agents','tools','connection','systemPrompt']
 export function apply(ctx){
+  ctx.connection.fetch.register({path:'/api/library.test-news',methods:['POST'],requestBody:'buffered',async fetch(request){
+    const {session}=await request.json(), agent=ctx.agents.get(session)
+    const {contexts}=await ctx.systemPrompt.assemble({agent,signal:request.signal})
+    const result=await ctx.tools.execute({agent,signal:request.signal,calls:[{type:'tool-call',id:'test-read-news',name:'library_daily_news',arguments:'{"action":"read"}'}]})
+    return Response.json({snapshot:contexts.find(r=>r.name==='library:news')?.text,result})
+  }})
   ctx.connection.fetch.register({path:'/api/library.test-journal',methods:['POST'],requestBody:'buffered',async fetch(request){
     const {session}=await request.json(), agent=ctx.agents.get(session)
     const assembly=await ctx.systemPrompt.assemble({agent,signal:request.signal})
@@ -79,7 +87,7 @@ await writeFile(
         {
           id: 'test-library-papers',
           name: join(plugin, 'paper-index/index.mjs'),
-          config: { root: fixture?.root || library },
+          config: { root: fixture?.root || library, ...(fixture?.api && { api: fixture.api }) },
         },
         { id: 'test-library-workspace', name: join(plugin, 'workspace/index.mjs') },
         { id: 'library-test-probe', name: probe },
@@ -108,7 +116,8 @@ const proc = spawn(
   ],
   {
     cwd: dsh,
-    env: { ...process.env, PATH: fixture ? process.env.PATH : bin + ':' + process.env.PATH, DSH_HOME: home },
+    env: { ...process.env, PATH: fixture ? process.env.PATH : bin + ':' + process.env.PATH, DSH_HOME: home,
+      ...(fixture?.codexHome && { CODEX_HOME: fixture.codexHome }) },
     stdio: ['ignore', 'pipe', 'pipe'],
   },
 )
@@ -212,8 +221,11 @@ try {
   await chooser.getByRole('button', { name: 'Library 工作台' }).click()
   await libraryNav.waitFor()
   assert.equal(await libraryNav.getByRole('button', { name: /^(整理笔记|历史工作区)$/ }).count(), 0)
-  if (!research && !journal) await restoreLegacyWorkspace(page, root)
-  if (journal) {
+  if (!research && !journal && !news) await restoreLegacyWorkspace(page, root)
+  if (news) {
+    await newsBrowser(page, root)
+    assert.deepEqual(errors, [])
+  } else if (journal) {
     await journalBrowser(page, root, fixture)
     assert.deepEqual(errors, [])
   } else if (research) {
