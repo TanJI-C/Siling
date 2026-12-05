@@ -52,12 +52,25 @@ Host 的 `POST /api/library.journal` 与 `GET /api/library.journal-asset` 服务
 
 Host 的 `POST /api/library.clip`、上下文 `library:clip`、工具 `library_clip` 与可编辑 Prompt 槽位 `clip.chat` 服务该功能。
 
+## 深度调研（Research Landscape & Open Problems）
+
+在「Library 工作台」顶部打开「深度调研」，可以围绕指定研究方向开展系统、面向科研决策的学术调研（单一权威规范见 [领域深度调研规范](../../docs/RESEARCH_SURVEY_GUIDE.md)，对应可编辑 Prompt 槽位 `survey.report` 与 `survey.chat`）：
+
+- **新建与迭代调研**：输入研究方向、关注问题、检索范围（本地论文库 + 外部检索 / 仅本地馆藏）与时间截止点即可启动专属 DSH 调研会话（`library-survey-<id>`）；支持随时停止、单次模型切换、局部「补充 / 深化调研」、正文划词追问以及直接粘贴已有 Markdown 调研报告。调研报告保存在 `data/user/surveys/<id>/`（删除安全移入 `.trash/`）。
+- **检索论文自动抽取与全链路联动**：在「关联论文」Tab 自动合并 Agent 提交的结构化文献清单与正文中提及的 arXiv / alphaXiv / Hugging Face Papers / OpenReview / ACL Anthology / DOI / PDF 链接，实时核对本地论文库状态（未入库 / 待读 / 已下载 PDF / 已解析 / 待审阅 / 已有笔记），并支持：
+  - **一键下载入库**：自动解析官方 PDF 地址（含 `citation_pdf_url` 发现与 `%PDF-` 校验），按 SHA-256 存入 `papers/inbox/`，调用公开 `backend.cli ingest` 与 `process` 解析正文并同步加入 `papers/待读/待读清单.md`；
+  - **一键生成笔记 / 速览**：自动完成下载或入库后直接唤起对应论文会话（`library-paper-<id>`）执行 `paper.note` / `paper.impression`，原地显示生成进度与停止按钮，草稿完成后直达论文详情「笔记」Tab 审阅保存；
+  - **批量处理与多篇比较**：支持勾选论文批量下载、批量加入待读，以及勾选 2–4 篇一键进入「论文比较」矩阵；
+  - **报告归档联动**：一键将调研报告归档至 Library 笔记库（`type: synthesis`），或导出到「具身日志 / 专题笔记」与「普通笔记 / 专题笔记」。
+
+Host 的 `POST /api/library.survey` 与 Agent 工具 `library_survey` 服务深度调研工作台。
+
 ## Prompt 与 Skill 管理
 
 在「Library 工作台」顶部打开「Prompt 管理」，可以统一查看和配置全库 Prompt 与 Skill：
 
-- **界面地图与真实界面透视**：按真实排版呈现工作台的 6 个界面（论文库与顶栏、论文详情页、论文比较页、具身学习日志、普通笔记与随手剪藏、每日资讯与研究助手），直接在按钮和面板位置标出全部 18 个 Prompt 热点；选中任意热点可查看「界面触发 → 拼装进模型的 Prompt/上下文/Skill → 注入方式 → 产出落点」4 步流向图，并可点击「去真实界面定位 ↗」或顶栏「开启真实界面透视」在真实页面上亮出可点击 Prompt 标牌，点击标牌即可直达编辑。
-- **可设置 Prompt**：按模块列出全部 18 个当前生效的工作台可编辑 Prompt 槽位，详情页内嵌所在界面的聚焦定位小地图与 4 步流向图（底层通道与代码定位折叠备查）。支持在线修改、对比默认逐行差异与一键恢复默认，自定义覆写保存在 `data/user/prompts/overrides.json` 并对下一次调用立即生效。
+- **界面地图与真实界面透视**：按真实排版呈现工作台的 7 个界面（论文库与顶栏、论文详情页、论文比较页、具身学习日志、普通笔记与随手剪藏、每日资讯、深度调研），直接在按钮和面板位置标出全部 20 个 Prompt 热点；选中任意热点可查看「界面触发 → 拼装进模型的 Prompt/上下文/Skill → 注入方式 → 产出落点」4 步流向图，并可点击「去真实界面定位 ↗」或顶栏「开启真实界面透视」在真实页面上亮出可点击 Prompt 标牌，点击标牌即可直达编辑。
+- **可设置 Prompt**：按模块列出全部 20 个当前生效的工作台可编辑 Prompt 槽位，详情页内嵌所在界面的聚焦定位小地图与 4 步流向图（底层通道与代码定位折叠备查）。支持在线修改、对比默认逐行差异与一键恢复默认，自定义覆写保存在 `data/user/prompts/overrides.json` 并对下一次调用立即生效。
 - **注入关系总览**：以全局矩阵展示「功能入口 → 注入通道与位置 → Prompt 槽位 → 关联 Skill」，支持按注入方式筛选和双向跳转。
 - **Skill 与规范**：自动扫描仓库 `skills/`（拆分为 `paper-reading`、`paper-reading-note`、`research-library`、`research-notes`、`source-to-markdown` 5 个职责清晰、零重合的专职 Skill，与 `~/.codex/skills/` 符号链接自动去重并标注联动状态，默认隐藏与 Library 无关的个人全局 Skill），展示每个 Skill 的说明、配套文件列表、被哪些 Prompt 和功能引用，以及在线阅读 `docs/PAPER_READING_GUIDE.md`、`docs/PAPER_NOTE_GUIDE.md`、`docs/PAPER_NOTE_TEMPLATE.md`、`docs/NOTE_METADATA_SPEC.md`、`docs/SINGLE_PAPER_WORKFLOW.md` 等单一权威规范。
 

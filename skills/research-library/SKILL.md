@@ -15,6 +15,7 @@ description: "本地研究文献库（Library）的职责总览、功能操作�
 | --- | --- | --- |
 | 首次精读 / 5 段式深度导读与机制剖析 | `paper-reading` | [论文深度导读指南](../../docs/PAPER_READING_GUIDE.md) |
 | 生成、更新或核对分层论文精读笔记 / 跨论文比较笔记 | `paper-reading-note` | [论文精读笔记写作规范](../../docs/PAPER_NOTE_GUIDE.md)、[笔记模板](../../docs/PAPER_NOTE_TEMPLATE.md) |
+| 领域全景调研 / Research Landscape & Open Problems Report | `research-library` | [领域深度调研规范](../../docs/RESEARCH_SURVEY_GUIDE.md) |
 | 收到新论文 PDF / arXiv / DOI 链接（查重、入库、准备、归档） | `paper-reading` / `research-library` | [单篇阅读工作流](../../docs/SINGLE_PAPER_WORKFLOW.md) |
 | 全库 Markdown 统一 YAML 元信息与分层结构契约 | 全部 Skill 共享 | [统一元信息规范](../../docs/NOTE_METADATA_SPEC.md) |
 | 聊天式记录想法、讨论、知识点与笔记库维护 | `research-notes` | [笔记聊天工作流](../../docs/NOTES_CHAT_WORKFLOW.md) |

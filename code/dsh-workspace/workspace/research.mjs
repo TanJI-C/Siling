@@ -1032,4 +1032,5 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
         .catch(() => {})
     }
   })
+  return work
 }

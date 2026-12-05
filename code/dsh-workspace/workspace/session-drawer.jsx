@@ -10,6 +10,7 @@ const KIND_META = {
   notes: { label: '笔记', titleFallback: '笔记对话' },
   news: { label: '资讯', titleFallback: '资讯对话' },
   clip: { label: '剪藏', titleFallback: '剪藏对话' },
+  survey: { label: '调研', titleFallback: '深度调研' },
   search: { label: '检索', titleFallback: '检索对话' },
   add: { label: '待读', titleFallback: '新增待读' },
   organize: { label: '整理', titleFallback: '整理笔记' },
@@ -26,9 +27,14 @@ export function classifyLibrarySession(id) {
       ...KIND_META.paper,
     }
   }
-  const m = /^library-(catalog|general|journal|notes|news|clip|search|add|organize)-[a-f0-9-]{36}$/.exec(id)
+  const m =
+    /^library-(catalog|general|journal|notes|news|clip|survey|search|add|organize)-([a-f0-9-]{36})$/.exec(id)
   if (!m) return null
-  return { kind: m[1], ...KIND_META[m[1]] }
+  return {
+    kind: m[1],
+    ...(m[1] === 'survey' ? { surveyId: m[2] } : {}),
+    ...KIND_META[m[1]],
+  }
 }
 
 function formatRelativeTime(ts) {

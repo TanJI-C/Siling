@@ -360,6 +360,22 @@ export class PaperCatalog {
           }
         }
     }
+    if (p.paperId && (!markdown || !pdf)) {
+      const safeId = String(p.paperId)
+        .replace(/[^A-Za-z0-9._-]+/g, '_')
+        .replace(/^[._]+|[._]+$/g, '')
+        .slice(0, 160)
+      if (safeId && safeId !== '.' && safeId !== '..') {
+        markdown ||= await this.safe(`data/processed/documents/${safeId}/paper.md`, ['.md', '.txt'], ['data/processed/documents'])
+        if (!pdf) {
+          const found = await this.safe(`data/processed/documents/${safeId}/paper.pdf`, ['.pdf'], ['data/processed/documents'])
+          if (found) {
+            pdf = found
+            pdfSource = 'processed'
+          }
+        }
+      }
+    }
     if (!pdf) {
       const matched = autoMatchLocalPdf(p, this.pdfInventory)
       if (matched) {
