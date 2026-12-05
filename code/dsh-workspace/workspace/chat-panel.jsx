@@ -15,25 +15,29 @@ function readRect() {
   return null
 }
 
-export function useChatWindow(defaultOpen) {
+export function useChatWindow(defaultOpen, defaultMode = 'floating') {
   const [userOpen, setOpen] = useState(null)
   const open = userOpen ?? defaultOpen
-  const [mode, setMode] = useState('floating')
+  const [userMode, setUserMode] = useState(null)
+  const mode = userMode ?? defaultMode
   const restoreMode = useRef('floating')
   const [width, setWidth] = useState(() =>
-    clamp(Number(localStorage.getItem('library.chatWidth')) || 350, 250, 620),
+    clamp(Number(localStorage.getItem('library.chatWidth')) || 480, 280, 960),
   )
 
+  function setMode(next) {
+    setUserMode(next)
+  }
   function resizeSidebar(value) {
-    const next = clamp(Math.round(value), 250, 620)
+    const next = clamp(Math.round(value), 280, 960)
     setWidth(next)
     localStorage.setItem('library.chatWidth', String(next))
   }
   function maximize() {
-    if (mode === 'maximized') setMode(restoreMode.current)
+    if (mode === 'maximized') setUserMode(restoreMode.current)
     else {
       restoreMode.current = mode
-      setMode('maximized')
+      setUserMode('maximized')
     }
   }
   return {
@@ -248,8 +252,8 @@ export function ChatPanel({ chat, tabs, children }) {
           tabIndex={0}
           aria-label="调整 Agent 宽度"
           aria-orientation="vertical"
-          aria-valuemin={250}
-          aria-valuemax={620}
+          aria-valuemin={280}
+          aria-valuemax={960}
           aria-valuenow={chat.width}
           onPointerDown={(e) => {
             if (e.isPrimary && e.button === 0) e.currentTarget.setPointerCapture(e.pointerId)

@@ -362,7 +362,7 @@ function PaperRow({ card: c, open, selected, setSelected, reason, preview, setPr
         }}
         onClick={() => {
           hide()
-          open(c.id, c.status === '待审阅' ? '笔记' : '速览')
+          open(c.id, c.status === '待审阅' ? '笔记' : c.hasPdf ? 'PDF' : '速览')
         }}
       >
         <strong>{c.title}</strong>
@@ -377,6 +377,11 @@ function PaperRow({ card: c, open, selected, setSelected, reason, preview, setPr
         </small>
       </button>
       <div className="rd-row-end">
+        {c.hasPdf && (
+          <span className="rd-pdf-badge" title="已绑定本地 PDF，点击进入分栏精读">
+            PDF
+          </span>
+        )}
         <span className="rd-status" data-stage={c.status}>
           {c.status}
         </span>

@@ -4,6 +4,7 @@ import { library } from './library-root.mjs'
 import { journalFixture, journalBrowser } from './journal-browser.mjs'
 import { newsFixture, newsBrowser } from './news-browser.mjs'
 import { researchFixture, researchBrowser, restoreLegacyWorkspace } from './research-browser.mjs'
+import { pdfBrowser } from './pdf-browser.mjs'
 import assert from 'node:assert/strict'
 import { queueFixture, queueBrowser } from './queue-browser.mjs'
 import { spawn, execFileSync } from 'node:child_process'
@@ -19,9 +20,10 @@ const dsh = process.env.LIBRARY_DSH_CHECKOUT || join(library, 'code', 'deepseek-
 const { chromium } = createRequire(join(dsh, 'apps/web/package.json'))('playwright')
 const temp = await mkdtemp(join(tmpdir(), 'library-browser-'))
 const research = process.argv.includes('--research')
+const pdfMode = process.argv.includes('--pdf')
 const journal = process.argv.includes("--journal")
 const news = process.argv.includes('--news')
-const fixture = news ? await newsFixture(temp, library, dsh) : journal ? await journalFixture(temp, library, dsh) : research
+const fixture = news ? await newsFixture(temp, library, dsh) : journal ? await journalFixture(temp, library, dsh) : (research || pdfMode)
   ? await researchFixture(temp, library, dsh)
   : process.argv.includes('--queue')
     ? await queueFixture(temp, library, dsh)
@@ -221,12 +223,15 @@ try {
   await chooser.getByRole('button', { name: 'Library 工作台' }).click()
   await libraryNav.waitFor()
   assert.equal(await libraryNav.getByRole('button', { name: /^(整理笔记|历史工作区)$/ }).count(), 0)
-  if (!research && !journal && !news) await restoreLegacyWorkspace(page, root)
+  if (!research && !pdfMode && !journal && !news) await restoreLegacyWorkspace(page, root)
   if (news) {
     await newsBrowser(page, root)
     assert.deepEqual(errors, [])
   } else if (journal) {
     await journalBrowser(page, root, fixture)
+    assert.deepEqual(errors, [])
+  } else if (pdfMode) {
+    await pdfBrowser(page, root, fixture, process.env.PDF_BROWSER_SCREENSHOT || '')
     assert.deepEqual(errors, [])
   } else if (research) {
     await researchBrowser(page, root, fixture, library)

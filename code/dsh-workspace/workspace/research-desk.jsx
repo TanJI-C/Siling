@@ -10,7 +10,32 @@ import { PrimaryConversation, useAgentPage } from './agent-workspace.jsx'
 import { CatalogIcon, Library, useCatalogSearch } from './catalog-view.jsx'
 import { stages } from './catalog-query.mjs'
 import { WorkspaceFrame, DocumentDialog } from './workbench.jsx'
-const tabs = ['速览', '原文', '笔记', '洞察', '相关工作', '比较', '讨论', '历史']
+import { PdfBindDialog, PdfReader } from './pdf-reader.jsx'
+import { parseCitationHref } from './pdf-match.mjs'
+const tabs = ['PDF', '速览', '原文', '笔记', '洞察', '相关工作', '比较', '讨论', '历史']
+const PAPER_EXCERPT_LIMIT = 4000
+const PAPER_EXCERPT_MAX = 24
+const PAPER_EXCERPT_TOTAL = 16000
+let paperContextSeq = 0
+function readStoredJson(key, fallback) {
+  try {
+    const raw = sessionStorage.getItem(key)
+    return raw ? JSON.parse(raw) : fallback
+  } catch {
+    return fallback
+  }
+}
+function validatePaperExcerpts(items) {
+  if (!Array.isArray(items)) throw Error('引用格式无效')
+  if (items.length > PAPER_EXCERPT_MAX) throw Error(`已达到 ${PAPER_EXCERPT_MAX} 段引用，请先移除部分引用`)
+  let total = 0
+  for (const item of items) {
+    if (!item || typeof item.text !== 'string' || !item.text.trim()) throw Error('引用缺少文字')
+    if (item.text.length > PAPER_EXCERPT_LIMIT) throw Error(`每段引用最多 ${PAPER_EXCERPT_LIMIT} 字，请缩短选区`)
+    total += item.text.length
+  }
+  if (total > PAPER_EXCERPT_TOTAL) throw Error(`引用总长最多 ${PAPER_EXCERPT_TOTAL} 字，请先移除部分引用`)
+}
 const pendingSessions = new Map()
 async function retainPaper(ctx, id, root, call) {
   if (!pendingSessions.has(id))
@@ -107,19 +132,21 @@ function SplitNote({ call, d, asset }) {
   return note.data ? <Markdown outline text={note.data.body || '尚无阅读笔记'}
     asset={asset + (d.latest ? '&version=' + encodeURIComponent(d.latest) : '')} /> : <Load value={note} />
 }
-function Source({ call, d, asset, where, setWhere, run, withNote }) {
+function Source({ call, d, asset, where, setWhere, run, withNote, openPdf }) {
   const [term, setTerm] = useState(''),
     [query, setQuery] = useState(''),
-    [pdf, setPdf] = useState(false),
     [offset, setOffset] = useState(0)
   const res = useLoad(() => call('source', { section: where, query, offset }), [call, where, query, offset])
   return (
     <>
       <div className="rd-tools">
         <AssetLink url={d.src.url}>出版来源</AssetLink>
-        {d.src.pdf && <button onClick={() => setPdf(!pdf)}>{pdf ? '关闭 PDF' : '阅读 PDF'}</button>}
+        {d.src.pdf && (
+          <button type="button" onClick={() => openPdf?.(where)}>
+            在 PDF 视图打开第 {where} 页
+          </button>
+        )}
       </div>
-      {pdf && <iframe className="rd-pdf" title="论文 PDF" src={asset + '#page=' + where} />}
       <form
         className="lw-search"
         onSubmit={(e) => {
@@ -446,14 +473,14 @@ function History({ call, d, asset }) {
     </>
   )
 }
-function Insights({ d, selection, call, mutate, cards, action }) {
+function Insights({ d, selection, selectionPage, call, mutate, cards, action }) {
   const [editing, setEditing] = useState(null),
     [merging, setMerging] = useState([])
   const blank = () => ({
     type: '用户评价',
     text: selection,
     evidence: '',
-    source: selection ? '工作区选区' : '手动记录',
+    source: selection ? (selectionPage ? `PDF 第 ${selectionPage} 页` : '工作区选区') : '手动记录',
     related: [],
     include: true,
   })
@@ -886,11 +913,22 @@ function Reading({
     [hold, setHold] = useState(null),
     [attempt, setAttempt] = useState(0),
     [pendingAction, setPendingAction] = useState(null),
-    [canceling, setCanceling] = useState(false)
+    [canceling, setCanceling] = useState(false),
+    [sendingPrompt, setSendingPrompt] = useState('')
   const pendingRef = useRef(null),
     triggerRef = useRef(null),
     cancelRequestedRef = useRef(false)
-  const [selection, setSelection] = useState(''),
+  const excerptsKey = 'library.paper.' + id + '.excerpts'
+  const [quoteMode, setQuoteMode] = useState(() => localStorage.getItem('library.paper.quoteMode') || 'auto'),
+    [excerpts, setExcerpts] = useState(() => readStoredJson(excerptsKey, [])),
+    [picked, setPicked] = useState({ text: '', page: null, block: null }),
+    [quotesOpen, setQuotesOpen] = useState(false),
+    [quoteError, setQuoteError] = useState(''),
+    [pdfPage, setPdfPage] = useState(1),
+    [citation, setCitation] = useState(null),
+    [headerCompact, setHeaderCompact] = useState(false),
+    [bindOpen, setBindOpen] = useState(false),
+    [dismissedTaskId, setDismissedTaskId] = useState(''),
     [where, setWhere] = useState(1),
     [split, setSplit] = useState(false),
     [relatedQuery, setRelatedQuery] = useState('')
@@ -908,6 +946,80 @@ function Reading({
     isAlive = useRef(true),
     requestSeq = useRef(0),
     [notice, setNotice] = useState('')
+  const selection = picked.text || ''
+  const setSelection = useCallback((text) => {
+    setPicked({ text: String(text || ''), page: null, block: null })
+  }, [])
+  const alreadyPinned = Boolean(
+    picked.text && excerpts.some((item) => item.text === picked.text && (!item.page || item.page === picked.page)),
+  )
+  const followed =
+    quoteMode === 'auto' && picked.text && !alreadyPinned && picked.text.length <= PAPER_EXCERPT_LIMIT ? picked : null
+  function changeQuoteMode(next) {
+    setQuoteMode(next)
+    localStorage.setItem('library.paper.quoteMode', next)
+    setQuoteError('')
+  }
+  function updateExcerpts(next) {
+    try {
+      validatePaperExcerpts(next)
+      sessionStorage.setItem(excerptsKey, JSON.stringify(next))
+      setExcerpts(next)
+      setQuoteError('')
+      return true
+    } catch (e) {
+      setQuoteError(e.message)
+      return false
+    }
+  }
+  const appendExcerpt = useCallback(
+    (entry) => {
+      const text = String(entry?.text || '').trim()
+      if (!text) return
+      if (excerpts.some((item) => item.text === text && (!item.page || item.page === entry.page))) return
+      const item = {
+        text,
+        ...(entry.page ? { page: entry.page } : {}),
+        ...(entry.block ? { block: entry.block } : {}),
+        source: entry.page ? `PDF 第 ${entry.page} 页` : tab,
+      }
+      if (updateExcerpts([...excerpts, item])) {
+        setQuotesOpen(true)
+      }
+    },
+    [excerpts, tab],
+  )
+  const handlePdfSelection = useCallback((sel) => {
+    const text = String(sel?.text || '').trim()
+    setPicked({ text, page: sel?.page || null, block: sel?.block || null })
+    setQuoteError(text.length > PAPER_EXCERPT_LIMIT ? `每段引用最多 ${PAPER_EXCERPT_LIMIT} 字，请缩短选区` : '')
+  }, [])
+  const jumpToPdf = useCallback(
+    (target) => {
+      if (!target || !target.page) return
+      setTab('PDF')
+      setCitation({
+        page: target.page,
+        blocks: Array.isArray(target.blocks) ? target.blocks : target.block ? [target.block] : [],
+        quote: target.quote || '',
+        nonce: Date.now() + Math.random(),
+      })
+    },
+    [setTab],
+  )
+  const handleCitationClickCapture = useCallback(
+    (e) => {
+      if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+      const anchor = e.target instanceof Element ? e.target.closest('a[href]') : null
+      if (!anchor) return
+      const parsed = parseCitationHref(anchor.getAttribute('href') || anchor.href)
+      if (!parsed) return
+      e.preventDefault()
+      e.stopPropagation()
+      jumpToPdf(parsed)
+    },
+    [jumpToPdf],
+  )
   const pull = useCallback(async () => {
     const req = ++requestSeq.current,
       v = await call('detail', { stamp: stamp.current })
@@ -952,10 +1064,31 @@ function Reading({
       ref?.release()
     }
   }, [ctx, id, root, attempt])
+  const syncContextNow = useCallback(
+    (override = {}) => {
+      paperContextSeq = Math.max(paperContextSeq + 1, Math.round((performance.timeOrigin + performance.now()) * 1000))
+      const sel = override.selection !== undefined ? override.selection : followed?.text || ''
+      const selPage = override.selectionPage !== undefined ? override.selectionPage : followed?.page || undefined
+      const selBlock = override.selectionBlock !== undefined ? override.selectionBlock : followed?.block || undefined
+      return call('context', {
+        view: override.view || tab,
+        page: override.page || pdfPage,
+        selection: sel,
+        selectionPage: selPage,
+        selectionBlock: selBlock,
+        excerpts: override.excerpts !== undefined ? override.excerpts : excerpts,
+        contextVersion: paperContextSeq,
+      })
+    },
+    [call, tab, pdfPage, followed, excerpts],
+  )
   useEffect(() => {
-    call('context', { view: tab, selection }).catch((e) => setError(e.message))
-  }, [call, tab, selection])
+    syncContextNow().catch((e) => setError(e.message))
+  }, [syncContextNow])
   const asset = 'api/library.paper-asset?' + new URLSearchParams({ session: binding, paper: id })
+  const pdfAssetUrl = d?.src?.pdfPath
+    ? asset + '&v=' + encodeURIComponent(d.src.pdfPath)
+    : asset
   async function mutate(op, opts = {}) {
     try {
       setError('')
@@ -1067,6 +1200,57 @@ function Reading({
       }
     }
   }
+  async function sendChatPrompt(kind, overrideSelection = null) {
+    if (noModel) {
+      setError('请先在 DSH 设置的模型页配置可用提供商，再使用对话快捷指令。')
+      return
+    }
+    if (!hold || sendingPrompt) return
+    setSendingPrompt(kind)
+    setError('')
+    try {
+      selectAgent('main')
+      const basePrompt =
+        kind === 'read'
+          ? d?.chatPrompts?.read ||
+            '请从科研人员视角系统导读这篇论文，并附带可点击 PDF 原文定位链接 `[第 X 页](https://pdf.local/cite?p=X&b=Y)`。'
+          : kind === 'explain'
+            ? d?.chatPrompts?.explain ||
+              '请结合全文上下文拆解我划选的这段 PDF 原文，先给一句话总结，再分点解释核心意思与前提，并附带可点击 PDF 引用。'
+            : d?.chatPrompts?.verify ||
+              '请围绕当前选区或论断回查 PDF 原文证据与反例，并附带可点击 PDF 引用链接 `[第 X 页](https://pdf.local/cite?p=X&b=Y)`。'
+
+      let quoteHeader = ''
+      if (overrideSelection?.text) {
+        await syncContextNow({
+          selection: overrideSelection.text,
+          selectionPage: overrideSelection.page,
+          selectionBlock: overrideSelection.block,
+          page: overrideSelection.page || pdfPage,
+        })
+        const loc = overrideSelection.page
+          ? `PDF 第 ${overrideSelection.page} 页${overrideSelection.block ? ` · 块 #${overrideSelection.block}` : ''}`
+          : '选区'
+        const snippet = overrideSelection.text.slice(0, 600)
+        quoteHeader = `> [${loc}] ${snippet}${overrideSelection.text.length > 600 ? '…' : ''}\n\n`
+      } else if (kind !== 'read') {
+        await syncContextNow()
+        if (followed?.text) {
+          const loc = followed.page ? `PDF 第 ${followed.page} 页` : '当前选区'
+          quoteHeader = `> [${loc}] ${followed.text.slice(0, 600)}${followed.text.length > 600 ? '…' : ''}\n\n`
+        } else if (excerpts.length > 0) {
+          quoteHeader = `（围绕我已引用的 ${excerpts.length} 段原文摘录）\n\n`
+        }
+      }
+
+      const result = await hold.binding.session.prompt([{ type: 'text', text: quoteHeader + basePrompt }], 'queue')
+      if (result?.ok === false) throw Error(result.error?.message || '发送失败，请在研究助手中选择可用模型')
+    } catch (e) {
+      setError(e.message)
+    } finally {
+      setSendingPrompt('')
+    }
+  }
   const record = async (text, source, type) => {
     if (await mutate('insight', { insight: { type, text, source, include: true } })) setTab('洞察')
   }
@@ -1091,16 +1275,20 @@ function Reading({
     !!active &&
     active.kind === primaryKind &&
     (!active.trigger || active.trigger === 'primary' || active.trigger === 'note-tab')
+  const isPdfTab = tab === 'PDF'
+  const hasQuoteForChat = Boolean(followed?.text || excerpts.length > 0)
   return (
     <>
       <main
-        className="lw-main rd-reader"
+        className={'lw-main rd-reader' + (isPdfTab ? ' rd-reader-pdf' : '')}
         ref={host}
+        onClickCapture={handleCitationClickCapture}
         onMouseUp={() => {
+          if (isPdfTab) return
           const sel = window.getSelection()
           if (sel && !sel.isCollapsed && host.current?.contains(sel.anchorNode)) {
             const t = sel.toString().trim()
-            if (t) setSelection(t.slice(0, 3000))
+            if (t) setSelection(t.slice(0, PAPER_EXCERPT_LIMIT))
           }
         }}
       >
@@ -1117,117 +1305,164 @@ function Reading({
           <p className="lw-loading" role="status">正在打开论文…</p>
         ) : (
           <>
-            <div className="rd-breadcrumb">
-              <button className="lw-link" onClick={back}>‹ 返回列表</button>
-              <span>{d.card.status} · {d.card.paperId || '研究资料'}</span>
-            </div>
-            <h1 className="rd-title">{d.card.title}</h1>
-            <div className="rd-actionbar">
-              {d.card.status === '待读' && <button onClick={() => mutate('start')}>开始阅读</button>}
-              <ActionButton
-                className="lw-primary"
-                active={primaryActive}
-                busyAny={busyAny}
-                disabled={actionDisabled}
-                canceling={canceling}
-                label={d.impression ? '生成研究笔记' : '生成 First Impression'}
-                stopLabel="停止生成"
-                onRun={() => run(primaryKind, '', { trigger: 'primary' })}
-                onCancel={cancel}
-              />
-              <PromptPin id="paper.impression" label="First Impression" />
-              <PromptPin id="paper.note" label="研究笔记" />
-              {active && !primaryActive ? (
-                <button
-                  type="button"
-                  className="lw-stop-btn"
-                  aria-label={'停止' + (d.actions[active.kind] || '研究动作')}
-                  disabled={canceling}
-                  onClick={cancel}
-                >
-                  {canceling ? '停止中…' : '停止 · ' + (d.actions[active.kind] || '研究动作')}
-                </button>
-              ) : (
-                <select
-                  aria-label="执行研究动作"
-                  disabled={actionDisabled || busyAny}
-                  value=""
-                  onChange={(e) => e.target.value && run(e.target.value, '', { trigger: 'dropdown' })}
-                >
-                  <option value="">研究动作…</option>
-                  {Object.entries(d.actions).map(([k, v]) => (
-                    <option key={k} value={k}>
-                      {v}
-                    </option>
-                  ))}
-                </select>
-              )}
-              <PromptPin id="paper.deep" label="深度解读" />
-              <PromptPin id="paper.verify" label="核验依据" />
-              {models.data?.groups?.some((g) => g.models.length) && (
-                <select aria-label="单次任务模型" value={model} onChange={(e) => setModel(e.target.value)}>
-                  <option value="">使用会话模型</option>
-                  {models.data.groups.map((g) => (
-                    <optgroup key={g.id} label={g.name}>
-                      {g.models.map((m) => (
-                        <option key={m.id} value={JSON.stringify({ provider: g.id, model: m.id })}>
-                          {m.name} · 仅此次
-                        </option>
-                      ))}
-                    </optgroup>
-                  ))}
-                </select>
-              )}
-              {d.card.queued && (
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={!!d.card.done}
-                    onChange={(e) => mutate('mark', { done: e.target.checked })}
-                  />{' '}
-                  已读
-                </label>
-              )}
-            </div>
-            {noModel && (
-              <p className="rd-model-notice" role="status">
-                要使用 AI 研究动作，请在 DSH 设置中配置模型。
-              </p>
-            )}
-            {task && task.status !== 'done' && (() => {
-              const taskRunning = running || pendingAction?.trigger === 'retry'
-              return (
-                <p className="rd-task" role="status" data-running={taskRunning}>
-                  {d.actions[task.kind]} ·{' '}
-                  {taskRunning ? '执行中' : task.status === 'canceled' ? '已取消' : '执行失败'}　
-                  {taskRunning ? '' : task.error}{' '}
-                  {taskRunning ? (
-                    <button type="button" className="lw-stop-btn" disabled={canceling} onClick={cancel}>
-                      {canceling ? '停止中…' : '取消任务'}
-                    </button>
-                  ) : (
+            <div className={isPdfTab ? 'rd-pdf-head' + (headerCompact ? ' rd-pdf-head-compact' : '') : ''}>
+              <div className="rd-breadcrumb">
+                <button className="lw-link" onClick={back}>‹ 返回列表</button>
+                <span>{d.card.status} · {d.card.paperId || '研究资料'}</span>
+                {isPdfTab && (
+                  <h1 className="rd-pdf-inline-title" title={d.card.title}>
+                    {d.card.title}
+                  </h1>
+                )}
+                {isPdfTab && (
+                  <button
+                    type="button"
+                    className="lw-link rd-compact-toggle"
+                    onClick={() => setHeaderCompact((v) => !v)}
+                  >
+                    {headerCompact ? '展开动作栏' : '专注阅读'}
+                  </button>
+                )}
+              </div>
+              {!isPdfTab && <h1 className="rd-title">{d.card.title}</h1>}
+              {(!isPdfTab || !headerCompact) && (
+                <div className="rd-actionbar">
+                  {d.card.status === '待读' && <button onClick={() => mutate('start')}>开始阅读</button>}
+                  <ActionButton
+                    className="lw-primary"
+                    active={primaryActive}
+                    busyAny={busyAny}
+                    disabled={actionDisabled}
+                    canceling={canceling}
+                    label={d.impression ? '生成研究笔记' : '生成 First Impression'}
+                    stopLabel="停止生成"
+                    onRun={() => run(primaryKind, '', { trigger: 'primary' })}
+                    onCancel={cancel}
+                  />
+                  <PromptPin id="paper.impression" label="First Impression" />
+                  <PromptPin id="paper.note" label="研究笔记" />
+                  {active && !primaryActive ? (
                     <button
                       type="button"
-                      disabled={actionDisabled || busyAny}
-                      onClick={() => run(task.kind, task.dimension, { trigger: 'retry' })}
+                      className="lw-stop-btn"
+                      aria-label={'停止' + (d.actions[active.kind] || '研究动作')}
+                      disabled={canceling}
+                      onClick={cancel}
                     >
-                      重试动作
+                      {canceling ? '停止中…' : '停止 · ' + (d.actions[active.kind] || '研究动作')}
+                    </button>
+                  ) : (
+                    <select
+                      aria-label="执行研究动作"
+                      disabled={actionDisabled || busyAny}
+                      value=""
+                      onChange={(e) => e.target.value && run(e.target.value, '', { trigger: 'dropdown' })}
+                    >
+                      <option value="">研究动作…</option>
+                      {Object.entries(d.actions).map(([k, v]) => (
+                        <option key={k} value={k}>
+                          {v}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <PromptPin id="paper.deep" label="深度解读" />
+                  <PromptPin id="paper.verify" label="核验依据" />
+                  {models.data?.groups?.some((g) => g.models.length) && (
+                    <select aria-label="单次任务模型" value={model} onChange={(e) => setModel(e.target.value)}>
+                      <option value="">使用会话模型</option>
+                      {models.data.groups.map((g) => (
+                        <optgroup key={g.id} label={g.name}>
+                          {g.models.map((m) => (
+                            <option key={m.id} value={JSON.stringify({ provider: g.id, model: m.id })}>
+                              {m.name} · 仅此次
+                            </option>
+                          ))}
+                        </optgroup>
+                      ))}
+                    </select>
+                  )}
+                  {!isPdfTab && (
+                    <button type="button" onClick={() => setBindOpen(true)}>
+                      {d.src.pdf ? '更换 PDF' : '绑定 PDF'}
                     </button>
                   )}
+                  {d.card.queued && (
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={!!d.card.done}
+                        onChange={(e) => mutate('mark', { done: e.target.checked })}
+                      />{' '}
+                      已读
+                    </label>
+                  )}
+                </div>
+              )}
+              {noModel && (
+                <p className="rd-model-notice" role="status">
+                  要使用 AI 研究动作，请在 DSH 设置中配置模型。
                 </p>
-              )
-            })()}
-            <nav className="rd-tabs" aria-label="论文视图">
-              {tabs.map((v) => (
-                <button key={v} aria-current={tab === v ? 'page' : undefined} onClick={() => setTab(v)}>
-                  {v}
-                  {v === '洞察' && d.state.insights.length > 0 ? ' ' + d.state.insights.length : ''}
-                </button>
-              ))}
-            </nav>
-            {selection && (
+              )}
+              {task && task.status !== 'done' && (() => {
+                const taskRunning = running || pendingAction?.trigger === 'retry'
+                if (!taskRunning && dismissedTaskId === task.id) return null
+                return (
+                  <p className="rd-task" role="status" data-running={taskRunning}>
+                    <span>
+                      {d.actions[task.kind]} ·{' '}
+                      {taskRunning ? '执行中' : task.status === 'canceled' ? '已取消' : '执行失败'}
+                      {!taskRunning && task.error ? '　' + task.error : ''}
+                    </span>
+                    {taskRunning ? (
+                      <button type="button" className="lw-stop-btn" disabled={canceling} onClick={cancel}>
+                        {canceling ? '停止中…' : '取消任务'}
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          disabled={actionDisabled || busyAny}
+                          onClick={() => run(task.kind, task.dimension, { trigger: 'retry' })}
+                        >
+                          重试动作
+                        </button>
+                        <button
+                          type="button"
+                          className="rd-task-close"
+                          aria-label="关闭任务提示"
+                          title="关闭提示"
+                          onClick={() => {
+                            setDismissedTaskId(task.id)
+                            void mutate('dismissTask', { run: task.id })
+                          }}
+                        >
+                          ×
+                        </button>
+                      </>
+                    )}
+                  </p>
+                )
+              })()}
+              <nav className="rd-tabs" aria-label="论文视图">
+                {tabs.map((v) => (
+                  <button key={v} aria-current={tab === v ? 'page' : undefined} onClick={() => setTab(v)}>
+                    {v}
+                    {v === 'PDF' && d.src.pdf ? ' ·' : ''}
+                    {v === '洞察' && d.state.insights.length > 0 ? ' ' + d.state.insights.length : ''}
+                  </button>
+                ))}
+              </nav>
+            </div>
+            {!isPdfTab && selection && (
               <div className="rd-selection">
                 <span>选区 · {selection.slice(0, 72)}</span>
+                <button
+                  type="button"
+                  onClick={() => appendExcerpt({ text: selection, page: picked.page, block: picked.block })}
+                >
+                  追加到 Chat
+                </button>
                 <button onClick={() => setTab('洞察')}>记录选区</button>
                 <ActionButton
                   active={
@@ -1250,6 +1485,43 @@ function Reading({
                   ×
                 </button>
               </div>
+            )}
+            {tab === 'PDF' && (
+              <PdfReader
+                binding={binding}
+                paperId={id}
+                src={d.src}
+                pdfUrl={pdfAssetUrl}
+                call={call}
+                quoteMode={quoteMode}
+                onChangeQuoteMode={changeQuoteMode}
+                excerpts={excerpts}
+                onSelectionFinished={handlePdfSelection}
+                onAppendQuote={(entry) => {
+                  appendExcerpt(entry)
+                  selectAgent('main')
+                }}
+                onExplainSelection={(entry) => {
+                  appendExcerpt(entry)
+                  void sendChatPrompt('explain', entry)
+                }}
+                onRecordInsight={(entry) => {
+                  setPicked({ text: entry.text, page: entry.page || null, block: entry.block || null })
+                  setTab('洞察')
+                }}
+                onOpenQuotes={() => {
+                  setQuotesOpen(true)
+                  selectAgent('main')
+                }}
+                onPageChange={setPdfPage}
+                onBound={async () => {
+                  stamp.current = ''
+                  await pull()
+                  refresh()
+                }}
+                citation={citation}
+                onClearCitation={() => setCitation(null)}
+              />
             )}
             {tab === '速览' && (
               <>
@@ -1291,11 +1563,17 @@ function Reading({
                     与笔记分屏
                   </label>
                 </div>
-                <Source {...{ call, d, asset, where, setWhere, run }} withNote={split} />
+                <Source
+                  {...{ call, d, asset, where, setWhere, run }}
+                  withNote={split}
+                  openPdf={(page) => jumpToPdf({ page: page || 1 })}
+                />
               </>
             )}
             {tab === '笔记' && <NoteEditor {...{ d, call, mutate, asset }} action={actionControl} />}
-            {tab === '洞察' && <Insights {...{ d, selection, call, mutate, cards }} action={actionControl} />}
+            {tab === '洞察' && (
+              <Insights {...{ d, selection, selectionPage: picked.page, call, mutate, cards }} action={actionControl} />
+            )}
             {tab === '相关工作' && (
               <>
                 <form
@@ -1328,24 +1606,180 @@ function Reading({
             {tab === '比较' && <Comparison {...{ d, cards, mutate, call, open }} action={actionControl} />}
             {tab === '历史' && <History {...{ call, d, asset }} />}
             {tab === '讨论' && <Discussion {...{ call, d, record, selectAgent }} />}
+            <PdfBindDialog
+              open={bindOpen}
+              close={() => setBindOpen(false)}
+              call={call}
+              binding={binding}
+              paperId={id}
+              src={d.src}
+              onBound={async () => {
+                stamp.current = ''
+                await pull()
+                refresh()
+                setTab('PDF')
+              }}
+            />
           </>
         )}
       </main>
       <PrimaryConversation>
-        <div className="lw-context lw-context-compact">
-          <div className="lw-context-line">
-            <small className="lw-context-tag">{tab}</small>
-            <strong className="lw-context-title" title={d?.card.title}>{d?.card.title}</strong>
+        <div className="lw-context lw-context-compact jr-chat-context rd-chat-context">
+          <div className="jr-context-top">
+            <span className="jr-context-doc" title={d?.card.title}>
+              <small className="lw-context-tag">
+                {tab === 'PDF' && d?.src?.pdf ? `PDF · p.${pdfPage}` : tab}
+              </small>
+              <strong className="lw-context-title">{d?.card.title}</strong>
+            </span>
             <PromptPin id="paper.session" label="论文对话 Prompt" />
+            <div className="jr-quote-controls jr-quote-controls-compact">
+              <label>
+                <select
+                  aria-label="论文划词模式"
+                  title="划词引用模式：自动跟随（1 段）或手动追加"
+                  value={quoteMode}
+                  onChange={(e) => changeQuoteMode(e.target.value)}
+                >
+                  <option value="auto">划词: 跟随</option>
+                  <option value="manual">划词: 手动</option>
+                </select>
+              </label>
+            </div>
           </div>
-          {selection && (
-            <div className="lw-context-quote" title={selection}>
-              <small>选区</small>
-              <span>{selection.slice(0, 80)}{selection.length > 80 ? '…' : ''}</span>
+          {followed?.text && (
+            <div className="jr-live-quote lw-context-quote" title={followed.text}>
+              {followed.page ? (
+                <button
+                  type="button"
+                  className="rd-quote-page-btn"
+                  onClick={() => jumpToPdf({ page: followed.page, block: followed.block, quote: followed.text.slice(0, 120) })}
+                >
+                  第 {followed.page} 页
+                </button>
+              ) : (
+                <small>选区</small>
+              )}
+              <span>
+                {followed.text.slice(0, 96)}
+                {followed.text.length > 96 ? '…' : ''}
+              </span>
+              <button
+                type="button"
+                className="rd-quote-pin-btn"
+                title="固定到手动引用列表"
+                onClick={() => appendExcerpt(followed)}
+              >
+                固定
+              </button>
+            </div>
+          )}
+          {excerpts.length > 0 && (
+            <details
+              className="jr-quotes"
+              open={quotesOpen}
+              onToggle={(e) => setQuotesOpen(e.currentTarget.open)}
+            >
+              <summary>
+                手动引用 {excerpts.length} 段 · {excerpts.reduce((n, item) => n + item.text.length, 0)} 字
+              </summary>
+              <ol>
+                {excerpts.map((item, i) => (
+                  <li key={i + '\n' + item.text.slice(0, 48)}>
+                    <div>
+                      {item.page ? (
+                        <button
+                          type="button"
+                          onClick={() => jumpToPdf({ page: item.page, block: item.block, quote: item.text.slice(0, 120) })}
+                        >
+                          PDF 第 {item.page} 页{item.block ? ` · #${item.block}` : ''}
+                        </button>
+                      ) : (
+                        <small>{item.source || '选区'}</small>
+                      )}
+                      <button
+                        type="button"
+                        aria-label={'移除第 ' + (i + 1) + ' 段引用'}
+                        onClick={() => updateExcerpts(excerpts.filter((_, idx) => idx !== i))}
+                      >
+                        移除
+                      </button>
+                    </div>
+                    <blockquote>{item.text}</blockquote>
+                  </li>
+                ))}
+              </ol>
+              <button type="button" onClick={() => updateExcerpts([])}>
+                清空引用
+              </button>
+            </details>
+          )}
+          {quoteError && <small role="alert">{quoteError}</small>}
+          {d && (
+            <div className="rd-chat-prompts" role="toolbar" aria-label="论文阅读快捷指令">
+              <button
+                type="button"
+                disabled={actionDisabled || !!sendingPrompt}
+                title="直接在对话流中按科研导读框架精讲论文并附带可点击 PDF 引用"
+                onClick={() => sendChatPrompt('read')}
+              >
+                {sendingPrompt === 'read' ? '发送中…' : '论文导读'}
+              </button>
+              <PromptPin id="paper.chatRead" label="对话导读 Prompt" />
+              <button
+                type="button"
+                className={hasQuoteForChat ? 'rd-prompt-accent' : undefined}
+                disabled={actionDisabled || !!sendingPrompt || !hasQuoteForChat}
+                title={hasQuoteForChat ? '在对话流中精讲当前划选/引用的 PDF 片段' : '先在左侧 PDF 划词或追加引用后再解释'}
+                onClick={() => sendChatPrompt('explain')}
+              >
+                {sendingPrompt === 'explain' ? '发送中…' : '解释选区'}
+              </button>
+              <PromptPin id="paper.chatExplain" label="划词精讲 Prompt" />
+              <button
+                type="button"
+                disabled={actionDisabled || !!sendingPrompt}
+                title="在对话流中核验当前选区或核心主张并附带 PDF 引用"
+                onClick={() => sendChatPrompt('verify')}
+              >
+                核验依据
+              </button>
+              <span className="rd-prompt-sep" aria-hidden="true" />
+              <ActionButton
+                active={active?.kind === 'note' && active?.trigger === 'chat-note'}
+                busyAny={busyAny}
+                disabled={actionDisabled}
+                canceling={canceling}
+                label="总结笔记"
+                stopLabel="停止笔记"
+                onRun={() => run('note', '', { trigger: 'chat-note' })}
+                onCancel={cancel}
+              />
+              <PromptPin id="paper.note" label="笔记总结 Prompt" />
+              <ActionButton
+                active={active?.kind === 'impression' && active?.trigger === 'chat-impression'}
+                busyAny={busyAny}
+                disabled={actionDisabled}
+                canceling={canceling}
+                label="速览"
+                stopLabel="停止速览"
+                onRun={() => run('impression', '', { trigger: 'chat-impression' })}
+                onCancel={cancel}
+              />
+              <ActionButton
+                active={active?.kind === 'insight' && active?.trigger === 'chat-insight'}
+                busyAny={busyAny}
+                disabled={actionDisabled}
+                canceling={canceling}
+                label="提洞察"
+                stopLabel="停止提取"
+                onRun={() => run('insight', '', { trigger: 'chat-insight' })}
+                onCancel={cancel}
+              />
             </div>
           )}
         </div>
-        <div className="lw-chat-body">
+        <div className="lw-chat-body" onClickCapture={handleCitationClickCapture}>
           {hold ? (
             <SessionProvider session={hold}>{renderSlot('library.agent-chat', {})}</SessionProvider>
           ) : (
@@ -1365,7 +1799,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
     [limit, setLimit] = useState(35),
     [selected, setSelected] = useState([])
   const [id, setId] = useState(sessionStorage.getItem('library.currentPaper') || ''),
-    [tab, setTab] = useState('速览')
+    [tab, setTab] = useState(() => sessionStorage.getItem('library.currentTab') || '速览')
   const areaKey = 'library.area.' + workspaceSession
   const listPosition = useRef(0)
   const returnFocus = useRef(null)
@@ -1431,6 +1865,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
     folder,
     news ? '资讯对话' : journal ? '日志对话' : notes ? '笔记对话' : clip ? '剪藏对话' : prompts ? '' : id ? '论文对话' : '',
     journal || notes || news ? undefined : clip ? true : prompts ? false : Boolean(id),
+    !journal && !notes && !news && !clip && !prompts && id && tab === 'PDF' ? 'docked' : 'floating',
   )
   const search = useCatalogSearch({ ctx, binding, folder, registerSearchChat })
   const inspector = usePromptInspector()
@@ -1523,12 +1958,18 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
       window.removeEventListener('hashchange', onHash)
     }
   }, [binding])
-  const open = (id, tab) => {
+  const open = (nextId, nextTab) => {
     area('papers')
-    setId(id)
-    sessionStorage.setItem('library.currentPaper', id)
-    setTab(tab)
+    setId(nextId)
+    sessionStorage.setItem('library.currentPaper', nextId)
+    const resolvedTab = nextTab || (cards?.find((c) => c.id === nextId)?.hasPdf ? 'PDF' : '速览')
+    setTab(resolvedTab)
+    sessionStorage.setItem('library.currentTab', resolvedTab)
   }
+  const updateTab = useCallback((nextTab) => {
+    setTab(nextTab)
+    sessionStorage.setItem('library.currentTab', nextTab)
+  }, [])
   const home = (f) => {
     if (f !== stage) listPosition.current = 0
     area('papers')
@@ -1686,7 +2127,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
               ctx,
               cards,
               tab,
-              setTab,
+              setTab: updateTab,
               open,
               refresh,
               SessionProvider,

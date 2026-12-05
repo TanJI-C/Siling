@@ -161,4 +161,8 @@ test('registerResearch cancel op aborts the live agent and marks the task cancel
   const second = await post('cancel', { run: started.run })
   assert.equal(second.canceled, undefined)
   assert.equal(canceled.length, 1)
+  // Dismissing a canceled task clears the persisted banner cleanly.
+  const dismissed = await post('dismissTask', { run: started.run })
+  assert.equal(dismissed.dismissed, true)
+  assert.equal((await post('detail')).state.task, undefined)
 })

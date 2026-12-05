@@ -162,8 +162,10 @@ function PaperScreen({ slotsById, activeId, compact, onSelect }) {
         ? '洞察'
         : activeId === 'paper.deep' || activeId === 'paper.verify'
           ? '原文'
-          : '速览'
-  const tabs = ['速览', '原文', '笔记', '洞察', '相关工作', '比较', '讨论', '历史']
+          : activeId === 'paper.chatRead' || activeId === 'paper.chatExplain'
+            ? 'PDF'
+            : '速览'
+  const tabs = ['PDF', '速览', '原文', '笔记', '洞察', '相关工作', '比较', '讨论', '历史']
   return (
     <div className="pm-mock-window" aria-label="论文详情页界面示意图">
       <ScreenTopBar activeNav="全部" {...{ slotsById, activeId, compact, onSelect }} />
@@ -229,7 +231,27 @@ function PaperScreen({ slotsById, activeId, compact, onSelect }) {
           </div>
 
           <div className="pm-mock-selection-bar">
-            <span>划词选区 · “该方法在长时域任务上提升 14%…”</span>
+            <span>PDF 划词选区 · “该方法在长时域任务上提升 14%…”</span>
+            <Hotspot
+              id="paper.chatRead"
+              activeId={activeId}
+              compact={compact}
+              slotsById={slotsById}
+              onSelect={onSelect}
+              className="pm-hotspot-mini"
+            >
+              论文导读
+            </Hotspot>
+            <Hotspot
+              id="paper.chatExplain"
+              activeId={activeId}
+              compact={compact}
+              slotsById={slotsById}
+              onSelect={onSelect}
+              className="pm-hotspot-mini"
+            >
+              解释选区
+            </Hotspot>
             <Hotspot
               id="paper.verify"
               activeId={activeId}

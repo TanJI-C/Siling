@@ -190,7 +190,13 @@ class TestResearch extends LlmAdapter {
         call = { op: 'publish', run, result }
       }
     } else if (prompt.includes('相关工作') && !step) call = { op: 'related', query: 'evaluation agents' }
-    else if (!prompt.includes('相关工作'))
+    else if (prompt.includes('pdf.local/cite') || prompt.includes('系统导读这篇论文')) {
+      text =
+        '一句话总结：本文提出面向 Computer-Use Agents 的自演化评测环境，用来解决静态 benchmark 快速过时与任务覆盖不足的问题。[第 1 页](https://pdf.local/cite?p=1&b=1)\n\n' +
+        '拆开看：\n' +
+        '1. **核心机制**：通过自动演化任务与评测环境来持续暴露 Agent 弱点。[第 2 页](https://pdf.local/cite?p=2&b=1)\n' +
+        '2. **原文定位验证**：点击右侧引用胶囊即可直接跳到左侧对应页码并框选高亮原段落。[第 1 页](https://pdf.local/cite?p=1&b=2)'
+    } else if (!prompt.includes('相关工作'))
       text = '这是一个待验证的问题。需要核对不同环境的任务难度与成功标准。'
     if (call) {
       const name = search ? 'library_catalog_search' : 'library_research'
