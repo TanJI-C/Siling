@@ -19,7 +19,7 @@ CHECKOUT = PLUGIN.parents[1]
 
 
 def library_root():
-    if (CHECKOUT / "code/backend").is_dir():
+    if (CHECKOUT / "code/backend").is_dir() and (CHECKOUT / "papers").is_dir():
         return CHECKOUT
     common = subprocess.check_output(
         ["git", "-C", str(CHECKOUT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -74,6 +74,7 @@ def main():
     parser.add_argument("--port", type=int)
     parser.add_argument("--restart", action="store_true", help="Stop the existing DSH web process on this port before launching")
     parser.add_argument("--no-open", action="store_true")
+    parser.add_argument("--no-clipper", action="store_true", help="Do not launch the macOS Quick Clip menu bar helper")
     args = parser.parse_args()
     library = (args.library or library_root()).resolve()
     if not (library / "code/backend").is_dir():
@@ -135,6 +136,36 @@ def main():
             subprocess.run(["/usr/bin/open", url], check=True)
         elif not webbrowser.open(url):
             raise SystemExit(f"Could not open the system browser. DSH printed its login URL in {log}.")
+    if sys.platform == "darwin" and not args.no_clipper:
+        clip_cfg = library / "data/runtime/clips/config.json"
+        clip_enabled = True
+        if clip_cfg.exists():
+            try:
+                clip_enabled = json.loads(clip_cfg.read_text(encoding="utf-8")).get("enabled", True) is not False
+            except (OSError, ValueError):
+                clip_enabled = True
+        clipper_app = CHECKOUT / "code/mac-clipper/build/LibraryQuickClip.app"
+        if clip_enabled and clipper_app.is_dir():
+            dsh_pid = ""
+            if pid_file.exists():
+                dsh_pid = pid_file.read_text(errors="replace").strip()
+            clip_args = [
+                "/usr/bin/open",
+                "-g",
+                "-a",
+                str(clipper_app),
+                "--args",
+                "--port",
+                str(args.port),
+                "--workspace",
+                str(CHECKOUT),
+                "--library",
+                str(library),
+                "--follow-dsh",
+            ]
+            if dsh_pid.isdigit():
+                clip_args.extend(["--dsh-pid", dsh_pid])
+            subprocess.run(clip_args, check=False)
     print(f"Library Workspace is ready on local port {args.port}.")
 
 

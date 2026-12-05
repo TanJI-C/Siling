@@ -1,4 +1,5 @@
 import { join } from 'node:path'
+import { registerClip } from './clip.mjs'
 import { registerJournal } from './journal-host.mjs'
 import { registerNews } from './news.mjs'
 import { PromptRegistry, registerPrompts } from './prompts.mjs'
@@ -35,8 +36,8 @@ export function apply(ctx) {
   const prompts = new PromptRegistry(papers.root)
   void prompts.loadOverrides().catch(() => {})
   registerPrompts(ctx, prompts, scope)
-  registerJournal(ctx, papers, belongs, scope, { prompts })
-  registerJournal(ctx, papers, belongs, scope, {
+  const embodiedJournal = registerJournal(ctx, papers, belongs, scope, { prompts })
+  const generalNotes = registerJournal(ctx, papers, belongs, scope, {
     folder: '普通笔记',
     label: '普通笔记',
     apiPath: '/api/library.notes',
@@ -48,6 +49,10 @@ export function apply(ctx) {
     chatPromptId: 'notes.chat',
     metaPromptId: 'journal.metadata',
     prompts,
+  })
+  registerClip(ctx, papers, belongs, scope, {
+    prompts,
+    journals: { journal: embodiedJournal, notes: generalNotes },
   })
   registerNews(ctx, papers, belongs, scope, prompts)
   registerResearch(ctx, papers, belongs, scope, prompts)

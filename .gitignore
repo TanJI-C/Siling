@@ -49,3 +49,5 @@ data/catalog/*
 *.sqlite3-*
 *.db-*
 /{{pkgetc}}/
+code/mac-clipper/.build/
+code/mac-clipper/build/

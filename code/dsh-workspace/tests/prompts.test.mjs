@@ -92,18 +92,18 @@ test('PromptRegistry persists overrides, exposes injection maps, and discovers/r
 
   const initial = await api('list')
   assert.equal(initial.status, 200)
-  assert.equal(initial.data.stats.totalSlots, 15)
-  assert.equal(initial.data.stats.editableSlots, 15)
+  assert.equal(initial.data.stats.totalSlots, 16)
+  assert.equal(initial.data.stats.editableSlots, 16)
   assert.equal(initial.data.stats.readonlySlots, 0)
-  assert.equal(initial.data.stats.totalInjections, 15)
+  assert.equal(initial.data.stats.totalInjections, 16)
   assert.equal(initial.data.stats.customizedSlots, 0)
 
   // Every Prompt slot must map cleanly onto one of the 6 visual workspace screens with full pipeline metadata.
   assert.equal(initial.data.screens.length, 6)
   const screenById = new Map(initial.data.screens.map((sc) => [sc.id, sc]))
   const coveredInScreens = initial.data.screens.flatMap((sc) => sc.slots)
-  assert.equal(coveredInScreens.length, 15)
-  assert.equal(new Set(coveredInScreens).size, 15)
+  assert.equal(coveredInScreens.length, 16)
+  assert.equal(new Set(coveredInScreens).size, 16)
   for (const slot of initial.data.slots) {
     assert.ok(slot.visual, `Missing visual metadata on ${slot.id}`)
     assert.ok(screenById.has(slot.visual.screen), `Unknown screen ${slot.visual.screen} on ${slot.id}`)

@@ -512,6 +512,17 @@ function NotesScreen({ slotsById, activeId, compact, onSelect }) {
             <div className="pm-mock-ctx-pill">当前笔记 + 自动/手动划词引用</div>
             <p>通过 library_notes 检索普通笔记并生成待审阅追加草稿。</p>
           </div>
+          <Hotspot
+            id="clip.chat"
+            activeId={activeId}
+            compact={compact}
+            slotsById={slotsById}
+            onSelect={onSelect}
+            className="pm-hotspot-block"
+            badge="随手剪藏浮窗"
+          >
+            随手剪藏 · 跨端整理指令
+          </Hotspot>
         </aside>
       </div>
     </div>
