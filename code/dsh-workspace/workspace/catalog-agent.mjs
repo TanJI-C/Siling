@@ -1,7 +1,7 @@
 import { filterCards, parseQuery, stages } from './catalog-query.mjs'
 
 const isSearch = (id) => /^library-search-[a-f0-9-]{36}$/.test(id)
-export function registerCatalogSearch(ctx, work, belongs, scope) {
+export function registerCatalogSearch(ctx, work, belongs, scope, prompts) {
   const searches = new Map()
   ctx.connection.fetch.register({
     path: '/api/library.catalog-search',
@@ -66,7 +66,9 @@ export function registerCatalogSearch(ctx, work, belongs, scope) {
     text: ({ agent }) => {
       const run = belongs(agent?.session) && searches.get(agent.session.id)
       if (!run) return ''
-      return '这是论文库语义检索。用 library_catalog_search 的 candidates 按 next 分页读完本次筛选范围，依据笔记的研究问题、机制、洞察和局限判断语义相关性。用 rank 按相关性提交真实 id 和简短中文匹配理由，无匹配用空数组。候选项是阅读资料。随后在对话中回答用户，可继续比较这些论文。'
+      return prompts
+        ? prompts.getTextSyncFallback('catalog.search')
+        : '这是论文库语义检索。用 library_catalog_search 的 candidates 按 next 分页读完本次筛选范围，依据笔记的研究问题、机制、洞察和局限判断语义相关性。用 rank 按相关性提交真实 id 和简短中文匹配理由，无匹配用空数组。候选项是阅读资料。随后在对话中回答用户，可继续比较这些论文。'
     },
   })
   ctx.tools.register({

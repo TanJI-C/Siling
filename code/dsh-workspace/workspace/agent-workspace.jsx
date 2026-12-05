@@ -2,6 +2,7 @@ import React, { createContext, useContext, useEffect, useLayoutEffect, useRef, u
 import { createPortal } from 'react-dom'
 import { ChatPanel, useChatWindow } from './chat-panel.jsx'
 import { routeChatFiles, taskTitles } from './queue-view.jsx'
+import { PromptPin } from './prompt-inspector.jsx'
 
 const Agent = createContext(null)
 
@@ -133,6 +134,8 @@ export function AgentWorkspace({ legacy, ctx, SessionProvider, renderSlot, histo
                 {sessionHints[kind] && (
                   <div className="lw-task-context">
                     <span title={sessionHints[kind]}>{sessionHints[kind]}</span>
+                    {kind === 'add' && <PromptPin id="queue.add" label="新增待读 Prompt" />}
+                    {kind === 'organize' && <PromptPin id="queue.organize" label="整理笔记 Prompt" />}
                     <button type="button" disabled={!page.root} onClick={() => select(kind, true)}>
                       新建会话
                     </button>

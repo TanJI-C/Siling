@@ -139,7 +139,7 @@ test('registerResearch cancel op aborts the live agent and marks the task cancel
     archive: [],
   })
   work.catalog.expires = Infinity
-  registerResearch(mockCtx, index, () => true, () => {}, { work })
+  registerResearch(mockCtx, index, () => true, () => {}, undefined, { work })
   const post = async (op, args = {}) =>
     (
       await routes['/api/library.research'].fetch(

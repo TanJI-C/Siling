@@ -19,7 +19,7 @@ export function newsCommand(papers, data) {
   })
 }
 
-export function registerNews(ctx, papers, belongs, scope) {
+export function registerNews(ctx, papers, belongs, scope, prompts) {
   const current = new Map()
   const cache = new Map()
   function load(q) {
@@ -63,7 +63,10 @@ export function registerNews(ctx, papers, belongs, scope) {
     text: ({ agent }) => {
       const loc = belongs(agent?.session) && current.get(agent.session.id)
       if (!loc) return ''
-      return '用户正在阅读每日资讯 ' + loc.date + '（' + loc.version + '）。使用 library_daily_news 阅读当前版本，按原日报保留报道来源与覆盖缺口。'
+      const guide = prompts
+        ? prompts.getTextSyncFallback('news.chat')
+        : '使用 library_daily_news 阅读当前版本，按原日报保留报道来源与覆盖缺口。'
+      return '用户正在阅读每日资讯 ' + loc.date + '（' + loc.version + '）。' + guide
     },
   })
   ctx.tools.register({

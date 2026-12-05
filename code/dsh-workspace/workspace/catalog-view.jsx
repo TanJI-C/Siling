@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { SearchField } from './workbench.jsx'
 import { filterCards, materials, parseQuery, quoteFilter, stages } from './catalog-query.mjs'
+import { PromptPin } from './prompt-inspector.jsx'
 
 const paths = {
   books: 'M4 4h4v16H4z M10 4h4v16h-4z M16 6l3-1 4 14-3 1z',
@@ -470,6 +471,7 @@ export function Library({
             <CatalogIcon name="spark" />
             Agent 检索
           </button>
+          <PromptPin id="catalog.search" label="语义检索 Prompt" />
         </div>
         <form
           className="rd-searchbar"

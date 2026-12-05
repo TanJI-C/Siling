@@ -2,6 +2,8 @@ import React, { useState, useRef, useEffect, useLayoutEffect, useCallback } from
 import { diffLines } from 'diff'
 import { JournalView, NOTES_SPACE, PaperJournalLinks } from './journal-view.jsx'
 import { NewsView } from './news-view.jsx'
+import { PromptsView } from './prompts-view.jsx'
+import { PromptInspectBanner, PromptPin, usePromptInspector } from './prompt-inspector.jsx'
 import { Markdown } from './markdown.jsx'
 import { PrimaryConversation, useAgentPage } from './agent-workspace.jsx'
 import { CatalogIcon, Library, useCatalogSearch } from './catalog-view.jsx'
@@ -310,6 +312,7 @@ function NoteEditor({ d, call, mutate, action, asset }) {
             onRun={() => action.run('note', '', { trigger: 'note-tab' })}
             onCancel={action.cancel}
           />
+          <PromptPin id="paper.note" label="研究笔记 Prompt" />
         </div>
         {d.card.formatMissing?.length > 0 && <details className="rd-format-note">
           <summary>笔记有 {d.card.formatMissing.length} 项检索字段待补充</summary>
@@ -470,6 +473,7 @@ function Insights({ d, selection, call, mutate, cards, action }) {
           onRun={() => action.run('insight', '', { trigger: 'insight-extract' })}
           onCancel={action.cancel}
         />
+        <PromptPin id="paper.insight" label="提取洞察 Prompt" />
       </div>
       {editing && (
         <form
@@ -647,6 +651,7 @@ function Comparison({ d, cards, mutate, call, action, open }) {
           onRun={() => action.run('delta', '', { trigger: 'delta-all' })}
           onCancel={action.cancel}
         />
+        <PromptPin id="paper.delta" label="增量分析 Prompt" />
         {m.cells.length > 0 && (
           <ActionButton
             active={action.active?.kind === 'comparisonNote'}
@@ -659,6 +664,7 @@ function Comparison({ d, cards, mutate, call, action, open }) {
             onCancel={action.cancel}
           />
         )}
+        <PromptPin id="paper.comparisonNote" label="比较笔记 Prompt" />
       </div>
       {m.papers.length > 0 && (
         <>
@@ -1128,6 +1134,8 @@ function Reading({
                 onRun={() => run(primaryKind, '', { trigger: 'primary' })}
                 onCancel={cancel}
               />
+              <PromptPin id="paper.impression" label="First Impression" />
+              <PromptPin id="paper.note" label="研究笔记" />
               {active && !primaryActive ? (
                 <button
                   type="button"
@@ -1153,6 +1161,8 @@ function Reading({
                   ))}
                 </select>
               )}
+              <PromptPin id="paper.deep" label="深度解读" />
+              <PromptPin id="paper.verify" label="核验依据" />
               {models.data?.groups?.some((g) => g.models.length) && (
                 <select aria-label="单次任务模型" value={model} onChange={(e) => setModel(e.target.value)}>
                   <option value="">使用会话模型</option>
@@ -1234,6 +1244,7 @@ function Reading({
                   }}
                   onCancel={cancel}
                 />
+                <PromptPin id="paper.verify" label="核验依据 Prompt" />
                 <button onClick={() => setSelection('')} aria-label="清除选区">
                   ×
                 </button>
@@ -1324,6 +1335,7 @@ function Reading({
           <div className="lw-context-line">
             <small className="lw-context-tag">{tab}</small>
             <strong className="lw-context-title" title={d?.card.title}>{d?.card.title}</strong>
+            <PromptPin id="paper.session" label="论文对话 Prompt" />
           </div>
           {selection && (
             <div className="lw-context-quote" title={selection}>
@@ -1366,6 +1378,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
   const journal = section === 'journal'
   const notes = section === 'notes'
   const news = section === 'news'
+  const prompts = section === 'prompts'
   const [newsChat] = useState(() => {
     if (fromNews) return workspaceSession
     const key = areaKey + '.newsChat'
@@ -1389,10 +1402,12 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
   })
   const { select: selectAgent, registerSearchChat, primaryVisible } = useAgentPage(
     folder,
-    news ? '资讯对话' : journal ? '日志对话' : notes ? '笔记对话' : id ? '论文对话' : '',
-    journal || notes || news ? undefined : Boolean(id),
+    news ? '资讯对话' : journal ? '日志对话' : notes ? '笔记对话' : prompts ? '' : id ? '论文对话' : '',
+    journal || notes || news ? undefined : prompts ? false : Boolean(id),
   )
   const search = useCatalogSearch({ ctx, binding, folder, registerSearchChat })
+  const inspector = usePromptInspector()
+  const [promptFocus, setPromptFocus] = useState(null)
   function area(value) {
     sessionStorage.setItem(areaKey, value)
     setSection(value)
@@ -1444,6 +1459,48 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
     setId('')
     sessionStorage.removeItem('library.currentPaper')
   }
+  useEffect(() => {
+    return inspector.registerHandlers({
+      onOpenPrompt(promptId) {
+        area('prompts')
+        if (promptId) {
+          setPromptFocus({ id: promptId, tab: 'Prompt 编辑', seq: Date.now() })
+        }
+      },
+      onLocateSlot(slot) {
+        const nav = slot?.visual?.navigateTo || {}
+        if (nav.section === 'journal') {
+          openJournal()
+          if (nav.assistantTab) setTimeout(() => selectAgent(nav.assistantTab), 80)
+          return ''
+        }
+        if (nav.section === 'notes') {
+          openNotes()
+          if (nav.assistantTab) setTimeout(() => selectAgent(nav.assistantTab), 80)
+          return ''
+        }
+        if (nav.section === 'news') {
+          area('news')
+          if (nav.assistantTab) setTimeout(() => selectAgent(nav.assistantTab), 80)
+          return ''
+        }
+        if (nav.paper) {
+          const targetId = id || cards?.[0]?.id
+          if (!targetId) {
+            home(stages[0])
+            return '当前论文库暂无论文，无法打开论文详情页'
+          }
+          open(targetId, nav.tab || '速览')
+          if (nav.assistantTab) setTimeout(() => selectAgent(nav.assistantTab), 120)
+          return ''
+        }
+        home(stages[0])
+        if (nav.searchMode) search.setMode(nav.searchMode)
+        if (nav.assistantTab) setTimeout(() => selectAgent(nav.assistantTab), 80)
+        return ''
+      },
+    })
+  }, [inspector, id, cards, stage, selectAgent, search])
   async function compare() {
     try {
       await api(binding, 'matrix', {
@@ -1470,19 +1527,33 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
           <button className="rd-nav-section" aria-current={journal ? 'page' : undefined} onClick={() => openJournal()}>具身日志</button>
           <button aria-current={notes ? 'page' : undefined} onClick={() => openNotes()}>普通笔记</button>
           <button aria-current={news ? 'page' : undefined} onClick={() => area('news')}>每日资讯</button>
+          <button aria-current={prompts ? 'page' : undefined} onClick={() => area('prompts')}>Prompt 管理</button>
         </nav>
         <div className="rd-tools">
           <button className="rd-ordinary" title="普通对话" aria-label="普通对话" onClick={ordinary}><CatalogIcon name="chat" /></button>
           <button className="rd-import" aria-label="导入论文" title="导入论文" disabled={!folder} onClick={() => selectAgent('add')}><span aria-hidden="true">＋</span><span>导入论文</span></button>
+          <PromptPin id="queue.add" label="导入待读" />
         </div>
       </header>
       <WorkspaceFrame className="rd-shell">
+        <PromptInspectBanner />
         {error && (
           <div role="alert" className="lw-error">
             {error} <button onClick={() => refresh(true)}>重新加载</button>
           </div>
         )}
-        {news ? (
+        {prompts ? (
+          <PromptsView
+            binding={binding}
+            focusRequest={promptFocus}
+            onLocateSlot={(slot) => inspector.locateSlot(slot)}
+            onStartInspect={() => {
+              if (id && cards?.some((c) => c.id === id)) area('papers')
+              else home(stages[0])
+              inspector.startInspect()
+            }}
+          />
+        ) : news ? (
           <NewsView {...{binding,folder,ctx,SessionProvider,renderSlot,primaryVisible}} chat={newsChat} existing={fromNews} discuss={() => selectAgent('main')}/>
         ) : journal ? (
           <JournalView key="journal" {...{binding,chat,ctx,SessionProvider,renderSlot,cards}} openPaper={open} openAssistant={() => selectAgent('main')}/>

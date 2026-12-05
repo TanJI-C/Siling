@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { AgentConversation, PrimaryConversation } from './agent-workspace.jsx'
 import { Markdown } from './markdown.jsx'
 import { SearchField } from './workbench.jsx'
+import { PromptPin } from './prompt-inspector.jsx'
 
 const statusNames = { partial: '部分完成', completed: '已完成', succeeded: '已完成', failed: '失败', archived: '已归档', local: '本地文件' }
 const sourceNames = { github_trending: 'GitHub Trending', hf_weekly: 'Hugging Face', reddit: 'Reddit', hacker_news: 'Hacker News', arxiv_preparation: 'arXiv', chinese_media: '中文媒体' }
@@ -136,6 +137,7 @@ export function NewsView({ binding, chat, folder, ctx, SessionProvider, renderSl
           <section className="nw-reader" aria-label="日报正文">{date ? <>
             <div className="nw-reader-head"><h2>{heading?.[1] || date}</h2>
               <button disabled={!report || !folder} onClick={discuss}>讨论本期</button>
+              <PromptPin id="news.chat" label="每日资讯 Prompt" />
               <button disabled={markBusy} aria-pressed={row.read} onClick={() => mark('read')}>{row.read ? '标为未读' : '标为已读'}</button>
               <button disabled={markBusy} aria-pressed={row.starred} onClick={() => mark('starred')}>{row.starred ? '取消收藏' : '收藏日报'}</button></div>
             {markError && <p role="alert">{markError}</p>}
@@ -161,6 +163,7 @@ export function NewsView({ binding, chat, folder, ctx, SessionProvider, renderSl
           <strong className="lw-context-title" title={report ? '当前日报 · ' + date : '选择一期日报即可追问'}>
             {report ? date : '选择一期日报即可追问'}
           </strong>
+          <PromptPin id="news.chat" label="资讯对话 Prompt" />
         </div>
       </div>
       {connected && <AgentConversation session={{ id: chat, root: folder, existing }} {...{ ctx, SessionProvider, renderSlot }} pendingContext={!report}/>}
