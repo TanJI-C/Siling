@@ -740,7 +740,7 @@ export function apply(ctx) {
             saved === 'library' ||
             (!saved &&
               (/^library-paper-[a-f0-9]{24}$/.test(sessionId) ||
-                /^library-(journal|notes|news|clip)-[a-f0-9-]{36}$/.test(sessionId) ||
+                /^library-(journal|notes|news|clip|survey)-[a-f0-9-]{36}$/.test(sessionId) ||
                 libraryChatKind(sessionId)))
           )
             openDesk(sessionId)

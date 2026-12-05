@@ -9,6 +9,7 @@ import { Research, registerResearch } from '../workspace/research.mjs'
 import { registerJournal } from '../workspace/journal-host.mjs'
 import { registerQueue } from '../workspace/queue.mjs'
 import { registerNews } from '../workspace/news.mjs'
+import { registerSurvey, surveySessionFor } from '../workspace/survey.mjs'
 import { hash } from '../workspace/paper-catalog.mjs'
 
 async function createPromptFixture(t) {
@@ -55,6 +56,10 @@ async function createPromptFixture(t) {
     join(root, 'docs/NOTE_METADATA_SPEC.md'),
     '# 统一 Markdown 笔记格式与元信息规范\n',
   )
+  await writeFile(
+    join(root, 'docs/RESEARCH_SURVEY_GUIDE.md'),
+    '# Research Landscape & Open Problems Report（领域深度调研规范）\n',
+  )
   await writeFile(join(root, 'AGENTS.md'), '# AGENTS.md\n')
 
   // Symlink repo skills into codex skills dir to test deduplication, plus add one unrelated external skill.
@@ -92,18 +97,18 @@ test('PromptRegistry persists overrides, exposes injection maps, and discovers/r
 
   const initial = await api('list')
   assert.equal(initial.status, 200)
-  assert.equal(initial.data.stats.totalSlots, 18)
-  assert.equal(initial.data.stats.editableSlots, 18)
+  assert.equal(initial.data.stats.totalSlots, 20)
+  assert.equal(initial.data.stats.editableSlots, 20)
   assert.equal(initial.data.stats.readonlySlots, 0)
-  assert.equal(initial.data.stats.totalInjections, 18)
+  assert.equal(initial.data.stats.totalInjections, 20)
   assert.equal(initial.data.stats.customizedSlots, 0)
 
-  // Every Prompt slot must map cleanly onto one of the 6 visual workspace screens with full pipeline metadata.
-  assert.equal(initial.data.screens.length, 6)
+  // Every Prompt slot must map cleanly onto one of the 7 visual workspace screens with full pipeline metadata.
+  assert.equal(initial.data.screens.length, 7)
   const screenById = new Map(initial.data.screens.map((sc) => [sc.id, sc]))
   const coveredInScreens = initial.data.screens.flatMap((sc) => sc.slots)
-  assert.equal(coveredInScreens.length, 18)
-  assert.equal(new Set(coveredInScreens).size, 18)
+  assert.equal(coveredInScreens.length, 20)
+  assert.equal(new Set(coveredInScreens).size, 20)
   for (const slot of initial.data.slots) {
     assert.ok(slot.visual, `Missing visual metadata on ${slot.id}`)
     assert.ok(screenById.has(slot.visual.screen), `Unknown screen ${slot.visual.screen} on ${slot.id}`)
@@ -114,9 +119,23 @@ test('PromptRegistry persists overrides, exposes injection maps, and discovers/r
   }
 
   // Global specs must never duplicate files that already live inside skills/.
-  assert.equal(initial.data.specs.length, 6)
+  assert.equal(initial.data.specs.length, 7)
   for (const spec of initial.data.specs) {
     assert.ok(!spec.path.startsWith('skills/'), `Spec ${spec.id} duplicates a skill file: ${spec.path}`)
+  }
+
+  // Survey report default prompt must include all 7 Research Landscape sections.
+  const surveySlot = initial.data.slots.find((s) => s.id === 'survey.report')
+  for (const section of [
+    '1. Executive Summary',
+    '2. Research Evolution',
+    '3. Research Landscape & Frontier',
+    '4. Fundamental Challenges & Open Problems',
+    '5. Established Knowledge & Research Lessons',
+    '6. Evaluation & Evidence',
+    '7. Research Opportunities',
+  ]) {
+    assert.ok(surveySlot.defaultPrompt.includes(section), `Missing ${section}`)
   }
 
   // First Impression default must explicitly enforce all 8 standard fields.
@@ -181,6 +200,9 @@ test('PromptRegistry persists overrides, exposes injection maps, and discovers/r
   const specDoc = await api('readFile', { kind: 'spec', filePath: 'spec:note-metadata' })
   assert.equal(specDoc.status, 200)
   assert.match(specDoc.data.content, /统一 Markdown 笔记格式与元信息规范/)
+  const surveySpecDoc = await api('readFile', { kind: 'spec', filePath: 'spec:research-survey' })
+  assert.equal(surveySpecDoc.status, 200)
+  assert.match(surveySpecDoc.data.content, /Research Landscape & Open Problems Report/)
   assert.equal((await api('readFile', { kind: 'skill', skillId: rl.id, filePath: '../../AGENTS.md' })).status, 400)
 
   // Reset returns slot to default.
@@ -206,6 +228,8 @@ test('Prompt overrides inject live into research, journal, queue, search, and ne
   await registry.saveOverride('queue.organize', 'LIVE_QUEUE_ORGANIZE')
   await registry.saveOverride('catalog.search', 'LIVE_CATALOG_SEARCH')
   await registry.saveOverride('news.chat', 'LIVE_NEWS_CHAT')
+  await registry.saveOverride('survey.report', 'LIVE_SURVEY_REPORT')
+  await registry.saveOverride('survey.chat', 'LIVE_SURVEY_CHAT')
 
   const contexts = {}
   const routes = {}
@@ -254,6 +278,7 @@ test('Prompt overrides inject live into research, journal, queue, search, and ne
   })
   registerQueue(mockCtx, papers, belongs, registry)
   registerNews(mockCtx, papers, belongs, scope, registry)
+  registerSurvey(mockCtx, papers, belongs, scope, registry)
 
   // 1. Research: live begin instruction + live session context + fixed skill loading
   const work = new Research(papers, mockCtx, registry)
@@ -336,4 +361,27 @@ test('Prompt overrides inject live into research, journal, queue, search, and ne
     contexts['library:reading-intake'].text({ agent: { session: { id: qChat, cwd: root } } }),
     /^LIVE_QUEUE_ORGANIZE/,
   )
+
+  // 4. Survey report and chat context overrides
+  const createdSurvey = await (
+    await routes['/api/library.survey'].fetch(
+      new Request('http://local/api/library.survey', {
+        method: 'POST',
+        body: JSON.stringify({ session: 'b', op: 'create', title: '测试领域调研', topic: 'VLA' }),
+      }),
+    )
+  ).json()
+  const sid = surveySessionFor(createdSurvey.survey.id)
+  const begunSurvey = await (
+    await routes['/api/library.survey'].fetch(
+      new Request('http://local/api/library.survey', {
+        method: 'POST',
+        body: JSON.stringify({ session: 'b', op: 'begin', id: createdSurvey.survey.id }),
+      }),
+    )
+  ).json()
+  assert.match(begunSurvey.instruction, /^LIVE_SURVEY_REPORT/)
+  const surveyContextText = contexts['library:survey'].text({ agent: { session: { id: sid, cwd: root } } })
+  assert.match(surveyContextText, /LIVE_SURVEY_CHAT/)
+  assert.match(surveyContextText, /LIVE_SURVEY_REPORT/)
 })
