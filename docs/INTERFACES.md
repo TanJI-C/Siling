@@ -744,7 +744,8 @@ title is the single title surface. `POST /api/library.journal` also supports:
 The same journal engine is registered a second time for general notes stored
 under `普通笔记/` (`每日日志/`, `专题笔记/`, `外部资料/`, `attachments/`,
 `.trash/`) via `POST /api/library.notes`, `GET /api/library.notes-asset`,
-session prefix `library-notes-*`, context `library:notes`, and Agent tool `library_notes`. Paper
+session prefix `library-notes-*`, context `library:notes` (`notes.chat` prompt
+slot, sharing `journal.metadata`), and Agent tool `library_notes`. Paper
 backlinks (`PaperJournalLinks`) aggregate matching paper URL references from
 both `具身学习日志/` and `普通笔记/`.
 
@@ -773,3 +774,29 @@ polls `status` for pending, ready (including empty matches), canceled, or failed
 results, and may send `cancel` to abort an in-flight search agent and fence late
 rankings. Search snapshots are kept in Host memory. Native conversation history
 is retained by DSH.
+
+`POST /api/library.prompts` serves the Library Prompt & Skill management page
+(`code/dsh-workspace/workspace/prompts.mjs`, `prompt-visuals.jsx`,
+`prompt-inspector.jsx`, and `prompts-view.jsx`) with the Library workspace
+session scope. `op: "list"` returns the 15 live editable DSH workspace prompt
+slots (with `visual` screen/pipeline/navigation metadata) and 6 interactive
+workspace `screens` (including `notes` for 普通笔记), the complete feature-to-injection mapping (`injections`),
+discovered repo Skills (`skills/`, deduplicated against `~/.codex/skills`
+symlinks with reverse references, while filtering out unrelated external global
+skills by default — split into five single-responsibility Skills:
+`paper-reading`, `paper-reading-note`, `research-library`, `research-notes`,
+and `source-to-markdown`), and core single-source spec documents (`specs`,
+including `docs/PAPER_READING_GUIDE.md`, `docs/PAPER_NOTE_GUIDE.md`,
+`docs/PAPER_NOTE_TEMPLATE.md`, `docs/NOTE_METADATA_SPEC.md`,
+`docs/SINGLE_PAPER_WORKFLOW.md`, and `AGENTS.md`). `op: "save"` and
+`op: "reset"` atomically persist or clear user overrides in
+`data/user/prompts/overrides.json` and take effect immediately across runtime
+`systemPrompt.context`, research action `begin`, and `journal-metadata` LLM
+calls. `op: "readFile"` serves path-confined previews of discovered Skill files
+and registered spec documents. `library_research` `op: "skill"` routes each
+action to its dedicated Skill (`paper-reading` for `deep`, `paper-reading-note`
+for `note`/`comparisonNote`/`impression`/`insight`/`delta`, and
+`research-library` for `verify`) together with the authoritative `docs/`
+guides (`PAPER_READING_GUIDE.md`, `PAPER_NOTE_GUIDE.md`,
+`PAPER_NOTE_TEMPLATE.md`, and `NOTE_METADATA_SPEC.md`), returning a dedicated
+`type: synthesis` template for `comparisonNote`.

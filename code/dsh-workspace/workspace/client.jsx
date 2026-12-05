@@ -3,6 +3,7 @@ import { Markdown } from './markdown.jsx'
 import { ResearchDesk } from './research-desk.jsx'
 import { ReadingList } from './queue-view.jsx'
 import { AgentWorkspace, PrimaryConversation, libraryChatKind, useAgentPage } from './agent-workspace.jsx'
+import { PromptInspectorProvider } from './prompt-inspector.jsx'
 import { WorkspaceFrame } from './workbench.jsx'
 import { diffLines } from 'diff'
 
@@ -728,27 +729,29 @@ export function apply(ctx) {
           setLegacy(false)
         }
         return (
-          <AgentWorkspace
-            legacy={legacy}
-            ctx={ctx}
-            SessionProvider={props.SessionProvider}
-            renderSlot={props.renderSlot}
-            historyChat={libraryChatKind(sessionId) ? sessionId : ''}
-          >
-            {legacy ? (
-              props.renderSlot('library.legacy-page', { modern: returnToLibrary })
-            ) : (
-              <ResearchDesk
-                key={sessionId || guest}
-                workspaceSession={sessionId || guest}
-                binding={guest}
-                ctx={ctx}
-                ordinary={() => ordinary(sessionId)}
-                SessionProvider={props.SessionProvider}
-                renderSlot={props.renderSlot}
-              />
-            )}
-          </AgentWorkspace>
+          <PromptInspectorProvider>
+            <AgentWorkspace
+              legacy={legacy}
+              ctx={ctx}
+              SessionProvider={props.SessionProvider}
+              renderSlot={props.renderSlot}
+              historyChat={libraryChatKind(sessionId) ? sessionId : ''}
+            >
+              {legacy ? (
+                props.renderSlot('library.legacy-page', { modern: returnToLibrary })
+              ) : (
+                <ResearchDesk
+                  key={sessionId || guest}
+                  workspaceSession={sessionId || guest}
+                  binding={guest}
+                  ctx={ctx}
+                  ordinary={() => ordinary(sessionId)}
+                  SessionProvider={props.SessionProvider}
+                  renderSlot={props.renderSlot}
+                />
+              )}
+            </AgentWorkspace>
+          </PromptInspectorProvider>
         )
       },
     ),

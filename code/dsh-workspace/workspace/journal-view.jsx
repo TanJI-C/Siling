@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 
 import { DocumentDialog, SearchField } from './workbench.jsx'
 import { Markdown } from './markdown.jsx'
 import { AgentConversation, PrimaryConversation } from './agent-workspace.jsx'
+import { PromptPin } from './prompt-inspector.jsx'
 import { JournalEditor } from './journal-editor.jsx'
 import { dropJournalBuffer, journalBuffer } from './journal-buffer.mjs'
 import { validateExcerpts, excerptLimit } from './journal-excerpts.mjs'
@@ -17,6 +18,8 @@ export const JOURNAL_SPACE = {
   assetPath: 'api/library.journal-asset',
   storagePrefix: 'library.journal.',
   quoteModeKey: 'library.journal.quoteMode',
+  chatPromptId: 'journal.chat',
+  metaPromptId: 'journal.metadata',
   searchLabel: '搜索学习日志',
   directoryLabel: '日志目录',
   groupLabel: '日志分类',
@@ -34,6 +37,8 @@ export const NOTES_SPACE = {
   assetPath: 'api/library.notes-asset',
   storagePrefix: 'library.notes.',
   quoteModeKey: 'library.notes.quoteMode',
+  chatPromptId: 'notes.chat',
+  metaPromptId: 'journal.metadata',
   searchLabel: '搜索普通笔记',
   directoryLabel: '笔记目录',
   groupLabel: '笔记分类',
@@ -497,6 +502,7 @@ function JournalMetaPanel({
                 ? '更新元信息'
                 : '生成元信息'}
           </button>
+          <PromptPin id="journal.metadata" label="元信息 Prompt" />
           {doc.exists && (
             <button
               type="button"
@@ -1244,6 +1250,7 @@ export function JournalView({
             {batchControl && (
               <div className="jr-sidebar-foot">
                 {batchControl}
+                <PromptPin id={space.metaPromptId} label="批量元信息 Prompt" />
               </div>
             )}
           </section>
@@ -1460,6 +1467,7 @@ export function JournalView({
               {doc?.group && <small className="lw-context-tag">{doc.group}</small>}
               <strong className="lw-context-title">{doc?.title}</strong>
             </span>
+            <PromptPin id={space.chatPromptId} label={`${space.chatLabel} Prompt`} />
             <QuoteControls {...controls} compact />
           </div>
           {followed && (

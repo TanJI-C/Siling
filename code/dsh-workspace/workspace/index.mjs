@@ -1,6 +1,7 @@
 import { join } from 'node:path'
 import { registerJournal } from './journal-host.mjs'
 import { registerNews } from './news.mjs'
+import { PromptRegistry, registerPrompts } from './prompts.mjs'
 import { registerResearch } from './research.mjs'
 import { Workspace } from './state.mjs'
 import { queueCommand, registerQueue } from './queue.mjs'
@@ -31,7 +32,10 @@ export function apply(ctx) {
     if (typeof id === 'string' && belongs(ctx.sessions.get(id))) return id
     throw new Error('请连接 Library 工作目录中的 DSH 会话')
   }
-  registerJournal(ctx, papers, belongs, scope)
+  const prompts = new PromptRegistry(papers.root)
+  void prompts.loadOverrides().catch(() => {})
+  registerPrompts(ctx, prompts, scope)
+  registerJournal(ctx, papers, belongs, scope, { prompts })
   registerJournal(ctx, papers, belongs, scope, {
     folder: '普通笔记',
     label: '普通笔记',
@@ -41,10 +45,13 @@ export function apply(ctx) {
     contextName: 'library:notes',
     contextOrder: 128,
     toolName: 'library_notes',
+    chatPromptId: 'notes.chat',
+    metaPromptId: 'journal.metadata',
+    prompts,
   })
-  registerNews(ctx, papers, belongs, scope)
-  registerResearch(ctx, papers, belongs, scope)
-  registerQueue(ctx, papers, belongs)
+  registerNews(ctx, papers, belongs, scope, prompts)
+  registerResearch(ctx, papers, belongs, scope, prompts)
+  registerQueue(ctx, papers, belongs, prompts)
   ctx.connection.fetch.register({
     path: '/api/library.workspace',
     methods: ['POST'],

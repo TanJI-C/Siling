@@ -6,6 +6,7 @@ import { readNote } from './notes.mjs'
 import { validateExcerpts, excerptLimit } from './journal-excerpts.mjs'
 
 export function registerJournal(ctx, papers, belongs, scope, options = {}) {
+  const prompts = options.prompts || null
   const folder = options.folder || '具身学习日志'
   const label = options.label || folder
   const apiPath = options.apiPath || '/api/library.journal'
@@ -14,11 +15,15 @@ export function registerJournal(ctx, papers, belongs, scope, options = {}) {
   const contextName = options.contextName || 'library:journal'
   const contextOrder = options.contextOrder ?? 127
   const toolName = options.toolName || 'library_journal'
+  const chatPromptId = options.chatPromptId || 'journal.chat'
+  const metaPromptId = options.metaPromptId || 'journal.metadata'
   const escapedPrefix = sessionPrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const sessionRe = new RegExp(`^${escapedPrefix}[a-f0-9-]{36}$`)
   const journal = new Journal(papers.root, { folder, label, groups: options.groups }),
     metaManager = new JournalMetadataManager(journal, ctx, {
       root: papers.root,
+      prompts,
+      promptId: metaPromptId,
       ...(options.meta || {}),
     }),
     sessions = new Map()
@@ -220,7 +225,8 @@ export function registerJournal(ctx, papers, belongs, scope, options = {}) {
     text: ({ agent }) => {
       const s = belongs(agent?.session) && sessions.get(agent.session.id)
       if (!s?.id) return ''
-      const guide = `用户正在阅读${label}。id 是当前文档，selection 是当前临时选区，excerpts 是用户手动追加的片段，每段附有自己的来源文档。将引用作为讨论材料。用 ${toolName} 检索或阅读（检索会匹配标题、统一检索元信息与正文）。整理或总结内容时遵循全库统一笔记规范（docs/NOTE_METADATA_SPEC.md）：先给结论再展开机制与依据，用 propose 提交追加草稿，在界面由用户确认；保留来源，明确区分事实/实验观察、作者或发言者主张与待验证判断（Layer 0 YAML 元信息由工作台统一维护）。`
+      const fallbackGuide = `用户正在阅读${label}。id 是当前文档，selection 是当前临时选区，excerpts 是用户手动追加的片段，每段附有自己的来源文档。将引用作为讨论材料。用 ${toolName} 检索或阅读（检索会匹配标题、统一检索元信息与正文）。整理或总结内容时遵循全库统一笔记规范（docs/NOTE_METADATA_SPEC.md）：先给结论再展开机制与依据，用 propose 提交追加草稿，在界面由用户确认；保留来源，明确区分事实/实验观察、作者或发言者主张与待验证判断（Layer 0 YAML 元信息由工作台统一维护）。`
+      const guide = prompts ? prompts.getTextSyncFallback(chatPromptId) : fallbackGuide
       return guide + '\n' + JSON.stringify({ id: s.id, selection: s.selection, excerpts: s.excerpts })
     },
   })

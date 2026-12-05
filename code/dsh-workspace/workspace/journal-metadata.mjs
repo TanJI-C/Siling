@@ -653,10 +653,12 @@ export async function generateMetadataForDoc({
   doc,
   signal,
   allowFallback = true,
+  prompts,
+  promptId = 'journal.metadata',
 }) {
   const body = String(doc?.body || '').trim()
   if (!body) throw Error('笔记正文为空，暂无法生成元信息')
-  const systemPrompt = META_SYSTEM_PROMPT
+  const systemPrompt = prompts ? await prompts.getText(promptId).catch(() => META_SYSTEM_PROMPT) : META_SYSTEM_PROMPT
   const userPrompt = [
     `分类：${doc.group || ''}`,
     `标题：${doc.title || ''}`,
@@ -712,13 +714,15 @@ export async function generateMetadataForDoc({
 }
 
 export class JournalMetadataManager {
-  constructor(journal, ctx, { root, autoDelayMs = 4000, minAutoChars = 15, generator } = {}) {
+  constructor(journal, ctx, { root, autoDelayMs = 4000, minAutoChars = 15, generator, prompts, promptId = 'journal.metadata' } = {}) {
     this.journal = journal
     this.ctx = ctx
     this.root = root || journal.root
     this.autoDelayMs = autoDelayMs
     this.minAutoChars = minAutoChars
     this.generatorFn = generator || generateMetadataForDoc
+    this.prompts = prompts || null
+    this.promptId = promptId
     this.timers = new Map()
     this.jobs = new Map()
     this.inFlight = new Map()
@@ -898,6 +902,8 @@ export class JournalMetadataManager {
           doc: { id: docEntry.id, title: docEntry.title, group: docEntry.group, body: docEntry.body },
           signal: combinedSignal,
           allowFallback: canDowngrade,
+          prompts: this.prompts,
+          promptId: this.promptId,
         }),
         combinedSignal,
       )

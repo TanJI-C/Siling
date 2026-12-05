@@ -42,6 +42,17 @@
 
 Host 的 `POST /api/library.journal` 与 `GET /api/library.journal-asset` 服务具身日志，`POST /api/library.notes`、`GET /api/library.notes-asset` 与 Agent 工具 `library_notes` 服务普通笔记（目录位于 `普通笔记/`，同样支持 `create`、列表与正文、论文反向引用、选区上下文、审阅和保存）。运行 `npm test` 验证插件，`node tests/browser-smoke.mjs --journal` 使用临时资料库和测试模型验证 GUI 写入与 Agent 提案。
 
+## Prompt 与 Skill 管理
+
+在「Library 工作台」顶部打开「Prompt 管理」，可以统一查看和配置全库 Prompt 与 Skill：
+
+- **界面地图与真实界面透视**：按真实排版呈现工作台的 6 个界面（论文库与顶栏、论文详情页、论文比较页、具身学习日志、普通笔记、每日资讯与研究助手），直接在按钮和面板位置标出全部 15 个 Prompt 热点；选中任意热点可查看「界面触发 → 拼装进模型的 Prompt/上下文/Skill → 注入方式 → 产出落点」4 步流向图，并可点击「去真实界面定位 ↗」或顶栏「开启真实界面透视」在真实页面上亮出可点击 Prompt 标牌，点击标牌即可直达编辑。
+- **可设置 Prompt**：按模块列出全部 15 个当前生效的工作台可编辑 Prompt 槽位，详情页内嵌所在界面的聚焦定位小地图与 4 步流向图（底层通道与代码定位折叠备查）。支持在线修改、对比默认逐行差异与一键恢复默认，自定义覆写保存在 `data/user/prompts/overrides.json` 并对下一次调用立即生效。
+- **注入关系总览**：以全局矩阵展示「功能入口 → 注入通道与位置 → Prompt 槽位 → 关联 Skill」，支持按注入方式筛选和双向跳转。
+- **Skill 与规范**：自动扫描仓库 `skills/`（拆分为 `paper-reading`、`paper-reading-note`、`research-library`、`research-notes`、`source-to-markdown` 5 个职责清晰、零重合的专职 Skill，与 `~/.codex/skills/` 符号链接自动去重并标注联动状态，默认隐藏与 Library 无关的个人全局 Skill），展示每个 Skill 的说明、配套文件列表、被哪些 Prompt 和功能引用，以及在线阅读 `docs/PAPER_READING_GUIDE.md`、`docs/PAPER_NOTE_GUIDE.md`、`docs/PAPER_NOTE_TEMPLATE.md`、`docs/NOTE_METADATA_SPEC.md`、`docs/SINGLE_PAPER_WORKFLOW.md` 等单一权威规范。
+
+Host 的 `POST /api/library.prompts` 处理 `list`、`save`、`reset` 与受限路径 `readFile`。
+
 ## 历史工作区
 
 从 DSH 会话历史打开标记为旧工作区的会话，可继续使用原有选择和草稿。「返回论文库」切回新界面。下文的「连接 Library 会话」「起草比较问题」及旧版插件接口适用于该兼容入口。

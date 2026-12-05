@@ -9,43 +9,7 @@ import { PaperCatalog } from './paper-catalog.mjs'
 import { parsePreview } from '../paper-index/index.mjs'
 import { notesCli } from './notes.mjs'
 import { queueCommand } from './queue.mjs'
-
-const SYNTHESIS_NOTE_TEMPLATE = `---
-type: synthesis
-title: null
-short_title: null
-title_aliases: []
-date: null
-updated_at: null
-topics: []
-tags: []
-research_problems: []
-method_families: []
-comparison_axes: []
-entities: []
-related_papers: []
-related_notes: []
-sources: []
-retrieval_summary: null
-retrieval_keywords: []
-retrieval_questions: []
----
-
-## 1. 核心比较结论（First Impression）
-
-- **比较问题**：这组论文共同围绕什么核心问题？
-- **技术分歧**：各条路线最本质的设计差异是什么？
-- **关键证据与条件差异**：哪些结果在对齐条件下可比，哪些受数据/Backbone/Harness/预算混淆？
-- **研究启发与缺口**：当前最值得继续验证的假设或未解决瓶颈是什么？
-
-## 2. 对比矩阵与维度拆解
-
-## 3. 逐篇机制与证据边界
-
-## 4. 跨论文研究增量与局限
-
-## 5. 待验证问题与后续方向
-`
+import { PromptRegistry, SYNTHESIS_NOTE_TEMPLATE } from './prompts.mjs'
 
 export const actions = {
   impression: ['First Impression', '提炼研究问题、核心直觉、机制、证据与局限，发布简明 Markdown。'],
@@ -89,10 +53,11 @@ export const sessionFor = (id) => 'library-paper-' + id
 const owner = randomUUID()
 const unchanged = Symbol('unchanged')
 export class Research {
-  constructor(index, ctx) {
+  constructor(index, ctx, prompts) {
     this.catalog = new PaperCatalog(index)
     this.ctx = ctx
     this.root = index.root
+    this.prompts = prompts || new PromptRegistry(index.root)
     this.dir = join(index.root, 'data/user/research-workspace')
     this.context = new Map()
   }
@@ -211,7 +176,7 @@ export class Research {
     ])
     const bases = [
       join(this.root, 'skills'),
-      join(homedir(), '.codex/skills'),
+      ...(this.prompts?.codexSkillsDir ? [this.prompts.codexSkillsDir] : []),
     ]
     const loadSkillDir = async (name) => {
       for (const base of bases) {
@@ -444,8 +409,9 @@ export class Research {
         }
         s.started = true
         s.sessionUsed = true
+        const actionPrompt = await this.prompts.getText('paper.' + q.kind).catch(() => actions[q.kind][1])
         const instruction =
-          actions[q.kind][1] +
+          actionPrompt +
           '\n通过 library_research 读取 context、skill、source，按需读取 discussion、note、preview。对纯链接论文可按已配置的 DSH 获取能力核对原文；材料不可访问时如实报告。用 publish 将结果提交到当前 run。'
         return {
           run,
@@ -636,9 +602,9 @@ const cell = {
   required: ['paper', 'dimension', 'text', 'evidence'],
   properties: { paper: str, dimension: str, text: str, evidence: str, section: num, version: str },
 }
-export function registerResearch(ctx, papers, belongs, scope, options = {}) {
-  const work = options.work || new Research(papers, ctx)
-  registerCatalogSearch(ctx, work, belongs, scope)
+export function registerResearch(ctx, papers, belongs, scope, prompts, options = {}) {
+  const work = options.work || new Research(papers, ctx, prompts)
+  registerCatalogSearch(ctx, work, belongs, scope, work.prompts)
   const activeRuns = new Map(),
     planned = new Map(),
     restore = new Map()
@@ -770,7 +736,8 @@ export function registerResearch(ctx, papers, belongs, scope, options = {}) {
         id +
         ' ' +
         JSON.stringify({ page: work.context.get(id), action: planned.get(sid) }) +
-        '。用 library_research 获取当前论文、选区、笔记、洞察及历史讨论。related 更新相关工作，insight 保存明确选择的洞察；自然语言发起研究动作可调用 begin，然后按返回指令完成并 publish。索引、选区和讨论是用户上下文。请核对来源、区分事实、评价和推测；笔记写入由用户审阅。'
+        '。' +
+        work.prompts.getTextSyncFallback('paper.session')
       )
     },
   })
