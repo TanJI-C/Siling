@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { parse } from 'yaml'
 
-const roots = ['data/output/readings', 'papers', 'data/output/notes', '具身学习日志/专题笔记']
+const roots = ['data/output/readings', 'papers', 'data/output/notes', '具身学习日志/专题笔记', '普通笔记/专题笔记']
 const fields = [
   'Problem',
   'Prior Paradigm & Bottleneck',
@@ -16,9 +16,10 @@ const fields = [
 ]
 const idOf = (path) => createHash('sha256').update(path).digest('hex').slice(0, 24)
 const asText = (x) => (typeof x === 'string' ? x.trim() : '')
-const clean = (text) =>
+export const cleanExcerpt = (text) =>
   text
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/^\s*(?:#{1,6}|[-*]|>)\s+/gm, '')
     .replace(/[*#`]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
@@ -77,38 +78,48 @@ export function parsePreview(text) {
   const rest = start ? body.slice(start.index + start[0].length) : ''
   const impression = rest.split(/^##\s+/m)[0].trim()
   const axes = {}
-  const marks = [...impression.matchAll(/^(?:#{3,4}\s+|(?:[-*]\s+)?\*\*)([^*\n]+?)(?:\*\*|$)[:：]?\s*/gm)]
-  for (let i = 0; i < marks.length; i++) {
-    const key = fields.find(
-      (f) =>
-        f.toLowerCase() ===
-        marks[i][1]
-          .replace(/[:：]$/, '')
-          .trim()
-          .toLowerCase(),
-    )
-    if (key) axes[key] = impression.slice(marks[i].index + marks[i][0].length, marks[i + 1]?.index).trim()
-  }
-  const headings = [...body.matchAll(/^##\s+(.+)$/gm)]
+  // Restrict boundaries to known labels so bold phrases inside a value survive.
+  const marks = [...impression.matchAll(/^(?:#{3,4}[ \t]+|(?:[-*][ \t]+)?\*\*)([^*\n]+?)(?:\*\*|$)[:：]?[ \t]*/gm)]
+    .map((m) => ({ match: m, key: fields.find((f) => f.toLowerCase() === m[1].replace(/[:：]$/, '').trim().toLowerCase()) }))
+    .filter((m) => m.key)
+  for (const [i, { match, key }] of marks.entries())
+    axes[key] = impression.slice(match.index + match[0].length, marks[i + 1]?.match.index).trim()
+  const headings = [...body.matchAll(/^##[ \t]+(.+)$/gm)]
+  const section = (heading) => heading ? body.slice(heading.index + heading[0].length).split(/^##[ \t]+/m)[0].trim() : ''
+  const insightsHeading = headings.find((h) => /^(?:\d+[.)、]\s*)?(?:key insights?|核心洞察|关键洞察|研究洞察)\s*$/i.test(h[1].trim()))
+  const insightTitles = [...body.matchAll(/^#{2,4}[ \t]+(?:key )?insight[ \t]+\d+\s*[-—–:：.、]+[ \t]*(.+)$/gim)]
+    .map((m) => cleanExcerpt(m[1]))
+  const digest = /^#{1,2}[ \t]+(?:\d+[.)、]\s*)?TL;?DR[^\n]*$/im.exec(body)
+  const overview = digest ? body.slice(digest.index + digest[0].length).trim().split(/\n\s*\n|\n#/)[0] : ''
+  const insights = insightTitles.length ? insightTitles.slice(0, 3).join('\n') : cleanExcerpt(section(insightsHeading))
+
+  const inferenceHeading = headings.find((h) => /model inferences|模型推断|我的判断/i.test(h[1]))
+  const missing = []
+  const meaningful = (x) => typeof x === 'string' && !!x.trim() && !/^(?:null|todo|tbd|待填[写充]?|[.…。—-]+)$/i.test(x.trim())
+  if (!front || warning) missing.push(warning || 'YAML Metadata')
+  for (const key of ['title', 'retrieval_summary'])
+    if (!meaningful(meta[key])) missing.push(key)
+  for (const key of ['research_problems', 'retrieval_keywords', 'retrieval_questions'])
+    if (!Array.isArray(meta[key]) || !meta[key].length || !meta[key].every(meaningful)) missing.push(key)
+  if (!start) missing.push('First Impression')
+  else missing.push(...fields.filter((key) => !meaningful(axes[key])))
+  if (!meaningful(insights)) missing.push('Key Insights')
   const legacy =
     headings.find((h) => /论文事实|source facts|直观理解|结论先行|研究问题|核心思路|主要结果/i.test(h[1])) ??
     headings[0]
-  const excerpt = legacy
-    ? body
-        .slice(legacy.index + legacy[0].length)
-        .split(/^##\s+/m)[0]
-        .trim()
-    : ''
+  const excerpt = overview || section(legacy) || body.replace(/^# .+$/m, '').trim()
   const title = asText(meta.title) || body.match(/^#\s+(.+)$/m)?.[1] || ''
   const tags = [
     ...new Set(
       [
+        'topics',
         'tags',
         'methods',
         'tasks',
         'research_problems',
         'method_families',
         'comparison_axes',
+        'entities',
         'retrieval_keywords',
         'title_aliases',
         'benchmarks',
@@ -118,19 +129,49 @@ export function parsePreview(text) {
       ].flatMap((k) => (Array.isArray(meta[k]) ? meta[k].filter((x) => typeof x === 'string') : [])),
     ),
   ]
+  const rawTags = Array.isArray(meta.tags) ? meta.tags.filter((x) => typeof x === 'string' && x.trim()) : []
+  const rawTopics = Array.isArray(meta.topics) ? meta.topics.filter((x) => typeof x === 'string' && x.trim()) : []
   return {
+    type: asText(meta.type),
     title,
     metadata: Object.fromEntries(
-      ['authors', 'year', 'venue', 'methods', 'research_problems', 'benchmarks', 'retrieval_keywords']
+      [
+        'type',
+        'authors',
+        'year',
+        'venue',
+        'updated_at',
+        'topics',
+        'methods',
+        'tasks',
+        'method_families',
+        'research_problems',
+        'entities',
+        'benchmarks',
+        'retrieval_keywords',
+        'retrieval_questions',
+      ]
         .filter((k) => meta[k] != null)
         .map((k) => [k, meta[k]]),
     ),
     tags,
+    rawTags,
+    topics: rawTopics,
     axes,
     impression,
+    highlights: {
+      first: cleanExcerpt(axes['Core Idea'] || axes.Problem || impression).slice(0, 440),
+      digest: cleanExcerpt(overview).replace(/^TL;?DR[.:：]?\s*/i, '').slice(0, 400),
+      takeaway: cleanExcerpt(axes['Research Takeaway'] || '').slice(0, 360),
+      insight: insights.slice(0, 460),
+      inference: cleanExcerpt(section(inferenceHeading)).slice(0, 360),
+    },
+    missing,
     structured: !!start,
     summary:
-      asText(meta.retrieval_summary) || clean(axes['Core Idea'] || impression || excerpt).slice(0, 430),
+      asText(meta.retrieval_summary) ||
+      asText(meta.summary) ||
+      cleanExcerpt(axes['Core Idea'] || impression || excerpt).slice(0, 430),
     legacyHeading: legacy?.[1] || '',
     warning,
     paperId: asText(meta.paper_id),
@@ -219,6 +260,8 @@ export class PaperIndex {
               question: asText(ctx.user_question),
               tags: p.tags,
               axes: p.axes,
+              highlights: p.highlights,
+              missing: p.missing,
               impression: p.impression,
               structured: p.structured,
               legacyHeading: p.legacyHeading,

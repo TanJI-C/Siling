@@ -18,7 +18,7 @@ export function notesCli(root, args, storage, payload) {
         cwd: root,
         env: { ...process.env, PYTHONPATH: join(root, 'code') },
         timeout: 30000,
-        maxBuffer: 2 * 1024 * 1024,
+        maxBuffer: 8 * 1024 * 1024,
       },
       (error, out) => {
         try {
@@ -40,7 +40,7 @@ export function notesCli(root, args, storage, payload) {
 }
 
 export async function readNote(root, id, storage = {}) {
-  const { note } = await notesCli(root, ['show', id], storage)
+  const { items: [note] } = await notesCli(root, ['read', id], storage)
   return { title: note.title, body: note.body, revision: note.revision, noteId: note.note_id }
 }
 

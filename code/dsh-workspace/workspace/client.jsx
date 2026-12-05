@@ -3,6 +3,7 @@ import { Markdown } from './markdown.jsx'
 import { ResearchDesk } from './research-desk.jsx'
 import { ReadingList } from './queue-view.jsx'
 import { AgentWorkspace, PrimaryConversation, libraryChatKind, useAgentPage } from './agent-workspace.jsx'
+import { PromptInspectorProvider } from './prompt-inspector.jsx'
 import { WorkspaceFrame } from './workbench.jsx'
 import { diffLines } from 'diff'
 
@@ -516,21 +517,38 @@ function Workbench({ binding, insertQuestion, connect, chat, connected, modern, 
         </main>
         <PrimaryConversation>
           {data && (
-            <div className="lw-context">
-              <b>当前上下文</b>
-              <span>
-                {
+            <div className="lw-context lw-context-compact">
+              <div className="lw-context-line">
+                <b>当前上下文</b>
+                <span
+                  className="lw-context-title"
+                  title={[
+                    {
+                      papers: '阅读档案',
+                      reader: '阅读笔记',
+                      compare: '论文比较',
+                      draft: '笔记审阅',
+                      queue: '待读清单',
+                    }[state.page],
+                    state.query,
+                    state.selected.length > 0 ? selectedTitles(data, cache.current).join(' / ') : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                >
                   {
-                    papers: '阅读档案',
-                    reader: '阅读笔记',
-                    compare: '论文比较',
-                    draft: '笔记审阅',
-                    queue: '待读清单',
-                  }[state.page]
-                }
-                {state.query ? ' · ' + state.query : ''}
-              </span>
-              {state.selected.length > 0 && <small>{selectedTitles(data, cache.current).join(' / ')}</small>}
+                    {
+                      papers: '阅读档案',
+                      reader: '阅读笔记',
+                      compare: '论文比较',
+                      draft: '笔记审阅',
+                      queue: '待读清单',
+                    }[state.page]
+                  }
+                  {state.query ? ' · ' + state.query : ''}
+                  {state.selected.length > 0 ? ' · ' + selectedTitles(data, cache.current).join(' / ') : ''}
+                </span>
+              </div>
             </div>
           )}
           {connected && data && (state.selected.length >= 2 || state.page === 'reader') && (
@@ -659,7 +677,7 @@ export function apply(ctx) {
             saved === 'library' ||
             (!saved &&
               (/^library-paper-[a-f0-9]{24}$/.test(sessionId) ||
-                /^library-journal-[a-f0-9-]{36}$/.test(sessionId) ||
+                /^library-(journal|notes|news)-[a-f0-9-]{36}$/.test(sessionId) ||
                 libraryChatKind(sessionId)))
           )
             openDesk(sessionId)
@@ -711,27 +729,29 @@ export function apply(ctx) {
           setLegacy(false)
         }
         return (
-          <AgentWorkspace
-            legacy={legacy}
-            ctx={ctx}
-            SessionProvider={props.SessionProvider}
-            renderSlot={props.renderSlot}
-            historyChat={libraryChatKind(sessionId) ? sessionId : ''}
-          >
-            {legacy ? (
-              props.renderSlot('library.legacy-page', { modern: returnToLibrary })
-            ) : (
-              <ResearchDesk
-                key={sessionId || guest}
-                workspaceSession={sessionId || guest}
-                binding={guest}
-                ctx={ctx}
-                ordinary={() => ordinary(sessionId)}
-                SessionProvider={props.SessionProvider}
-                renderSlot={props.renderSlot}
-              />
-            )}
-          </AgentWorkspace>
+          <PromptInspectorProvider>
+            <AgentWorkspace
+              legacy={legacy}
+              ctx={ctx}
+              SessionProvider={props.SessionProvider}
+              renderSlot={props.renderSlot}
+              historyChat={libraryChatKind(sessionId) ? sessionId : ''}
+            >
+              {legacy ? (
+                props.renderSlot('library.legacy-page', { modern: returnToLibrary })
+              ) : (
+                <ResearchDesk
+                  key={sessionId || guest}
+                  workspaceSession={sessionId || guest}
+                  binding={guest}
+                  ctx={ctx}
+                  ordinary={() => ordinary(sessionId)}
+                  SessionProvider={props.SessionProvider}
+                  renderSlot={props.renderSlot}
+                />
+              )}
+            </AgentWorkspace>
+          </PromptInspectorProvider>
         )
       },
     ),

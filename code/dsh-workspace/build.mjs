@@ -1,17 +1,70 @@
 import { build } from 'esbuild'
 import { readFile, writeFile } from 'node:fs/promises'
-const css = await readFile(new URL('./workspace/style.css', import.meta.url), 'utf8')
-const result = await build({
-  entryPoints: ['workspace/client.jsx'],
-  bundle: true,
-  platform: 'browser',
-  format: 'cjs',
-  external: ['react', 'react-dom'],
-  write: false,
-  minify: true,
-  target: 'es2022',
-  legalComments: 'none',
-})
+import { fileURLToPath } from 'node:url'
+
+const rootDir = fileURLToPath(new URL('.', import.meta.url))
+const katexWoff2Only = {
+  name: 'katex-woff2-only',
+  setup(b) {
+    b.onLoad({ filter: /katex\/dist\/katex(?:\.min)?\.css$/ }, async (args) => {
+      const raw = await readFile(args.path, 'utf8')
+      const contents = raw.replace(
+        /,url\(fonts\/[^)]+\.(?:woff|ttf)\)\s*format\("[^"]+"\)/g,
+        '',
+      )
+      return { contents, loader: 'css' }
+    })
+  },
+}
+const cssEntry = [
+  "@import '@milkdown/crepe/theme/common/prosemirror.css';",
+  "@import '@milkdown/crepe/theme/common/reset.css';",
+  "@import '@milkdown/crepe/theme/common/block-edit.css';",
+  "@import '@milkdown/crepe/theme/common/code-mirror.css';",
+  "@import '@milkdown/crepe/theme/common/cursor.css';",
+  "@import '@milkdown/crepe/theme/common/image-block.css';",
+  "@import '@milkdown/crepe/theme/common/link-tooltip.css';",
+  "@import '@milkdown/crepe/theme/common/list-item.css';",
+  "@import '@milkdown/crepe/theme/common/placeholder.css';",
+  "@import '@milkdown/crepe/theme/common/toolbar.css';",
+  "@import '@milkdown/crepe/theme/common/table.css';",
+  "@import '@milkdown/crepe/theme/common/latex.css';",
+  "@import './workspace/style.css';",
+].join('\n')
+
+const [cssResult, result] = await Promise.all([
+  build({
+    stdin: {
+      contents: cssEntry,
+      resolveDir: rootDir,
+      loader: 'css',
+      sourcefile: 'workspace-styles.css',
+    },
+    bundle: true,
+    write: false,
+    minify: true,
+    loader: { '.woff2': 'dataurl' },
+    plugins: [katexWoff2Only],
+  }),
+  build({
+    entryPoints: ['workspace/client.jsx'],
+    absWorkingDir: rootDir,
+    bundle: true,
+    platform: 'browser',
+    format: 'cjs',
+    external: ['react', 'react-dom'],
+    define: {
+      __VUE_OPTIONS_API__: 'false',
+      __VUE_PROD_DEVTOOLS__: 'false',
+      __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: 'false',
+    },
+    write: false,
+    minify: true,
+    target: 'es2022',
+    legalComments: 'none',
+  }),
+])
+const css = cssResult.outputFiles[0].text
 const output =
   'window.__ModuleLoader__.load({id:"library-research-workspace",meta(){return {stylesheets:{"style.css":{text:()=>' +
   JSON.stringify(css) +

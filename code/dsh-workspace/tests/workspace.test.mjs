@@ -125,6 +125,9 @@ test('session-scoped agent and GUI share operations, review and restart state', 
   const ids = index.search().items.map((r) => r.id)
   await gui('A', 'act', { action: 'select', ids, expected: a.state.revision })
   assert.equal(JSON.parse(context.text({ agent }).split('\n').at(-1)).selected.length, 2)
+  const general = { session: { id: 'library-general-' + crypto.randomUUID(), cwd: root } }
+  await tool.execute({ action: 'search', query: 'caches' }, { ...exec, agent: general })
+  assert.equal(context.text({ agent: general }), '')
   await tool.execute({ action: 'compare', ids }, exec)
   assert.equal((await gui('A', 'view')).state.page, 'compare')
   assert.equal(context.text({ agent: { session: sessions.get('C') } }), '')

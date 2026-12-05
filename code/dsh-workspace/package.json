@@ -13,6 +13,7 @@
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.44.2",
     "@lezer/highlight": "^1.2.5",
+    "@milkdown/crepe": "^7.23.1",
     "diff": "^8.0.4",
     "katex": "^0.19.1",
     "markdown-it": "^14.1.0",

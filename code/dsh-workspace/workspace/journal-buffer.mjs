@@ -1,9 +1,25 @@
 // Keep one serialized writer per open document, including while its React editor is unmounted.
 const buffers = new Map()
+const bodyRevOf = (doc) => (doc && 'bodyRevision' in doc ? doc.bodyRevision : doc?.revision ?? null)
+
 export function journalBuffer(key, doc, call, storage = sessionStorage) {
   const name = key + '.buffer.' + doc.id
   if (!buffers.has(name)) buffers.set(name, new JournalBuffer(name, doc, call, storage))
   return buffers.get(name)
+}
+
+export function dropJournalBuffer(key, id, storage = sessionStorage) {
+  const name = key + '.buffer.' + id
+  const existing = buffers.get(name)
+  if (existing) {
+    clearTimeout(existing.timer)
+    buffers.delete(name)
+  }
+  try {
+    storage.removeItem(name)
+  } catch {
+    /* Ignore storage access errors. */
+  }
 }
 
 export class JournalBuffer {
@@ -14,6 +30,7 @@ export class JournalBuffer {
     this.storage = storage
     this.base = this.text = doc.body
     this.revision = doc.revision
+    this.bodyRevision = bodyRevOf(doc)
     this.listeners = new Set()
     this.version = this.lastWrite = 0
     try {
@@ -22,10 +39,12 @@ export class JournalBuffer {
         this.text = draft.text
         this.base = draft.base
         this.revision = draft.revision
+        this.bodyRevision = 'bodyRevision' in draft ? draft.bodyRevision : draft.revision
         this.proposalId = draft.proposalId
         if (draft.submitted === doc.body) {
           this.base = doc.body
           this.revision = doc.revision
+          this.bodyRevision = bodyRevOf(doc)
         }
       }
     } catch {
@@ -55,6 +74,7 @@ export class JournalBuffer {
             base: this.base,
             text: this.text,
             revision: this.revision,
+            bodyRevision: this.bodyRevision,
             proposalId: this.proposalId,
             submitted: this.submitted,
           }),
@@ -67,17 +87,23 @@ export class JournalBuffer {
   }
   observe(doc, started) {
     if (this.composing || this.sending || started < this.lastWrite) return
-    if (doc.revision === this.revision && !this.conflict) {
+    const nextBodyRev = bodyRevOf(doc)
+    if (nextBodyRev === this.bodyRevision && !this.conflict) {
+      if (doc.revision !== this.revision) {
+        this.revision = doc.revision
+        this.remember()
+      }
       if (this.error && this.dirty) this.schedule()
       return
     }
     if (!this.dirty || doc.body === this.text) {
       this.base = this.text = doc.body
       this.revision = doc.revision
+      this.bodyRevision = nextBodyRev
       this.conflict = this.error = null
       this.remember()
-    } else if (doc.revision !== this.revision) {
-      if (this.conflict?.revision === doc.revision) return
+    } else if (nextBodyRev !== this.bodyRevision) {
+      if (bodyRevOf(this.conflict) === nextBodyRev) return
       this.conflict = doc
       clearTimeout(this.timer)
     } else {
@@ -119,9 +145,10 @@ export class JournalBuffer {
     this.error = null
     this.changed()
     try {
-      const saved = await this.call('save', { id: this.id, body, revision: this.revision, proposalId })
+      const saved = await this.call('save', { id: this.id, body, revision: this.bodyRevision, proposalId })
       this.base = body
       this.revision = saved.revision
+      this.bodyRevision = bodyRevOf(saved)
       if (proposalId) this.lastAcceptedProposal = proposalId
       if (this.proposalId === proposalId) this.proposalId = undefined
       this.lastWrite = performance.now()
@@ -133,11 +160,12 @@ export class JournalBuffer {
         if (doc.body === body) {
           this.base = body
           this.revision = doc.revision
+          this.bodyRevision = bodyRevOf(doc)
           this.error = null
           if (proposalId) this.lastAcceptedProposal = proposalId
           if (this.proposalId === proposalId) this.proposalId = undefined
           this.lastWrite = performance.now()
-        } else if (doc.revision !== this.revision) this.conflict = doc
+        } else if (bodyRevOf(doc) !== this.bodyRevision) this.conflict = doc
       } catch {
         /* Keep the editable local buffer until the connection recovers. */
       }
@@ -153,6 +181,7 @@ export class JournalBuffer {
     if (!this.conflict) return
     this.base = this.conflict.body
     this.revision = this.conflict.revision
+    this.bodyRevision = bodyRevOf(this.conflict)
     if (useDisk) {
       this.text = this.base
       this.proposalId = undefined
