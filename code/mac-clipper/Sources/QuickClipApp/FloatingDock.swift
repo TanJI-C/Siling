@@ -3,13 +3,30 @@ import QuickClipCore
 
 private final class DockPanel: NSPanel {
     var allowsKeyFocus: Bool = false
+    var onLeftMouseDown: ((NSEvent) -> Bool)?
 
     override var canBecomeKey: Bool { allowsKeyFocus }
     override var canBecomeMain: Bool { false }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown,
+           let handler = onLeftMouseDown,
+           handler(event) {
+            return
+        }
+        super.sendEvent(event)
+    }
 }
 
 private final class RoundedBorderOverlayView: NSView {
     let cornerRadius: CGFloat
+    var isDragging: Bool = false {
+        didSet {
+            if oldValue != isDragging {
+                needsDisplay = true
+            }
+        }
+    }
 
     init(cornerRadius: CGFloat) {
         self.cornerRadius = cornerRadius
@@ -23,11 +40,16 @@ private final class RoundedBorderOverlayView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func draw(_ dirtyRect: NSRect) {
-        let inset = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let lineWidth: CGFloat = isDragging ? 1.75 : 1.0
+        let half = lineWidth / 2.0
+        let inset = bounds.insetBy(dx: half, dy: half)
         guard inset.width > 0, inset.height > 0 else { return }
-        let path = NSBezierPath(roundedRect: inset, xRadius: cornerRadius - 0.5, yRadius: cornerRadius - 0.5)
-        path.lineWidth = 1.0
-        NSColor.separatorColor.withAlphaComponent(0.45).setStroke()
+        let path = NSBezierPath(roundedRect: inset, xRadius: cornerRadius - half, yRadius: cornerRadius - half)
+        path.lineWidth = lineWidth
+        let strokeColor = isDragging
+            ? NSColor.controlAccentColor.withAlphaComponent(0.85)
+            : NSColor.separatorColor.withAlphaComponent(0.45)
+        strokeColor.setStroke()
         path.stroke()
     }
 }
@@ -106,6 +128,10 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     private var snapshot: RecordingSnapshot
     private var previousApp: NSRunningApplication?
     private var clipCount: Int = 0
+    private let dragPolicy = DockPressDragPolicy()
+    private var buttonTints: [ObjectIdentifier: NSColor] = [:]
+    private var isTrackingInteraction = false
+    private var pendingResizeAfterTracking = false
 
     // Main controls
     private let mainStack = NSStackView()
@@ -165,9 +191,12 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
-        panel.isMovableByWindowBackground = true
+        panel.isMovableByWindowBackground = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.delegate = self
+        panel.onLeftMouseDown = { [weak self] event in
+            self?.handleLeftMouseDown(event) ?? false
+        }
 
         containerView.wantsLayer = true
         containerView.layer?.backgroundColor = NSColor.clear.cgColor
@@ -222,7 +251,12 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         btn.font = NSFont.systemFont(ofSize: 12, weight: .medium)
         btn.contentTintColor = tint ?? .labelColor
         btn.layer?.cornerRadius = 8
-        btn.layer?.backgroundColor = (tint?.withAlphaComponent(0.14) ?? NSColor.controlBackgroundColor.withAlphaComponent(0.45)).cgColor
+        if let tint {
+            buttonTints[ObjectIdentifier(btn)] = tint
+        } else {
+            buttonTints.removeValue(forKey: ObjectIdentifier(btn))
+        }
+        applyButtonVisualState(btn, pressed: false)
         if let symbol, let img = NSImage(systemSymbolName: symbol, accessibilityDescription: title) {
             img.isTemplate = true
             btn.image = img
@@ -257,7 +291,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         mainStack.translatesAutoresizingMaskIntoConstraints = false
 
         // Collapse / Expand handle
-        stylePillButton(collapseBtn, title: "", symbol: "chevron.left", tooltip: "收起/展开悬浮栏（可拖动悬浮栏任意位置）")
+        stylePillButton(collapseBtn, title: "", symbol: "chevron.left", tooltip: "短按收起/展开悬浮栏；长按或拖动任意位置移动")
         collapseBtn.target = self
         collapseBtn.action = #selector(toggleCollapseAction)
         collapseBtn.widthAnchor.constraint(equalToConstant: 24).isActive = true
@@ -273,6 +307,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
 
         collapsedLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
         collapsedLabel.textColor = .labelColor
+        collapsedLabel.toolTip = "短按展开悬浮栏；长按或拖动移动位置"
 
         // Recording idle buttons
         stylePillButton(startRecBtn, title: " 录音 ", symbol: "record.circle.fill", tooltip: "开始后台静默会议录音", tint: .systemRed)
@@ -476,6 +511,10 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     }
 
     private func resizeToFit() {
+        if isTrackingInteraction {
+            pendingResizeAfterTracking = true
+            return
+        }
         effectView.layoutSubtreeIfNeeded()
         let fitting = effectView.fittingSize
         let current = panel.frame
@@ -596,10 +635,252 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         return false
     }
 
+    // MARK: - Press vs Long-Press Drag Handling
+
+    private func applyButtonVisualState(_ btn: NSButton, pressed: Bool) {
+        let tint = buttonTints[ObjectIdentifier(btn)]
+        panel.effectiveAppearance.performAsCurrentDrawingAppearance {
+            if pressed {
+                btn.layer?.backgroundColor = (
+                    tint?.withAlphaComponent(0.32) ?? NSColor.controlBackgroundColor.withAlphaComponent(0.78)
+                ).cgColor
+            } else {
+                btn.layer?.backgroundColor = (
+                    tint?.withAlphaComponent(0.14) ?? NSColor.controlBackgroundColor.withAlphaComponent(0.45)
+                ).cgColor
+            }
+        }
+        btn.alphaValue = pressed ? 0.84 : 1.0
+    }
+
+    private func setDragVisualState(_ active: Bool, cursorPushed: inout Bool, haptic: Bool = false) {
+        borderOverlay.isDragging = active
+        mainStack.alphaValue = active ? 0.86 : 1.0
+        markerRow.alphaValue = active ? 0.86 : 1.0
+        if active {
+            if !cursorPushed {
+                NSCursor.closedHand.push()
+                cursorPushed = true
+            }
+            if haptic {
+                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+            }
+        } else if cursorPushed {
+            NSCursor.pop()
+            cursorPushed = false
+        }
+        panel.displayIfNeeded()
+    }
+
+    private func isDescendant(_ view: NSView, of ancestor: NSView) -> Bool {
+        var cur: NSView? = view
+        while let node = cur {
+            if node === ancestor { return true }
+            cur = node.superview
+        }
+        return false
+    }
+
+    private func enclosingEnabledButton(from view: NSView) -> NSButton? {
+        var cur: NSView? = view
+        while let node = cur {
+            if let btn = node as? NSButton {
+                return (btn.isEnabled && !btn.isHidden) ? btn : nil
+            }
+            cur = node.superview
+        }
+        return nil
+    }
+
+    private func handleLeftMouseDown(_ event: NSEvent) -> Bool {
+        if isTrackingInteraction {
+            return true
+        }
+        if event.modifierFlags.contains(.control) {
+            return false
+        }
+
+        let pointInContainer = containerView.convert(event.locationInWindow, from: nil)
+        guard let hitView = effectView.hitTest(pointInContainer) else {
+            return false
+        }
+
+        // Preserve native text editing & drag-selection inside the inline marker field.
+        if markerInputOpen && isDescendant(hitView, of: markerField) {
+            return false
+        }
+
+        let targetButton: NSButton?
+        if let btn = enclosingEnabledButton(from: hitView) {
+            targetButton = btn
+        } else if collapsed && collapseBtn.isEnabled && !collapseBtn.isHidden {
+            targetButton = collapseBtn
+        } else {
+            targetButton = nil
+        }
+
+        isTrackingInteraction = true
+        var activePressedButton: NSButton?
+        var dragVisualActive = false
+        var didPushDragCursor = false
+
+        func cleanupTrackingVisuals() {
+            if let btn = activePressedButton {
+                applyButtonVisualState(btn, pressed: false)
+                activePressedButton = nil
+            }
+            if dragVisualActive {
+                setDragVisualState(false, cursorPushed: &didPushDragCursor)
+                dragVisualActive = false
+            } else if didPushDragCursor {
+                NSCursor.pop()
+                didPushDragCursor = false
+            }
+            if isTrackingInteraction {
+                isTrackingInteraction = false
+            }
+            if pendingResizeAfterTracking {
+                pendingResizeAfterTracking = false
+                resizeToFit()
+            }
+        }
+
+        defer {
+            cleanupTrackingVisuals()
+        }
+
+        var tracker = DockDragGestureTracker(policy: dragPolicy)
+        let startCursor = NSEvent.mouseLocation
+        let startOrigin = panel.frame.origin
+        let startTime = ProcessInfo.processInfo.systemUptime
+        let hardwareButtonWasDown = (NSEvent.pressedMouseButtons & 1) != 0
+
+        let initialUpdate = tracker.beginPress(
+            at: startCursor,
+            windowOrigin: startOrigin,
+            timestamp: startTime,
+            hasActionTarget: targetButton != nil
+        )
+        switch initialUpdate {
+        case .enteredDrag:
+            dragVisualActive = true
+            setDragVisualState(true, cursorPushed: &didPushDragCursor, haptic: false)
+        case .unchanged, .moved:
+            if let btn = targetButton {
+                activePressedButton = btn
+                applyButtonVisualState(btn, pressed: true)
+                panel.displayIfNeeded()
+            }
+        }
+
+        var outcome: DockPressDragOutcome = .none
+        let eventMask: NSEvent.EventTypeMask = [.leftMouseDragged, .leftMouseUp, .rightMouseDown, .keyDown]
+
+        while tracker.phase != .idle {
+            let now = ProcessInfo.processInfo.systemUptime
+            let untilDate: Date
+            if let remaining = tracker.remainingLongPressInterval(at: now) {
+                untilDate = Date(timeIntervalSinceNow: max(0.001, remaining))
+            } else {
+                untilDate = Date(timeIntervalSinceNow: 0.20)
+            }
+
+            guard let nextEvent = NSApp.nextEvent(
+                matching: eventMask,
+                until: untilDate,
+                inMode: .eventTracking,
+                dequeue: true
+            ) else {
+                let tickNow = ProcessInfo.processInfo.systemUptime
+                let cursor = NSEvent.mouseLocation
+                if hardwareButtonWasDown && (NSEvent.pressedMouseButtons & 1) == 0 {
+                    if tracker.phase == .dragging {
+                        outcome = tracker.handleRelease(at: cursor, timestamp: tickNow)
+                    } else {
+                        _ = tracker.cancel()
+                        outcome = .none
+                    }
+                    break
+                }
+                if case .enteredDrag(let newOrigin) = tracker.handleTick(at: cursor, timestamp: tickNow) {
+                    if let btn = activePressedButton {
+                        applyButtonVisualState(btn, pressed: false)
+                        activePressedButton = nil
+                    }
+                    dragVisualActive = true
+                    setDragVisualState(true, cursorPushed: &didPushDragCursor, haptic: true)
+                    panel.setFrameOrigin(newOrigin)
+                }
+                continue
+            }
+
+            let eventNow = ProcessInfo.processInfo.systemUptime
+            switch nextEvent.type {
+            case .leftMouseDragged:
+                let cursor = NSEvent.mouseLocation
+                switch tracker.handleDrag(to: cursor, timestamp: eventNow) {
+                case .unchanged:
+                    break
+                case .enteredDrag(let newOrigin):
+                    if let btn = activePressedButton {
+                        applyButtonVisualState(btn, pressed: false)
+                        activePressedButton = nil
+                    }
+                    dragVisualActive = true
+                    setDragVisualState(true, cursorPushed: &didPushDragCursor, haptic: true)
+                    panel.setFrameOrigin(newOrigin)
+                case .moved(let newOrigin):
+                    panel.setFrameOrigin(newOrigin)
+                }
+
+            case .leftMouseUp:
+                let cursor = NSEvent.mouseLocation
+                outcome = tracker.handleRelease(at: cursor, timestamp: eventNow)
+
+            case .keyDown:
+                if nextEvent.keyCode == 53 {
+                    if let restoreOrigin = tracker.cancel() {
+                        panel.setFrameOrigin(restoreOrigin)
+                    }
+                    outcome = .none
+                }
+
+            case .rightMouseDown:
+                if tracker.phase == .pendingAction {
+                    _ = tracker.cancel()
+                    outcome = .none
+                }
+
+            default:
+                break
+            }
+        }
+
+        // Restore visual state & tracking flag before dispatching any short-press button action.
+        cleanupTrackingVisuals()
+
+        switch outcome {
+        case .finishedDrag(let finalOrigin):
+            panel.setFrameOrigin(finalOrigin)
+            ensureOnScreen()
+            saveOrigin()
+        case .triggerShortPressAction:
+            if let btn = targetButton, btn.isEnabled, !btn.isHidden, let action = btn.action {
+                NSApp.sendAction(action, to: btn.target, from: btn)
+            }
+        case .none:
+            break
+        }
+
+        return true
+    }
+
     // MARK: - Frame Persistence
 
     func windowDidMove(_ notification: Notification) {
-        saveOrigin()
+        if !isTrackingInteraction {
+            saveOrigin()
+        }
     }
 
     private func saveOrigin() {
@@ -619,8 +900,28 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         panel.setFrameOrigin(NSPoint(x: x, y: y))
     }
 
+    private func bestScreen(for frame: NSRect) -> NSScreen? {
+        let center = NSPoint(x: frame.midX, y: frame.midY)
+        if let containing = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
+            return containing
+        }
+        var best: NSScreen?
+        var bestArea: CGFloat = 0
+        for screen in NSScreen.screens {
+            let overlap = screen.visibleFrame.intersection(frame)
+            if !overlap.isNull {
+                let area = overlap.width * overlap.height
+                if area > bestArea {
+                    bestArea = area
+                    best = screen
+                }
+            }
+        }
+        return best ?? NSScreen.main ?? NSScreen.screens.first
+    }
+
     private func ensureOnScreen() {
-        guard let screen = NSScreen.screens.first(where: { $0.visibleFrame.intersects(panel.frame) }) ?? NSScreen.main else {
+        guard let screen = bestScreen(for: panel.frame) else {
             return
         }
         let vis = screen.visibleFrame
