@@ -3,6 +3,7 @@
 import { library } from './library-root.mjs'
 import { journalFixture, journalBrowser } from './journal-browser.mjs'
 import { newsFixture, newsBrowser } from './news-browser.mjs'
+import { personalFixture, personalBrowser } from './personal-browser.mjs'
 import { researchFixture, researchBrowser, restoreLegacyWorkspace } from './research-browser.mjs'
 import { pdfBrowser } from './pdf-browser.mjs'
 import assert from 'node:assert/strict'
@@ -23,7 +24,8 @@ const research = process.argv.includes('--research')
 const pdfMode = process.argv.includes('--pdf')
 const journal = process.argv.includes("--journal")
 const news = process.argv.includes('--news')
-const fixture = news ? await newsFixture(temp, library, dsh) : journal ? await journalFixture(temp, library, dsh) : (research || pdfMode)
+const personal = process.argv.includes('--personal')
+const fixture = personal ? await personalFixture(temp, library, dsh) : news ? await newsFixture(temp, library, dsh) : journal ? await journalFixture(temp, library, dsh) : (research || pdfMode)
   ? await researchFixture(temp, library, dsh)
   : process.argv.includes('--queue')
     ? await queueFixture(temp, library, dsh)
@@ -57,6 +59,19 @@ await writeFile(
   `
 export const inject=['agents','tools','connection','systemPrompt']
 export function apply(ctx){
+  ctx.connection.fetch.register({path:'/api/library.test-personal',methods:['POST'],requestBody:'buffered',async fetch(request){
+    const {session}=await request.json(), agent=ctx.agents.get(session)
+    const assembly=await ctx.systemPrompt.assemble({agent,signal:request.signal})
+    const snapshot=assembly.contexts.find(r=>r.name==='library:personal')?.text || ''
+    const result=await ctx.tools.execute({agent,signal:request.signal,calls:[{type:'tool-call',id:'test-personal-propose',name:'personal_manager',arguments:JSON.stringify({
+      action:'propose',
+      title:'AI 拆解测试提案',
+      summary:'自动识别出 1 条承诺事项',
+      source:'triage',
+      actions:[{op:'add_item',label:'回复李教授合作邮件',reason:'来自聊天记录',payload:{kind:'commitment',title:'回复李教授合作邮件',person:'李教授',focusToday:true}}]
+    })}]})
+    return Response.json({snapshot, declared:assembly.tools.some(t=>t.name==='personal_manager'), result})
+  }})
   ctx.connection.fetch.register({path:'/api/library.test-news',methods:['POST'],requestBody:'buffered',async fetch(request){
     const {session}=await request.json(), agent=ctx.agents.get(session)
     const {contexts}=await ctx.systemPrompt.assemble({agent,signal:request.signal})
@@ -126,6 +141,7 @@ const proc = spawn(
 let logs = '',
   browser,
   debugPage
+const errors = []
 for (const stream of [proc.stdout, proc.stderr])
   stream.on('data', (chunk) => {
     logs += chunk
@@ -144,7 +160,6 @@ try {
   const page = await browser.newPage({ locale: 'zh-CN', viewport: { width: 1480, height: 950 } })
   debugPage = page
   page.setDefaultTimeout(12000)
-  const errors = []
   let session
   page.on('pageerror', (e) => errors.push(e.message.replace(/https?:\/\/\S+/g, '[local URL]')))
   page.on('request', (r) => {
@@ -156,12 +171,12 @@ try {
   await page.goto(entry)
   const root = page.locator('[data-library-workspace]'),
     rows = root.locator('.lw-row')
+  const welcome = page.getByRole('button', { name: '继续', exact: true })
+  await welcome.waitFor({ timeout: 5000 }).catch(() => {})
+  if (await welcome.isVisible()) await welcome.click()
+  await page.getByRole('dialog').waitFor({ state: 'hidden' }).catch(() => {})
   const chooser = page.locator('[data-conversation-header-leading]').getByRole('group', { name: '切换工作区' })
   await chooser.waitFor()
-  const welcome = page.getByRole('button', { name: '继续', exact: true })
-  await welcome.waitFor({ timeout: 4000 }).catch(() => {})
-  if (await welcome.isVisible()) await welcome.click()
-  await page.getByRole('dialog').waitFor({ state: 'hidden' })
   await page.waitForLoadState('networkidle', { timeout: 2000 }).catch(() => {})
   const native = page.locator('[data-conversation-content]')
   await chooser.getByRole('button', { name: '普通对话', exact: true }).click()
@@ -258,8 +273,11 @@ try {
   await chooser.getByRole('button', { name: 'Library', exact: true }).click()
   await libraryNav.waitFor()
   assert.equal(await libraryNav.getByRole('button', { name: /^(整理笔记|历史工作区)$/ }).count(), 0)
-  if (!research && !pdfMode && !journal && !news) await restoreLegacyWorkspace(page, root)
-  if (news) {
+  if (!research && !pdfMode && !journal && !news && !personal) await restoreLegacyWorkspace(page, root)
+  if (personal) {
+    await personalBrowser(page, root)
+    assert.deepEqual(errors, [])
+  } else if (news) {
     await newsBrowser(page, root)
     assert.deepEqual(errors, [])
   } else if (journal) {
@@ -502,6 +520,7 @@ try {
   }
 } catch (error) {
   console.error('Failed step:', error.message.replace(/https?:\/\/\S+/g, '[local URL]'))
+  if (errors.length) console.error('Page errors:', errors)
   if (debugPage)
     console.error(
       'UI diagnostic:',

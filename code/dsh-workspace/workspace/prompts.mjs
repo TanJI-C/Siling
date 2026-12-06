@@ -107,6 +107,13 @@ export const VISUAL_SCREENS = [
     subtitle: '围绕研究方向生成 Research Landscape & Open Problems Report，并与论文库一键下载、精读笔记和对比矩阵联动',
     slots: ['survey.report', 'survey.chat'],
   },
+  {
+    id: 'personal',
+    name: '个人管理工作区',
+    shortName: '个人管理',
+    subtitle: '共用 DSH 底座的日程、承诺雷达、生活事务、账户订阅、ToDoList 与精力/目标防偏航工作区',
+    slots: ['personal.chat'],
+  },
 ]
 
 export const PROMPT_DEFINITIONS = [
@@ -851,7 +858,6 @@ export const PROMPT_DEFINITIONS = [
       navigateTo: { section: 'meeting' },
     },
   },
-
   // ── 深度调研（Research Landscape & Open Problems Report）──
   {
     id: 'survey.report',
@@ -1018,6 +1024,48 @@ export const PROMPT_DEFINITIONS = [
       navigateTo: { section: 'survey', assistantTab: 'main' },
     },
   },
+  {
+    id: 'personal.chat',
+    name: '个人管理 · 随手记拆解与防偏航管家',
+    category: '个人管理助手',
+    summary: '在「个人管理」工作区的浮动/停靠个人管家对话中自动注入，驱动随手记多行拆解、收件箱整理、晨晚仪式、账单录入与目标防偏航体检。',
+    editable: true,
+    defaultPrompt: [
+      '你是当前「个人管理（Personal Manager）」工作区的 AI 管家，与 Library 共用同一套 DSH 底座。',
+      '你的核心价值是帮用户省去重复录入、手工分类、日期维护与遗漏焦虑：',
+      '1. 收到零散随手记、聊天记录、会议纪要、账单或扣费通知时，主动拆解成结构化事项（todo / event / commitment / waiting / life）或订阅（subscription），并对照已有记录防重复。',
+      '2. 任何写入、修改、顺延或复盘建议，必须通过 personal_manager(action: "propose") 提交可勾选提案卡片到主界面供用户一键确认，切勿声称已静默改库。',
+      '3. 晨间规划保持克制：优先保护每日聚焦 ≤3 件主线事项，突出今日日程、逾期/到期承诺与即将续费。',
+      '4. 目标防偏航体检严格区分「客观记录（Source facts：完成数、停滞天数、杂事占比、7天精力与 Library 近期日志活跃度）」与「建议推断（Model inferences）」，纠偏建议落到 15 分钟可启动的微行动。',
+    ].join('\n'),
+    injections: [
+      {
+        feature: '个人管理工作区 → 浮动/停靠「个人管家」及晨间规划 / 晚间收尾 / AI 拆解 / 防偏航体检',
+        channel: 'systemPrompt.context',
+        contextName: 'library:personal',
+        mode: 'auto',
+        codeRef: 'code/dsh-workspace/workspace/personal.mjs → ctx.systemPrompt.context(library:personal)',
+        note: '运行时自动注入今日日程、聚焦待办、收件箱、承诺与等待雷达、近期续费、主线目标停滞天数、7 天精力节律与 Library 近期笔记活跃度',
+      },
+    ],
+    linkedSkills: [
+      { name: 'personal-manager', role: '个人管理自然语言快录、承诺/订阅追踪与防偏航复盘规范', autoInjected: false },
+    ],
+    runtimeContext: '运行时自动附带今日日程、聚焦待办、收件箱、承诺与等待雷达、即将续费订阅、活跃目标停滞天数、近 7 天精力节律及 Library 日志活跃度。',
+    visual: {
+      screen: 'personal',
+      screenLabel: '个人管理工作区',
+      triggerLabel: '右下角「个人管家」及工作区预设',
+      triggerLocation: '顶部三向切换「个人管理」→ 右下角持久 Agent Chat 窗口（「个人管家」标签与预设快捷按钮）',
+      assembly: [
+        { kind: 'prompt', label: '本条 Prompt 指令', detail: '随手记批量拆解、Proposal 人工确认机制与目标防偏航体检规范' },
+        { kind: 'context', label: '个人管理实时快照', detail: '今日日程/聚焦、收件箱、承诺雷达、订阅续费、目标停滞与 Library 活跃度' },
+      ],
+      channelHuman: '在个人管理工作区触发 AI 拆解、晨晚规划、防偏航体检或直接与个人管家对话时自动注入',
+      outputTarget: '通过 personal_manager(propose) 推送可勾选提案卡片至主区顶部，一键确认后落盘',
+      navigateTo: { section: 'personal', assistantTab: 'main' },
+    },
+  },
 ]
 
 const DEFINITIONS_BY_ID = new Map(PROMPT_DEFINITIONS.map((d) => [d.id, d]))
@@ -1058,6 +1106,12 @@ export const SPEC_DOCUMENTS = [
     name: '单篇阅读工作流',
     path: 'docs/SINGLE_PAPER_WORKFLOW.md',
     description: '收到新论文 PDF / 链接后的查重、入库、解析、导读与归档流程。',
+  },
+  {
+    id: 'spec:personal-manager',
+    name: '个人管理工作区设计规范',
+    path: 'docs/PERSONAL_MANAGER_DESIGN.md',
+    description: '共用 DSH 底座的日程、承诺追踪、生活事务、账户订阅、ToDoList 与目标防偏航设计原则与数据边界。',
   },
   {
     id: 'spec:agents',

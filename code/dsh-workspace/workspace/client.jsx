@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react'
 import { Markdown } from './markdown.jsx'
 import { ClipView } from './clip-view.jsx'
+import { PersonalDesk } from './personal-view.jsx'
 import { ResearchDesk } from './research-desk.jsx'
 import { ReadingList } from './queue-view.jsx'
 import { AgentWorkspace, PrimaryConversation, libraryChatKind, useAgentPage } from './agent-workspace.jsx'
@@ -355,7 +356,7 @@ function Review({ state, act, busy, savedNote }) {
     </>
   )
 }
-function Workbench({ binding, ctx, insertQuestion, connect, chat, connected, modern, ordinary, onAgents, onMail }) {
+function Workbench({ binding, ctx, insertQuestion, connect, chat, connected, modern, ordinary, onAgents, onMail, onPersonal }) {
   const [data, setData] = useState(null),
     [extra, setExtra] = useState(null),
     [error, setError] = useState(''),
@@ -444,7 +445,15 @@ function Workbench({ binding, ctx, insertQuestion, connect, chat, connected, mod
     <>
       <header className="lw-top">
         <div className="lw-brand">
-          <WorkspaceSwitcher active="library" onOrdinary={ordinary} onLibrary={() => {}} onAgents={onAgents} onMail={onMail} compact />
+          <WorkspaceSwitcher
+            active="library"
+            onOrdinary={ordinary}
+            onLibrary={() => {}}
+            onAgents={onAgents}
+            onMail={onMail}
+            onPersonal={onPersonal}
+            compact
+          />
           <strong>Library Workspace</strong>
           <button onClick={modern}>返回论文库</button>
         </div>
@@ -640,6 +649,14 @@ const isMeetingSectionRequest = () => {
     return false
   }
 }
+const isPersonalWorkspaceRequest = () => {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    return params.get('workspace') === 'personal' || window.location.hash === '#workspace=personal'
+  } catch {
+    return false
+  }
+}
 const isLibraryWorkspaceRequest = () => {
   try {
     const params = new URLSearchParams(window.location.search)
@@ -670,6 +687,7 @@ export function apply(ctx) {
   const panel = 'library-workspace'
   const agentsPanel = 'unified-agent-workspace'
   const mailPanel = 'mail-workspace'
+  const personalPanel = 'personal-workspace'
   const resumeKey = 'library.workspace.resume'
   const lastModeKey = 'library.workspace.lastMode'
   const modeKey = (id) => 'library.workspace.mode.' + id
@@ -696,7 +714,8 @@ export function apply(ctx) {
   const syncWorkspaceHash = (mode) => {
     if (isClipPopup()) return
     try {
-      const curHash = window.location.hash || ''
+      const url = new URL(window.location.href)
+      const curHash = url.hash || ''
       if (
         mode === 'library' &&
         (curHash === '#section=clip' ||
@@ -705,18 +724,29 @@ export function apply(ctx) {
           curHash === '#library-meeting')
       )
         return
+      if (url.searchParams.has('workspace')) {
+        url.searchParams.delete('workspace')
+      }
       const nextHash =
         mode === 'agents'
           ? '#workspace=agents'
           : mode === 'mail'
             ? '#workspace=mail'
-            : mode === 'library'
-              ? '#workspace=library'
-              : curHash === '#workspace=agents' || curHash === '#workspace=library' || curHash === '#workspace=mail'
-                ? ''
-                : curHash
-      if (curHash === nextHash) return
-      window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}${nextHash}`)
+            : mode === 'personal'
+              ? '#workspace=personal'
+              : mode === 'library'
+                ? '#workspace=library'
+                : curHash === '#workspace=agents' ||
+                    curHash === '#workspace=library' ||
+                    curHash === '#workspace=mail' ||
+                    curHash === '#workspace=personal'
+                  ? ''
+                  : curHash
+      url.hash = nextHash
+      const nextHref = `${url.pathname}${url.search}${url.hash}`
+      const curHref = `${window.location.pathname}${window.location.search}${window.location.hash}`
+      if (curHref === nextHref) return
+      window.history.replaceState(null, '', nextHref)
     } catch {
       // Ignore history restrictions
     }
@@ -727,16 +757,33 @@ export function apply(ctx) {
   const initialMode =
     isClipPopup() || isClipSectionRequest() || isMeetingSectionRequest() || isLibraryWorkspaceRequest()
       ? 'library'
-      : isAgentsWorkspaceRequest()
-        ? 'agents'
-        : isMailWorkspaceRequest()
-          ? 'mail'
-          : readLastMode()
-  const wantsInitialCustom = initialMode === 'library' || initialMode === 'agents' || initialMode === 'mail'
+      : isPersonalWorkspaceRequest()
+        ? 'personal'
+        : isAgentsWorkspaceRequest()
+          ? 'agents'
+          : isMailWorkspaceRequest()
+            ? 'mail'
+            : readLastMode()
+  const wantsInitialCustom =
+    initialMode === 'library' || initialMode === 'personal' || initialMode === 'agents' || initialMode === 'mail'
   let autoRestored = !wantsInitialCustom
+
+  // Single unified shell: Library and Personal Manager share one persistent AgentWorkspace
+  // so Agent Chat open/dock/float/geometry state never resets when switching workspaces.
+  let activeWorkspace = initialMode === 'personal' ? 'personal' : 'library'
+  let pendingPanelWorkspace = null
+  let ordinaryClickedAt = 0
+  const workspaceListeners = new Set()
+  const setActiveWorkspace = (next) => {
+    if (activeWorkspace === next) return
+    activeWorkspace = next
+    for (const listener of workspaceListeners) listener(next)
+  }
+
   const openDesk = (id, { restore = false, remember = true } = {}) => {
     resume = null
     autoRestored = true
+    ordinaryClickedAt = 0
     if (!restore) {
       const paper = PAPER_SESSION_RE.exec(id || '')
       if (paper) {
@@ -745,15 +792,31 @@ export function apply(ctx) {
       } else sessionStorage.removeItem('library.currentPaper')
       sessionStorage.setItem('library.legacy', String(localStorage.getItem(modeKey(id)) === 'legacy'))
     }
+    pendingPanelWorkspace = 'library'
+    setActiveWorkspace('library')
     if (remember) saveLastMode('library')
     sessionStorage.setItem(resumeKey, id || guest)
     syncShellChrome(true)
     syncWorkspaceHash('library')
     ctx.layout.selectPanel(panel)
   }
+  const openPersonal = (id, { remember = true } = {}) => {
+    resume = null
+    autoRestored = true
+    ordinaryClickedAt = 0
+    pendingPanelWorkspace = 'personal'
+    setActiveWorkspace('personal')
+    if (remember) saveLastMode('personal')
+    sessionStorage.setItem(resumeKey, 'personal:' + (id || guest))
+    syncShellChrome(true)
+    syncWorkspaceHash('personal')
+    ctx.layout.selectPanel(panel)
+  }
   const openAgents = ({ remember = true } = {}) => {
     resume = null
     autoRestored = true
+    ordinaryClickedAt = 0
+    pendingPanelWorkspace = null
     if (remember) saveLastMode('agents')
     syncShellChrome(true)
     syncWorkspaceHash('agents')
@@ -762,6 +825,8 @@ export function apply(ctx) {
   const openMail = ({ remember = true } = {}) => {
     resume = null
     autoRestored = true
+    ordinaryClickedAt = 0
+    pendingPanelWorkspace = null
     if (remember) saveLastMode('mail')
     syncShellChrome(true)
     syncWorkspaceHash('mail')
@@ -770,6 +835,8 @@ export function apply(ctx) {
   const ordinary = (id) => {
     resume = null
     autoRestored = true
+    pendingPanelWorkspace = null
+    ordinaryClickedAt = Date.now()
     sessionStorage.removeItem(resumeKey)
     sessionStorage.removeItem('library.legacy')
     saveLastMode('ordinary')
@@ -779,14 +846,32 @@ export function apply(ctx) {
     ctx.layout.selectPanel(null)
   }
   let previousPanel = ctx.layout.panelInfo.getSnapshot().activePanelId
-  syncShellChrome(previousPanel === panel || previousPanel === agentsPanel || previousPanel === mailPanel || wantsInitialCustom)
+  syncShellChrome(
+    previousPanel === panel ||
+      previousPanel === personalPanel ||
+      previousPanel === agentsPanel ||
+      previousPanel === mailPanel ||
+      wantsInitialCustom,
+  )
   ctx.effect(() => {
     const unsubscribe = ctx.layout.panelInfo.subscribe(() => {
       const current = ctx.layout.panelInfo.getSnapshot().activePanelId
+      if (current === personalPanel) {
+        autoRestored = true
+        pendingPanelWorkspace = 'personal'
+        setActiveWorkspace('personal')
+        saveLastMode('personal')
+        syncShellChrome(true)
+        syncWorkspaceHash('personal')
+        previousPanel = panel
+        ctx.layout.selectPanel(panel)
+        return
+      }
       const isCustom = current === panel || current === agentsPanel || current === mailPanel
       syncShellChrome(isCustom)
       if ((previousPanel === panel || previousPanel === agentsPanel || previousPanel === mailPanel) && !isCustom) {
         resume = null
+        pendingPanelWorkspace = null
         sessionStorage.removeItem(resumeKey)
         if (current === null) {
           saveLastMode('ordinary')
@@ -794,8 +879,15 @@ export function apply(ctx) {
         }
       } else if (current === panel) {
         autoRestored = true
-        saveLastMode('library')
-        syncWorkspaceHash('library')
+        if (pendingPanelWorkspace) {
+          setActiveWorkspace(pendingPanelWorkspace)
+          pendingPanelWorkspace = null
+        } else if (previousPanel !== panel) {
+          // Opened directly from DSH sidebar "Library 工作台"
+          setActiveWorkspace('library')
+        }
+        saveLastMode(activeWorkspace)
+        syncWorkspaceHash(activeWorkspace)
       } else if (current === agentsPanel) {
         autoRestored = true
         saveLastMode('agents')
@@ -813,7 +905,9 @@ export function apply(ctx) {
         openAgents()
       } else if (isMailWorkspaceRequest() && current !== mailPanel) {
         openMail()
-      } else if (isLibraryWorkspaceRequest() && current !== panel) {
+      } else if (isPersonalWorkspaceRequest() && (current !== panel || activeWorkspace !== 'personal')) {
+        openPersonal(null)
+      } else if (isLibraryWorkspaceRequest() && (current !== panel || activeWorkspace !== 'library')) {
         openDesk(null, { restore: true })
       }
     }
@@ -832,7 +926,7 @@ export function apply(ctx) {
     }
   })
   // Auto-open Quick Clip floating panel (?view=clip), clip/meeting tab (#section=clip|meeting),
-  // agents deep link (?workspace=agents), or restore the user's last opened workspace.
+  // workspace deep links (?/#workspace=library|personal|agents|mail), or restore the user's last opened workspace.
   if (wantsInitialCustom) {
     if (isClipSectionRequest()) {
       sessionStorage.setItem('library.pendingSection', 'clip')
@@ -840,10 +934,16 @@ export function apply(ctx) {
       sessionStorage.setItem('library.pendingSection', 'meeting')
     }
     const targetPanel = initialMode === 'agents' ? agentsPanel : initialMode === 'mail' ? mailPanel : panel
+    const initialTargetWorkspace = initialMode === 'personal' ? 'personal' : 'library'
     const tryAutoOpen = () => {
       if (autoRestored) return true
       try {
+        if (targetPanel === panel) {
+          pendingPanelWorkspace = initialTargetWorkspace
+          setActiveWorkspace(initialTargetWorkspace)
+        }
         syncShellChrome(true)
+        syncWorkspaceHash(initialMode)
         ctx.layout.selectPanel(targetPanel)
         autoRestored = true
         return true
@@ -860,7 +960,7 @@ export function apply(ctx) {
       }
     })
   }
-  // Persistent top-bar switcher inside ordinary DSH conversations (both blank hero and active chats).
+  // Persistent top-bar three-way switcher inside ordinary DSH conversations (both blank hero and active chats).
   ctx.slots.inject('conversation.header.leading', () =>
     ctx.slots.register(
       { name: 'conversation.header.leading' },
@@ -875,13 +975,14 @@ export function apply(ctx) {
             onLibrary={() => openDesk(sessionId, { restore: true })}
             onAgents={() => openAgents()}
             onMail={() => openMail()}
+            onPersonal={() => openPersonal(sessionId)}
             compact
           />
         )
       },
     ),
   )
-  // Also expose Library Workspace and Unified Agent Workspace inside DSH's native sidebar panel list.
+  // Expose Library, Unified Agent, Mail, and Personal Manager inside DSH's native sidebar panel list.
   ctx.slots.inject('sidebar.panellist', () =>
     ctx.slots.register(
       {
@@ -918,6 +1019,19 @@ export function apply(ctx) {
       },
       function MailSidebarPanelIcon({ size = 16 }) {
         return <WorkspaceIcon kind="mail" size={size} />
+      },
+    ),
+  )
+  ctx.slots.inject('sidebar.panellist', () =>
+    ctx.slots.register(
+      {
+        name: 'sidebar.panellist',
+        id: personalPanel,
+        order: -7,
+        label: '个人管理',
+      },
+      function PersonalSidebarPanelIcon({ size = 16 }) {
+        return <WorkspaceIcon kind="personal" size={size} />
       },
     ),
   )
@@ -990,6 +1104,10 @@ export function apply(ctx) {
         }, [active, sessionId])
         useEffect(() => {
           if (active !== null) return
+          if (ordinaryClickedAt && Date.now() - ordinaryClickedAt < 1500) {
+            if (sessionId) localStorage.setItem(modeKey(sessionId), 'chat')
+            return
+          }
           if (isClipPopup() || isClipSectionRequest() || isMeetingSectionRequest()) {
             if (isClipSectionRequest()) sessionStorage.setItem('library.pendingSection', 'clip')
             else if (isMeetingSectionRequest()) sessionStorage.setItem('library.pendingSection', 'meeting')
@@ -999,16 +1117,25 @@ export function apply(ctx) {
           if (!autoRestored) {
             if (initialMode === 'agents') openAgents()
             else if (initialMode === 'mail') openMail()
+            else if (initialMode === 'personal') openPersonal(sessionId)
             else openDesk(sessionId, { restore: true })
             return
           }
           if (sessionId && !ctx.sessions.retainInfo(sessionId).getSnapshot().retainedBy.mainView) return
+          if (resume === 'personal:' + (sessionId || guest)) {
+            openPersonal(sessionId)
+            return
+          }
           if (resume === (sessionId || guest)) {
             openDesk(sessionId, { restore: true })
             return
           }
           if (!sessionId || blank !== false) return
           const saved = localStorage.getItem(modeKey(sessionId))
+          if (saved === 'personal' || (!saved && /^library-personal-(?:general-)?[a-f0-9-]{36}$/.test(sessionId))) {
+            openPersonal(sessionId)
+            return
+          }
           if (
             saved === 'legacy' ||
             saved === 'library' ||
@@ -1038,9 +1165,15 @@ export function apply(ctx) {
           (s) => Object.values(s.byId).find((row) => row.retainedBy?.mainView > 0)?.id,
         )
         const [legacy, setLegacy] = useState(() => sessionStorage.getItem('library.legacy') === 'true')
+        const [wsKind, setWsKind] = useState(() => activeWorkspace)
         useEffect(() => {
-          sessionStorage.setItem(resumeKey, sessionId || guest)
-        }, [sessionId])
+          setWsKind(activeWorkspace)
+          workspaceListeners.add(setWsKind)
+          return () => workspaceListeners.delete(setWsKind)
+        }, [])
+        useEffect(() => {
+          sessionStorage.setItem(resumeKey, (wsKind === 'personal' ? 'personal:' : '') + (sessionId || guest))
+        }, [sessionId, wsKind])
         const returnToLibrary = () => {
           sessionStorage.setItem('library.legacy', 'false')
           if (sessionId && ctx.sessions.list.getSnapshot().byId[sessionId]?.blank === false)
@@ -1065,15 +1198,27 @@ export function apply(ctx) {
         return (
           <PromptInspectorProvider>
             <AgentWorkspace
-              legacy={legacy}
+              legacy={wsKind === 'library' && legacy}
+              workspaceKind={wsKind}
               ctx={ctx}
               useSessions={props.useSessions}
               useWorkspaces={props.useWorkspaces}
               SessionProvider={props.SessionProvider}
               renderSlot={props.renderSlot}
-              historyChat={libraryChatKind(sessionId) ? sessionId : ''}
+              historyChat={wsKind === 'library' && libraryChatKind(sessionId) ? sessionId : ''}
             >
-              {legacy ? (
+              {wsKind === 'personal' ? (
+                <PersonalDesk
+                  binding={guest}
+                  ctx={ctx}
+                  ordinary={() => ordinary(sessionId)}
+                  onLibrary={() => openDesk(sessionId, { restore: true })}
+                  onAgents={() => openAgents()}
+                  onMail={() => openMail()}
+                  SessionProvider={props.SessionProvider}
+                  renderSlot={props.renderSlot}
+                />
+              ) : legacy ? (
                 props.renderSlot('library.legacy-page', { modern: returnToLibrary })
               ) : (
                 <ResearchDesk
@@ -1084,6 +1229,7 @@ export function apply(ctx) {
                   ordinary={() => ordinary(sessionId)}
                   onAgents={() => openAgents()}
                   onMail={() => openMail()}
+                  onPersonal={() => openPersonal(sessionId)}
                   SessionProvider={props.SessionProvider}
                   renderSlot={props.renderSlot}
                 />
@@ -1150,6 +1296,7 @@ export function apply(ctx) {
               onOrdinary={() => ordinary(sessionId)}
               onLibrary={() => openDesk(sessionId, { restore: true })}
               onMail={() => openMail()}
+              onPersonal={() => openPersonal(sessionId)}
             />
           </div>
         )
@@ -1213,6 +1360,7 @@ export function apply(ctx) {
               onOrdinary={() => ordinary(sessionId)}
               onLibrary={() => openDesk(sessionId, { restore: true })}
               onAgents={() => openAgents()}
+              onPersonal={() => openPersonal(sessionId)}
             />
           </div>
         )
@@ -1271,6 +1419,7 @@ export function apply(ctx) {
             ordinary={() => ordinary(sessionId)}
             onAgents={() => openAgents()}
             onMail={() => openMail()}
+            onPersonal={() => openPersonal(sessionId)}
             modern={props.modern}
             key={connected ? sessionId : guest}
             binding={connected ? sessionId : guest}

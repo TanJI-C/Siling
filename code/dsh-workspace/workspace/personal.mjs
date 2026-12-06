@@ -1,0 +1,1362 @@
+import { randomUUID } from 'node:crypto'
+import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { basename, dirname, extname, join } from 'node:path'
+import {
+  addDays,
+  advanceCycleDate,
+  computeDriftMetrics,
+  computeSubscriptionMetrics,
+  CYCLE_LABELS,
+  DEFAULT_FX_RATES,
+  diffDays,
+  ENERGY_LEVELS,
+  findDuplicateHint,
+  GOAL_HORIZONS,
+  GOAL_STATUSES,
+  inferSubscriptionCategory,
+  isValidDateStr,
+  ITEM_KINDS,
+  ITEM_STATUSES,
+  KIND_LABELS,
+  parseQuickCapture,
+  PRIORITIES,
+  RECURRENCES,
+  SUB_CYCLES,
+  SUB_STATUSES,
+  todayInShanghai,
+} from './personal-parser.mjs'
+
+export const PERSONAL_SESSION_RE = /^library-personal-[a-f0-9-]{36}$/
+
+export const DEFAULT_SETTINGS = {
+  baseCurrency: 'CNY',
+  fxRates: { ...DEFAULT_FX_RATES },
+  dailyFocusLimit: 3,
+  staleGoalDays: 7,
+  upcomingDays: 7,
+}
+
+const MAX_ITEMS = 2000
+const MAX_SUBS = 300
+const MAX_GOALS = 80
+const MAX_CHECKINS = 400
+const MAX_PROPOSALS = 30
+const VALID_PROPOSAL_OPS = new Set([
+  'add_item',
+  'update_item',
+  'complete_item',
+  'snooze_item',
+  'add_subscription',
+  'update_subscription',
+  'add_goal',
+  'log_checkin',
+])
+const VALID_PROPOSAL_SOURCES = new Set([
+  'triage',
+  'morning_plan',
+  'evening_review',
+  'bill_import',
+  'drift_check',
+  'chat',
+])
+
+function nowIso() {
+  return new Date().toISOString()
+}
+
+function clampStr(v, max = 400) {
+  return String(v ?? '').trim().slice(0, max)
+}
+
+function clampTags(arr) {
+  if (!Array.isArray(arr)) return []
+  const out = []
+  for (const raw of arr) {
+    const tag = clampStr(raw, 32).replace(/^#/, '')
+    if (tag && !out.includes(tag)) out.push(tag)
+    if (out.length >= 12) break
+  }
+  return out
+}
+
+function sanitizeTime(v) {
+  const s = String(v ?? '').trim()
+  return /^([01]\d|2[0-3]):[0-5]\d$/.test(s) ? s : ''
+}
+
+function sanitizeDate(v) {
+  const s = String(v ?? '').trim()
+  return isValidDateStr(s) ? s : ''
+}
+
+function sanitizeSettings(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {}
+  const fx = { ...DEFAULT_FX_RATES }
+  if (src.fxRates && typeof src.fxRates === 'object') {
+    for (const [k, v] of Object.entries(src.fxRates)) {
+      const code = String(k).toUpperCase().slice(0, 6)
+      const num = Number(v)
+      if (code && Number.isFinite(num) && num > 0 && num < 100000) fx[code] = num
+    }
+  }
+  const baseCurrency = Object.keys(fx).includes(String(src.baseCurrency || '').toUpperCase())
+    ? String(src.baseCurrency).toUpperCase()
+    : DEFAULT_SETTINGS.baseCurrency
+  const dailyFocusLimit = Math.min(8, Math.max(1, Number(src.dailyFocusLimit) || DEFAULT_SETTINGS.dailyFocusLimit))
+  const staleGoalDays = Math.min(60, Math.max(2, Number(src.staleGoalDays) || DEFAULT_SETTINGS.staleGoalDays))
+  const upcomingDays = Math.min(30, Math.max(3, Number(src.upcomingDays) || DEFAULT_SETTINGS.upcomingDays))
+  return { baseCurrency, fxRates: fx, dailyFocusLimit, staleGoalDays, upcomingDays }
+}
+
+function createEmptyState() {
+  return {
+    version: 1,
+    revision: 1,
+    chatSessionId: 'library-personal-' + randomUUID(),
+    settings: sanitizeSettings(DEFAULT_SETTINGS),
+    items: [],
+    subscriptions: [],
+    goals: [],
+    checkins: [],
+    proposals: [],
+  }
+}
+
+async function atomicWriteFile(filePath, content) {
+  await mkdir(dirname(filePath), { recursive: true })
+  const tmp = filePath + '.' + randomUUID() + '.tmp'
+  try {
+    await writeFile(tmp, content, { encoding: 'utf8', mode: 0o600 })
+    await rename(tmp, filePath)
+  } catch (e) {
+    await unlink(tmp).catch(() => {})
+    throw e
+  }
+}
+
+async function readJsonOrNull(filePath) {
+  try {
+    const raw = await readFile(filePath, 'utf8')
+    return JSON.parse(raw)
+  } catch (e) {
+    if (e?.code === 'ENOENT') return null
+    throw e
+  }
+}
+
+function normalizeItemInput(payload = {}, existing = null) {
+  const ts = nowIso()
+  const kind = ITEM_KINDS.includes(payload.kind) ? payload.kind : existing?.kind || 'todo'
+  const title = clampStr(payload.title ?? existing?.title, 200)
+  if (!title) throw Error('事项标题不能为空')
+  const status = ITEM_STATUSES.includes(payload.status) ? payload.status : existing?.status || 'open'
+  const priority = PRIORITIES.includes(payload.priority) ? payload.priority : existing?.priority || 'normal'
+  const dueDate = payload.dueDate !== undefined ? sanitizeDate(payload.dueDate) : existing?.dueDate || ''
+  const dueTime = payload.dueTime !== undefined ? sanitizeTime(payload.dueTime) : existing?.dueTime || ''
+  const durationMin =
+    payload.durationMin !== undefined
+      ? payload.durationMin === null || payload.durationMin === ''
+        ? null
+        : Math.min(720, Math.max(5, Number(payload.durationMin) || 30))
+      : existing?.durationMin ?? null
+  const recurrence = RECURRENCES.includes(payload.recurrence) ? payload.recurrence : existing?.recurrence || 'none'
+  const reminderDays =
+    payload.reminderDays !== undefined
+      ? Math.min(365, Math.max(0, Math.round(Number(payload.reminderDays) || 0)))
+      : existing?.reminderDays || 0
+  const person = payload.person !== undefined ? clampStr(payload.person, 60) : existing?.person || ''
+  let direction =
+    payload.direction === 'mine' || payload.direction === 'theirs' || payload.direction === ''
+      ? payload.direction
+      : existing?.direction || ''
+  if (kind === 'commitment' && !direction) direction = 'mine'
+  if (kind === 'waiting' && !direction) direction = 'theirs'
+  const focusToday =
+    typeof payload.focusToday === 'boolean' ? payload.focusToday : Boolean(existing?.focusToday)
+  const goalId = payload.goalId !== undefined ? clampStr(payload.goalId, 80) : existing?.goalId || ''
+  const notes = payload.notes !== undefined ? clampStr(payload.notes, 4000) : existing?.notes || ''
+  const tags = payload.tags !== undefined ? clampTags(payload.tags) : existing?.tags || []
+  const rawInput = existing?.rawInput || clampStr(payload.rawInput, 500)
+
+  let completedAt = existing?.completedAt || ''
+  if (status === 'done' && !completedAt) completedAt = ts
+  if (status !== 'done' && status !== 'archived') completedAt = ''
+
+  return {
+    id: existing?.id || 'pm-item-' + randomUUID(),
+    kind,
+    title,
+    notes,
+    status,
+    focusToday: status === 'done' || status === 'archived' ? false : focusToday,
+    priority,
+    dueDate,
+    dueTime,
+    durationMin,
+    person,
+    direction,
+    recurrence,
+    reminderDays,
+    goalId,
+    tags,
+    rawInput,
+    createdAt: existing?.createdAt || ts,
+    updatedAt: ts,
+    completedAt,
+    nextGeneratedId: existing?.nextGeneratedId || '',
+  }
+}
+
+function normalizeSubscriptionInput(payload = {}, existing = null, today = todayInShanghai()) {
+  const ts = nowIso()
+  const name = clampStr(payload.name ?? existing?.name, 100)
+  if (!name) throw Error('订阅或账单名称不能为空')
+  const amount = Number(payload.amount ?? existing?.amount)
+  if (!Number.isFinite(amount) || amount < 0 || amount > 10_000_000) {
+    throw Error('金额必须是有效的非负数字')
+  }
+  const currency = String(payload.currency ?? existing?.currency ?? 'CNY').toUpperCase().slice(0, 6)
+  const cycle = SUB_CYCLES.includes(payload.cycle) ? payload.cycle : existing?.cycle || 'monthly'
+  const status = SUB_STATUSES.includes(payload.status) ? payload.status : existing?.status || 'active'
+  const nextBillingDate =
+    payload.nextBillingDate !== undefined
+      ? sanitizeDate(payload.nextBillingDate)
+      : existing?.nextBillingDate || advanceCycleDate(today, cycle, today)
+  const reminderDays =
+    payload.reminderDays !== undefined
+      ? Math.min(180, Math.max(0, Math.round(Number(payload.reminderDays) || 0)))
+      : existing?.reminderDays ?? (cycle === 'yearly' ? 14 : 3)
+  const category =
+    payload.category !== undefined
+      ? clampStr(payload.category, 40) || inferSubscriptionCategory(name)
+      : existing?.category || inferSubscriptionCategory(name)
+  const account = payload.account !== undefined ? clampStr(payload.account, 80) : existing?.account || ''
+  const autoRenew =
+    typeof payload.autoRenew === 'boolean' ? payload.autoRenew : existing?.autoRenew ?? true
+  const url = payload.url !== undefined ? clampStr(payload.url, 500) : existing?.url || ''
+  const notes = payload.notes !== undefined ? clampStr(payload.notes, 2000) : existing?.notes || ''
+  const lastPaidDate =
+    payload.lastPaidDate !== undefined ? sanitizeDate(payload.lastPaidDate) : existing?.lastPaidDate || ''
+
+  return {
+    id: existing?.id || 'pm-sub-' + randomUUID(),
+    name,
+    category,
+    amount: Math.round(amount * 100) / 100,
+    currency: currency || 'CNY',
+    cycle,
+    nextBillingDate,
+    reminderDays,
+    account,
+    autoRenew,
+    status,
+    url,
+    notes,
+    lastPaidDate,
+    createdAt: existing?.createdAt || ts,
+    updatedAt: ts,
+  }
+}
+
+function normalizeGoalInput(payload = {}, existing = null) {
+  const ts = nowIso()
+  const title = clampStr(payload.title ?? existing?.title, 120)
+  if (!title) throw Error('目标名称不能为空')
+  const horizon = GOAL_HORIZONS.includes(payload.horizon) ? payload.horizon : existing?.horizon || 'monthly'
+  const status = GOAL_STATUSES.includes(payload.status) ? payload.status : existing?.status || 'active'
+  const area = payload.area !== undefined ? clampStr(payload.area, 24) || '主线' : existing?.area || '主线'
+  const targetNote =
+    payload.targetNote !== undefined ? clampStr(payload.targetNote, 600) : existing?.targetNote || ''
+  const keywords = payload.keywords !== undefined ? clampTags(payload.keywords) : existing?.keywords || []
+
+  return {
+    id: existing?.id || 'pm-goal-' + randomUUID(),
+    title,
+    horizon,
+    area,
+    targetNote,
+    status,
+    keywords,
+    createdAt: existing?.createdAt || ts,
+    updatedAt: ts,
+  }
+}
+
+function buildTodayView(state, subMetrics, driftMetrics, today) {
+  const upcomingWindow = Math.max(3, Number(state.settings?.upcomingDays) || 7)
+  const openItems = state.items.filter((i) => i.status === 'open' || i.status === 'inbox')
+  const inboxItems = state.items.filter((i) => i.status === 'inbox')
+
+  const todayEvents = openItems
+    .filter((i) => i.kind === 'event' && i.dueDate === today)
+    .sort((a, b) => (a.dueTime || '99:99').localeCompare(b.dueTime || '99:99'))
+
+  const focusItems = openItems
+    .filter((i) => i.kind !== 'event' && (i.focusToday || i.dueDate === today || (i.dueDate && i.dueDate < today)))
+    .sort((a, b) => {
+      if (a.focusToday !== b.focusToday) return a.focusToday ? -1 : 1
+      const prioRank = { high: 0, normal: 1, low: 2 }
+      if (prioRank[a.priority] !== prioRank[b.priority]) return prioRank[a.priority] - prioRank[b.priority]
+      return (a.dueDate || '9999-99-99').localeCompare(b.dueDate || '9999-99-99')
+    })
+
+  const commitmentRadar = openItems
+    .filter((i) => {
+      if (i.kind !== 'commitment' && i.kind !== 'waiting') return false
+      if (!i.dueDate) return true
+      const d = diffDays(today, i.dueDate)
+      return d !== null && d <= upcomingWindow
+    })
+    .map((i) => ({ ...i, daysUntil: i.dueDate ? diffDays(today, i.dueDate) : null }))
+    .sort((a, b) => (a.daysUntil ?? 999) - (b.daysUntil ?? 999))
+
+  const lifeDueSoon = openItems
+    .filter((i) => {
+      if (i.kind !== 'life' || !i.dueDate) return false
+      const d = diffDays(today, i.dueDate)
+      const window = Math.max(upcomingWindow, Number(i.reminderDays) || 0, 14)
+      return d !== null && d <= window
+    })
+    .map((i) => ({ ...i, daysUntil: diffDays(today, i.dueDate) }))
+    .sort((a, b) => (a.daysUntil ?? 999) - (b.daysUntil ?? 999))
+
+  const overdueCount = openItems.filter((i) => i.dueDate && i.dueDate < today).length
+  const todayCheckin = state.checkins.find((c) => c.date === today) || null
+  const pendingProposals = state.proposals.filter((p) => p.status === 'pending')
+
+  return {
+    today,
+    todayEvents,
+    focusItems,
+    focusCount: openItems.filter((i) => i.focusToday).length,
+    inboxCount: inboxItems.length,
+    overdueCount,
+    openCount: openItems.length,
+    commitmentRadar,
+    lifeDueSoon,
+    dueSoonSubscriptions: subMetrics.dueSoon,
+    todayCheckin,
+    pendingProposalCount: pendingProposals.length,
+    driftAlertCount: driftMetrics.alerts.length,
+  }
+}
+
+function renderOverviewMarkdown(state, todayView, subMetrics, driftMetrics) {
+  const ts = nowIso()
+  const lines = [
+    '---',
+    'type: daily',
+    'title: "个人管理实时概览"',
+    `date: "${todayView.today}"`,
+    `updated_at: "${ts}"`,
+    'topics: ["personal-manager"]',
+    'tags: ["schedule", "commitments", "subscriptions", "goals"]',
+    'research_problems: []',
+    `retrieval_summary: "截至 ${todayView.today}：待办/事务 ${todayView.openCount} 项（收件箱 ${todayView.inboxCount} 项），月固定订阅 ${subMetrics.currencySymbol}${subMetrics.monthlyBurn}，活跃主线目标 ${driftMetrics.goals.filter((g) => g.status === 'active').length} 个。"`,
+    'retrieval_keywords: ["个人管理", "日程", "承诺", "订阅", "目标防偏航"]',
+    'retrieval_questions: ["今天有哪些日程和聚焦待办？", "近期有哪些承诺与即将续费的订阅？", "最近是否偏离主线目标？"]',
+    '---',
+    '',
+    `# 个人管理实时概览（${todayView.today}）`,
+    '',
+    '> 此文件由 Personal Manager 自动投影生成，供本地检索与只读查看；权威状态存储在 `data/user/personal-manager/state.json`。',
+    '',
+    '## 今日聚焦与日程',
+  ]
+  if (todayView.todayEvents.length) {
+    for (const ev of todayView.todayEvents) {
+      lines.push(`- **${ev.dueTime || '全天'}** ${ev.title}`)
+    }
+  }
+  if (todayView.focusItems.length) {
+    for (const it of todayView.focusItems.slice(0, 12)) {
+      const tag = it.focusToday ? '★ ' : ''
+      const due = it.dueDate ? ` (${it.dueDate})` : ''
+      lines.push(`- [ ] ${tag}${it.title}${due}`)
+    }
+  }
+  if (!todayView.todayEvents.length && !todayView.focusItems.length) {
+    lines.push('- 今日暂无待处理日程或聚焦事项。')
+  }
+
+  lines.push('', '## 承诺与等待雷达')
+  if (todayView.commitmentRadar.length) {
+    for (const c of todayView.commitmentRadar) {
+      const role = c.kind === 'waiting' ? `等 ${c.person || '对方'}` : `对 ${c.person || '对方'}`
+      lines.push(`- [${KIND_LABELS[c.kind]}] ${c.title}（${role}${c.dueDate ? ' · ' + c.dueDate : ''}）`)
+    }
+  } else {
+    lines.push('- 近期无未闭环承诺或等待项。')
+  }
+
+  lines.push(
+    '',
+    `## 账户订阅（月均 ${subMetrics.currencySymbol}${subMetrics.monthlyBurn} / 年化 ${subMetrics.currencySymbol}${subMetrics.annualBurn}）`,
+  )
+  if (subMetrics.dueSoon.length) {
+    for (const s of subMetrics.dueSoon) {
+      lines.push(`- ${s.name}: ${s.currency} ${s.amount}（${CYCLE_LABELS[s.cycle] || s.cycle} · 下次 ${s.nextBillingDate}）`)
+    }
+  } else {
+    lines.push(`- 共 ${subMetrics.activeCount} 项活跃订阅，近期无紧急续费。`)
+  }
+
+  lines.push('', '## 主线目标与防偏航')
+  if (driftMetrics.goals.length) {
+    for (const g of driftMetrics.goals) {
+      lines.push(`- **${g.title}**（${g.area} · 近7天完成 ${g.done7d} 项 · 停滞 ${g.staleDays} 天 · 状态 ${g.health}）`)
+    }
+  } else {
+    lines.push('- 尚未设置主线目标。')
+  }
+  if (driftMetrics.alerts.length) {
+    lines.push('', '### 偏航预警')
+    for (const a of driftMetrics.alerts) lines.push(`- ${a.text}`)
+  }
+  lines.push('')
+  return lines.join('\n')
+}
+
+export async function scanLibraryActivity(root, today = todayInShanghai()) {
+  const spaces = [
+    { dir: '具身学习日志', label: '具身日志' },
+    { dir: '普通笔记', label: '普通笔记' },
+  ]
+  const recentFiles = []
+  let edits7d = 0
+  let edits14d = 0
+
+  async function walk(baseDir, currentDir, spaceLabel, depth = 0) {
+    if (depth > 3) return
+    let entries = []
+    try {
+      entries = await readdir(currentDir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const ent of entries) {
+      if (ent.name.startsWith('.') || ent.name === 'attachments' || ent.name === '.trash') continue
+      const full = join(currentDir, ent.name)
+      if (ent.isDirectory()) {
+        await walk(baseDir, full, spaceLabel, depth + 1)
+      } else if (ent.isFile() && extname(ent.name).toLowerCase() === '.md' && ent.name !== '目录说明.md') {
+        try {
+          const st = await stat(full)
+          const updatedDate = todayInShanghai(st.mtime)
+          const age = diffDays(updatedDate, today)
+          if (age !== null && age >= 0 && age <= 14) {
+            edits14d += 1
+            if (age < 7) edits7d += 1
+            const relGroup = dirname(full.slice(baseDir.length + 1))
+            recentFiles.push({
+              title: basename(ent.name, '.md'),
+              space: spaceLabel,
+              group: relGroup === '.' ? '' : relGroup,
+              updatedDate,
+              mtimeMs: st.mtimeMs,
+            })
+          }
+        } catch {
+          // ignore unreadable file
+        }
+      }
+    }
+  }
+
+  for (const sp of spaces) {
+    await walk(join(root, sp.dir), join(root, sp.dir), sp.label)
+  }
+
+  recentFiles.sort((a, b) => b.mtimeMs - a.mtimeMs)
+
+  // Optional pending reading queue count
+  let unreadPapers = 0
+  try {
+    const queueMd = await readFile(join(root, 'papers/待读/待读清单.md'), 'utf8')
+    const matches = queueMd.match(/^\|\s*\[\s*\]\s*\|/gm) || queueMd.match(/^\s*-\s*\[\s*\]\s+/gm)
+    unreadPapers = matches ? matches.length : 0
+  } catch {
+    unreadPapers = 0
+  }
+
+  return {
+    edits7d,
+    edits14d,
+    unreadPapers,
+    recentFiles: recentFiles.slice(0, 12).map(({ mtimeMs: _m, ...rest }) => rest),
+  }
+}
+
+export class PersonalStore {
+  constructor(root, options = {}) {
+    this.root = root
+    this.dir = options.storageDir || join(root, 'data/user/personal-manager')
+    this.stateFile = join(this.dir, 'state.json')
+    this.overviewFile = join(this.dir, 'overview.md')
+    this.todayProvider = options.todayProvider || todayInShanghai
+    this.loaded = false
+    this.lastMtimeMs = 0
+    this.state = createEmptyState()
+    this._queue = Promise.resolve()
+    this._libCache = { at: 0, data: null }
+  }
+
+  today() {
+    return this.todayProvider()
+  }
+
+  _serialize(fn) {
+    const next = this._queue.then(fn, fn)
+    this._queue = next.catch(() => {})
+    return next
+  }
+
+  async ensureFresh() {
+    let diskMtime = 0
+    try {
+      const st = await stat(this.stateFile)
+      diskMtime = st.mtimeMs
+    } catch (e) {
+      if (e?.code !== 'ENOENT') throw e
+    }
+    if (this.loaded && diskMtime === this.lastMtimeMs) return
+    const raw = await readJsonOrNull(this.stateFile).catch(() => null)
+    if (raw && typeof raw === 'object') {
+      this.state = {
+        version: 1,
+        revision: Number.isSafeInteger(raw.revision) ? raw.revision : 1,
+        chatSessionId:
+          typeof raw.chatSessionId === 'string' && PERSONAL_SESSION_RE.test(raw.chatSessionId)
+            ? raw.chatSessionId
+            : 'library-personal-' + randomUUID(),
+        settings: sanitizeSettings(raw.settings),
+        items: Array.isArray(raw.items) ? raw.items.slice(0, MAX_ITEMS) : [],
+        subscriptions: Array.isArray(raw.subscriptions) ? raw.subscriptions.slice(0, MAX_SUBS) : [],
+        goals: Array.isArray(raw.goals) ? raw.goals.slice(0, MAX_GOALS) : [],
+        checkins: Array.isArray(raw.checkins) ? raw.checkins.slice(0, MAX_CHECKINS) : [],
+        proposals: Array.isArray(raw.proposals) ? raw.proposals.slice(0, MAX_PROPOSALS) : [],
+      }
+    } else if (!this.loaded) {
+      this.state = createEmptyState()
+    }
+    this.lastMtimeMs = diskMtime
+    this.loaded = true
+  }
+
+  async getLibraryActivity(force = false) {
+    const now = Date.now()
+    if (!force && this._libCache.data && now - this._libCache.at < 30_000) {
+      return this._libCache.data
+    }
+    const data = await scanLibraryActivity(this.root, this.today())
+    this._libCache = { at: now, data }
+    return data
+  }
+
+  async _persist() {
+    this.state.revision = (this.state.revision || 0) + 1
+    await atomicWriteFile(this.stateFile, JSON.stringify(this.state, null, 2) + '\n')
+    try {
+      const st = await stat(this.stateFile)
+      this.lastMtimeMs = st.mtimeMs
+    } catch {
+      // ignore stat race
+    }
+    // Best-effort readable Markdown projection
+    try {
+      const today = this.today()
+      const subMetrics = computeSubscriptionMetrics(this.state.subscriptions, this.state.settings, today)
+      const driftMetrics = computeDriftMetrics({
+        items: this.state.items,
+        goals: this.state.goals,
+        checkins: this.state.checkins,
+        libraryActivity: this._libCache.data,
+        settings: this.state.settings,
+        today,
+      })
+      const todayView = buildTodayView(this.state, subMetrics, driftMetrics, today)
+      await atomicWriteFile(this.overviewFile, renderOverviewMarkdown(this.state, todayView, subMetrics, driftMetrics))
+    } catch {
+      // Projection failure never breaks authoritative state
+    }
+  }
+
+  snapshotSync() {
+    const today = this.today()
+    const subMetrics = computeSubscriptionMetrics(this.state.subscriptions, this.state.settings, today)
+    const driftMetrics = computeDriftMetrics({
+      items: this.state.items,
+      goals: this.state.goals,
+      checkins: this.state.checkins,
+      libraryActivity: this._libCache.data,
+      settings: this.state.settings,
+      today,
+    })
+    const todayView = buildTodayView(this.state, subMetrics, driftMetrics, today)
+    return {
+      revision: this.state.revision,
+      today,
+      chatSessionId: this.state.chatSessionId,
+      settings: this.state.settings,
+      items: this.state.items,
+      subscriptions: this.state.subscriptions,
+      goals: this.state.goals,
+      checkins: this.state.checkins,
+      proposals: this.state.proposals,
+      todayView,
+      subscriptionMetrics: subMetrics,
+      driftMetrics,
+      libraryActivity: this._libCache.data || { edits7d: 0, edits14d: 0, unreadPapers: 0, recentFiles: [] },
+      root: this.root,
+    }
+  }
+
+  async snapshot({ forceLibrary = false } = {}) {
+    await this.ensureFresh()
+    await this.getLibraryActivity(forceLibrary)
+    return this.snapshotSync()
+  }
+
+  quickCapture(rawText, overrides = {}) {
+    return this._serialize(async () => {
+      await this.ensureFresh()
+      const today = this.today()
+      const parsed = parseQuickCapture(rawText, { today })
+      if (parsed.empty) throw Error('请输入要记录的内容')
+
+      const recordType = overrides.recordType || parsed.recordType
+      let created
+      if (recordType === 'subscription') {
+        if (this.state.subscriptions.length >= MAX_SUBS) throw Error(`订阅数量已达上限（${MAX_SUBS}）`)
+        created = normalizeSubscriptionInput({ ...parsed.fields, ...overrides }, null, today)
+        this.state.subscriptions.unshift(created)
+      } else {
+        if (this.state.items.length >= MAX_ITEMS) throw Error(`事项数量已达上限（${MAX_ITEMS}）`)
+        const kind = ITEM_KINDS.includes(overrides.kind) ? overrides.kind : parsed.kind
+        const merged = { ...parsed.fields, ...overrides, kind }
+        if (kind === 'commitment' && !merged.direction) merged.direction = 'mine'
+        if (kind === 'waiting' && !merged.direction) merged.direction = 'theirs'
+        created = normalizeItemInput(merged, null)
+        this.state.items.unshift(created)
+      }
+      await this._persist()
+      return {
+        recordType,
+        created,
+        parsed,
+        snapshot: await this.snapshot(),
+      }
+    })
+  }
+
+  addItem(payload) {
+    return this._serialize(async () => {
+      await this.ensureFresh()
+      if (this.state.items.length >= MAX_ITEMS) throw Error(`事项数量已达上限（${MAX_ITEMS}）`)
+      const item = normalizeItemInput(payload, null)
+      this.state.items.unshift(item)
+      await this._persist()
+      return { item, snapshot: await this.snapshot() }
+    })
+  }
+
+  updateItem(id, patch) {
+    return this._serialize(async () => {
+      await this.ensureFresh()
+      const idx = this.state.items.findIndex((x) => x.id === id)
+      if (idx < 0) throw Error('找不到该事项')
+      const updated = normalizeItemInput(patch, this.state.items[idx])
+      this.state.items[idx] = updated
+      await this._persist()
+      return { item: updated, snapshot: await this.snapshot() }
+    })
+  }
+
+  toggleDone(id) {
+    return this._serialize(async () => {
+      await this.ensureFresh()
+      const idx = this.state.items.findIndex((x) => x.id === id)
+      if (idx < 0) throw Error('找不到该事项')
+      const current = this.state.items[idx]
+      const nextStatus = current.status === 'done' ? 'open' : 'done'
+      const updated = normalizeItemInput({ status: nextStatus }, current)
+      let spawned = null
+      if (nextStatus === 'done' && current.recurrence && current.recurrence !== 'none' && !current.nextGeneratedId) {
+        const nextDue = advanceCycleDate(current.dueDate, current.recurrence, this.today())
+        spawned = normalizeItemInput(
+          {
+            kind: current.kind,
+            title: current.title,
+            notes: current.notes,
+            status: 'open',
+            focusToday: false,
+            priority: current.priority,
+            dueDate: nextDue,
+            dueTime: current.dueTime,
+            durationMin: current.durationMin,
+            person: current.person,
+            direction: current.direction,
+            recurrence: current.recurrence,
+            reminderDays: current.reminderDays,
+            goalId: current.goalId,
+            tags: current.tags,
+            rawInput: current.rawInput,
+          },
+          null,
+        )
+        updated.nextGeneratedId = spawned.id
+        this.state.items.unshift(spawned)
+        // Re-locate index after unshift
+        this.state.items[idx + 1] = updated
+      } else {
+        this.state.items[idx] = updated
+      }
+      await this._persist()
+      return { item: updated, spawned, snapshot: await this.snapshot() }
+    })
+  }
+
+  snoozeItem(id, target = 'tomorrow') {
+    return this._serialize(async () => {
+      await this.ensureFresh()
+      const idx = this.state.items.findIndex((x) => x.id === id)
+      if (idx < 0) throw Error('找不到该事项')
+      const current = this.state.items[idx]
+      const today = this.today()
+      let nextDate = ''
+      let nextStatus = current.status === 'inbox' ? 'open' : current.status
+      if (target === 'tomorrow') nextDate = addDays(today, 1)
+      else if (target === 'next_week') nextDate = addDays(today, 7)
+      else if (target === 'inbox') {
+        nextDate = ''
+        nextStatus = 'inbox'
+      } else if (isValidDateStr(target)) {
+        nextDate = target
+      } else {
+        throw Error('无效的顺延日期')
+      }
+      const updated = normalizeItemInput(
+        {
+          dueDate: nextDate,
+          status: nextStatus,
+          focusToday: nextDate === today ? current.focusToday : false,
+        },
+        current,
+      )
+      this.state.items[idx] = updated
+      await this._persist()
+      return { item: updated, snapshot: await this.snapshot() }
+    })
+  }
+
+  deleteItem(id) {
+    return this._serialize(async () => {
+      await this.ensureFresh()
+      const before = this.state.items.length
+      this.state.items = this.state.items.filter((x) => x.id !== id)
+      if (this.state.items.length === before) throw Error('找不到该事项')
+      await this._persist()
+      return { snapshot: await this.snapshot() }
+    })
+  }
+
+  archiveDone() {
+    return this._serialize(async () => {
+      await this.ensureFresh()
+      let count = 0
+      const ts = nowIso()
+      for (const item of this.state.items) {
+        if (item.status === 'done') {
+          item.status = 'archived'
+          item.updatedAt = ts
+          count += 1
+        }
+      }
+      if (count > 0) await this._persist()
+      return { archivedCount: count, snapshot: await this.snapshot() }
+    })
+  }
+
+  addSubscription(payload) {
+    return this._serialize(async () => {
+      await this.ensureFresh()
+      if (this.state.subscriptions.length >= MAX_SUBS) throw Error(`订阅数量已达上限（${MAX_SUBS}）`)
+      const sub = normalizeSubscriptionInput(payload, null, this.today())
+      this.state.subscriptions.unshift(sub)
+      await this._persist()
+      return { subscription: sub, snapshot: await this.snapshot() }
+    })
+  }
+
+  updateSubscription(id, patch) {
+    return this._serialize(async () => {
+      await this.ensureFresh()
+      const idx = this.state.subscriptions.findIndex((x) => x.id === id)
+      if (idx < 0) throw Error('找不到该订阅记录')
+      const updated = normalizeSubscriptionInput(patch, this.state.subscriptions[idx], this.today())
+      this.state.subscriptions[idx] = updated
+      await this._persist()
+      return { subscription: updated, snapshot: await this.snapshot() }
+    })
+  }
+
+  advanceSubscription(id) {
+    return this._serialize(async () => {
+      await this.ensureFresh()
+      const idx = this.state.subscriptions.findIndex((x) => x.id === id)
+      if (idx < 0) throw Error('找不到该订阅记录')
+      const current = this.state.subscriptions[idx]
+      const today = this.today()
+      const nextPatch =
+        current.cycle === 'once'
+          ? { lastPaidDate: today, status: 'canceled' }
+          : {
+              lastPaidDate: today,
+              nextBillingDate: advanceCycleDate(current.nextBillingDate, current.cycle, today),
+            }
+      const updated = normalizeSubscriptionInput(nextPatch, current, today)
+      this.state.subscriptions[idx] = updated
+      await this._persist()
+      return { subscription: updated, snapshot: await this.snapshot() }
+    })
+  }
+
+  deleteSubscription(id) {
+    return this._serialize(async () => {
+      await this.ensureFresh()
+      const before = this.state.subscriptions.length
+      this.state.subscriptions = this.state.subscriptions.filter((x) => x.id !== id)
+      if (this.state.subscriptions.length === before) throw Error('找不到该订阅记录')
+      await this._persist()
+      return { snapshot: await this.snapshot() }
+    })
+  }
+
+  addGoal(payload) {
+    return this._serialize(async () => {
+      await this.ensureFresh()
+      if (this.state.goals.length >= MAX_GOALS) throw Error(`目标数量已达上限（${MAX_GOALS}）`)
+      const goal = normalizeGoalInput(payload, null)
+      this.state.goals.unshift(goal)
+      await this._persist()
+      return { goal, snapshot: await this.snapshot() }
+    })
+  }
+
+  updateGoal(id, patch) {
+    return this._serialize(async () => {
+      await this.ensureFresh()
+      const idx = this.state.goals.findIndex((x) => x.id === id)
+      if (idx < 0) throw Error('找不到该目标')
+      const updated = normalizeGoalInput(patch, this.state.goals[idx])
+      this.state.goals[idx] = updated
+      await this._persist()
+      return { goal: updated, snapshot: await this.snapshot() }
+    })
+  }
+
+  deleteGoal(id) {
+    return this._serialize(async () => {
+      await this.ensureFresh()
+      const before = this.state.goals.length
+      this.state.goals = this.state.goals.filter((x) => x.id !== id)
+      if (this.state.goals.length === before) throw Error('找不到该目标')
+      for (const item of this.state.items) {
+        if (item.goalId === id) item.goalId = ''
+      }
+      await this._persist()
+      return { snapshot: await this.snapshot() }
+    })
+  }
+
+  setCheckin({ date, energy, note } = {}) {
+    return this._serialize(async () => {
+      await this.ensureFresh()
+      const targetDate = sanitizeDate(date) || this.today()
+      if (!ENERGY_LEVELS.includes(energy)) throw Error('精力状态仅支持 high / medium / low')
+      const cleanNote = clampStr(note, 600)
+      const ts = nowIso()
+      const idx = this.state.checkins.findIndex((c) => c.date === targetDate)
+      const record = {
+        date: targetDate,
+        energy,
+        note: cleanNote,
+        updatedAt: ts,
+      }
+      if (idx >= 0) this.state.checkins[idx] = record
+      else {
+        this.state.checkins.unshift(record)
+        this.state.checkins.sort((a, b) => b.date.localeCompare(a.date))
+        this.state.checkins = this.state.checkins.slice(0, MAX_CHECKINS)
+      }
+      await this._persist()
+      return { checkin: record, snapshot: await this.snapshot() }
+    })
+  }
+
+  updateSettings(patch) {
+    return this._serialize(async () => {
+      await this.ensureFresh()
+      this.state.settings = sanitizeSettings({
+        ...this.state.settings,
+        ...(patch || {}),
+        fxRates: {
+          ...this.state.settings.fxRates,
+          ...(patch?.fxRates && typeof patch.fxRates === 'object' ? patch.fxRates : {}),
+        },
+      })
+      await this._persist()
+      return { snapshot: await this.snapshot() }
+    })
+  }
+
+  resetChatSession() {
+    return this._serialize(async () => {
+      await this.ensureFresh()
+      this.state.chatSessionId = 'library-personal-' + randomUUID()
+      await this._persist()
+      return { snapshot: await this.snapshot() }
+    })
+  }
+
+  search(query = '', { limit = 25 } = {}) {
+    const q = String(query || '').trim().toLowerCase()
+    const matchText = (...parts) => !q || parts.join(' ').toLowerCase().includes(q)
+    const items = this.state.items
+      .filter((i) => matchText(i.title, i.notes, i.person, i.kind, (i.tags || []).join(' ')))
+      .slice(0, limit)
+    const subscriptions = this.state.subscriptions
+      .filter((s) => matchText(s.name, s.category, s.account, s.notes))
+      .slice(0, limit)
+    const goals = this.state.goals
+      .filter((g) => matchText(g.title, g.area, g.targetNote, (g.keywords || []).join(' ')))
+      .slice(0, limit)
+    return { items, subscriptions, goals }
+  }
+
+  addProposal({ title, summary = '', source = 'chat', actions = [] } = {}) {
+    return this._serialize(async () => {
+      await this.ensureFresh()
+      if (!Array.isArray(actions) || actions.length === 0) {
+        throw Error('提案至少需要包含一条可执行动作')
+      }
+      const existingItemTitles = this.state.items
+        .filter((i) => i.status === 'open' || i.status === 'inbox')
+        .map((i) => i.title)
+      const existingSubNames = this.state.subscriptions
+        .filter((s) => s.status !== 'canceled')
+        .map((s) => s.name)
+
+      const normalizedActions = []
+      for (const raw of actions.slice(0, 30)) {
+        if (!raw || typeof raw !== 'object' || !VALID_PROPOSAL_OPS.has(raw.op)) continue
+        const payload = raw.payload && typeof raw.payload === 'object' ? { ...raw.payload } : {}
+        let duplicateHint = ''
+        if (raw.op === 'add_item' && payload.title) {
+          duplicateHint = findDuplicateHint(payload.title, existingItemTitles)
+        } else if (raw.op === 'add_subscription' && payload.name) {
+          duplicateHint = findDuplicateHint(payload.name, existingSubNames)
+        }
+        const label =
+          clampStr(raw.label, 200) ||
+          clampStr(payload.title || payload.name || payload.note || raw.op, 200)
+        normalizedActions.push({
+          id: 'pm-act-' + randomUUID(),
+          op: raw.op,
+          label,
+          reason: clampStr(raw.reason, 240),
+          payload,
+          duplicateHint,
+          applied: false,
+          createdId: '',
+        })
+      }
+      if (!normalizedActions.length) {
+        throw Error('提案中没有合法的动作类型')
+      }
+
+      const proposal = {
+        id: 'pm-prop-' + randomUUID(),
+        title: clampStr(title, 140) || 'AI 整理提案',
+        summary: clampStr(summary, 500),
+        source: VALID_PROPOSAL_SOURCES.has(source) ? source : 'chat',
+        status: 'pending',
+        createdAt: nowIso(),
+        actions: normalizedActions,
+      }
+      this.state.proposals.unshift(proposal)
+      this.state.proposals = this.state.proposals.slice(0, MAX_PROPOSALS)
+      await this._persist()
+      return { proposal, snapshot: await this.snapshot() }
+    })
+  }
+
+  applyProposal(proposalId, selectedActionIds = null) {
+    return this._serialize(async () => {
+      await this.ensureFresh()
+      const proposal = this.state.proposals.find((p) => p.id === proposalId)
+      if (!proposal) throw Error('找不到该提案')
+      if (proposal.status !== 'pending') throw Error('该提案已处理')
+
+      const selectedSet = Array.isArray(selectedActionIds) ? new Set(selectedActionIds) : null
+      const today = this.today()
+      const applied = []
+      const errors = []
+
+      for (const act of proposal.actions) {
+        if (selectedSet && !selectedSet.has(act.id)) continue
+        try {
+          if (act.op === 'add_item') {
+            const item = normalizeItemInput(act.payload, null)
+            this.state.items.unshift(item)
+            act.applied = true
+            act.createdId = item.id
+            applied.push({ actionId: act.id, op: act.op, id: item.id, title: item.title })
+          } else if (act.op === 'update_item') {
+            const idx = this.state.items.findIndex((x) => x.id === act.payload.id)
+            if (idx < 0) throw Error('找不到要更新的事项 ' + act.payload.id)
+            const updated = normalizeItemInput(act.payload, this.state.items[idx])
+            this.state.items[idx] = updated
+            act.applied = true
+            act.createdId = updated.id
+            applied.push({ actionId: act.id, op: act.op, id: updated.id, title: updated.title })
+          } else if (act.op === 'complete_item') {
+            const idx = this.state.items.findIndex((x) => x.id === act.payload.id)
+            if (idx < 0) throw Error('找不到要完成的事项 ' + act.payload.id)
+            const updated = normalizeItemInput({ status: 'done' }, this.state.items[idx])
+            this.state.items[idx] = updated
+            act.applied = true
+            act.createdId = updated.id
+            applied.push({ actionId: act.id, op: act.op, id: updated.id, title: updated.title })
+          } else if (act.op === 'snooze_item') {
+            const idx = this.state.items.findIndex((x) => x.id === act.payload.id)
+            if (idx < 0) throw Error('找不到要顺延的事项 ' + act.payload.id)
+            const target = act.payload.dueDate || addDays(today, 1)
+            const nextDate = target === 'tomorrow' ? addDays(today, 1) : target === 'next_week' ? addDays(today, 7) : target
+            const updated = normalizeItemInput(
+              { dueDate: nextDate, focusToday: nextDate === today ? this.state.items[idx].focusToday : false },
+              this.state.items[idx],
+            )
+            this.state.items[idx] = updated
+            act.applied = true
+            act.createdId = updated.id
+            applied.push({ actionId: act.id, op: act.op, id: updated.id, title: updated.title })
+          } else if (act.op === 'add_subscription') {
+            const sub = normalizeSubscriptionInput(act.payload, null, today)
+            this.state.subscriptions.unshift(sub)
+            act.applied = true
+            act.createdId = sub.id
+            applied.push({ actionId: act.id, op: act.op, id: sub.id, title: sub.name })
+          } else if (act.op === 'update_subscription') {
+            const idx = this.state.subscriptions.findIndex((x) => x.id === act.payload.id)
+            if (idx < 0) throw Error('找不到要更新的订阅 ' + act.payload.id)
+            const updated = normalizeSubscriptionInput(act.payload, this.state.subscriptions[idx], today)
+            this.state.subscriptions[idx] = updated
+            act.applied = true
+            act.createdId = updated.id
+            applied.push({ actionId: act.id, op: act.op, id: updated.id, title: updated.name })
+          } else if (act.op === 'add_goal') {
+            const goal = normalizeGoalInput(act.payload, null)
+            this.state.goals.unshift(goal)
+            act.applied = true
+            act.createdId = goal.id
+            applied.push({ actionId: act.id, op: act.op, id: goal.id, title: goal.title })
+          } else if (act.op === 'log_checkin') {
+            const targetDate = sanitizeDate(act.payload.date) || today
+            const energy = ENERGY_LEVELS.includes(act.payload.energy) ? act.payload.energy : 'medium'
+            const cleanNote = clampStr(act.payload.note, 600)
+            const record = { date: targetDate, energy, note: cleanNote, updatedAt: nowIso() }
+            const idx = this.state.checkins.findIndex((c) => c.date === targetDate)
+            if (idx >= 0) this.state.checkins[idx] = record
+            else {
+              this.state.checkins.unshift(record)
+              this.state.checkins.sort((a, b) => b.date.localeCompare(a.date))
+            }
+            act.applied = true
+            act.createdId = targetDate
+            applied.push({ actionId: act.id, op: act.op, id: targetDate, title: `精力 ${energy}` })
+          }
+        } catch (err) {
+          errors.push({ actionId: act.id, error: err.message })
+        }
+      }
+
+      proposal.status = applied.length > 0 ? 'applied' : 'dismissed'
+      proposal.appliedAt = nowIso()
+      await this._persist()
+      return { applied, errors, snapshot: await this.snapshot() }
+    })
+  }
+
+  dismissProposal(proposalId) {
+    return this._serialize(async () => {
+      await this.ensureFresh()
+      const proposal = this.state.proposals.find((p) => p.id === proposalId)
+      if (!proposal) throw Error('找不到该提案')
+      proposal.status = 'dismissed'
+      proposal.dismissedAt = nowIso()
+      await this._persist()
+      return { snapshot: await this.snapshot() }
+    })
+  }
+}
+
+function compactContextForAgent(snap) {
+  return {
+    today: snap.today,
+    summary: {
+      openItems: snap.todayView.openCount,
+      inboxCount: snap.todayView.inboxCount,
+      overdueCount: snap.todayView.overdueCount,
+      focusCount: snap.todayView.focusCount,
+      dailyFocusLimit: snap.settings.dailyFocusLimit,
+      monthlyBurn: `${snap.subscriptionMetrics.currencySymbol}${snap.subscriptionMetrics.monthlyBurn}`,
+      annualBurn: `${snap.subscriptionMetrics.currencySymbol}${snap.subscriptionMetrics.annualBurn}`,
+      upcoming30Subs: snap.subscriptionMetrics.upcoming30Count,
+      focusRatio7d: `${snap.driftMetrics.focusRatio}%`,
+      choreRatio7d: `${snap.driftMetrics.choreRatio}%`,
+      driftingGoals: snap.driftMetrics.driftingCount,
+    },
+    todayCheckin: snap.todayView.todayCheckin,
+    todayEvents: snap.todayView.todayEvents.slice(0, 12).map((e) => ({
+      id: e.id,
+      time: e.dueTime,
+      title: e.title,
+      goalId: e.goalId,
+    })),
+    focusAndDueToday: snap.todayView.focusItems.slice(0, 16).map((i) => ({
+      id: i.id,
+      kind: i.kind,
+      title: i.title,
+      dueDate: i.dueDate,
+      priority: i.priority,
+      focusToday: i.focusToday,
+      person: i.person,
+      goalId: i.goalId,
+    })),
+    inboxPreview: snap.items
+      .filter((i) => i.status === 'inbox')
+      .slice(0, 20)
+      .map((i) => ({ id: i.id, kind: i.kind, title: i.title, rawInput: i.rawInput })),
+    commitmentAndWaitingRadar: snap.todayView.commitmentRadar.slice(0, 16).map((i) => ({
+      id: i.id,
+      kind: i.kind,
+      title: i.title,
+      person: i.person,
+      dueDate: i.dueDate,
+      daysUntil: i.daysUntil,
+    })),
+    dueSoonSubscriptions: snap.subscriptionMetrics.dueSoon.slice(0, 12),
+    activeSubscriptions: snap.subscriptions
+      .filter((s) => s.status !== 'canceled')
+      .slice(0, 24)
+      .map((s) => ({
+        id: s.id,
+        name: s.name,
+        amount: s.amount,
+        currency: s.currency,
+        cycle: s.cycle,
+        nextBillingDate: s.nextBillingDate,
+        category: s.category,
+        status: s.status,
+      })),
+    activeGoals: snap.driftMetrics.goals
+      .filter((g) => g.status === 'active')
+      .map((g) => ({
+        id: g.id,
+        title: g.title,
+        area: g.area,
+        openCount: g.openCount,
+        done7d: g.done7d,
+        libraryHits7d: g.libraryHits7d,
+        staleDays: g.staleDays,
+        health: g.health,
+      })),
+    driftAlerts: snap.driftMetrics.alerts,
+    energy7d: snap.driftMetrics.energyTrack,
+    libraryActivity: {
+      edits7d: snap.libraryActivity?.edits7d || 0,
+      unreadPapers: snap.libraryActivity?.unreadPapers || 0,
+      recentNotes: (snap.libraryActivity?.recentFiles || []).slice(0, 6),
+    },
+    pendingProposals: snap.proposals
+      .filter((p) => p.status === 'pending')
+      .map((p) => ({ id: p.id, title: p.title, actionCount: p.actions.length })),
+  }
+}
+
+export function registerPersonal(ctx, papers, belongs, scope, options = {}) {
+  const prompts = options.prompts || null
+  const store = new PersonalStore(papers.root, {
+    storageDir: options.storageDir,
+    todayProvider: options.todayProvider,
+  })
+  void store.snapshot().catch(() => {})
+  const json = (data, status = 200) =>
+    Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } })
+
+  function authorize(session, op) {
+    if (session === 'native-clipper' && (op === 'quickCapture' || op === 'view')) return 'native-clipper'
+    return scope(session)
+  }
+
+  ctx.connection.fetch.register({
+    path: '/api/library.personal',
+    methods: ['POST'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      try {
+        const q = await request.json()
+        authorize(q.session, q.op)
+        await store.ensureFresh()
+
+        if (q.op === 'view') {
+          if (Number.isSafeInteger(q.revision) && q.revision === store.state.revision && !q.force) {
+            return json({ unchanged: true, revision: store.state.revision, today: store.today() })
+          }
+          return json(await store.snapshot({ forceLibrary: Boolean(q.force) }))
+        }
+        if (q.op === 'parsePreview') {
+          return json(parseQuickCapture(q.text || '', { today: store.today() }))
+        }
+        if (q.op === 'quickCapture') {
+          return json(await store.quickCapture(q.text || '', q.overrides || {}))
+        }
+        if (q.op === 'addItem') return json(await store.addItem(q.item || q))
+        if (q.op === 'updateItem') return json(await store.updateItem(q.id, q.patch || q))
+        if (q.op === 'toggleDone') return json(await store.toggleDone(q.id))
+        if (q.op === 'snoozeItem') return json(await store.snoozeItem(q.id, q.target || 'tomorrow'))
+        if (q.op === 'deleteItem') return json(await store.deleteItem(q.id))
+        if (q.op === 'archiveDone') return json(await store.archiveDone())
+        if (q.op === 'addSubscription') return json(await store.addSubscription(q.subscription || q))
+        if (q.op === 'updateSubscription') return json(await store.updateSubscription(q.id, q.patch || q))
+        if (q.op === 'advanceSubscription') return json(await store.advanceSubscription(q.id))
+        if (q.op === 'deleteSubscription') return json(await store.deleteSubscription(q.id))
+        if (q.op === 'addGoal') return json(await store.addGoal(q.goal || q))
+        if (q.op === 'updateGoal') return json(await store.updateGoal(q.id, q.patch || q))
+        if (q.op === 'deleteGoal') return json(await store.deleteGoal(q.id))
+        if (q.op === 'setCheckin') return json(await store.setCheckin(q))
+        if (q.op === 'updateSettings') return json(await store.updateSettings(q.settings || q))
+        if (q.op === 'applyProposal') return json(await store.applyProposal(q.proposalId, q.actionIds))
+        if (q.op === 'dismissProposal') return json(await store.dismissProposal(q.proposalId))
+        if (q.op === 'newChat') return json(await store.resetChatSession())
+        throw Error('未知个人管理操作')
+      } catch (e) {
+        return json({ error: e.message }, 400)
+      }
+    },
+  })
+
+  ctx.systemPrompt.context({
+    name: 'library:personal',
+    order: 130,
+    required: true,
+    interpolate: false,
+    text: ({ agent }) => {
+      const session = agent?.session
+      if (!belongs(session) || !PERSONAL_SESSION_RE.test(session.id)) return ''
+      const snap = store.snapshotSync()
+      const fallbackGuide = [
+        '你是当前「个人管理（Personal Manager）」工作区的 AI 管家，与 Library 共用同一套 DSH 底座。',
+        '你的核心价值是帮用户省去重复录入、手工分类、日期维护和遗漏焦虑：',
+        '1. 收到零散对话、微信记录、会议纪要、账单或扣费通知时，主动拆解成结构化事项（todo / event / commitment / waiting / life）或订阅（subscription），并对照已有记录防重复。',
+        '2. 任何写入/修改/顺延/补录建议，必须调用 personal_manager(action: "propose") 提交勾选式提案卡片到主界面由用户一键确认，切勿声称已静默修改数据。',
+        '3. 晨间规划保持克制：优先保护每日聚焦 ≤3 件主线事项，提醒今日日程、逾期/到期承诺与即将续费。',
+        '4. 做目标防偏航体检时，严格区分「客观记录（Source facts：完成数、停滞天数、杂事占比、精力记录、Library 近期日志活跃度）」与「建议推断（Model inferences）」，给出的纠偏方案尽量细化为 15 分钟可启动的下一步微行动。',
+      ].join('\n')
+      const guide = prompts ? prompts.getTextSyncFallback('personal.chat') : fallbackGuide
+      return guide + '\n' + JSON.stringify(compactContextForAgent(snap))
+    },
+  })
+
+  ctx.tools.register({
+    name: 'personal_manager',
+    description:
+      'Inspect the Personal Manager workspace (today schedule, todos, commitments, waiting-for items, recurring life admin, subscriptions, goals, 7-day energy & drift metrics, and linked Library activity), search existing records to avoid duplicates, quick-capture a single explicit note/task/subscription when the user directly asks to record one, and submit structured Proposal Cards for 1-click user confirmation in the GUI.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['action'],
+      properties: {
+        action: { type: 'string', enum: ['snapshot', 'search', 'capture', 'propose'] },
+        query: { type: 'string' },
+        text: { type: 'string' },
+        overrides: { type: 'object' },
+        title: { type: 'string' },
+        summary: { type: 'string' },
+        source: {
+          type: 'string',
+          enum: ['triage', 'morning_plan', 'evening_review', 'bill_import', 'drift_check', 'chat'],
+        },
+        actions: {
+          type: 'array',
+          maxItems: 30,
+          items: {
+            type: 'object',
+            required: ['op', 'payload'],
+            properties: {
+              op: {
+                type: 'string',
+                enum: [
+                  'add_item',
+                  'update_item',
+                  'complete_item',
+                  'snooze_item',
+                  'add_subscription',
+                  'update_subscription',
+                  'add_goal',
+                  'log_checkin',
+                ],
+              },
+              label: { type: 'string' },
+              reason: { type: 'string' },
+              payload: { type: 'object' },
+            },
+          },
+        },
+      },
+    },
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+    async execute(args, { agent }) {
+      if (!belongs(agent?.session)) throw Error('此工具仅供 Library 工作目录中的会话使用')
+      if (args.action === 'snapshot') {
+        const snap = await store.snapshot()
+        return JSON.stringify(compactContextForAgent(snap))
+      }
+      if (args.action === 'search') {
+        await store.ensureFresh()
+        return JSON.stringify(store.search(args.query || ''))
+      }
+      if (args.action === 'capture') {
+        const res = await store.quickCapture(args.text || '', args.overrides || {})
+        return JSON.stringify({
+          status: '已记入',
+          recordType: res.recordType,
+          id: res.created.id,
+          title: res.recordType === 'subscription' ? res.created.name : res.created.title,
+          signals: res.parsed.signals,
+        })
+      }
+      if (args.action === 'propose') {
+        const res = await store.addProposal({
+          title: args.title,
+          summary: args.summary,
+          source: args.source,
+          actions: args.actions,
+        })
+        return JSON.stringify({
+          status: '已推送至界面待确认',
+          proposalId: res.proposal.id,
+          title: res.proposal.title,
+          actionCount: res.proposal.actions.length,
+          duplicates: res.proposal.actions
+            .filter((a) => a.duplicateHint)
+            .map((a) => ({ label: a.label, duplicateHint: a.duplicateHint })),
+        })
+      }
+      throw Error('未知操作')
+    },
+  })
+
+  return { store }
+}

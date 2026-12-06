@@ -97,18 +97,18 @@ test('PromptRegistry persists overrides, exposes injection maps, and discovers/r
 
   const initial = await api('list')
   assert.equal(initial.status, 200)
-  assert.equal(initial.data.stats.totalSlots, 21)
-  assert.equal(initial.data.stats.editableSlots, 21)
+  assert.equal(initial.data.stats.totalSlots, 22)
+  assert.equal(initial.data.stats.editableSlots, 22)
   assert.equal(initial.data.stats.readonlySlots, 0)
-  assert.equal(initial.data.stats.totalInjections, 21)
+  assert.equal(initial.data.stats.totalInjections, 22)
   assert.equal(initial.data.stats.customizedSlots, 0)
 
-  // Every Prompt slot must map cleanly onto one of the 7 visual workspace screens with full pipeline metadata.
-  assert.equal(initial.data.screens.length, 7)
+  // Every Prompt slot must map cleanly onto one of the 8 visual workspace screens with full pipeline metadata.
+  assert.equal(initial.data.screens.length, 8)
   const screenById = new Map(initial.data.screens.map((sc) => [sc.id, sc]))
   const coveredInScreens = initial.data.screens.flatMap((sc) => sc.slots)
-  assert.equal(coveredInScreens.length, 21)
-  assert.equal(new Set(coveredInScreens).size, 21)
+  assert.equal(coveredInScreens.length, 22)
+  assert.equal(new Set(coveredInScreens).size, 22)
   for (const slot of initial.data.slots) {
     assert.ok(slot.visual, `Missing visual metadata on ${slot.id}`)
     assert.ok(screenById.has(slot.visual.screen), `Unknown screen ${slot.visual.screen} on ${slot.id}`)
@@ -119,7 +119,7 @@ test('PromptRegistry persists overrides, exposes injection maps, and discovers/r
   }
 
   // Global specs must never duplicate files that already live inside skills/.
-  assert.equal(initial.data.specs.length, 7)
+  assert.equal(initial.data.specs.length, 8)
   for (const spec of initial.data.specs) {
     assert.ok(!spec.path.startsWith('skills/'), `Spec ${spec.id} duplicates a skill file: ${spec.path}`)
   }

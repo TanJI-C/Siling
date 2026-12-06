@@ -18,6 +18,7 @@ const sessionHints = {
 const TAB_NEW_LABELS = {
   catalog: '新建论文库对话',
   general: '新建自由对话',
+  'personal-general': '新建自由对话',
   add: '新建待读任务',
   organize: '新建整理任务',
   search: '新建论文库对话',
@@ -26,10 +27,14 @@ const TAB_NEW_LABELS = {
 const TAB_SCOPE_LABELS = {
   catalog: '仅论文库对话',
   general: '仅自由对话',
+  'personal-general': '仅自由对话',
   add: '仅新增待读',
   organize: '仅整理笔记',
   search: '仅检索对话',
 }
+
+let sharedActiveByWorkspace = { library: 'main', personal: 'main' }
+let sharedAgentSessions = {}
 
 function HeaderGlyph({ kind }) {
   const path =
@@ -61,7 +66,7 @@ export function useAgentPage(root, primaryLabel, defaultOpen, defaultMode) {
       root,
       primaryLabel,
       defaultOpen: defaultOpen ?? previous.defaultOpen,
-      defaultMode: defaultMode ?? 'floating',
+      defaultMode: defaultMode ?? previous.defaultMode,
     }))
   }, [root, primaryLabel, defaultOpen, defaultMode, setPage])
   return agent
@@ -76,6 +81,8 @@ export function PrimaryConversation({ children }) {
 
 export function AgentWorkspace({
   legacy,
+  workspaceKind = 'library',
+  chatSlot = 'library.agent-chat',
   ctx,
   useSessions,
   useWorkspaces,
@@ -84,12 +91,32 @@ export function AgentWorkspace({
   historyChat,
   children,
 }) {
+  const isPersonal = workspaceKind === 'personal'
   const [page, setPage] = useState({ root: '', primaryLabel: '', defaultOpen: false, defaultMode: 'floating' })
   const catalogPage = !page.primaryLabel
   const chat = useChatWindow(page.defaultOpen, page.defaultMode)
   const [primaryHost, setPrimaryHost] = useState(null)
-  const [active, setActive] = useState('main')
-  const [sessions, setSessions] = useState({})
+  const [activeByWorkspace, setActiveByWorkspaceState] = useState(() => sharedActiveByWorkspace)
+  const active = activeByWorkspace[workspaceKind] || 'main'
+  const setActive = useCallback(
+    (next) => {
+      setActiveByWorkspaceState((prev) => {
+        if (prev[workspaceKind] === next) return prev
+        const updated = { ...prev, [workspaceKind]: next }
+        sharedActiveByWorkspace = updated
+        return updated
+      })
+    },
+    [workspaceKind],
+  )
+  const [sessions, setSessionsState] = useState(() => sharedAgentSessions)
+  const setSessions = useCallback((updater) => {
+    setSessionsState((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater
+      sharedAgentSessions = next
+      return next
+    })
+  }, [])
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [primaryMeta, setPrimaryMeta] = useState({
     sessionId: '',
@@ -104,7 +131,7 @@ export function AgentWorkspace({
     paperTitleById: null,
   })
   const drawerToggleRef = useRef(null)
-  const current = active === 'main' && catalogPage ? 'catalog' : active
+  const current = !isPersonal && active === 'main' && catalogPage ? 'catalog' : active
   const [fileError, setFileError] = useState('')
   const previousHistory = useRef('')
 
@@ -152,23 +179,27 @@ export function AgentWorkspace({
     setSessions((old) => (old.catalog ? old : { ...old, catalog }))
   }, [chat.open, current, page.root, sessions.catalog])
 
-  // Close drawer whenever the chat window itself is minimized.
+  // Close drawer whenever the chat window itself is minimized or workspace switches.
   useEffect(() => {
     if (!chat.open) setDrawerOpen(false)
   }, [chat.open])
+  useEffect(() => {
+    setDrawerOpen(false)
+  }, [workspaceKind])
 
   const select = useCallback(
     (kind, fresh = false) => {
-      if (kind !== 'main' && (fresh || !sessions[kind])) {
+      const storageKind = isPersonal && kind === 'general' ? 'personal-general' : kind
+      if (storageKind !== 'main' && (fresh || !sessions[storageKind])) {
         if (!page.root) return
-        const id = 'library-' + kind + '-' + crypto.randomUUID()
-        setSessions((old) => ({ ...old, [kind]: { id, root: page.root } }))
+        const id = 'library-' + storageKind + '-' + crypto.randomUUID()
+        setSessions((old) => ({ ...old, [storageKind]: { id, root: page.root } }))
       }
       setFileError('')
-      setActive(kind)
+      setActive(storageKind)
       chat.show()
     },
-    [page.root, sessions, chat],
+    [isPersonal, page.root, sessions, setActive, chat],
   )
 
   const registerSearchChat = useCallback(
@@ -220,18 +251,19 @@ export function AgentWorkspace({
 
   const handleNewGeneral = useCallback(() => {
     if (!page.root) return
-    const id = 'library-general-' + crypto.randomUUID()
-    setSessions((old) => ({ ...old, general: { id, root: page.root } }))
+    const targetKind = isPersonal ? 'personal-general' : 'general'
+    const id = 'library-' + targetKind + '-' + crypto.randomUUID()
+    setSessions((old) => ({ ...old, [targetKind]: { id, root: page.root } }))
     setFileError('')
-    setActive('general')
+    setActive(targetKind)
     chat.show()
-  }, [page.root, chat])
+  }, [isPersonal, page.root, setActive, chat])
 
   const handleSelectHistorySession = useCallback(
     (id, meta) => {
       setFileError('')
       if (!meta) return
-      if (['catalog', 'general', 'search', 'add', 'organize'].includes(meta.kind)) {
+      if (['catalog', 'general', 'personal-general', 'search', 'add', 'organize'].includes(meta.kind)) {
         setSessions((old) => ({ ...old, [meta.kind]: { id, existing: true, root: page.root } }))
         setActive(meta.kind === 'catalog' && catalogPage ? 'main' : meta.kind)
         chat.show()
@@ -243,7 +275,7 @@ export function AgentWorkspace({
         chat.show()
       }
     },
-    [page.root, catalogPage, chat],
+    [page.root, catalogPage, setActive, chat],
   )
 
   const handleArchivedCurrent = useCallback(() => {
@@ -257,13 +289,18 @@ export function AgentWorkspace({
 
   const route = (e) => routeChatFiles(e, setFileError)
 
-  const tabEntries = {
-    main: page.primaryLabel || '论文库对话',
-    ...(!catalogPage && active === 'catalog' && sessions.catalog ? { catalog: '论文库对话' } : {}),
-    ...(sessions.search ? { search: '检索对话' } : {}),
-    general: '自由对话',
-    ...taskTitles,
-  }
+  const tabEntries = isPersonal
+    ? {
+        main: page.primaryLabel || '个人管家',
+        'personal-general': '自由对话',
+      }
+    : {
+        main: page.primaryLabel || '论文库对话',
+        ...(!catalogPage && active === 'catalog' && sessions.catalog ? { catalog: '论文库对话' } : {}),
+        ...(sessions.search ? { search: '检索对话' } : {}),
+        general: '自由对话',
+        ...taskTitles,
+      }
 
   return (
     <Agent.Provider
@@ -277,9 +314,10 @@ export function AgentWorkspace({
       }}
     >
       <div
-        className={'lw-root' + (legacy ? '' : ' rd-root')}
+        className={'lw-root' + (legacy ? '' : ' rd-root') + (isPersonal ? ' pmw-root' : '')}
         data-library-workspace
-        data-research-desk={legacy ? undefined : true}
+        data-personal-workspace={isPersonal || undefined}
+        data-research-desk={legacy || isPersonal ? undefined : true}
         data-agent-docked={chat.docked || undefined}
         style={{ '--lw-chat': chat.width + 'px' }}
         onDragEnterCapture={route}
@@ -291,6 +329,7 @@ export function AgentWorkspace({
         <div className="lw-agent-surface">
           <ChatPanel
             chat={chat}
+            titleLabel={isPersonal ? '个人管家' : '研究助手'}
             drawerOpen={drawerOpen}
             leading={
               <div className="lw-chat-leading">
@@ -301,7 +340,7 @@ export function AgentWorkspace({
                   aria-label="会话列表"
                   aria-expanded={drawerOpen}
                   aria-pressed={drawerOpen}
-                  title={drawerOpen ? '收起会话列表' : '打开 Library 会话列表'}
+                  title={drawerOpen ? '收起会话列表' : '打开会话列表'}
                   onClick={() => setDrawerOpen((v) => !v)}
                 >
                   <HeaderGlyph kind="sessions" />
@@ -325,7 +364,7 @@ export function AgentWorkspace({
                     key={kind}
                     type="button"
                     aria-pressed={active === kind}
-                    title={kind === 'general' ? sessionHints.general : undefined}
+                    title={kind === 'general' || kind === 'personal-general' ? sessionHints.general : undefined}
                     disabled={kind !== 'main' && !page.root}
                     onClick={() => select(kind)}
                   >
@@ -338,6 +377,7 @@ export function AgentWorkspace({
               <SessionDrawer
                 open={drawerOpen}
                 onClose={closeDrawer}
+                workspaceKind={workspaceKind}
                 ctx={ctx}
                 useSessions={useSessions}
                 useWorkspaces={useWorkspaces}
@@ -367,26 +407,29 @@ export function AgentWorkspace({
             {current === 'catalog' && !sessions.catalog && chat.open && (
               <p role="status">正在连接论文库对话…</p>
             )}
-            {Object.entries(sessions).map(([kind, session]) => (
-              <div
-                key={session.id}
-                className="lw-conversation-pane"
-                data-conversation-kind={kind}
-                hidden={current !== kind}
-              >
-                {sessionHints[kind] && (
-                  <div className="lw-task-context">
-                    <span title={sessionHints[kind]}>{sessionHints[kind]}</span>
-                    {kind === 'add' && <PromptPin id="queue.add" label="新增待读 Prompt" />}
-                    {kind === 'organize' && <PromptPin id="queue.organize" label="整理笔记 Prompt" />}
-                    <button type="button" disabled={!page.root} onClick={() => select(kind, true)}>
-                      新建会话
-                    </button>
-                  </div>
-                )}
-                <AgentConversation {...{ ctx, SessionProvider, renderSlot, session }} />
-              </div>
-            ))}
+            {Object.entries(sessions).map(([kind, session]) => {
+              const hint = sessionHints[kind === 'personal-general' ? 'general' : kind]
+              return (
+                <div
+                  key={session.id}
+                  className="lw-conversation-pane"
+                  data-conversation-kind={kind}
+                  hidden={current !== kind}
+                >
+                  {hint && (
+                    <div className="lw-task-context">
+                      <span title={hint}>{hint}</span>
+                      {kind === 'add' && <PromptPin id="queue.add" label="新增待读 Prompt" />}
+                      {kind === 'organize' && <PromptPin id="queue.organize" label="整理笔记 Prompt" />}
+                      <button type="button" disabled={!page.root} onClick={() => select(kind, true)}>
+                        新建会话
+                      </button>
+                    </div>
+                  )}
+                  <AgentConversation {...{ ctx, SessionProvider, renderSlot, session, chatSlot }} />
+                </div>
+              )
+            })}
           </ChatPanel>
         </div>
       </div>
@@ -394,7 +437,14 @@ export function AgentWorkspace({
   )
 }
 
-export function AgentConversation({ session, ctx, SessionProvider, renderSlot, pendingContext = false }) {
+export function AgentConversation({
+  session,
+  ctx,
+  SessionProvider,
+  renderSlot,
+  chatSlot = 'library.agent-chat',
+  pendingContext = false,
+}) {
   const { id, existing, root } = session
   const [ref, setRef] = useState(null),
     [error, setError] = useState(''),
@@ -437,7 +487,7 @@ export function AgentConversation({ session, ctx, SessionProvider, renderSlot, p
           </button>
         </div>
       ) : ref ? (
-        <SessionProvider session={ref}>{renderSlot('library.agent-chat', {})}</SessionProvider>
+        <SessionProvider session={ref}>{renderSlot(chatSlot, {})}</SessionProvider>
       ) : (
         <p>正在连接 Agent 会话…</p>
       )}

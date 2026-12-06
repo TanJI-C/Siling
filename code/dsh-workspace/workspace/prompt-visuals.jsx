@@ -691,6 +691,58 @@ function SurveyScreen({ slotsById, activeId, compact, onSelect }) {
   )
 }
 
+function PersonalScreen({ slotsById, activeId, compact, onSelect }) {
+  return (
+    <div className="pm-mock-window" aria-label="个人管理工作区界面示意图">
+      <div className="pm-mock-topbar">
+        <div className="pm-mock-nav">
+          <span className="pm-mock-navitem">普通对话</span>
+          <span className="pm-mock-navitem">Library</span>
+          <span className="pm-mock-navitem" data-active="true">个人管理</span>
+          <span className="pm-mock-navitem" data-active="true">今日</span>
+          <span className="pm-mock-navitem">事项与承诺</span>
+          <span className="pm-mock-navitem">订阅与生活</span>
+          <span className="pm-mock-navitem">目标与防偏航</span>
+        </div>
+        <div className="pm-mock-toptools">
+          <span className="pm-mock-ghost-btn">⚙ 设置</span>
+        </div>
+      </div>
+      <div className="pm-mock-body pm-mock-body-split">
+        <div className="pm-mock-main">
+          <div className="pm-mock-list">
+            <div className="pm-mock-cardline">
+              <b>今日日程 & 聚焦（≤3 项） · 承诺与等待雷达</b>
+              <small>所有 AI 随手记、晨晚规划与拆解提案统一经右下角「个人管家」进入</small>
+            </div>
+            <div className="pm-mock-cardline">
+              <b>账户订阅月均支出 & 主线目标防偏航</b>
+              <small>联动 Library 近 7 天日志活跃度、停滞天数与 7 天精力节律</small>
+            </div>
+          </div>
+        </div>
+        <aside className="pm-mock-assistant">
+          <div className="pm-mock-assistant-head">右下角持久「个人管家」（与 Library 共用同一窗口）</div>
+          <Hotspot
+            id="personal.chat"
+            activeId={activeId}
+            compact={compact}
+            slotsById={slotsById}
+            onSelect={onSelect}
+            className="pm-hotspot-block"
+            badge="实时快照注入"
+          >
+            个人管家 · 随手记 / 晨晚规划 / 防偏航
+          </Hotspot>
+          <div className="pm-mock-chatbox">
+            <p>支持随手记、账单识别、晨间规划、晚间收尾与防偏航体检，提案卡片推送主区一键采纳。</p>
+          </div>
+        </aside>
+      </div>
+    </div>
+  )
+}
+
 export function ScreenCanvas({ screenId, slots, activeId, compact = false, onSelect }) {
   const slotsById = useMemo(() => new Map((slots || []).map((s) => [s.id, s])), [slots])
   const props = { slotsById, activeId, compact, onSelect }
@@ -701,6 +753,7 @@ export function ScreenCanvas({ screenId, slots, activeId, compact = false, onSel
   if (screenId === 'notes') return <NotesScreen {...props} />
   if (screenId === 'news') return <NewsScreen {...props} />
   if (screenId === 'survey') return <SurveyScreen {...props} />
+  if (screenId === 'personal') return <PersonalScreen {...props} />
   return <CatalogScreen {...props} />
 }
 

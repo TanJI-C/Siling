@@ -3,18 +3,20 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 export const PAPER_SESSION_RE = /^library-paper-([a-f0-9]{24})(?:-([a-f0-9-]{36}))?$/
 
 const KIND_META = {
-  paper: { label: '论文', titleFallback: '论文讨论' },
-  catalog: { label: '论文库', titleFallback: '论文库对话' },
-  general: { label: '自由', titleFallback: '自由对话' },
-  journal: { label: '日志', titleFallback: '日志对话' },
-  notes: { label: '笔记', titleFallback: '笔记对话' },
-  news: { label: '资讯', titleFallback: '资讯对话' },
-  clip: { label: '剪藏', titleFallback: '剪藏对话' },
-  meeting: { label: '会议', titleFallback: '会议助手' },
-  survey: { label: '调研', titleFallback: '深度调研' },
-  search: { label: '检索', titleFallback: '检索对话' },
-  add: { label: '待读', titleFallback: '新增待读' },
-  organize: { label: '整理', titleFallback: '整理笔记' },
+  paper: { workspace: 'library', label: '论文', titleFallback: '论文讨论' },
+  catalog: { workspace: 'library', label: '论文库', titleFallback: '论文库对话' },
+  general: { workspace: 'library', label: '自由', titleFallback: '自由对话' },
+  journal: { workspace: 'library', label: '日志', titleFallback: '日志对话' },
+  notes: { workspace: 'library', label: '笔记', titleFallback: '笔记对话' },
+  news: { workspace: 'library', label: '资讯', titleFallback: '资讯对话' },
+  clip: { workspace: 'library', label: '剪藏', titleFallback: '剪藏对话' },
+  meeting: { workspace: 'library', label: '会议', titleFallback: '会议助手' },
+  survey: { workspace: 'library', label: '调研', titleFallback: '深度调研' },
+  search: { workspace: 'library', label: '检索', titleFallback: '检索对话' },
+  add: { workspace: 'library', label: '待读', titleFallback: '新增待读' },
+  organize: { workspace: 'library', label: '整理', titleFallback: '整理笔记' },
+  personal: { workspace: 'personal', label: '管家', titleFallback: '个人管家' },
+  'personal-general': { workspace: 'personal', label: '自由', titleFallback: '个人自由对话' },
 }
 
 export function classifyLibrarySession(id) {
@@ -28,8 +30,15 @@ export function classifyLibrarySession(id) {
       ...KIND_META.paper,
     }
   }
+  const pg = /^library-personal-general-([a-f0-9-]{36})$/.exec(id)
+  if (pg) {
+    return {
+      kind: 'personal-general',
+      ...KIND_META['personal-general'],
+    }
+  }
   const m =
-    /^library-(catalog|general|journal|notes|news|clip|meeting|survey|search|add|organize)-([a-f0-9-]{36})$/.exec(id)
+    /^library-(catalog|general|journal|notes|news|clip|meeting|survey|personal|search|add|organize)-([a-f0-9-]{36})$/.exec(id)
   if (!m) return null
   return {
     kind: m[1],
@@ -109,6 +118,7 @@ function DrawerIcon({ name, size = 14 }) {
 export function SessionDrawer({
   open,
   onClose,
+  workspaceKind = 'library',
   ctx,
   useSessions,
   useWorkspaces,
@@ -147,6 +157,11 @@ export function SessionDrawer({
   )
 
   useEffect(() => {
+    setScope('all')
+    setQuery('')
+  }, [workspaceKind])
+
+  useEffect(() => {
     if (!open) {
       setEditingId('')
       setActionError('')
@@ -163,7 +178,7 @@ export function SessionDrawer({
     const consider = (id) => {
       if (!id || seen.has(id)) return
       const meta = classifyLibrarySession(id)
-      if (!meta) return
+      if (!meta || meta.workspace !== workspaceKind) return
       seen.add(id)
       const row = byId[id] || { id, blank: true, running: false, updatedAt: Date.now() }
       const archived = archivedSet.has(id)
@@ -192,7 +207,7 @@ export function SessionDrawer({
       return b.updatedAt - a.updatedAt
     })
     return list
-  }, [sessionState, archivedSet, pinnedSet, activeSessionId, paperTitleById])
+  }, [sessionState, archivedSet, pinnedSet, activeSessionId, paperTitleById, workspaceKind])
 
   const archivedCount = useMemo(() => allRows.filter((item) => item.archived).length, [allRows])
 
@@ -272,7 +287,7 @@ export function SessionDrawer({
       <section
         ref={drawerRef}
         className="lw-session-drawer"
-        aria-label="研究助手会话列表"
+        aria-label={workspaceKind === 'personal' ? '个人管家会话列表' : '研究助手会话列表'}
         onKeyDown={(e) => {
           if (e.key === 'Escape' && !editingId) {
             e.preventDefault()
@@ -307,7 +322,7 @@ export function SessionDrawer({
             <DrawerIcon name="plus" size={14} />
             <span>{newActionLabel || '新建当前对话'}</span>
           </button>
-          {currentScope?.kind !== 'general' && (
+          {currentScope?.kind !== 'general' && currentScope?.kind !== 'personal-general' && (
             <button
               type="button"
               className="lw-session-create-secondary"
@@ -329,7 +344,7 @@ export function SessionDrawer({
           <input
             ref={searchRef}
             type="search"
-            aria-label="搜索 Library 会话"
+            aria-label={workspaceKind === 'personal' ? '搜索个人管家会话' : '搜索 Library 会话'}
             placeholder="搜索会话标题或类型…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -343,7 +358,7 @@ export function SessionDrawer({
               aria-pressed={scope === 'all'}
               onClick={() => setScope('all')}
             >
-              全部 Library
+              {workspaceKind === 'personal' ? '全部个人管理' : '全部 Library'}
             </button>
             <button
               type="button"
@@ -368,7 +383,9 @@ export function SessionDrawer({
                 ? '没有匹配的会话。'
                 : scope === 'current'
                   ? '当前视图还没有其他历史会话，点上方按钮新建。'
-                  : '还没有 Library 历史会话，直接开始对话或点上方新建。'}
+                  : workspaceKind === 'personal'
+                    ? '还没有个人管家历史会话，直接开始对话或点上方新建。'
+                    : '还没有 Library 历史会话，直接开始对话或点上方新建。'}
             </p>
           ) : (
             visibleRows.map((item) => (

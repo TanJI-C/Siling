@@ -24,6 +24,8 @@ export function WorkspaceIcon({ kind, size = 14 }) {
         <path d="M4.5 6.5h6v5h-6zm9 0h6v5h-6zm-9 7.5h6v5h-6zm9 2.5h6M16.5 13.5v6" />
       ) : kind === 'mail' ? (
         <path d="M3.5 6.5h17v11h-17z M4 7l8 5.8L20 7" />
+      ) : kind === 'personal' ? (
+        <path d="M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17Zm3.2 5.3-1.9 4.5-4.5 1.9 1.9-4.5 4.5-1.9Z" />
       ) : (
         <path d="M4.5 5.5h15v10.5H9.5l-5 3.5V5.5Z M8.5 9.5h7 M8.5 12.5h4.5" />
       )}
@@ -84,7 +86,7 @@ export function SettingsIcon({ size = 14 }) {
   )
 }
 
-export function WorkspaceSwitcher({ active, onOrdinary, onLibrary, onAgents, onMail, mailUnread = 0, compact = false }) {
+export function WorkspaceSwitcher({ active, onOrdinary, onLibrary, onAgents, onMail, onPersonal, mailUnread = 0, compact = false }) {
   return (
     <div
       className={'lw-ws-switch' + (compact ? ' lw-ws-switch-compact' : '')}
@@ -133,6 +135,18 @@ export function WorkspaceSwitcher({ active, onOrdinary, onLibrary, onAgents, onM
         >
           <WorkspaceIcon kind="mail" size={13} />
           <span>邮件{mailUnread > 0 ? ` (${mailUnread > 99 ? '99+' : mailUnread})` : ''}</span>
+        </button>
+      )}
+      {onPersonal && (
+        <button
+          type="button"
+          className="lw-ws-option"
+          aria-pressed={active === 'personal'}
+          title="切换到个人管理工作区（日程、承诺、订阅、生活事务与目标防偏航）"
+          onClick={active === 'personal' ? undefined : onPersonal}
+        >
+          <WorkspaceIcon kind="personal" size={13} />
+          <span>个人管理</span>
         </button>
       )}
     </div>
