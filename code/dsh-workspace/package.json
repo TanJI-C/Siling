@@ -15,10 +15,16 @@
     "@lezer/highlight": "^1.2.5",
     "@milkdown/crepe": "^7.23.1",
     "diff": "^8.0.4",
+    "dompurify": "^3.5.1",
+    "imapflow": "^2.12.2",
     "katex": "^0.19.1",
     "markdown-it": "^14.1.0",
+    "nodemailer": "^10.6.3",
     "pdfjs-dist": "^6.5.438",
+    "postal-mime": "^4.2.1",
     "proper-lockfile": "^4.1.2",
+    "sanitize-html": "^2.18.2",
+    "turndown": "^7.2.5",
     "yaml": "^2.9.0"
   },
   "devDependencies": {

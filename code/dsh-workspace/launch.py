@@ -137,13 +137,18 @@ def main():
             subprocess.run(["npm","ci","--no-audit","--no-fund"],cwd=PLUGIN,env=env,check=True)
         subprocess.run(["npm","run","build"],cwd=PLUGIN,env=env,check=True)
         overlay = runtime / "library.patch.yml"
-        overlay.write_text(json.dumps([{"id":"ui-settings-models","config":{"credentialOnboarding":False}},{"insert":[
+        plugins = [
             {"id":"library-paper-index","name":str(PLUGIN/"paper-index/index.mjs"),"config":{"root":str(library),"api":api}},
             {"id":"library-research-workspace","name":str(PLUGIN/"workspace/index.mjs")},
             {"id":"unified-agent-hub","name":str(PLUGIN/"agent-hub/index.mjs"),"config":{"defaultCwd":str(CHECKOUT)}},
             {"id":"unified-agent-codex","name":str(PLUGIN/"agent-plugins/codex/index.mjs")},
             {"id":"unified-agent-antigravity","name":str(PLUGIN/"agent-plugins/antigravity/index.mjs")},
-            {"id":"unified-agent-chatgpt-web","name":str(PLUGIN/"agent-plugins/chatgpt-web/index.mjs")}]}],ensure_ascii=False))
+            {"id":"library-mail-hub","name":str(PLUGIN/"mail-hub/index.mjs"),"config":{"libraryRoot":str(library)}},
+        ]
+        chatgpt_web_plugin = PLUGIN / "agent-plugins/chatgpt-web/index.mjs"
+        if chatgpt_web_plugin.is_file():
+            plugins.append({"id":"unified-agent-chatgpt-web","name":str(chatgpt_web_plugin)})
+        overlay.write_text(json.dumps([{"id":"ui-settings-models","config":{"credentialOnboarding":False}},{"insert":plugins}],ensure_ascii=False))
         env["DSH_HOME"] = str(runtime/"harness")
         server = start(["pnpm","dsh","--patch",str(overlay),"--profile","web","--no-open","--host","127.0.0.1","--port",str(args.port)],
                        args.dsh, env, log)
