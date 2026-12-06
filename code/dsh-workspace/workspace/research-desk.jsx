@@ -1793,7 +1793,7 @@ function Reading({
     </>
   )
 }
-export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, SessionProvider, renderSlot }) {
+export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgents, SessionProvider, renderSlot }) {
   const [cards, setCards] = useState(null),
     [error, setError] = useState(''),
     [folder, setFolder] = useState(''),
@@ -2214,7 +2214,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, Session
   return (
     <>
       <header className="lw-top rd-catalog-bar">
-        <WorkspaceSwitcher active="library" onOrdinary={ordinary} onLibrary={() => {}} compact />
+        <WorkspaceSwitcher active="library" onOrdinary={ordinary} onLibrary={() => {}} onAgents={onAgents} compact />
         <nav className="lw-nav" aria-label="论文库导航">
           {stages.map((f) => (
             <button key={f} aria-current={section === 'papers' && !id && stage === f ? 'page' : undefined} onClick={() => home(f)}>

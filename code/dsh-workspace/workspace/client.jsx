@@ -6,6 +6,8 @@ import { ReadingList } from './queue-view.jsx'
 import { AgentWorkspace, PrimaryConversation, libraryChatKind, useAgentPage } from './agent-workspace.jsx'
 import { PromptInspectorProvider } from './prompt-inspector.jsx'
 import { SettingsIcon, WorkspaceFrame, WorkspaceIcon, WorkspaceSwitcher, openDshSettings } from './workbench.jsx'
+import { UnifiedAgentWorkspace } from './uaw-workspace.jsx'
+import { prefetchUawBootstrap } from './uaw-api.mjs'
 import { diffLines } from 'diff'
 
 async function request(session, op, options = {}, signal) {
@@ -351,7 +353,7 @@ function Review({ state, act, busy, savedNote }) {
     </>
   )
 }
-function Workbench({ binding, ctx, insertQuestion, connect, chat, connected, modern, ordinary }) {
+function Workbench({ binding, ctx, insertQuestion, connect, chat, connected, modern, ordinary, onAgents }) {
   const [data, setData] = useState(null),
     [extra, setExtra] = useState(null),
     [error, setError] = useState(''),
@@ -440,7 +442,7 @@ function Workbench({ binding, ctx, insertQuestion, connect, chat, connected, mod
     <>
       <header className="lw-top">
         <div className="lw-brand">
-          <WorkspaceSwitcher active="library" onOrdinary={ordinary} onLibrary={() => {}} compact />
+          <WorkspaceSwitcher active="library" onOrdinary={ordinary} onLibrary={() => {}} onAgents={onAgents} compact />
           <strong>Library Workspace</strong>
           <button onClick={modern}>返回论文库</button>
         </div>
@@ -628,10 +630,27 @@ const isClipSectionRequest = () => {
     return false
   }
 }
+const isLibraryWorkspaceRequest = () => {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    return params.get('workspace') === 'library' || window.location.hash === '#workspace=library'
+  } catch {
+    return false
+  }
+}
+const isAgentsWorkspaceRequest = () => {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    return params.get('workspace') === 'agents' || window.location.hash === '#workspace=agents'
+  } catch {
+    return false
+  }
+}
 export const inject = ['slots', 'uiWorkspace', 'workspaces', 'layout', 'sessions', 'modelDirectories']
 export function apply(ctx) {
   const guest = browserId()
   const panel = 'library-workspace'
+  const agentsPanel = 'unified-agent-workspace'
   const resumeKey = 'library.workspace.resume'
   const lastModeKey = 'library.workspace.lastMode'
   const modeKey = (id) => 'library.workspace.mode.' + id
@@ -655,12 +674,36 @@ export function apply(ctx) {
     if (active) document.documentElement.dataset.libraryWorkspaceActive = 'true'
     else delete document.documentElement.dataset.libraryWorkspaceActive
   }
+  const syncWorkspaceHash = (mode) => {
+    if (isClipPopup()) return
+    try {
+      const curHash = window.location.hash || ''
+      if (mode === 'library' && (curHash === '#section=clip' || curHash === '#library-clip')) return
+      const nextHash =
+        mode === 'agents'
+          ? '#workspace=agents'
+          : mode === 'library'
+            ? '#workspace=library'
+            : curHash === '#workspace=agents' || curHash === '#workspace=library'
+              ? ''
+              : curHash
+      if (curHash === nextHash) return
+      window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}${nextHash}`)
+    } catch {
+      // Ignore history restrictions
+    }
+  }
   // A blank Session can be reused by DSH's New Session command. Only restore
   // its desk on a page reload, never just because its id was seen before.
   let resume = sessionStorage.getItem(resumeKey)
-  const wantsInitialLibrary =
-    isClipPopup() || isClipSectionRequest() || readLastMode() === 'library'
-  let autoRestored = !wantsInitialLibrary
+  const initialMode =
+    isClipPopup() || isClipSectionRequest() || isLibraryWorkspaceRequest()
+      ? 'library'
+      : isAgentsWorkspaceRequest()
+        ? 'agents'
+        : readLastMode()
+  const wantsInitialCustom = initialMode === 'library' || initialMode === 'agents'
+  let autoRestored = !wantsInitialCustom
   const openDesk = (id, { restore = false, remember = true } = {}) => {
     resume = null
     autoRestored = true
@@ -675,7 +718,16 @@ export function apply(ctx) {
     if (remember) saveLastMode('library')
     sessionStorage.setItem(resumeKey, id || guest)
     syncShellChrome(true)
+    syncWorkspaceHash('library')
     ctx.layout.selectPanel(panel)
+  }
+  const openAgents = ({ remember = true } = {}) => {
+    resume = null
+    autoRestored = true
+    if (remember) saveLastMode('agents')
+    syncShellChrome(true)
+    syncWorkspaceHash('agents')
+    ctx.layout.selectPanel(agentsPanel)
   }
   const ordinary = (id) => {
     resume = null
@@ -685,40 +737,67 @@ export function apply(ctx) {
     saveLastMode('ordinary')
     if (id) localStorage.setItem(modeKey(id), 'chat')
     syncShellChrome(false)
+    syncWorkspaceHash('ordinary')
     ctx.layout.selectPanel(null)
   }
   let previousPanel = ctx.layout.panelInfo.getSnapshot().activePanelId
-  syncShellChrome(previousPanel === panel || wantsInitialLibrary)
+  syncShellChrome(previousPanel === panel || previousPanel === agentsPanel || wantsInitialCustom)
   ctx.effect(() => {
     const unsubscribe = ctx.layout.panelInfo.subscribe(() => {
       const current = ctx.layout.panelInfo.getSnapshot().activePanelId
-      syncShellChrome(current === panel)
-      if (previousPanel === panel && current !== panel) {
+      const isCustom = current === panel || current === agentsPanel
+      syncShellChrome(isCustom)
+      if ((previousPanel === panel || previousPanel === agentsPanel) && !isCustom) {
         resume = null
         sessionStorage.removeItem(resumeKey)
-        if (current === null) saveLastMode('ordinary')
+        if (current === null) {
+          saveLastMode('ordinary')
+          syncWorkspaceHash('ordinary')
+        }
       } else if (current === panel) {
         autoRestored = true
         saveLastMode('library')
+        syncWorkspaceHash('library')
+      } else if (current === agentsPanel) {
+        autoRestored = true
+        saveLastMode('agents')
+        syncWorkspaceHash('agents')
       }
       previousPanel = current
     })
+    const onHashChange = () => {
+      const current = ctx.layout.panelInfo.getSnapshot().activePanelId
+      if (isAgentsWorkspaceRequest() && current !== agentsPanel) {
+        openAgents()
+      } else if (isLibraryWorkspaceRequest() && current !== panel) {
+        openDesk(null, { restore: true })
+      }
+    }
+    window.addEventListener('hashchange', onHashChange)
+    const prefetchTimer = isClipPopup()
+      ? null
+      : setTimeout(() => {
+          void prefetchUawBootstrap().catch(() => {})
+        }, 80)
     return () => {
+      if (prefetchTimer) clearTimeout(prefetchTimer)
+      window.removeEventListener('hashchange', onHashChange)
       unsubscribe()
       syncShellChrome(false)
     }
   })
   // Auto-open Quick Clip floating panel (?view=clip), clip tab (#section=clip),
-  // or restore the user's last opened Library workspace across reloads/new tabs.
-  if (wantsInitialLibrary) {
+  // agents deep link (?workspace=agents), or restore the user's last opened workspace.
+  if (wantsInitialCustom) {
     if (isClipSectionRequest()) {
       sessionStorage.setItem('library.pendingSection', 'clip')
     }
+    const targetPanel = initialMode === 'agents' ? agentsPanel : panel
     const tryAutoOpen = () => {
       if (autoRestored) return true
       try {
         syncShellChrome(true)
-        ctx.layout.selectPanel(panel)
+        ctx.layout.selectPanel(targetPanel)
         autoRestored = true
         return true
       } catch {
@@ -747,13 +826,14 @@ export function apply(ctx) {
             active="ordinary"
             onOrdinary={() => {}}
             onLibrary={() => openDesk(sessionId, { restore: true })}
+            onAgents={() => openAgents()}
             compact
           />
         )
       },
     ),
   )
-  // Also expose Library Workspace inside DSH's native sidebar panel list (visible in Ordinary / Plugins / Schedules).
+  // Also expose Library Workspace and Unified Agent Workspace inside DSH's native sidebar panel list.
   ctx.slots.inject('sidebar.panellist', () =>
     ctx.slots.register(
       {
@@ -764,6 +844,19 @@ export function apply(ctx) {
       },
       function LibrarySidebarPanelIcon({ size = 16 }) {
         return <WorkspaceIcon kind="library" size={size} />
+      },
+    ),
+  )
+  ctx.slots.inject('sidebar.panellist', () =>
+    ctx.slots.register(
+      {
+        name: 'sidebar.panellist',
+        id: agentsPanel,
+        order: -9,
+        label: 'Agent 工作台',
+      },
+      function AgentsSidebarPanelIcon({ size = 16 }) {
+        return <WorkspaceIcon kind="agents" size={size} />
       },
     ),
   )
@@ -826,7 +919,8 @@ export function apply(ctx) {
             return
           }
           if (!autoRestored) {
-            openDesk(sessionId, { restore: true })
+            if (initialMode === 'agents') openAgents()
+            else openDesk(sessionId, { restore: true })
             return
           }
           if (sessionId && !ctx.sessions.retainInfo(sessionId).getSnapshot().retainedBy.mainView) return
@@ -909,12 +1003,74 @@ export function apply(ctx) {
                   binding={guest}
                   ctx={ctx}
                   ordinary={() => ordinary(sessionId)}
+                  onAgents={() => openAgents()}
                   SessionProvider={props.SessionProvider}
                   renderSlot={props.renderSlot}
                 />
               )}
             </AgentWorkspace>
           </PromptInspectorProvider>
+        )
+      },
+    ),
+  )
+  // Independent Unified Agent Workspace panel (completely isolated from Library floating chat).
+  // Register the `main` panel key so `ctx.layout.selectPanel(agentsPanel)` stays authoritative,
+  // while keeping `<UnifiedAgentWorkspace>` persistently mounted in `shell.overlay` (hidden via
+  // CSS `display: none` once first mounted) so switching between Library and Agent 工作台 is
+  // instantaneous (<16ms) with zero reload spinner or lost session/SSE state.
+  ctx.slots.inject('main', () =>
+    ctx.slots.register(
+      {
+        name: 'main',
+        key: agentsPanel,
+      },
+      function UnifiedAgentsPanelPlaceholder() {
+        return null
+      },
+    ),
+  )
+  ctx.slots.inject('shell.overlay', () =>
+    ctx.slots.register(
+      {
+        name: 'shell.overlay',
+        id: 'unified-agent-workspace-keepalive',
+        order: -100,
+      },
+      function UnifiedAgentsKeepAliveHost(props) {
+        const activePanelId = props.usePanelInfo((s) => s.activePanelId)
+        const sessionId = props.useSessions(
+          (s) => Object.values(s.byId).find((row) => row.retainedBy?.mainView > 0)?.id,
+        )
+        const isActive = activePanelId === agentsPanel
+        const [everMounted, setEverMounted] = useState(isActive)
+        useEffect(() => {
+          if (isActive && !everMounted) setEverMounted(true)
+        }, [isActive, everMounted])
+        if (!everMounted) return null
+        return (
+          <div
+            className="uaw-keepalive-layer"
+            data-uaw-keepalive
+            data-uaw-active={isActive ? 'true' : 'false'}
+            aria-hidden={!isActive || undefined}
+            style={{
+              position: 'absolute',
+              inset: 0,
+              display: isActive ? 'flex' : 'none',
+              flexDirection: 'column',
+              background: 'var(--dsw-alias-bg-base)',
+              zIndex: 1,
+              pointerEvents: isActive ? 'auto' : 'none',
+            }}
+          >
+            <UnifiedAgentWorkspace
+              ctx={ctx}
+              isActive={isActive}
+              onOrdinary={() => ordinary(sessionId)}
+              onLibrary={() => openDesk(sessionId, { restore: true })}
+            />
+          </div>
         )
       },
     ),
@@ -969,6 +1125,7 @@ export function apply(ctx) {
           <Workbench
             ctx={ctx}
             ordinary={() => ordinary(sessionId)}
+            onAgents={() => openAgents()}
             modern={props.modern}
             key={connected ? sessionId : guest}
             binding={connected ? sessionId : guest}

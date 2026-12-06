@@ -1,0 +1,1280 @@
+/**
+ * Cordis Plugin: `unified-agent-antigravity`
+ *
+ * Native Google Antigravity CLI runtime plugin speaking the official
+ * `agy acp --stdio` (Agent Client Protocol JSON-RPC 2.0) + `agy usage --json`
+ * over local stdio or OpenSSH tunnel (`ssh -T`).
+ * Preserves native Google Account / Gemini Enterprise / AI Ultra authentication,
+ * real quota buckets, live model/thought_level/mode configOptions, native
+ * sessions, slash commands, and interactive permission approvals.
+ */
+
+import { execFile } from 'node:child_process'
+import { access, readFile, stat } from 'node:fs/promises'
+import { constants as fsConstants } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+import { normalizeQuotaBucket, normalizeTurn } from '../../agent-hub/contract.mjs'
+import { enrichedEnv, JsonRpcClient, shellQuote, spawnStdioProcess } from '../../agent-hub/jsonrpc.mjs'
+
+const execFileAsync = promisify(execFile)
+
+export const name = 'unified-agent-antigravity'
+export const inject = ['agentHub']
+
+async function isExecutable(filePath) {
+  if (!filePath) return false
+  try {
+    await access(filePath, fsConstants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function detectDefaultAppDataDir() {
+  // Official Antigravity Desktop / IDE stores native conversations under `~/.gemini/antigravity`,
+  // whereas bare `agy acp` defaults to `~/.gemini/antigravity-cli`. Prefer the shared native
+  // `antigravity` directory when present so existing IDE sessions and new UAW sessions stay unified.
+  try {
+    const convStat = await stat(join(homedir(), '.gemini', 'antigravity', 'conversations'))
+    if (convStat.isDirectory()) return 'antigravity'
+  } catch {
+    // Fall back to checking brain directory
+  }
+  try {
+    const brainStat = await stat(join(homedir(), '.gemini', 'antigravity', 'brain'))
+    if (brainStat.isDirectory()) return 'antigravity'
+  } catch {
+    // Fall back to CLI default (`antigravity-cli`)
+  }
+  return ''
+}
+
+export async function discoverAgyBinary(overridePath = '') {
+  if (overridePath && (await isExecutable(overridePath))) return overridePath
+
+  const defaultLocal = join(homedir(), '.local', 'bin', 'agy')
+  if (await isExecutable(defaultLocal)) return defaultLocal
+
+  try {
+    const { stdout } = await execFileAsync('which', ['agy'], { env: enrichedEnv(), timeout: 3000 })
+    const found = stdout.trim().split(/\r?\n/)[0]
+    if (found && (await isExecutable(found))) return found
+  } catch {
+    // Not in PATH
+  }
+  return ''
+}
+
+function parseAgyUsageJson(raw) {
+  let obj
+  try {
+    obj = typeof raw === 'string' ? JSON.parse(raw) : raw
+  } catch {
+    return null
+  }
+  const groups = obj?.command?.data?.groups
+  const buckets = []
+  if (Array.isArray(groups)) {
+    for (const g of groups) {
+      for (const b of Array.isArray(g.buckets) ? g.buckets : []) {
+        const rem = typeof b.remaining_fraction === 'number' ? b.remaining_fraction * 100 : null
+        const resetTime = b.reset_time && !String(b.reset_time).startsWith('1970-') ? b.reset_time : null
+        buckets.push(
+          normalizeQuotaBucket({
+            id: b.id || `${g.name}-${b.window}`,
+            group: g.name || 'Antigravity',
+            name: b.name || b.window || 'Quota',
+            window: b.window || '',
+            remainingPercent: rem,
+            resetsAt: resetTime,
+            description: b.description || '',
+          }),
+        )
+      }
+    }
+  }
+  return {
+    source: 'antigravity:agy usage --json',
+    description: obj?.command?.data?.description || '',
+    status: obj?.status || 'SUCCESS',
+    buckets,
+    updatedAt: new Date().toISOString(),
+  }
+}
+
+function normalizeAcpStatus(raw) {
+  const s = String(raw || '').toLowerCase()
+  if (s === 'in_progress' || s === 'pending' || s === 'running') return 'running'
+  if (s === 'failed' || s === 'error') return 'failed'
+  if (s === 'cancelled' || s === 'canceled') return 'interrupted'
+  return 'completed'
+}
+
+function extractAcpContentText(content) {
+  if (!content) return ''
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return content.map(extractAcpContentText).filter(Boolean).join('\n')
+  }
+  if (content.type === 'text' && typeof content.text === 'string') return content.text
+  if (content.type === 'content' && content.content) return extractAcpContentText(content.content)
+  if (content.type === 'diff') {
+    const path = content.path || ''
+    return `Diff (${path}):\n${content.newText || ''}`
+  }
+  if (content.type === 'terminal') return `[terminal: ${content.terminalId || ''}]`
+  return ''
+}
+
+function extractAcpToolDiffs(content) {
+  const list = Array.isArray(content) ? content : content ? [content] : []
+  const changes = []
+  for (const c of list) {
+    if (c?.type === 'diff' && c.path) {
+      const oldLines = String(c.oldText ?? '').split(/\r?\n/)
+      const newLines = String(c.newText ?? '').split(/\r?\n/)
+      const diffText = [
+        `--- a/${c.path}`,
+        `+++ b/${c.path}`,
+        ...oldLines.filter(Boolean).map((l) => `-${l}`),
+        ...newLines.filter(Boolean).map((l) => `+${l}`),
+      ].join('\n')
+      changes.push({
+        path: c.path,
+        kind: c.oldText ? 'modify' : 'add',
+        diff: diffText,
+        additions: newLines.filter(Boolean).length,
+        deletions: oldLines.filter(Boolean).length,
+      })
+    }
+  }
+  return changes
+}
+
+function parseAcpConfigOptions(configOptions = [], modelsPayload = null, modesPayload = null, fallbackModels = []) {
+  const optById = new Map()
+  for (const opt of Array.isArray(configOptions) ? configOptions : []) {
+    if (opt?.id) optById.set(opt.id, opt)
+  }
+
+  const modelOpt = optById.get('model')
+  const thoughtOpt = optById.get('thought_level')
+  const modeOpt = optById.get('mode')
+
+  let models = []
+  if (modelOpt && Array.isArray(modelOpt.options)) {
+    models = modelOpt.options.map((o) => ({
+      id: o.value,
+      name: o.name || o.value,
+      description: o.description || '',
+    }))
+  } else if (Array.isArray(modelsPayload?.availableModels)) {
+    models = modelsPayload.availableModels.map((m) => ({
+      id: m.modelId,
+      name: m.name || m.modelId,
+      description: m.description || '',
+    }))
+  } else if (fallbackModels.length) {
+    models = fallbackModels
+  }
+
+  const efforts = thoughtOpt && Array.isArray(thoughtOpt.options)
+    ? thoughtOpt.options.map((o) => ({ id: o.value, label: o.name || o.value, description: o.description || '' }))
+    : [
+        { id: 'low', label: 'Low' },
+        { id: 'medium', label: 'Medium' },
+        { id: 'high', label: 'High' },
+        { id: 'xhigh', label: 'Extra' },
+      ]
+
+  const modes = modeOpt && Array.isArray(modeOpt.options)
+    ? modeOpt.options.map((o) => ({ id: o.value, name: o.name || o.value, description: o.description || '' }))
+    : Array.isArray(modesPayload?.availableModes)
+      ? modesPayload.availableModes.map((m) => ({ id: m.id, name: m.name || m.id, description: m.description || '' }))
+      : [
+          { id: 'default', name: 'Default', description: 'Ask before edits and commands, per your permission settings.' },
+          { id: 'accept-edits', name: 'Accept edits', description: 'Approve file edits in the workspace without asking.' },
+          { id: 'auto', name: 'Auto', description: 'Approve edits and safe commands; ask before irreversible actions.' },
+          { id: 'plan', name: 'Plan', description: 'Plan carefully before executing a task.' },
+        ]
+
+  return {
+    source: 'antigravity:acp/configOptions',
+    current: {
+      model: modelOpt?.currentValue || modelsPayload?.currentModelId || models[0]?.id || '',
+      effort: thoughtOpt?.currentValue || 'high',
+      mode: modeOpt?.currentValue || modesPayload?.currentModeId || 'default',
+      sandbox: null,
+    },
+    models,
+    efforts,
+    modes,
+    sandboxes: [],
+    rawConfigOptions: configOptions,
+  }
+}
+
+export class AntigravityProvider {
+  constructor(config = {}) {
+    this.id = 'antigravity'
+    this.name = 'Antigravity'
+    this.shortName = 'Antigravity'
+    this.badge = 'AGY'
+    this.accent = '#4f7cff'
+    this.description = 'Google Antigravity 原生 CLI (`agy acp` JSON-RPC 2.0)，保留 Google AI Ultra / Enterprise 账号、实时配额、多模型与交互审批。'
+    this.protocol = 'acp/jsonrpc-2.0'
+    this.binaryOverride = config.binary || process.env.UAW_AGY_BIN || ''
+    this.appDataDir = config.appDataDir || process.env.UAW_AGY_APP_DATA_DIR || ''
+    this.resolvedLocalAppDataDir = ''
+    this.hostApi = null
+
+    this.capabilities = {
+      sessionList: true,
+      sessionResume: true,
+      sessionFork: true,
+      sessionRename: 'overlay', // ACP does not expose a native rename RPC
+      sessionArchive: 'overlay', // ACP does not expose a native archive RPC
+      sessionCompact: true,
+      streaming: true,
+      interrupt: true,
+      steerWhileRunning: false,
+      interactiveApproval: true,
+      userInputRequests: false,
+      reasoningStream: true,
+      toolCallStream: true,
+      diffView: true,
+      planView: true,
+      imageAttachments: true,
+      fileReferences: true,
+      modelSelection: true,
+      reasoningEffortSelection: true,
+      executionModeSelection: true,
+      sandboxSelection: false,
+      quotaTracking: true,
+      accountStatus: true,
+      slashCommands: true,
+      remoteSsh: true,
+      remoteWs: false,
+    }
+
+    this.syncContract = [
+      { field: 'account', label: 'Google 账号与订阅层级', mode: 'read_only', source: 'acp:initialize + _meta.antigravity.tier' },
+      { field: 'quota', label: '模型组配额与重置周期', mode: 'read_only', source: 'agy usage --json' },
+      { field: 'model', label: '模型选择 (Gemini/Claude)', mode: 'bidirectional', source: 'acp:session/set_config_option' },
+      { field: 'effort', label: 'Thinking Level', mode: 'bidirectional', source: 'acp:session/set_config_option' },
+      { field: 'mode', label: '执行模式 (default/accept-edits/auto/plan)', mode: 'bidirectional', source: 'acp:session/set_config_option' },
+      { field: 'sessions', label: '原生会话发现与恢复', mode: 'bidirectional', source: 'acp:session/list + session/load + session/fork' },
+      { field: 'rename_archive', label: '会话重命名与归档', mode: 'overlay', source: 'UAW Overlay Store（ACP 暂无原生 RPC）' },
+    ]
+
+    this.connections = new Map()
+    this.pendingPermissions = new Map()
+    /** @type {Map<string, object>} `${targetId}:${sessionId}` -> session state */
+    this.sessions = new Map()
+    /** @type {Map<string, { title: string, cwd: string, updatedAt: string | null }>} */
+    this.sessionMetaCache = new Map()
+    this.resolvedLocalBinary = ''
+    this.localVersion = ''
+    this.cachedFallbackModels = []
+    this.cachedTier = null
+    this.defaultConfig = { model: '', effort: 'high', mode: 'default' }
+  }
+
+  async init(hostApi) {
+    this.hostApi = hostApi
+    this.resolvedLocalBinary = await discoverAgyBinary(this.binaryOverride)
+    if (this.resolvedLocalBinary) {
+      try {
+        const { stdout } = await execFileAsync(this.resolvedLocalBinary, ['--version'], {
+          env: enrichedEnv(),
+          timeout: 4000,
+        })
+        this.localVersion = stdout.trim()
+      } catch {
+        this.localVersion = ''
+      }
+    }
+  }
+
+  async dispose() {
+    for (const req of this.pendingPermissions.values()) {
+      req.reject(new Error('Antigravity plugin disposed'))
+    }
+    this.pendingPermissions.clear()
+    for (const conn of this.connections.values()) {
+      conn.rpc?.close()
+      conn.proc?.kill?.()
+    }
+    this.connections.clear()
+  }
+
+  _sKey(targetId, sessionId) {
+    return `${targetId}:${sessionId}`
+  }
+
+  async _ensureConnection(targetId = 'local') {
+    const existing = this.connections.get(targetId)
+    if (existing && existing.ready && !existing.rpc.closed) {
+      return existing
+    }
+    if (existing?.connecting) {
+      return existing.connecting
+    }
+
+    const target = this.hostApi?.getTarget?.(targetId) || { id: 'local', kind: 'local' }
+    if (target.kind === 'ws') {
+      throw new Error('Antigravity CLI 当前支持本机 (local) 与远程 SSH (ssh) 目标，暂不支持直接 WebSocket')
+    }
+
+    const placeholder = { connecting: null, rpc: { closed: false }, proc: null, ready: false }
+    this.connections.set(targetId, placeholder)
+
+    const connecting = (async () => {
+      let binaryUsed = ''
+      if (target.kind === 'local') {
+        if (!this.resolvedLocalBinary) {
+          this.resolvedLocalBinary = await discoverAgyBinary(this.binaryOverride)
+        }
+        if (!this.resolvedLocalBinary) {
+          throw new Error('未在本机检测到 agy 可执行文件（可通过官方命令 curl -fsSL https://antigravity.google/cli/install.sh | bash 安装）')
+        }
+        binaryUsed = this.resolvedLocalBinary
+      } else {
+        binaryUsed = target.agyBin || 'agy'
+      }
+
+      const acpArgs = ['acp', '--stdio']
+      let effectiveAppDataDir = this.appDataDir
+      if (!effectiveAppDataDir && target.kind === 'local') {
+        if (!this.resolvedLocalAppDataDir) {
+          this.resolvedLocalAppDataDir = await detectDefaultAppDataDir()
+        }
+        effectiveAppDataDir = this.resolvedLocalAppDataDir
+      } else if (target.kind === 'ssh' && target.agyAppDataDir) {
+        effectiveAppDataDir = target.agyAppDataDir
+      }
+      if (effectiveAppDataDir) acpArgs.push('--app-data-dir', effectiveAppDataDir)
+      // Spawn local `agy acp` from homedir() so unbound conversations without a saved workspace
+      // do not falsely inherit the DSH launcher's project directory in `session/list`.
+      const proc = spawnStdioProcess({
+        target,
+        command: binaryUsed,
+        args: acpArgs,
+        cwd: target.kind === 'local' ? homedir() : undefined,
+      })
+      const rpc = new JsonRpcClient({ label: `antigravity:${targetId}` })
+      rpc.attachStreams(proc.stdout, proc.stdin, proc.stderr, () => proc.kill())
+
+      const conn = {
+        targetId,
+        target,
+        rpc,
+        proc,
+        binaryUsed,
+        ready: false,
+        initResult: null,
+      }
+      this.connections.set(targetId, conn)
+
+      rpc.on('notification', (method, params) => this._handleNotification(targetId, method, params))
+      rpc.onServerRequest((method, params, id) => this._handleServerRequest(targetId, method, params, id))
+      rpc.on('stderr', (line) => {
+        if (/error|warn|fail|panic/i.test(line)) {
+          this.hostApi?.logDiagnostic('warn', `[${targetId}] ${line}`)
+        }
+      })
+      rpc.on('close', (err) => {
+        if (this.connections.get(targetId) === conn) {
+          this.connections.delete(targetId)
+        }
+        for (const [reqId, pending] of this.pendingPermissions.entries()) {
+          if (pending.targetId === targetId) {
+            this.pendingPermissions.delete(reqId)
+            this.hostApi?.resolvePendingRequest(reqId, { cancelled: true, reason: 'connection_closed' })
+            pending.reject(err)
+          }
+        }
+        this.hostApi?.logDiagnostic('info', `[${targetId}] agy acp closed: ${err?.message || 'closed'}`)
+      })
+
+      const initResult = await rpc.request('initialize', {
+        protocolVersion: 1,
+        clientInfo: { name: 'unified-agent-workspace', version: '0.1.0' },
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+        },
+      })
+      conn.initResult = initResult
+      conn.ready = true
+      this.hostApi?.logDiagnostic(
+        'info',
+        `[${targetId}] Connected to ${initResult?.agentInfo?.name || 'Antigravity ACP'} v${initResult?.agentInfo?.version || ''}`,
+      )
+      return conn
+    })()
+
+    placeholder.connecting = connecting
+    try {
+      return await connecting
+    } catch (err) {
+      if (this.connections.get(targetId) === placeholder) this.connections.delete(targetId)
+      throw err
+    }
+  }
+
+  _handleNotification(targetId, method, params = {}) {
+    if (method !== 'session/update') return
+    const sessionId = params?.sessionId
+    const update = params?.update
+    if (!sessionId || !update || typeof update !== 'object') return
+
+    const sKey = this._sKey(targetId, sessionId)
+    const state = this.sessions.get(sKey) || {
+      cwd: '',
+      title: 'Antigravity 会话',
+      activeTurnId: null,
+      replayCollector: null,
+      commands: [],
+      config: null,
+      turns: [],
+    }
+    this.sessions.set(sKey, state)
+
+    const kind = update.sessionUpdate
+
+    // If we are currently inside `session/load` replay, accumulate into replayCollector
+    if (state.replayCollector) {
+      this._collectReplayUpdate(state.replayCollector, update)
+      if (kind === 'config_option_update' && Array.isArray(update.configOptions)) {
+        state.config = parseAcpConfigOptions(update.configOptions, null, null, this.cachedFallbackModels)
+      } else if (kind === 'available_commands_update' && Array.isArray(update.availableCommands)) {
+        state.commands = update.availableCommands
+      } else if (kind === 'session_info_update' && update.title) {
+        state.title = update.title
+      }
+      return
+    }
+
+    const turnId = state.activeTurnId || 'turn-live'
+
+    switch (kind) {
+      case 'agent_message_chunk': {
+        const delta = extractAcpContentText(update.content)
+        if (!delta) return
+        if (!state.activeMsgItemId) state.activeMsgItemId = `${turnId}-msg-${Date.now()}`
+        this.hostApi?.emitSessionEvent(targetId, sessionId, {
+          type: 'item.delta',
+          turnId,
+          itemId: state.activeMsgItemId,
+          itemType: 'assistant_message',
+          field: 'text',
+          delta,
+        })
+        break
+      }
+      case 'agent_thought_chunk': {
+        const delta = extractAcpContentText(update.content)
+        if (!delta) return
+        if (!state.activeThoughtItemId) state.activeThoughtItemId = `${turnId}-thought-${Date.now()}`
+        this.hostApi?.emitSessionEvent(targetId, sessionId, {
+          type: 'item.delta',
+          turnId,
+          itemId: state.activeThoughtItemId,
+          itemType: 'reasoning',
+          field: 'text',
+          delta,
+        })
+        break
+      }
+      case 'tool_call':
+      case 'tool_call_update': {
+        // Flush message/thought item IDs so text after a tool call starts a clean block
+        state.activeMsgItemId = null
+        state.activeThoughtItemId = null
+        const callId = String(update.toolCallId || `tool-${Date.now()}`)
+        const diffs = extractAcpToolDiffs(update.content)
+        const textOut = extractAcpContentText(update.content)
+        const isBash = update.kind === 'execute' || /run_command|bash|shell/i.test(String(update.title || ''))
+
+        if (diffs.length > 0) {
+          this.hostApi?.emitSessionEvent(targetId, sessionId, {
+            type: 'item.upsert',
+            turnId,
+            item: {
+              id: callId,
+              type: 'file_change',
+              status: normalizeAcpStatus(update.status),
+              changes: diffs,
+            },
+          })
+        } else if (isBash) {
+          const prev = state.toolCalls?.get(callId) || {}
+          const cmd =
+            update.rawInput?.CommandLine ||
+            update.rawInput?.command ||
+            update.title ||
+            prev.command ||
+            'command'
+          const item = {
+            id: callId,
+            type: 'command_execution',
+            command: String(cmd),
+            cwd: update.rawInput?.Cwd || state.cwd || '',
+            status: normalizeAcpStatus(update.status || prev.status || 'in_progress'),
+            exitCode: typeof update.rawOutput?.exitCode === 'number' ? update.rawOutput.exitCode : prev.exitCode ?? null,
+            output: textOut || (typeof update.rawOutput === 'string' ? update.rawOutput : prev.output || ''),
+          }
+          if (!state.toolCalls) state.toolCalls = new Map()
+          state.toolCalls.set(callId, item)
+          this.hostApi?.emitSessionEvent(targetId, sessionId, {
+            type: 'item.upsert',
+            turnId,
+            item,
+          })
+        } else {
+          const prev = state.toolCalls?.get(callId) || {}
+          const item = {
+            id: callId,
+            type: 'tool_call',
+            name: update.kind || prev.name || 'tool',
+            title: update.title || prev.title || 'Tool Call',
+            status: normalizeAcpStatus(update.status || prev.status || 'in_progress'),
+            arguments: update.rawInput ?? prev.arguments ?? null,
+            output: textOut || (update.rawOutput ? JSON.stringify(update.rawOutput, null, 2) : prev.output || ''),
+            locations: Array.isArray(update.locations) ? update.locations : prev.locations || [],
+          }
+          if (!state.toolCalls) state.toolCalls = new Map()
+          state.toolCalls.set(callId, item)
+          this.hostApi?.emitSessionEvent(targetId, sessionId, {
+            type: 'item.upsert',
+            turnId,
+            item,
+          })
+        }
+        break
+      }
+      case 'plan': {
+        const entries = Array.isArray(update.entries) ? update.entries : []
+        this.hostApi?.emitSessionEvent(targetId, sessionId, {
+          type: 'item.upsert',
+          turnId,
+          item: {
+            id: `${turnId}-plan`,
+            type: 'plan',
+            entries: entries.map((e) => ({
+              content: e.content || '',
+              status: e.status || 'pending',
+              priority: e.priority || 'medium',
+            })),
+          },
+        })
+        break
+      }
+      case 'usage_update':
+        this.hostApi?.emitSessionEvent(targetId, sessionId, {
+          type: 'session.usage',
+          usage: {
+            totalTokens: update.used ?? 0,
+            contextWindow: update.size ?? null,
+            cost: update.cost ?? null,
+          },
+        })
+        break
+      case 'config_option_update':
+        if (Array.isArray(update.configOptions)) {
+          state.config = {
+            ...parseAcpConfigOptions(update.configOptions, null, null, this.cachedFallbackModels),
+            syncContract: this.syncContract,
+          }
+          this.hostApi?.emitSessionEvent(targetId, sessionId, {
+            type: 'session.config',
+            config: state.config,
+          })
+        }
+        break
+      case 'available_commands_update':
+        if (Array.isArray(update.availableCommands)) {
+          state.commands = update.availableCommands
+          this.hostApi?.emitSessionEvent(targetId, sessionId, {
+            type: 'session.commands',
+            commands: state.commands,
+          })
+        }
+        break
+      case 'session_info_update':
+        if (update.title) {
+          state.title = update.title
+          this.hostApi?.emitSessionEvent(targetId, sessionId, {
+            type: 'session.meta',
+            title: update.title,
+          })
+        }
+        break
+      default:
+        break
+    }
+  }
+
+  _collectReplayUpdate(collector, update) {
+    const kind = update.sessionUpdate
+    if (kind === 'user_message_chunk') {
+      const text = extractAcpContentText(update.content)
+      if (!collector.currentTurn || collector.lastKind !== 'user') {
+        collector.currentTurn = {
+          id: `replay-turn-${collector.turns.length + 1}`,
+          status: 'completed',
+          items: [{ id: `replay-u-${collector.turns.length + 1}`, type: 'user_message', text }],
+        }
+        collector.turns.push(collector.currentTurn)
+      } else {
+        const uItem = collector.currentTurn.items[0]
+        uItem.text += text
+      }
+      collector.lastKind = 'user'
+      collector.lastMsg = null
+      collector.lastThought = null
+      return
+    }
+    if (!collector.currentTurn) {
+      collector.currentTurn = {
+        id: `replay-turn-${collector.turns.length + 1}`,
+        status: 'completed',
+        items: [],
+      }
+      collector.turns.push(collector.currentTurn)
+    }
+    if (kind === 'agent_message_chunk') {
+      const text = extractAcpContentText(update.content)
+      if (!collector.lastMsg || collector.lastKind !== 'assistant') {
+        collector.lastMsg = {
+          id: `replay-a-${collector.currentTurn.items.length + 1}`,
+          type: 'assistant_message',
+          text,
+          streaming: false,
+        }
+        collector.currentTurn.items.push(collector.lastMsg)
+      } else {
+        collector.lastMsg.text += text
+      }
+      collector.lastKind = 'assistant'
+    } else if (kind === 'agent_thought_chunk') {
+      const text = extractAcpContentText(update.content)
+      if (!collector.lastThought || collector.lastKind !== 'thought') {
+        collector.lastThought = {
+          id: `replay-t-${collector.currentTurn.items.length + 1}`,
+          type: 'reasoning',
+          summary: '',
+          text,
+          streaming: false,
+        }
+        collector.currentTurn.items.push(collector.lastThought)
+      } else {
+        collector.lastThought.text += text
+      }
+      collector.lastKind = 'thought'
+    } else if (kind === 'tool_call' || kind === 'tool_call_update') {
+      collector.lastKind = 'tool'
+      collector.lastMsg = null
+      collector.lastThought = null
+      const callId = String(update.toolCallId || `replay-tool-${collector.currentTurn.items.length + 1}`)
+      const existing = collector.currentTurn.items.find((it) => it.id === callId)
+      const diffs = extractAcpToolDiffs(update.content)
+      const textOut = extractAcpContentText(update.content)
+      const next = diffs.length
+        ? { id: callId, type: 'file_change', status: normalizeAcpStatus(update.status), changes: diffs }
+        : {
+            id: callId,
+            type: 'tool_call',
+            name: update.kind || existing?.name || 'tool',
+            title: update.title || existing?.title || 'Tool Call',
+            status: normalizeAcpStatus(update.status || existing?.status || 'completed'),
+            arguments: update.rawInput ?? existing?.arguments ?? null,
+            output: textOut || existing?.output || '',
+            locations: Array.isArray(update.locations) ? update.locations : existing?.locations || [],
+          }
+      if (existing) Object.assign(existing, next)
+      else collector.currentTurn.items.push(next)
+    }
+  }
+
+  _handleServerRequest(targetId, method, params = {}, rpcId) {
+    if (method === 'session/request_permission') {
+      const sessionId = params.sessionId || 'unknown'
+      const requestId = `agy-${targetId}-${rpcId}-${Date.now()}`
+      const toolCall = params.toolCall || {}
+      const rawOptions = Array.isArray(params.options) ? params.options : []
+      const options = rawOptions.map((opt) => ({
+        id: opt.optionId,
+        label: opt.name || opt.optionId,
+        kind: opt.kind || '',
+        tone: /allow/i.test(opt.kind || opt.optionId) ? 'primary' : 'danger',
+      }))
+      if (!options.length) {
+        options.push(
+          { id: 'allow_once', label: '允许本次', tone: 'primary' },
+          { id: 'reject_once', label: '拒绝', tone: 'danger' },
+        )
+      }
+
+      const diffs = extractAcpToolDiffs(toolCall.content)
+      return new Promise((resolve, reject) => {
+        this.pendingPermissions.set(requestId, {
+          targetId,
+          sessionId,
+          resolve,
+          reject,
+        })
+        this.hostApi?.registerPendingRequest({
+          requestId,
+          kind: 'approval',
+          targetId,
+          nativeSessionId: sessionId,
+          title: `Antigravity 请求权限 · ${toolCall.title || toolCall.kind || '工具调用'}`,
+          summary:
+            toolCall.rawInput?.CommandLine ||
+            toolCall.rawInput?.Path ||
+            toolCall.title ||
+            '请确认是否允许该工具调用',
+          command: toolCall.rawInput?.CommandLine || '',
+          diff: diffs.map((d) => d.diff).join('\n'),
+          details: toolCall,
+          options,
+        })
+      })
+    }
+
+    throw new Error(`Unsupported Antigravity ACP server request: ${method}`)
+  }
+
+  async respondApproval(requestId, decision) {
+    const pending = this.pendingPermissions.get(requestId)
+    if (!pending) throw new Error(`Antigravity 权限请求不存在: ${requestId}`)
+    this.pendingPermissions.delete(requestId)
+    const optionId = typeof decision === 'string' ? decision : decision?.optionId || ''
+    const result =
+      !optionId || optionId === 'cancel'
+        ? { outcome: { outcome: 'cancelled' } }
+        : { outcome: { outcome: 'selected', optionId } }
+    this.hostApi?.resolvePendingRequest(requestId, { optionId })
+    pending.resolve(result)
+  }
+
+  async _runAgyCli(args, targetId = 'local', timeoutMs = 15_000) {
+    const target = this.hostApi?.getTarget?.(targetId) || { id: 'local', kind: 'local' }
+    if (target.kind === 'ssh') {
+      const agyBin = target.agyBin || 'agy'
+      const sshArgs = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8']
+      if (target.port) sshArgs.push('-p', String(target.port))
+      if (target.identityFile) sshArgs.push('-i', String(target.identityFile))
+      const dest = target.user ? `${target.user}@${target.host}` : target.host
+      const remoteCmd = `export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ${[agyBin, ...args].map(shellQuote).join(' ')}`
+      sshArgs.push(dest, remoteCmd)
+      const { stdout } = await execFileAsync('ssh', sshArgs, { env: enrichedEnv(), timeout: timeoutMs })
+      return stdout
+    }
+    if (!this.resolvedLocalBinary) {
+      this.resolvedLocalBinary = await discoverAgyBinary(this.binaryOverride)
+    }
+    if (!this.resolvedLocalBinary) throw new Error('未找到 agy 可执行文件')
+    const { stdout } = await execFileAsync(this.resolvedLocalBinary, args, { env: enrichedEnv(), timeout: timeoutMs })
+    return stdout
+  }
+
+  async _fetchFallbackModels(targetId = 'local') {
+    if (this.cachedFallbackModels.length) return this.cachedFallbackModels
+    try {
+      const stdout = await this._runAgyCli(['models'], targetId, 12_000)
+      const seen = new Map()
+      for (const line of stdout.split(/\r?\n/)) {
+        const parts = line.trim().split(/\t+|\s{2,}/)
+        if (parts.length >= 2 && /^[a-z0-9-]+$/i.test(parts[0])) {
+          // Group base model slugs (e.g. gemini-4-neon-high -> gemini-4-neon) when ACP uses separate thought_level
+          const rawSlug = parts[0]
+          const baseSlug = rawSlug.replace(/-(low|medium|high|xhigh|max)$/, '')
+          const baseName = parts[1].replace(/\s*\((Low|Medium|High|XHigh|Max)\)\s*$/, '').trim()
+          if (!seen.has(baseSlug)) {
+            seen.set(baseSlug, { id: baseSlug, name: baseName || baseSlug, description: '' })
+          }
+        }
+      }
+      this.cachedFallbackModels = [...seen.values()]
+    } catch {
+      // Keep empty
+    }
+    return this.cachedFallbackModels
+  }
+
+  async getRuntimeStatus(targetId = 'local') {
+    try {
+      const conn = await this._ensureConnection(targetId)
+      let quotaOk = false
+      try {
+        const q = await this.refreshQuota(targetId)
+        quotaOk = Boolean(q && q.status === 'SUCCESS')
+      } catch {
+        quotaOk = false
+      }
+      return {
+        state: quotaOk || this.cachedTier ? 'ready' : 'auth_required',
+        available: true,
+        authenticated: quotaOk || Boolean(this.cachedTier),
+        version: conn.initResult?.agentInfo?.version || this.localVersion || 'acp',
+        binary: conn.binaryUsed,
+        account: {
+          type: 'google',
+          planType: this.cachedTier?.name || (quotaOk ? 'Google Account (已登录)' : ''),
+          tierId: this.cachedTier?.id || '',
+          authMethods: (conn.initResult?.authMethods || []).map((m) => m.name || m.id),
+        },
+        transport: conn.target?.kind || 'local',
+        pid: conn.proc?.transportInfo?.pid || null,
+      }
+    } catch (err) {
+      return {
+        state: 'unavailable',
+        available: false,
+        authenticated: false,
+        version: this.localVersion || '',
+        binary: this.resolvedLocalBinary || '',
+        error: err?.message || String(err),
+      }
+    }
+  }
+
+  async refreshQuota(targetId = 'local') {
+    const stdout = await this._runAgyCli(['usage', '--json'], targetId, 15_000)
+    return parseAgyUsageJson(stdout)
+  }
+
+  async getConfig(targetId = 'local', nativeSessionId = null) {
+    if (nativeSessionId) {
+      const s = this.sessions.get(this._sKey(targetId, nativeSessionId))
+      if (s?.config) return { ...s.config, syncContract: this.syncContract }
+    }
+    // Check if any active session already gave us authoritative ACP configOptions
+    for (const s of this.sessions.values()) {
+      if (s.config) {
+        return {
+          ...s.config,
+          current: {
+            ...s.config.current,
+            ...(this.defaultConfig.model ? { model: this.defaultConfig.model } : {}),
+            ...(this.defaultConfig.effort ? { effort: this.defaultConfig.effort } : {}),
+            ...(this.defaultConfig.mode ? { mode: this.defaultConfig.mode } : {}),
+          },
+          syncContract: this.syncContract,
+        }
+      }
+    }
+    const fallbackModels = await this._fetchFallbackModels(targetId)
+    const parsed = parseAcpConfigOptions([], null, null, fallbackModels)
+    return {
+      ...parsed,
+      current: {
+        ...parsed.current,
+        ...(this.defaultConfig.model ? { model: this.defaultConfig.model } : {}),
+        ...(this.defaultConfig.effort ? { effort: this.defaultConfig.effort } : {}),
+        ...(this.defaultConfig.mode ? { mode: this.defaultConfig.mode } : {}),
+      },
+      syncContract: this.syncContract,
+    }
+  }
+
+  async updateConfig(patch = {}, targetId = 'local', nativeSessionId = null) {
+    if (!nativeSessionId) {
+      this.defaultConfig = {
+        ...this.defaultConfig,
+        ...(patch.model ? { model: patch.model } : {}),
+        ...(patch.effort ? { effort: patch.effort } : {}),
+        ...(patch.mode ? { mode: patch.mode } : {}),
+      }
+      return this.getConfig(targetId, null)
+    }
+
+    const conn = await this._ensureConnection(targetId)
+    const sKey = this._sKey(targetId, nativeSessionId)
+    const state = this.sessions.get(sKey) || {}
+    let latestOptions = null
+
+    const applyOpt = async (configId, value) => {
+      if (!value) return
+      const res = await conn.rpc.request('session/set_config_option', {
+        sessionId: nativeSessionId,
+        configId,
+        value,
+      })
+      if (Array.isArray(res?.configOptions)) latestOptions = res.configOptions
+    }
+
+    if (patch.model) await applyOpt('model', patch.model)
+    if (patch.effort) await applyOpt('thought_level', patch.effort)
+    if (patch.mode) await applyOpt('mode', patch.mode)
+
+    if (latestOptions) {
+      state.config = {
+        ...parseAcpConfigOptions(latestOptions, null, null, this.cachedFallbackModels),
+        syncContract: this.syncContract,
+      }
+      this.sessions.set(sKey, state)
+    }
+    return this.getConfig(targetId, nativeSessionId)
+  }
+
+  async listSessions({ targetId = 'local' } = {}) {
+    const conn = await this._ensureConnection(targetId)
+    const rows = []
+    const seen = new Set()
+    let cursor
+    for (let page = 0; page < 5; page++) {
+      const res = await conn.rpc.request('session/list', cursor ? { cursor } : {})
+      const batch = Array.isArray(res?.sessions) ? res.sessions : []
+      for (const s of batch) {
+        if (!s?.sessionId || seen.has(s.sessionId)) continue
+        seen.add(s.sessionId)
+        rows.push(s)
+      }
+      if (!res?.nextCursor || batch.length === 0) break
+      cursor = res.nextCursor
+    }
+    return rows.map((s) => {
+      const title = s.title || 'Antigravity 会话'
+      const cwd = s.cwd || ''
+      const updatedAt = s.updatedAt || s.createdAt || null
+      this.sessionMetaCache.set(this._sKey(targetId, s.sessionId), { title, cwd, updatedAt })
+      return {
+        nativeSessionId: s.sessionId,
+        targetId,
+        title,
+        preview: '',
+        cwd,
+        createdAt: s.createdAt || s.updatedAt || null,
+        updatedAt,
+        status: 'idle',
+        source: 'antigravity-acp',
+        archivedNative: false,
+      }
+    })
+  }
+
+  async createSession({ targetId = 'local', cwd, model, effort, mode } = {}) {
+    const conn = await this._ensureConnection(targetId)
+    const effectiveCwd = cwd || process.cwd()
+    const res = await conn.rpc.request('session/new', {
+      cwd: effectiveCwd,
+      mcpServers: [],
+    })
+    const sessionId = res?.sessionId
+    if (!sessionId) throw new Error('Antigravity ACP 未返回 sessionId')
+
+    if (res?._meta?.antigravity?.tier) {
+      this.cachedTier = res._meta.antigravity.tier
+    }
+
+    let config = {
+      ...parseAcpConfigOptions(res.configOptions, res.models, res.modes, this.cachedFallbackModels),
+      syncContract: this.syncContract,
+    }
+    const sKey = this._sKey(targetId, sessionId)
+    this.sessions.set(sKey, {
+      cwd: effectiveCwd,
+      title: '新 Antigravity 会话',
+      activeTurnId: null,
+      replayCollector: null,
+      commands: [],
+      config,
+      turns: [],
+    })
+
+    // Apply requested overrides if different from session defaults
+    const desiredModel = model || this.defaultConfig.model
+    const desiredEffort = effort || this.defaultConfig.effort
+    const desiredMode = mode || this.defaultConfig.mode
+    if (
+      (desiredModel && desiredModel !== config.current.model) ||
+      (desiredEffort && desiredEffort !== config.current.effort) ||
+      (desiredMode && desiredMode !== config.current.mode)
+    ) {
+      config = await this.updateConfig(
+        {
+          ...(desiredModel && desiredModel !== config.current.model ? { model: desiredModel } : {}),
+          ...(desiredEffort && desiredEffort !== config.current.effort ? { effort: desiredEffort } : {}),
+          ...(desiredMode && desiredMode !== config.current.mode ? { mode: desiredMode } : {}),
+        },
+        targetId,
+        sessionId,
+      )
+    }
+
+    return {
+      nativeSessionId: sessionId,
+      title: '新 Antigravity 会话',
+      cwd: effectiveCwd,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      status: 'idle',
+      model: config.current.model,
+      effort: config.current.effort,
+      mode: config.current.mode,
+      turns: [],
+      config,
+      commands: this.sessions.get(sKey)?.commands || [],
+    }
+  }
+
+  async loadSession(nativeSessionId, { targetId = 'local', cwd = '' } = {}) {
+    const conn = await this._ensureConnection(targetId)
+    const sKey = this._sKey(targetId, nativeSessionId)
+    let cachedMeta = this.sessionMetaCache.get(sKey)
+    const existing = this.sessions.get(sKey)
+
+    // Look up authoritative title & cwd from session/list if we don't have cached metadata yet
+    if (!cachedMeta && (!existing?.cwd || !existing?.title || existing.title === 'Antigravity 会话')) {
+      try {
+        await this.listSessions({ targetId })
+        cachedMeta = this.sessionMetaCache.get(sKey)
+      } catch {
+        // Ignore
+      }
+    }
+
+    const effectiveCwd = cwd || existing?.cwd || cachedMeta?.cwd || homedir()
+    const effectiveTitle =
+      (existing?.title && existing.title !== 'Antigravity 会话' ? existing.title : '') ||
+      cachedMeta?.title ||
+      'Antigravity 会话'
+
+    const prev = existing || {
+      cwd: effectiveCwd,
+      title: effectiveTitle,
+      commands: [],
+      config: null,
+      turns: [],
+    }
+    prev.cwd = effectiveCwd
+    prev.title = effectiveTitle
+
+    const collector = { turns: [], currentTurn: null, lastKind: '', lastMsg: null, lastThought: null }
+    prev.replayCollector = collector
+    prev.cwd = effectiveCwd
+    this.sessions.set(sKey, prev)
+
+    let loadRes = null
+    try {
+      loadRes = await conn.rpc.request(
+        'session/load',
+        { sessionId: nativeSessionId, cwd: effectiveCwd, mcpServers: [] },
+        { timeoutMs: 25_000 },
+      )
+    } catch (err) {
+      // Fallback to session/resume if session/load is unavailable or already active
+      try {
+        loadRes = await conn.rpc.request(
+          'session/resume',
+          { sessionId: nativeSessionId, cwd: effectiveCwd, mcpServers: [] },
+          { timeoutMs: 15_000 },
+        )
+      } catch {
+        prev.replayCollector = null
+        throw err
+      }
+    } finally {
+      prev.replayCollector = null
+    }
+
+    if (loadRes?._meta?.antigravity?.tier) {
+      this.cachedTier = loadRes._meta.antigravity.tier
+    }
+    if (loadRes?.configOptions || loadRes?.models || loadRes?.modes) {
+      prev.config = {
+        ...parseAcpConfigOptions(loadRes.configOptions, loadRes.models, loadRes.modes, this.cachedFallbackModels),
+        syncContract: this.syncContract,
+      }
+    }
+    if (collector.turns.length) {
+      prev.turns = collector.turns.map(normalizeTurn)
+    }
+
+    const config = prev.config || (await this.getConfig(targetId, nativeSessionId))
+    return {
+      nativeSessionId,
+      title: prev.title || 'Antigravity 会话',
+      cwd: effectiveCwd,
+      updatedAt: new Date().toISOString(),
+      status: prev.activeTurnId ? 'running' : 'idle',
+      model: config.current.model,
+      effort: config.current.effort,
+      mode: config.current.mode,
+      turns: prev.turns || [],
+      config,
+      commands: prev.commands || [],
+    }
+  }
+
+  async forkSession(nativeSessionId, { targetId = 'local' } = {}) {
+    const conn = await this._ensureConnection(targetId)
+    const prev = this.sessions.get(this._sKey(targetId, nativeSessionId))
+    const res = await conn.rpc.request('session/fork', {
+      sessionId: nativeSessionId,
+      cwd: prev?.cwd || process.cwd(),
+      mcpServers: [],
+    })
+    const newId = res?.sessionId
+    if (!newId) throw new Error('Antigravity ACP 未返回 Fork 后的 sessionId')
+    return this.loadSession(newId, { targetId, cwd: prev?.cwd || '' })
+  }
+
+  async _buildAcpPrompt(input = {}) {
+    const blocks = []
+    const refs = Array.isArray(input.references) ? input.references : []
+    let text = String(input.text || '')
+    if (refs.length) {
+      const refPrefix = refs.map((r) => `@${r.path || r}`).join(' ')
+      text = text ? `${refPrefix}\n\n${text}` : refPrefix
+    }
+    if (text) blocks.push({ type: 'text', text })
+
+    for (const att of Array.isArray(input.attachments) ? input.attachments : []) {
+      if (att.isImage && att.path) {
+        try {
+          const buf = await readFile(att.path)
+          blocks.push({
+            type: 'image',
+            mimeType: att.mimeType || 'image/png',
+            data: buf.toString('base64'),
+          })
+        } catch {
+          blocks.push({ type: 'text', text: `[Attached image: ${att.path}]` })
+        }
+      } else if (att.path) {
+        blocks.push({ type: 'text', text: `[Attached file: ${att.path}]` })
+      }
+    }
+    if (!blocks.length) throw new Error('消息内容不能为空')
+    return blocks
+  }
+
+  async sendPrompt(nativeSessionId, input, opts = {}) {
+    const targetId = opts.targetId || 'local'
+    const conn = await this._ensureConnection(targetId)
+    const sKey = this._sKey(targetId, nativeSessionId)
+    let state = this.sessions.get(sKey)
+    if (!state) {
+      await this.loadSession(nativeSessionId, { targetId })
+      state = this.sessions.get(sKey)
+    }
+
+    // Apply per-prompt config overrides if passed
+    if (opts.model || opts.effort || opts.mode) {
+      await this.updateConfig(
+        {
+          ...(opts.model ? { model: opts.model } : {}),
+          ...(opts.effort ? { effort: opts.effort } : {}),
+          ...(opts.mode ? { mode: opts.mode } : {}),
+        },
+        targetId,
+        nativeSessionId,
+      ).catch(() => {})
+    }
+
+    const turnId = `agy-turn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    state.activeTurnId = turnId
+    state.activeMsgItemId = null
+    state.activeThoughtItemId = null
+
+    const promptBlocks = await this._buildAcpPrompt(input)
+    const startedAt = Date.now()
+
+    this.hostApi?.emitSessionEvent(targetId, nativeSessionId, {
+      type: 'turn.started',
+      turnId,
+      initialItems: [
+        {
+          id: `${turnId}-user`,
+          type: 'user_message',
+          text: String(input.text || ''),
+          attachments: input.attachments || [],
+          createdAt: new Date().toISOString(),
+        },
+      ],
+    })
+
+    // ACP `session/prompt` resolves when the turn finishes; run asynchronously so HTTP returns immediately while SSE streams
+    conn.rpc
+      .request(
+        'session/prompt',
+        { sessionId: nativeSessionId, prompt: promptBlocks },
+        { timeoutMs: 0 }, // Long-running agentic turns may take many minutes
+      )
+      .then((res) => {
+        state.activeTurnId = null
+        state.activeMsgItemId = null
+        state.activeThoughtItemId = null
+        const stopReason = res?.stopReason || 'end_turn'
+        const status = stopReason === 'cancelled' ? 'interrupted' : 'completed'
+        const u = res?.usage || null
+        this.hostApi?.emitSessionEvent(targetId, nativeSessionId, {
+          type: 'turn.completed',
+          turnId,
+          status,
+          durationMs: Date.now() - startedAt,
+          usage: u
+            ? {
+                inputTokens: u.inputTokens ?? 0,
+                outputTokens: u.outputTokens ?? 0,
+                cachedInputTokens: u.cachedReadTokens ?? 0,
+                reasoningTokens: u.thoughtTokens ?? 0,
+                totalTokens: u.totalTokens ?? 0,
+              }
+            : null,
+        })
+      })
+      .catch((err) => {
+        state.activeTurnId = null
+        state.activeMsgItemId = null
+        state.activeThoughtItemId = null
+        this.hostApi?.emitSessionEvent(targetId, nativeSessionId, {
+          type: 'turn.completed',
+          turnId,
+          status: 'failed',
+          durationMs: Date.now() - startedAt,
+          error: err?.message || String(err),
+        })
+      })
+
+    return { turnId }
+  }
+
+  async interrupt(nativeSessionId, { targetId = 'local' } = {}) {
+    const conn = await this._ensureConnection(targetId)
+    conn.rpc.notify('session/cancel', { sessionId: nativeSessionId })
+  }
+
+  getDiagnostics() {
+    const conns = {}
+    for (const [tid, c] of this.connections.entries()) {
+      conns[tid] = {
+        ready: Boolean(c.ready),
+        binary: c.binaryUsed || '',
+        pid: c.proc?.transportInfo?.pid || null,
+        agentInfo: c.initResult?.agentInfo || null,
+        stderrTail: c.rpc?.stderrLines?.slice(-15) || [],
+      }
+    }
+    return {
+      resolvedLocalBinary: this.resolvedLocalBinary,
+      localVersion: this.localVersion,
+      tier: this.cachedTier,
+      connections: conns,
+      pendingPermissions: this.pendingPermissions.size,
+    }
+  }
+}
+
+export function apply(ctx, config = {}) {
+  const provider = new AntigravityProvider(config)
+  ctx.effect(() => ctx.agentHub.registerProvider(provider))
+}
