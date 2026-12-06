@@ -68,6 +68,7 @@ const DEFAULT_DATA = () => ({
     defaultTargetId: 'local',
     defaultCwd: '',
     detailMode: 'standard',
+    defaultPermissionProfile: 'default',
   },
 })
 

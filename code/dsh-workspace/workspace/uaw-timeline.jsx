@@ -991,6 +991,7 @@ export function UawTimeline({
   const [branchingTurnId, setBranchingTurnId] = useState('')
 
   useEffect(() => {
+    stickBottomRef.current = true
     setEditingKey('')
     setBranchingTurnId('')
   }, [session?.sessionKey])
@@ -1289,9 +1290,14 @@ export function UawTimeline({
           {inheritedTurns.length === 0 && turns.length === 0 ? (
             <div className="uaw-empty-thread">
               <RuntimeMark providerId={session?.providerId} size={28} />
-              <h3>{providerMeta?.name || session?.providerId}</h3>
+              <h3>
+                {session?.sessionKey && session?.title && session.title !== '新会话'
+                  ? session.title
+                  : providerMeta?.name || session?.providerId}
+              </h3>
               <p className="uaw-muted">
-                原生运行时已连接{session?.cwd ? ` · ${session.cwd}` : ''}
+                {providerMeta?.name || session?.providerId} · 原生运行时已连接
+                {session?.cwd ? ` · ${session.cwd}` : ''}
                 {session?.gitInfo?.branch ? ` (${session.gitInfo.branch})` : ''}
               </p>
             </div>

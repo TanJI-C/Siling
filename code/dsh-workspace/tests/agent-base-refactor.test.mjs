@@ -17,6 +17,12 @@ import {
 import { inferWorkspaceOrigin, normalizeWorkspaceOrigin } from '../agent-hub/contract.mjs'
 import { AgentHub } from '../agent-hub/hub.mjs'
 import {
+  applyUnifiedPermissionToConfig,
+  resolveUnifiedPermissionPatch,
+  toNativePermission,
+  UNIFIED_PERMISSION_PROFILES,
+} from '../agent-hub/permissions.mjs'
+import {
   decodeDshModelId,
   DshProvider,
   encodeDshModelId,
@@ -224,7 +230,7 @@ function makeMockDshCtx() {
             sessionId: rec.header.id,
             updatedAt: rec.header.createdAt,
             cwd: rec.header.cwd,
-            blank: rec.events.length === 0,
+            blank: !rec.events.some((e) => e.type === 'user/message' || e.type === 'turn/start'),
             running: agents.get(rec.header.id)?.status === 'running',
             projections: {
               values: {
@@ -646,4 +652,171 @@ test('AgentChatWindow shared runtime state persists and broadcasts across worksp
     if (prevCustomEvent === undefined) delete globalThis.CustomEvent
     else globalThis.CustomEvent = prevCustomEvent
   }
+})
+
+test('Unified permissions expose identical 5-mode catalog across DSH, Codex, and Antigravity and sync globally', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'uaw-unified-perm-test-'))
+  try {
+    const hub = new AgentHub({ defaultCwd: '/repo/Library', dataDir: dir, autoWarmup: false })
+    await hub.init()
+
+    const mockCtx = makeMockDshCtx()
+    mockCtx.agentHub = hub
+    const dshProvider = new DshProvider(mockCtx)
+    hub.registerProvider(dshProvider)
+
+    const recordedCodexPatches = []
+    hub.registerProvider({
+      id: 'codex',
+      name: 'Codex CLI',
+      protocol: 'mock-codex',
+      capabilities: { sessionList: true, sessionResume: true, executionModeSelection: true, sandboxSelection: true },
+      async getRuntimeStatus() {
+        return { state: 'ready', connected: true }
+      },
+      async getConfig() {
+        return { current: { model: 'gpt-5', effort: 'high', mode: 'on-request', sandbox: 'workspace-write' }, models: [] }
+      },
+      async updateConfig(patch) {
+        recordedCodexPatches.push(patch)
+        return { current: { model: 'gpt-5', effort: 'high', mode: patch.mode || 'on-request', sandbox: patch.sandbox || 'workspace-write' }, models: [] }
+      },
+      async listSessions() {
+        return []
+      },
+      async createSession({ cwd }) {
+        return { nativeSessionId: 'cdx-perm-1', title: 'Codex', cwd, turns: [] }
+      },
+      async loadSession(id) {
+        return { nativeSessionId: id, title: 'Codex', cwd: '/repo/Library', turns: [] }
+      },
+      async sendPrompt() {
+        return { accepted: true }
+      },
+    })
+
+    const recordedAgyPatches = []
+    hub.registerProvider({
+      id: 'antigravity',
+      name: 'Antigravity',
+      protocol: 'mock-acp',
+      capabilities: { sessionList: true, sessionResume: true, executionModeSelection: true, sandboxSelection: false },
+      async getRuntimeStatus() {
+        return { state: 'ready', connected: true }
+      },
+      async getConfig() {
+        return { current: { model: 'gemini-4', effort: 'high', mode: 'default', sandbox: null }, models: [] }
+      },
+      async updateConfig(patch) {
+        recordedAgyPatches.push(patch)
+        return { current: { model: 'gemini-4', effort: 'high', mode: patch.mode || 'default', sandbox: null }, models: [] }
+      },
+      async listSessions() {
+        return []
+      },
+      async createSession({ cwd }) {
+        return { nativeSessionId: 'agy-perm-1', title: 'Antigravity', cwd, turns: [] }
+      },
+      async loadSession(id) {
+        return { nativeSessionId: id, title: 'Antigravity', cwd: '/repo/Library', turns: [] }
+      },
+      async sendPrompt() {
+        return { accepted: true }
+      },
+    })
+
+    const expectedIds = UNIFIED_PERMISSION_PROFILES.map((p) => p.id)
+    assert.deepEqual(expectedIds, ['default', 'accept-edits', 'auto', 'plan', 'full-access'])
+
+    // All three providers expose identical unified modes and empty legacy sandboxes
+    for (const pid of ['dsh', 'codex', 'antigravity']) {
+      const cfg = await hub.getConfig(pid, 'local', null)
+      assert.equal(cfg.permissionUnified, true)
+      assert.deepEqual(cfg.modes.map((m) => m.id), expectedIds)
+      assert.deepEqual(cfg.sandboxes, [])
+      assert.equal(cfg.current.mode, 'default')
+    }
+
+    // Switching global permission on Antigravity to `auto` syncs across Codex & DSH immediately
+    const agyUpdated = await hub.updateConfig('antigravity', { mode: 'auto' }, 'local', null)
+    assert.equal(agyUpdated.current.mode, 'auto')
+    assert.equal(recordedAgyPatches.at(-1).mode, 'auto')
+
+    const codexAfterSync = await hub.getConfig('codex', 'local', null)
+    assert.equal(codexAfterSync.current.mode, 'auto')
+    assert.equal(codexAfterSync.current.sandbox, 'workspace-write')
+
+    const dshAfterSync = await hub.getConfig('dsh', 'local', null)
+    assert.equal(dshAfterSync.current.mode, 'auto')
+    assert.equal(dshAfterSync.current.sandbox, 'workspace-write')
+
+    // Native translation on Codex for `plan` and `full-access`
+    await hub.updateConfig('codex', { mode: 'plan' }, 'local', null)
+    assert.equal(recordedCodexPatches.at(-1).sandbox, 'read-only')
+    assert.equal(recordedCodexPatches.at(-1).mode, 'on-request')
+
+    await hub.updateConfig('codex', { mode: 'full-access' }, 'local', null)
+    assert.equal(recordedCodexPatches.at(-1).sandbox, 'danger-full-access')
+    assert.equal(recordedCodexPatches.at(-1).mode, 'never')
+
+    // DSH `accept-edits` auto-approves workspace file edit tools while still asking for bash
+    const dshSess = await hub.createSession({
+      providerId: 'dsh',
+      sessionId: 'library-clip-11111111-2222-3333-4444-555555555555',
+      cwd: '/repo/Library',
+    })
+    await hub.updateConfig('dsh', { mode: 'accept-edits' }, 'local', dshSess.sessionKey)
+
+    const events = []
+    const unsub = hub.subscribe((ev) => events.push(ev))
+    const editResult = await mockCtx._emitWaterfall('approval/request', {
+      agent: mockCtx.agents.get(dshSess.nativeSessionId),
+      toolName: 'edit',
+      reason: 'Update note',
+    })
+    assert.equal(editResult, 'allowed-once')
+    assert.equal(events.some((e) => e.type === 'interaction.requested'), false)
+
+    const bashPromise = mockCtx._emitWaterfall('approval/request', {
+      agent: mockCtx.agents.get(dshSess.nativeSessionId),
+      toolName: 'bash',
+      reason: 'Run shell command',
+    })
+    const bashReq = events.find((e) => e.type === 'interaction.requested')
+    assert.ok(bashReq?.payload?.request?.requestId)
+    await hub.respondApproval(bashReq.payload.request.requestId, 'allow')
+    assert.equal(await bashPromise, 'allowed-once')
+    unsub()
+
+    // Legacy patch compatibility
+    assert.deepEqual(resolveUnifiedPermissionPatch({ sandbox: 'read-only', mode: 'on-request' }), {
+      changed: true,
+      profile: 'plan',
+    })
+    assert.equal(toNativePermission('antigravity', 'full-access').autoApproveAll, true)
+    assert.equal(applyUnifiedPermissionToConfig('dsh', { current: { mode: 'on-request', sandbox: 'workspace-write' } }).current.mode, 'default')
+
+    await hub.dispose()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('DshProvider.listSessions skips unused blank library placeholder sessions while keeping active/titled/non-blank sessions', async () => {
+  const mockCtx = makeMockDshCtx()
+  const dshProvider = new DshProvider(mockCtx)
+  // Seed an unused blank workspace placeholder directly in persisted store (not in _createdIds)
+  await mockCtx.sessionController.create({ sessionId: 'library-clip-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', cwd: '/repo/Library' })
+  // Seed a titled blank session (should be kept)
+  await mockCtx.sessionController.create({ sessionId: 'library-journal-11111111-2222-3333-4444-555555555555', cwd: '/repo/Library' })
+  await mockCtx.sessionController.rename({ sessionId: 'library-journal-11111111-2222-3333-4444-555555555555', title: '重要日志讨论' })
+  // Seed a newly created session via DshProvider.createSession (in _createdIds -> kept with blank: true)
+  const fresh = await dshProvider.createSession({ sessionId: 'library-clip-22222222-3333-4444-5555-666666666666', cwd: '/repo/Library' })
+
+  const rows = await dshProvider.listSessions()
+  const ids = rows.map((r) => r.nativeSessionId)
+  assert.equal(ids.includes('library-clip-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'), false)
+  assert.equal(ids.includes('library-journal-11111111-2222-3333-4444-555555555555'), true)
+  assert.equal(ids.includes(fresh.nativeSessionId), true)
+  assert.equal(rows.find((r) => r.nativeSessionId === fresh.nativeSessionId)?.blank, true)
 })

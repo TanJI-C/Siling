@@ -20,6 +20,14 @@
 import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { inferWorkspaceOrigin } from '../../agent-hub/contract.mjs'
+import {
+  applyUnifiedPermissionToConfig,
+  DSH_AUTO_EDIT_TOOLS,
+  inferUnifiedPermissionProfile,
+  normalizeUnifiedPermissionProfile,
+  resolveUnifiedPermissionPatch,
+  toNativePermission,
+} from '../../agent-hub/permissions.mjs'
 
 export const name = 'unified-agent-dsh'
 export const inject = [
@@ -481,6 +489,8 @@ export class DshProvider {
     this._pendingCallsBySession = new Map()
     this._pendingApprovals = new Map()
     this._pendingQuestions = new Map()
+    this._defaultPermissionProfile = 'default'
+    this._sessionPermissionProfile = new Map()
   }
 
   async init(hostApi) {
@@ -810,6 +820,13 @@ export class DshProvider {
           if (!req?.agent?.id || !this.hostApi || !this._shouldInterceptInteraction()) {
             return next()
           }
+          // In unified `accept-edits` mode, auto-approve workspace file edit tools while still
+          // prompting the user for shell commands and non-edit tools.
+          const sessionProfile =
+            this._sessionPermissionProfile.get(req.agent.id) || this._defaultPermissionProfile || 'default'
+          if (sessionProfile === 'accept-edits' && DSH_AUTO_EDIT_TOOLS.has(String(req.toolName || ''))) {
+            return 'allowed-once'
+          }
           const requestId = `dsh-appr-${randomUUID()}`
           const reason =
             req.displayReason?.zh ||
@@ -1017,7 +1034,7 @@ export class DshProvider {
     }
   }
 
-  _readSessionPolicyState(session) {
+  _readSessionPolicyState(session, nativeSessionId = null) {
     const permCatalog = this.ctx.permissionPresets?.catalog?.() || { options: [], defaultPreset: 'workspace-write' }
     const sandboxes = [
       { id: 'read-only', name: '只读', description: '仅允许读取文件，禁止写入或改动工作区' },
@@ -1026,6 +1043,8 @@ export class DshProvider {
     ]
     let sandbox = 'workspace-write'
     let mode = 'on-request'
+    const trackedProfile =
+      (nativeSessionId && this._sessionPermissionProfile.get(nativeSessionId)) || ''
 
     if (session) {
       const preset = this.ctx.permissionPresets?.current?.(session) || permCatalog.defaultPreset || 'workspace-write'
@@ -1041,14 +1060,24 @@ export class DshProvider {
 
       if (planActive) mode = 'plan'
       else if (apprOverride === 'never' || preset === 'danger-full-access' || preset === 'auto') mode = 'never'
+      else if (trackedProfile === 'accept-edits' && sandbox === 'workspace-write') mode = 'accept-edits'
       else mode = 'on-request'
+    } else if (this._defaultPermissionProfile) {
+      const native = toNativePermission('dsh', this._defaultPermissionProfile)
+      sandbox = native.sandbox
+      mode = native.mode
     } else {
       const def = permCatalog.defaultPreset || 'workspace-write'
       if (def === 'read-only' || def === 'workspace-write' || def === 'danger-full-access') sandbox = def
       mode = def === 'danger-full-access' || def === 'auto' ? 'never' : 'on-request'
     }
 
-    return { sandbox, mode, sandboxes, modes: [...DSH_MODES] }
+    const permissionProfile = inferUnifiedPermissionProfile(
+      'dsh',
+      { current: { mode, sandbox, permissionProfile: trackedProfile || undefined } },
+      this._defaultPermissionProfile || 'default',
+    )
+    return { sandbox, mode, permissionProfile, sandboxes, modes: [...DSH_MODES] }
   }
 
   async getConfig(_targetId = 'local', nativeSessionId = null) {
@@ -1096,7 +1125,7 @@ export class DshProvider {
     const efforts = matchedModel?.supportedEfforts || []
     const effort = sel?.reasoningEffort || matchedModel?.defaultEffort || ''
 
-    const policy = this._readSessionPolicyState(session)
+    const policy = this._readSessionPolicyState(session, nativeSessionId)
 
     let commands = []
     if (nativeSessionId) {
@@ -1112,25 +1141,34 @@ export class DshProvider {
       }
     }
 
-    return {
-      source: 'dsh:llm+permissionPresets',
-      current: {
+    return applyUnifiedPermissionToConfig(
+      'dsh',
+      {
+        source: 'dsh:llm+permissionPresets',
+        current: {
+          model: activeModelId,
+          effort,
+          mode: policy.mode,
+          sandbox: policy.sandbox,
+          permissionProfile: policy.permissionProfile,
+        },
         model: activeModelId,
         effort,
         mode: policy.mode,
         sandbox: policy.sandbox,
+        permissionProfile: policy.permissionProfile,
+        models,
+        efforts,
+        modes: policy.modes,
+        sandboxes: policy.sandboxes,
+        commands,
+        syncContract: this.syncContract,
       },
-      model: activeModelId,
-      effort,
-      mode: policy.mode,
-      sandbox: policy.sandbox,
-      models,
-      efforts,
-      modes: policy.modes,
-      sandboxes: policy.sandboxes,
-      commands,
-      syncContract: this.syncContract,
-    }
+      {
+        profileOverride: policy.permissionProfile,
+        defaultProfile: this._defaultPermissionProfile || 'default',
+      },
+    )
   }
 
   async updateConfig(patch = {}, _targetId = 'local', nativeSessionId = null) {
@@ -1157,37 +1195,40 @@ export class DshProvider {
       }
     }
 
-    if ((patch.sandbox !== undefined || patch.mode !== undefined) && nativeSessionId) {
-      const resolved = await this.ctx.sessionController.resolveAgent(nativeSessionId)
-      const agent = resolved?.agent
-      const session = agent?.session || this.ctx.sessions.get(nativeSessionId)
-      if (agent && session) {
-        const nextSandbox = patch.sandbox !== undefined ? patch.sandbox : current.sandbox
-        const nextMode = patch.mode !== undefined ? patch.mode : current.mode
-        const wantPlan = nextMode === 'plan'
-        const curPlanSnap = this.ctx.sessionProjections.snapshot(session, ['plan'])?.values?.plan
-        const curPlan = curPlanSnap ? (curPlanSnap.pending ? !curPlanSnap.active : Boolean(curPlanSnap.active)) : false
+    const permResolution = resolveUnifiedPermissionPatch(
+      patch,
+      current.permissionProfile || this._defaultPermissionProfile || 'default',
+    )
+    if (permResolution.changed) {
+      const nextProfile = normalizeUnifiedPermissionProfile(permResolution.profile, 'default')
+      if (!nativeSessionId) {
+        this._defaultPermissionProfile = nextProfile
+      } else {
+        this._sessionPermissionProfile.set(nativeSessionId, nextProfile)
+        const native = toNativePermission('dsh', nextProfile)
+        const resolved = await this.ctx.sessionController.resolveAgent(nativeSessionId)
+        const agent = resolved?.agent
+        const session = agent?.session || this.ctx.sessions.get(nativeSessionId)
+        if (agent && session) {
+          const curPlanSnap = this.ctx.sessionProjections.snapshot(session, ['plan'])?.values?.plan
+          const curPlan = curPlanSnap ? (curPlanSnap.pending ? !curPlanSnap.active : Boolean(curPlanSnap.active)) : false
 
-        if (nextSandbox === 'read-only' && nextMode === 'on-request') {
-          this.ctx.permissionPresets.set(session, 'read-only')
-        } else if (nextSandbox === 'workspace-write' && nextMode === 'on-request') {
-          this.ctx.permissionPresets.set(session, 'workspace-write')
-        } else if (nextSandbox === 'danger-full-access' && nextMode === 'never') {
-          this.ctx.permissionPresets.set(session, 'danger-full-access')
-        } else {
-          if (patch.sandbox !== undefined) {
-            session.append('sandbox/mode', { mode: nextSandbox })
-          }
-          if (patch.mode !== undefined) {
+          if (native.sandbox === 'read-only' && native.approvalPolicy === 'ask') {
+            this.ctx.permissionPresets.set(session, 'read-only')
+          } else if (native.sandbox === 'workspace-write' && native.approvalPolicy === 'ask') {
+            this.ctx.permissionPresets.set(session, 'workspace-write')
+          } else if (native.sandbox === 'danger-full-access' && native.approvalPolicy === 'never') {
+            this.ctx.permissionPresets.set(session, 'danger-full-access')
+          } else {
+            session.append('sandbox/mode', { mode: native.sandbox })
             const apprSvc = this.ctx.get?.('approval')
-            const targetPolicy = nextMode === 'never' ? 'never' : 'ask'
-            if (apprSvc?.setPolicy) apprSvc.setPolicy(agent, targetPolicy)
-            else session.append('approval/policy', { policy: targetPolicy })
+            if (apprSvc?.setPolicy) apprSvc.setPolicy(agent, native.approvalPolicy)
+            else session.append('approval/policy', { policy: native.approvalPolicy })
           }
-        }
 
-        if (wantPlan !== curPlan && this.ctx.commands?.execute) {
-          await this.ctx.commands.execute(agent, wantPlan ? '/plan' : '/plan off', [], new AbortController().signal).catch(() => {})
+          if (native.planMode !== curPlan && this.ctx.commands?.execute) {
+            await this.ctx.commands.execute(agent, native.planMode ? '/plan' : '/plan off', [], new AbortController().signal).catch(() => {})
+          }
         }
       }
     }
@@ -1207,14 +1248,17 @@ export class DshProvider {
       // Skip subagent / side sessions
       if (item.origin === 'subagent' || item.origin === 'side') continue
       const origin = inferWorkspaceOrigin(item.sessionId)
-      // Skip empty DSH scratch blank sessions unless explicitly created by UAW or tagged as a workspace session
-      if (item.blank && !origin && !this._createdIds.has(item.sessionId)) continue
+      const pv = item.projections?.values || {}
+      const isBlank = Boolean(item.blank ?? pv.sessionListMetadata?.blank)
+      const hasCustomTitle = typeof pv.title === 'string' && pv.title.trim().length > 0
       const isArchived = archivedSet.has(item.sessionId)
       if (!includeArchived && isArchived) continue
+      // Skip unused blank DSH scratch sessions (including auto-seeded blank library-* placeholders)
+      // unless explicitly created in this runtime, custom-titled, or archived.
+      if (isBlank && !this._createdIds.has(item.sessionId) && !hasCustomTitle && !isArchived) continue
 
-      const pv = item.projections?.values || {}
       const title =
-        (typeof pv.title === 'string' && pv.title.trim()) ||
+        (hasCustomTitle && pv.title.trim()) ||
         (origin?.label ? `${origin.label} 新会话` : 'DSH 会话')
       const modelSel = pv.modelSelection?.next || pv.modelSelection?.lastUsed || null
       const cwd = pv.workingDirectory || item.cwd || ''
@@ -1231,13 +1275,14 @@ export class DshProvider {
         effort: modelSel?.reasoningEffort || null,
         source: origin ? `workspace:${origin.workspace}` : 'dsh',
         archivedNative: isArchived,
+        blank: isBlank,
         workspaceOrigin: origin,
       })
     }
     return out
   }
 
-  async createSession({ sessionId, cwd, model, effort, mode, sandbox, title } = {}) {
+  async createSession({ sessionId, cwd, model, effort, mode, sandbox, permissionProfile, title } = {}) {
     const requestedId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : undefined
 
     // Idempotent reuse when a workspace asks for an existing explicit sessionId (e.g. library-paper-<id>)
@@ -1267,8 +1312,9 @@ export class DshProvider {
     if (title && String(title).trim()) {
       await this.ctx.sessionController.rename({ sessionId: sid, title: String(title).trim() }).catch(() => {})
     }
-    if (model || effort || mode || sandbox) {
-      await this.updateConfig({ model, effort, mode, sandbox }, 'local', sid).catch(() => {})
+    const desiredProfile = permissionProfile || (mode || sandbox ? undefined : this._defaultPermissionProfile)
+    if (model || effort || mode || sandbox || desiredProfile) {
+      await this.updateConfig({ model, effort, mode, sandbox, permissionProfile: desiredProfile }, 'local', sid).catch(() => {})
     }
     return this.loadSession(sid, { cwd })
   }
@@ -1345,9 +1391,15 @@ export class DshProvider {
   }
 
   async sendPrompt(nativeSessionId, input = {}, opts = {}) {
-    if (opts.model || opts.effort || opts.mode || opts.sandbox) {
+    if (opts.model || opts.effort || opts.mode || opts.sandbox || opts.permissionProfile) {
       await this.updateConfig(
-        { model: opts.model, effort: opts.effort, mode: opts.mode, sandbox: opts.sandbox },
+        {
+          model: opts.model,
+          effort: opts.effort,
+          mode: opts.mode,
+          sandbox: opts.sandbox,
+          permissionProfile: opts.permissionProfile,
+        },
         'local',
         nativeSessionId,
       ).catch(() => {})

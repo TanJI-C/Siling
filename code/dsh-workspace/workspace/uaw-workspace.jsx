@@ -1803,11 +1803,47 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                   selectedSandbox={launchSandbox}
                   onSelectModel={setLaunchModel}
                   onSelectEffort={setLaunchEffort}
-                  onSelectMode={setLaunchMode}
+                  onSelectMode={(nextMode) => {
+                    setLaunchMode(nextMode)
+                    if (launchProviderId && launchProviderId !== 'chatgpt-web') {
+                      uawRpc('config.update', {
+                        providerId: launchProviderId,
+                        targetId: launchTargetId,
+                        patch: { mode: nextMode, permissionProfile: nextMode },
+                      })
+                        .then((updated) => {
+                          if (updated) {
+                            setLaunchConfig(updated)
+                            setLaunchMode(updated?.current?.mode || nextMode)
+                            setLaunchSandbox(updated?.current?.sandbox || '')
+                          }
+                        })
+                        .catch(() => {})
+                    }
+                  }}
                   onSelectSandbox={setLaunchSandbox}
-                  onPermissionChange={({ sandbox, mode } = {}) => {
+                  onPermissionChange={({ sandbox, mode, permissionProfile } = {}) => {
+                    const nextProfile = permissionProfile || mode
                     if (sandbox !== undefined) setLaunchSandbox(sandbox)
-                    if (mode !== undefined) setLaunchMode(mode)
+                    if (nextProfile !== undefined) setLaunchMode(nextProfile)
+                    if (launchProviderId && launchProviderId !== 'chatgpt-web') {
+                      uawRpc('config.update', {
+                        providerId: launchProviderId,
+                        targetId: launchTargetId,
+                        patch: {
+                          ...(sandbox !== undefined ? { sandbox } : {}),
+                          ...(nextProfile !== undefined ? { mode: nextProfile, permissionProfile: nextProfile } : {}),
+                        },
+                      })
+                        .then((updated) => {
+                          if (updated) {
+                            setLaunchConfig(updated)
+                            setLaunchMode(updated?.current?.mode || nextProfile || '')
+                            setLaunchSandbox(updated?.current?.sandbox || '')
+                          }
+                        })
+                        .catch(() => {})
+                    }
                   }}
                   onOpenConsult={() => setConsultModalOpen(true)}
                   onOpenBridgeSettings={() => openSettings('bridge')}
@@ -1919,6 +1955,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                       const next = {}
                       if (patch?.sandbox !== undefined) next.sandbox = patch.sandbox
                       if (patch?.mode !== undefined) next.mode = patch.mode
+                      if (patch?.permissionProfile !== undefined) next.permissionProfile = patch.permissionProfile
                       if (Object.keys(next).length) void handleSessionConfigChange(next)
                     }}
                     onOpenConsult={() => setConsultModalOpen(true)}

@@ -26,6 +26,14 @@ import {
   validateProvider,
 } from './contract.mjs'
 import { shellQuote } from './jsonrpc.mjs'
+import {
+  applyUnifiedPermissionToConfig,
+  inferUnifiedPermissionProfile,
+  isUnifiedPermissionProvider,
+  normalizeUnifiedPermissionProfile,
+  resolveUnifiedPermissionPatch,
+  toNativePermission,
+} from './permissions.mjs'
 import { normalizeWorkspacePath, UawStore } from './store.mjs'
 
 const _require = createRequire(import.meta.url)
@@ -762,7 +770,18 @@ export class AgentHub {
     } else if (event.type === 'session.usage') {
       if (live) live.usage = { ...(live.usage || {}), ...(event.usage || {}) }
     } else if (event.type === 'session.config') {
-      if (live) live.config = event.config
+      const normalizedCfg = isUnifiedPermissionProvider(providerId)
+        ? applyUnifiedPermissionToConfig(providerId, event.config, {
+            profileOverride: this.store.getSessionMeta(sessionKey)?.permissionProfile || '',
+            defaultProfile: this.store.data?.preferences?.defaultPermissionProfile || 'default',
+          })
+        : event.config
+      event = { ...event, config: normalizedCfg }
+      if (live) {
+        live.config = normalizedCfg
+        if (normalizedCfg?.current?.mode) live.mode = normalizedCfg.current.mode
+        if (normalizedCfg?.current?.sandbox !== undefined) live.sandbox = normalizedCfg.current.sandbox
+      }
     } else if (event.type === 'session.commands') {
       if (live) live.commands = event.commands
     } else if (event.type === 'session.meta') {
@@ -1458,22 +1477,83 @@ export class AgentHub {
   }
 
   async getConfig(providerId, targetId = 'local', sessionKey = null) {
+    await this.store.load()
     const { provider } = this._getProvider(providerId)
     const nativeId = sessionKey ? parseSessionKey(sessionKey).nativeSessionId : null
-    return provider.getConfig(targetId, nativeId)
+    const raw = await provider.getConfig(targetId, nativeId)
+    if (!isUnifiedPermissionProvider(providerId)) return raw
+    const defaultProfile = normalizeUnifiedPermissionProfile(
+      this.store.data?.preferences?.defaultPermissionProfile || 'default',
+      'default',
+    )
+    const sessionMeta = sessionKey ? this.store.getSessionMeta(sessionKey) : null
+    const profileOverride = sessionKey
+      ? sessionMeta?.permissionProfile || ''
+      : defaultProfile
+    return applyUnifiedPermissionToConfig(providerId, raw, {
+      profileOverride,
+      defaultProfile,
+    })
   }
 
   async updateConfig(providerId, patch, targetId = 'local', sessionKey = null) {
+    await this.store.load()
     const { provider } = this._getProvider(providerId)
     if (typeof provider.updateConfig !== 'function') {
       throw new Error(`Provider "${providerId}" 不支持修改配置`)
     }
     const nativeId = sessionKey ? parseSessionKey(sessionKey).nativeSessionId : null
-    const updated = await provider.updateConfig(patch, targetId, nativeId)
+    let effectivePatch = patch && typeof patch === 'object' ? { ...patch } : {}
+    let resolvedProfile = ''
+
+    if (isUnifiedPermissionProvider(providerId)) {
+      const defaultProfile = normalizeUnifiedPermissionProfile(
+        this.store.data?.preferences?.defaultPermissionProfile || 'default',
+        'default',
+      )
+      const sessionMeta = sessionKey ? this.store.getSessionMeta(sessionKey) : null
+      const curProfile = sessionKey
+        ? sessionMeta?.permissionProfile || defaultProfile
+        : defaultProfile
+      const { changed, profile } = resolveUnifiedPermissionPatch(effectivePatch, curProfile)
+      if (changed) {
+        resolvedProfile = profile
+        const native = toNativePermission(providerId, profile)
+        effectivePatch = {
+          ...effectivePatch,
+          permissionProfile: profile,
+          mode: native.mode,
+          ...(native.sandbox !== undefined ? { sandbox: native.sandbox } : {}),
+        }
+        if (effectivePatch.syncGlobal !== false) {
+          this.store.data.preferences.defaultPermissionProfile = profile
+          await this.store.save()
+        }
+        if (sessionKey) {
+          await this.store.patchSessionMeta(sessionKey, { permissionProfile: profile })
+        }
+      }
+    }
+
+    const rawUpdated = await provider.updateConfig(effectivePatch, targetId, nativeId)
+    const updated = isUnifiedPermissionProvider(providerId)
+      ? applyUnifiedPermissionToConfig(providerId, rawUpdated, {
+          profileOverride:
+            resolvedProfile ||
+            (sessionKey ? this.store.getSessionMeta(sessionKey)?.permissionProfile || '' : this.store.data?.preferences?.defaultPermissionProfile || 'default'),
+          defaultProfile: this.store.data?.preferences?.defaultPermissionProfile || 'default',
+        })
+      : rawUpdated
     if (sessionKey && this.liveSessions.has(sessionKey)) {
-      this.liveSessions.get(sessionKey).config = updated
+      const live = this.liveSessions.get(sessionKey)
+      live.config = updated
+      if (updated?.current?.mode) live.mode = updated.current.mode
+      if (updated?.current?.sandbox !== undefined) live.sandbox = updated.current.sandbox
     }
     this.emitEvent('provider.config', { providerId, targetId, sessionKey, config: updated })
+    if (resolvedProfile && effectivePatch.syncGlobal !== false) {
+      this.emitEvent('preferences.updated', { preferences: { ...this.store.data.preferences } })
+    }
     return updated
   }
 
@@ -1631,14 +1711,31 @@ export class AgentHub {
       await this.store.addRecentCwd(effectiveCwd)
     }
 
+    let createMode = mode
+    let createSandbox = sandbox
+    let createPermissionProfile = undefined
+    if (isUnifiedPermissionProvider(providerId)) {
+      const defaultProfile = normalizeUnifiedPermissionProfile(
+        this.store.data?.preferences?.defaultPermissionProfile || 'default',
+        'default',
+      )
+      const { changed, profile } = resolveUnifiedPermissionPatch({ mode, sandbox }, defaultProfile)
+      const effectiveProfile = changed ? profile : defaultProfile
+      const native = toNativePermission(providerId, effectiveProfile)
+      createPermissionProfile = effectiveProfile
+      createMode = native.mode
+      createSandbox = native.sandbox ?? sandbox
+    }
+
     const detail = await provider.createSession({
       targetId,
       sessionId,
       cwd: effectiveCwd,
       model,
       effort,
-      mode,
-      sandbox,
+      mode: createMode,
+      sandbox: createSandbox,
+      permissionProfile: createPermissionProfile,
       title,
     })
     const sessionKey = makeSessionKey(providerId, targetId, detail.nativeSessionId)
@@ -1659,6 +1756,7 @@ export class AgentHub {
     const metaPatch = {}
     if (title) metaPatch.alias = title
     if (normOrigin) metaPatch.workspaceOrigin = normOrigin
+    if (createPermissionProfile) metaPatch.permissionProfile = createPermissionProfile
     if (Array.isArray(tags) && tags.length > 0) metaPatch.tags = tags.map((t) => String(t).trim()).filter(Boolean)
     if (Object.keys(metaPatch).length > 0) {
       await this.store.patchSessionMeta(sessionKey, metaPatch)
@@ -1735,9 +1833,30 @@ export class AgentHub {
             : [],
         }))
       : []
+    const defaultProfile = normalizeUnifiedPermissionProfile(
+      this.store.data?.preferences?.defaultPermissionProfile || 'default',
+      'default',
+    )
+    const unifiedConfig =
+      detail.config && isUnifiedPermissionProvider(detail.providerId)
+        ? applyUnifiedPermissionToConfig(detail.providerId, detail.config, {
+            profileOverride: meta.permissionProfile || '',
+            defaultProfile,
+          })
+        : detail.config
+    const effectiveMode = unifiedConfig?.current?.mode ?? detail.mode ?? overlay.mode ?? null
+    const effectiveSandbox =
+      unifiedConfig?.current?.sandbox !== undefined
+        ? unifiedConfig.current.sandbox
+        : detail.sandbox ?? null
+
     return {
       ...detail,
       ...overlay,
+      ...(unifiedConfig ? { config: unifiedConfig } : {}),
+      mode: effectiveMode,
+      sandbox: effectiveSandbox,
+      permissionProfile: unifiedConfig?.permissionProfile || meta.permissionProfile || undefined,
       turns: cleanTurns,
       inheritedTurns: Array.isArray(meta.inheritedTurns) ? meta.inheritedTurns : [],
       pendingBranchContext: Boolean(meta.pendingBranchContext && !meta.branchContextInjected),
@@ -1826,10 +1945,26 @@ export class AgentHub {
         workspaceContext,
       })
     }
+    let sendMode = mode
+    let sendSandbox = sandbox
+    let sendPermissionProfile = undefined
+    if (isUnifiedPermissionProvider(providerId)) {
+      const defaultProfile = normalizeUnifiedPermissionProfile(
+        this.store.data?.preferences?.defaultPermissionProfile || 'default',
+        'default',
+      )
+      const sessionProfile = meta.permissionProfile || defaultProfile
+      const { changed, profile } = resolveUnifiedPermissionPatch({ mode, sandbox }, sessionProfile)
+      const effectiveProfile = changed ? profile : sessionProfile
+      const native = toNativePermission(providerId, effectiveProfile)
+      sendPermissionProfile = effectiveProfile
+      sendMode = native.mode
+      sendSandbox = native.sandbox ?? sandbox
+    }
     const res = await provider.sendPrompt(
       nativeSessionId,
       { text: effectiveText, displayText: visibleText, attachments, references },
-      { targetId, model, effort, mode, sandbox },
+      { targetId, model, effort, mode: sendMode, sandbox: sendSandbox, permissionProfile: sendPermissionProfile },
     )
     return { sessionKey, ...res }
   }

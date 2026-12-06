@@ -37,6 +37,7 @@ import {
 import { FlatListIcon } from './uaw-icons.jsx'
 
 const Agent = createContext(null)
+const InsidePrimaryContext = createContext(false)
 
 export const libraryChatKind = (id) => /^library-(catalog|general|add|organize|search)-[a-f0-9-]{36}$/.exec(id)?.[1]
 
@@ -125,7 +126,11 @@ export function useAgentPage(root, primaryLabel, defaultOpen, defaultMode) {
 
 export function PrimaryConversation({ children }) {
   const { primaryHost } = useContext(Agent)
-  return primaryHost && createPortal(children, primaryHost)
+  return (
+    <InsidePrimaryContext.Provider value={true}>
+      {primaryHost && createPortal(children, primaryHost)}
+    </InsidePrimaryContext.Provider>
+  )
 }
 
 export function AgentWorkspace({
@@ -167,6 +172,7 @@ export function AgentWorkspace({
   }, [])
   const drawerOpen = layout.drawerOpen
   const [liveSessionKey, setLiveSessionKey] = useState('')
+  const [primaryHistoryOverride, setPrimaryHistoryOverride] = useState(null)
   const [runningCount, setRunningCount] = useState(0)
   const [primaryMeta, setPrimaryMeta] = useState({
     sessionId: '',
@@ -253,16 +259,30 @@ export function AgentWorkspace({
 
   const activeNativeId = current === 'main' ? primaryMeta.sessionId : sessions[current]?.id || ''
   const activeSessionKey =
+    (current === 'main' && primaryHistoryOverride?.sessionKey) ||
+    (current !== 'main' && sessions[current]?.sessionKey) ||
     liveSessionKey ||
-    (current !== 'main' && sessions[current]?.sessionKey
-      ? sessions[current].sessionKey
-      : activeNativeId
-        ? `dsh:local:${activeNativeId}`
-        : '')
+    (activeNativeId ? `dsh:local:${activeNativeId}` : '')
+
+  // Clear primary history override when user navigates to a different module or paper
+  useEffect(() => {
+    setPrimaryHistoryOverride((prev) => {
+      if (!prev) return null
+      const sameModule = prev.module && prev.module === primaryMeta.kind
+      const sameEntity =
+        !primaryMeta.paperId || !prev.entityId || prev.entityId === primaryMeta.paperId
+      return sameModule && sameEntity ? prev : null
+    })
+  }, [primaryMeta.kind, primaryMeta.paperId])
+
+  const clearPrimaryHistoryOverride = useCallback(() => {
+    setPrimaryHistoryOverride(null)
+  }, [])
 
   const handleNewCurrent = useCallback(() => {
     if (!page.root) return
     setFileError('')
+    setPrimaryHistoryOverride(null)
     if (activeChatRef.current?.createNewSession) {
       void activeChatRef.current.createNewSession()
       layout.show()
@@ -278,7 +298,7 @@ export function AgentWorkspace({
       select('catalog', true)
       return
     }
-    const targetKind = current === 'search' ? 'catalog' : current
+    const targetKind = current === 'search' || current === 'history' ? 'catalog' : current
     const id = 'library-' + targetKind + '-' + crypto.randomUUID()
     setSessions((old) => ({ ...old, [targetKind]: { id, root: page.root } }))
     setActive(targetKind === 'catalog' && catalogPage ? 'main' : targetKind)
@@ -289,48 +309,70 @@ export function AgentWorkspace({
     (row) => {
       if (!row?.sessionKey) return
       setFileError('')
+      const providerId = row.providerId || row.sessionKey.split(':')[0] || 'dsh'
+      const nativeId = row.nativeSessionId || row.sessionKey.split(':').slice(2).join(':')
       const mod = row.workspaceOrigin?.module || ''
-      const nativeId = row.nativeSessionId || ''
-      if (
-        row.providerId === 'dsh' &&
-        ['catalog', 'general', 'personal-general', 'search', 'add', 'organize'].includes(mod)
-      ) {
+      const entityId = row.workspaceOrigin?.entityId || ''
+      const rowCwd = row.cwd || page.root
+      const sessionPayload = {
+        id: nativeId,
+        sessionKey: row.sessionKey,
+        providerId,
+        existing: true,
+        root: rowCwd,
+        workspaceOrigin: row.workspaceOrigin || null,
+        title: row.title || '',
+        module: mod,
+        entityId,
+      }
+
+      // 1. Built-in tab modules (works identically for DSH, Codex, and Antigravity)
+      if (['catalog', 'general', 'personal-general', 'search', 'add', 'organize'].includes(mod)) {
+        setPrimaryHistoryOverride(null)
         setSessions((old) => ({
           ...old,
-          [mod]: { id: nativeId, sessionKey: row.sessionKey, providerId: row.providerId, existing: true, root: page.root },
+          [mod]: sessionPayload,
         }))
+        setLiveSessionKey(row.sessionKey)
         setActive(mod === 'catalog' && catalogPage ? 'main' : mod)
         layout.show()
         return
       }
-      if (primaryHandlersRef.current.onOpenSession && (mod === primaryMeta.kind || (isPersonal && mod === 'personal'))) {
-        primaryHandlersRef.current.onOpenSession(nativeId, {
-          kind: mod || (isPersonal ? 'personal' : 'catalog'),
-          paperId: row.workspaceOrigin?.entityId || '',
-          sessionKey: row.sessionKey,
-          providerId: row.providerId,
-        })
+
+      // 2. Same module as the current primary pane (e.g., Clip on Clip page, Journal on Journal page, Personal on Personal page)
+      const samePrimaryModule =
+        !catalogPage &&
+        ((mod && mod === primaryMeta.kind && (!primaryMeta.paperId || !entityId || entityId === primaryMeta.paperId)) ||
+          (isPersonal && mod === 'personal'))
+      if (samePrimaryModule) {
+        setPrimaryHistoryOverride(sessionPayload)
+        if (primaryHandlersRef.current.onOpenSession && (providerId === 'dsh' || isPersonal)) {
+          primaryHandlersRef.current.onOpenSession(nativeId, {
+            kind: mod || (isPersonal ? 'personal' : 'catalog'),
+            paperId: entityId,
+            surveyId: mod === 'survey' ? entityId || nativeId.replace(/^library-survey-/, '') : '',
+            sessionKey: row.sessionKey,
+            providerId,
+          })
+        }
+        setLiveSessionKey(row.sessionKey)
         setActive('main')
         layout.show()
         return
       }
-      // External runtime session (Codex / Antigravity) or direct UAW sessionKey:
-      const targetTab = isPersonal ? 'personal-general' : 'catalog'
+
+      // 3. Cross-module or workspace-root history session: display directly in a dedicated history pane
+      //    so the user immediately sees the clicked session without losing their current page or faking a "论文库对话" label.
+      setPrimaryHistoryOverride(null)
       setSessions((old) => ({
         ...old,
-        [targetTab]: {
-          id: nativeId,
-          sessionKey: row.sessionKey,
-          providerId: row.providerId,
-          existing: true,
-          root: row.cwd || page.root,
-          workspaceOrigin: row.workspaceOrigin,
-        },
+        history: sessionPayload,
       }))
-      setActive(targetTab === 'catalog' && catalogPage ? 'main' : targetTab)
+      setLiveSessionKey(row.sessionKey)
+      setActive('history')
       layout.show()
     },
-    [page.root, catalogPage, isPersonal, primaryMeta.kind, setSessions, setActive, layout],
+    [page.root, catalogPage, isPersonal, primaryMeta.kind, primaryMeta.paperId, setSessions, setActive, layout],
   )
 
   const handlePin = useCallback(async (key, pinned) => {
@@ -347,14 +389,27 @@ export function AgentWorkspace({
 
   const route = (e) => routeChatFiles(e, setFileError)
 
+  const historyTabLabel = useMemo(() => {
+    const h = sessions.history
+    if (!h) return '历史会话'
+    const rawLabel = String(h.workspaceOrigin?.label || '').trim()
+    const shortMod = rawLabel
+      .replace(/^Library\s*·\s*/i, '')
+      .replace(/^个人管家\s*·\s*/i, '')
+      .trim()
+    return shortMod ? `${shortMod}对话` : '历史会话'
+  }, [sessions.history])
+
   const tabEntries = isPersonal
     ? {
         main: page.primaryLabel || '个人管家',
+        ...(active === 'history' && sessions.history ? { history: historyTabLabel } : {}),
         'personal-general': '自由对话',
       }
     : {
         main: page.primaryLabel || '论文库对话',
         ...(!catalogPage && active === 'catalog' && sessions.catalog ? { catalog: '论文库对话' } : {}),
+        ...(active === 'history' && sessions.history ? { history: historyTabLabel } : {}),
         ...(sessions.search ? { search: '检索对话' } : {}),
         general: '自由对话',
         ...taskTitles,
@@ -369,6 +424,8 @@ export function AgentWorkspace({
       setPage,
       registerPrimary,
       primaryHost,
+      primaryHistoryOverride,
+      clearPrimaryHistoryOverride,
       select,
       registerSearchChat,
       primaryVisible: layout.open && current === 'main',
@@ -397,6 +454,8 @@ export function AgentWorkspace({
       pendingRequests,
       registerPrimary,
       primaryHost,
+      primaryHistoryOverride,
+      clearPrimaryHistoryOverride,
       select,
       registerSearchChat,
       layout,
@@ -503,13 +562,19 @@ export function AgentWorkspace({
             <p className="acw-loading" role="status">正在连接论文库对话…</p>
           )}
           {Object.entries(sessions).map(([kind, session]) => {
-            const ctxMeta = TAB_CONTEXT_META[kind] || { tag: '助手', text: '与 Agent 持续协作' }
             const tabOrigin =
               session.workspaceOrigin ||
               inferWorkspaceOrigin(session.id) || {
                 workspace: workspaceKind,
-                module: kind,
+                module: kind === 'history' ? '' : kind,
               }
+            const ctxMeta =
+              kind === 'history'
+                ? {
+                    tag: tabOrigin?.label || '历史会话',
+                    text: session.title || '继续之前的会话',
+                  }
+                : TAB_CONTEXT_META[kind] || { tag: '助手', text: '与 Agent 持续协作' }
             const contextNode = (
               <div className="acw-ctx-row">
                 <span className="acw-ctx-tag">{ctxMeta.tag}</span>
@@ -537,7 +602,7 @@ export function AgentWorkspace({
                   contextStrip={contextNode}
                   onNewSession={async ({ providerId: nextProv }) => {
                     if (nextProv === 'dsh') {
-                      const targetKind = kind === 'search' ? 'catalog' : kind
+                      const targetKind = kind === 'search' || kind === 'history' ? 'catalog' : kind
                       const nextNativeId = 'library-' + targetKind + '-' + crypto.randomUUID()
                       const created = await uawRpc('sessions.create', {
                         providerId: 'dsh',
@@ -556,6 +621,7 @@ export function AgentWorkspace({
                           workspaceOrigin: tabOrigin,
                         },
                       }))
+                      if (targetKind !== kind) setActive(targetKind === 'catalog' && catalogPage ? 'main' : targetKind)
                       return { sessionKey: created.sessionKey }
                     }
                     return null
@@ -592,7 +658,19 @@ export function AgentConversation({
   onTimelineLinkClick,
 }) {
   const agent = useContext(Agent)
-  const { id = '', root = '', sessionKey: initialKey = '', providerId: initialProvider = '' } = session || {}
+  const isInsidePrimary = useContext(InsidePrimaryContext)
+  const primaryOverride = isInsidePrimary ? agent?.primaryHistoryOverride || null : null
+  const effectiveSession = primaryOverride?.sessionKey ? primaryOverride : session || {}
+  const effectiveActive = isInsidePrimary ? Boolean(agent?.primaryVisible) : active
+
+  const {
+    id = '',
+    root = '',
+    sessionKey: initialKey = '',
+    providerId: initialProvider = '',
+    existing: isExistingSession = false,
+    title: sessionTitle = '',
+  } = effectiveSession
   const effectiveCwd = root || agent?.cwd || ''
   const [sharedRuntime, setSharedRuntime] = useState(() =>
     readSharedRuntime(getCachedBootstrap()?.preferences?.defaultProviderId || 'dsh'),
@@ -640,12 +718,13 @@ export function AgentConversation({
 
   const resolvedOrigin = useMemo(
     () =>
+      primaryOverride?.workspaceOrigin ||
       workspaceOrigin ||
       session?.workspaceOrigin ||
       inferWorkspaceOrigin(id) || {
         workspace: agent?.workspaceKind || 'library',
       },
-    [workspaceOrigin, session?.workspaceOrigin, id, agent?.workspaceKind],
+    [primaryOverride?.workspaceOrigin, workspaceOrigin, session?.workspaceOrigin, id, agent?.workspaceKind],
   )
 
   const handleRunningChange = useCallback(
@@ -668,16 +747,18 @@ export function AgentConversation({
 
   const handleProviderChange = useCallback(
     (nextProvider) => {
+      if (isInsidePrimary) agent?.clearPrimaryHistoryOverride?.()
       const clean = writeSharedRuntime(nextProvider)
       setPinnedProvider('')
       setSharedRuntime(clean)
       setBoundSessionKey(clean === 'dsh' && id ? `dsh:local:${id}` : '')
       uawRpc('preferences.update', { patch: { defaultProviderId: clean } }).catch(() => {})
     },
-    [id],
+    [id, isInsidePrimary, agent],
   )
 
   const handleNew = useCallback(async () => {
+    if (isInsidePrimary) agent?.clearPrimaryHistoryOverride?.()
     const targetProv = sharedRuntime || providerId || 'dsh'
     setPinnedProvider('')
     if (onNewSession) {
@@ -700,10 +781,10 @@ export function AgentConversation({
       workspaceOrigin: resolvedOrigin,
     })
     setBoundSessionKey(created.sessionKey)
-  }, [onNewSession, sharedRuntime, providerId, resolvedOrigin, effectiveCwd])
+  }, [isInsidePrimary, agent, onNewSession, sharedRuntime, providerId, resolvedOrigin, effectiveCwd])
 
   useEffect(() => {
-    if (!active) return
+    if (!effectiveActive) return
     if (agent?.registerActiveChatRef && chatViewRef.current) {
       agent.registerActiveChatRef({
         sendPrompt: (text, opts) => chatViewRef.current?.sendPrompt?.(text, opts),
@@ -712,7 +793,7 @@ export function AgentConversation({
       })
     }
     agent?.reportActiveSessionKey?.(boundSessionKey)
-  }, [active, agent, handleNew, boundSessionKey])
+  }, [effectiveActive, agent, handleNew, boundSessionKey])
 
   return (
     <div className="lw-chat-body" inert={pendingContext ? '' : undefined}>
@@ -723,6 +804,8 @@ export function AgentConversation({
         sessionKey={boundSessionKey}
         nativeSessionId={providerId === 'dsh' ? id : ''}
         providerId={providerId}
+        isExistingSession={Boolean(isExistingSession || primaryOverride?.sessionKey)}
+        sessionTitle={sessionTitle}
         workspaceOrigin={resolvedOrigin}
         workspaceContext={workspaceContext}
         quickActions={quickActions}

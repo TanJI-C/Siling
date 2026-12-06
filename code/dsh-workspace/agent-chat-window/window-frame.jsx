@@ -20,7 +20,7 @@ const MIN_FLOAT_H = 320
 const FLOAT_GAP = 10
 const SNAP_EDGE = 20
 const KEY_STEP = 16
-const SUBWIN_W = 268
+const SUBWIN_W = 284
 const SUBWIN_GAP = 8
 const EDGE_RESIZE = ['n', 's', 'e', 'w', 'nw', 'ne', 'sw', 'se']
 
