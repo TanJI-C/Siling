@@ -630,6 +630,14 @@ const isClipSectionRequest = () => {
     return false
   }
 }
+const isMeetingSectionRequest = () => {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    return params.get('section') === 'meeting' || window.location.hash === '#section=meeting'
+  } catch {
+    return false
+  }
+}
 const isLibraryWorkspaceRequest = () => {
   try {
     const params = new URLSearchParams(window.location.search)
@@ -678,7 +686,14 @@ export function apply(ctx) {
     if (isClipPopup()) return
     try {
       const curHash = window.location.hash || ''
-      if (mode === 'library' && (curHash === '#section=clip' || curHash === '#library-clip')) return
+      if (
+        mode === 'library' &&
+        (curHash === '#section=clip' ||
+          curHash === '#library-clip' ||
+          curHash === '#section=meeting' ||
+          curHash === '#library-meeting')
+      )
+        return
       const nextHash =
         mode === 'agents'
           ? '#workspace=agents'
@@ -697,7 +712,7 @@ export function apply(ctx) {
   // its desk on a page reload, never just because its id was seen before.
   let resume = sessionStorage.getItem(resumeKey)
   const initialMode =
-    isClipPopup() || isClipSectionRequest() || isLibraryWorkspaceRequest()
+    isClipPopup() || isClipSectionRequest() || isMeetingSectionRequest() || isLibraryWorkspaceRequest()
       ? 'library'
       : isAgentsWorkspaceRequest()
         ? 'agents'
@@ -786,11 +801,13 @@ export function apply(ctx) {
       syncShellChrome(false)
     }
   })
-  // Auto-open Quick Clip floating panel (?view=clip), clip tab (#section=clip),
+  // Auto-open Quick Clip floating panel (?view=clip), clip/meeting tab (#section=clip|meeting),
   // agents deep link (?workspace=agents), or restore the user's last opened workspace.
   if (wantsInitialCustom) {
     if (isClipSectionRequest()) {
       sessionStorage.setItem('library.pendingSection', 'clip')
+    } else if (isMeetingSectionRequest()) {
+      sessionStorage.setItem('library.pendingSection', 'meeting')
     }
     const targetPanel = initialMode === 'agents' ? agentsPanel : panel
     const tryAutoOpen = () => {
@@ -884,6 +901,7 @@ export function apply(ctx) {
         const active = usePanelInfo((s) => s.activePanelId)
         const blank = useSessions((s) => (sessionId ? s.byId[sessionId]?.blank : undefined))
         const seenClipFocus = useRef(null)
+        const seenMeetingFocus = useRef(null)
         useEffect(() => {
           if (active !== null) return
           let alive = true
@@ -903,6 +921,21 @@ export function apply(ctx) {
                 seenClipFocus.current = res.focusSeq
               })
               .catch(() => {})
+            fetch('api/library.meeting', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ session: guest, op: 'recordStatus' }),
+            })
+              .then((r) => (r.ok ? r.json() : null))
+              .then((res) => {
+                if (!alive || !res || typeof res.focusSeq !== 'number') return
+                if (seenMeetingFocus.current !== null && res.focusSeq > seenMeetingFocus.current) {
+                  sessionStorage.setItem('library.pendingSection', 'meeting')
+                  openDesk(sessionId, { restore: true })
+                }
+                seenMeetingFocus.current = res.focusSeq
+              })
+              .catch(() => {})
           }
           checkClipFocus()
           window.addEventListener('focus', checkClipFocus)
@@ -913,8 +946,9 @@ export function apply(ctx) {
         }, [active, sessionId])
         useEffect(() => {
           if (active !== null) return
-          if (isClipPopup() || isClipSectionRequest()) {
+          if (isClipPopup() || isClipSectionRequest() || isMeetingSectionRequest()) {
             if (isClipSectionRequest()) sessionStorage.setItem('library.pendingSection', 'clip')
+            else if (isMeetingSectionRequest()) sessionStorage.setItem('library.pendingSection', 'meeting')
             openDesk(sessionId, { restore: true })
             return
           }
@@ -935,7 +969,7 @@ export function apply(ctx) {
             saved === 'library' ||
             (!saved &&
               (PAPER_SESSION_RE.test(sessionId) ||
-                /^library-(journal|notes|news|clip|survey)-[a-f0-9-]{36}$/.test(sessionId) ||
+                /^library-(journal|notes|news|clip|meeting|survey)-[a-f0-9-]{36}$/.test(sessionId) ||
                 libraryChatKind(sessionId)))
           )
             openDesk(sessionId)

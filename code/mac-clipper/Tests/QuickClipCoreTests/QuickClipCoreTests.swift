@@ -326,6 +326,108 @@ runTest("parseCLIArgs and webClipSectionURL bind DSH lifecycle and preserve #sec
         parsed.config.webClipSectionURL(loginURL: login).absoluteString == "http://127.0.0.1:3082/?token=ABC#section=clip",
         "section hash appended"
     )
+    check(
+        parsed.config.webMeetingSectionURL(loginURL: login).absoluteString == "http://127.0.0.1:3082/?token=ABC#section=meeting",
+        "meeting section hash appended"
+    )
+}
+
+runTest("PCM16WavWriter resamples stereo 48kHz floats into valid 16kHz mono PCM16 WAV") {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("quickclip-wav-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let wavURL = tempDir.appendingPathComponent("sample.wav")
+    let writer = try PCM16WavWriter(url: wavURL, sampleRate: 16000)
+    // 0.5 second stereo 48kHz sine wave -> should resample to ~8000 mono 16-bit frames (16000 bytes + 44 header)
+    let frames48k = 24000
+    var stereo = [Float](repeating: 0, count: frames48k * 2)
+    for i in 0..<frames48k {
+        let v = Float(sin(2.0 * Double.pi * 440.0 * Double(i) / 48000.0) * 0.4)
+        stereo[i * 2] = v
+        stereo[i * 2 + 1] = v
+    }
+    writer.append(floatSamples: stereo, inputSampleRate: 48000, inputChannels: 2)
+    writer.close()
+
+    let data = try Data(contentsOf: wavURL)
+    check(data.count == 44 + 8000 * 2, "expected 16044 bytes, got \(data.count)")
+    check(String(data: data[0..<4], encoding: .ascii) == "RIFF", "missing RIFF header")
+    check(String(data: data[8..<12], encoding: .ascii) == "WAVE", "missing WAVE header")
+    let dataChunkSize = data.subdata(in: 40..<44).withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }
+    check(dataChunkSize == 16000, "expected data chunk size 16000, got \(dataChunkSize)")
+}
+
+runTest("RecorderBridgeServer enforces token auth and handles status/start/stop RPCs over 127.0.0.1") {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("quickclip-bridge-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let bridgeFile = tempDir.appendingPathComponent("recorder-bridge.json")
+    var state = "idle"
+    let server = RecorderBridgeServer(
+        bridgeFileURL: bridgeFile,
+        handlers: RecorderBridgeServer.Handlers(
+            onStatus: { ["state": state, "elapsedMs": 1200] },
+            onStart: { mid, mode, _ in
+                state = "recording"
+                return ["state": state, "meetingId": mid, "mode": mode]
+            },
+            onPause: { state = "paused"; return ["state": state] },
+            onResume: { state = "recording"; return ["state": state] },
+            onStop: { state = "idle"; return ["state": state, "durationMs": 1200] }
+        )
+    )
+    try server.start()
+    defer { server.stop() }
+
+    let info = try JSONDecoder().decode(RecorderBridgeInfo.self, from: Data(contentsOf: bridgeFile))
+    check(info.port == server.boundPort && info.port > 0, "valid ephemeral port written")
+
+    let sema = DispatchSemaphore(value: 0)
+    var unauthorizedStatus = 0
+    var startResult: [String: Any] = [:]
+    var stopResult: [String: Any] = [:]
+
+    Task {
+        let base = URL(string: "http://127.0.0.1:\(info.port)")!
+        var badReq = URLRequest(url: base.appendingPathComponent("status"))
+        badReq.setValue("wrong-token", forHTTPHeaderField: "X-Recorder-Token")
+        if let (_, resp) = try? await URLSession.shared.data(for: badReq),
+           let http = resp as? HTTPURLResponse {
+            unauthorizedStatus = http.statusCode
+        }
+
+        var startReq = URLRequest(url: base.appendingPathComponent("start"))
+        startReq.httpMethod = "POST"
+        startReq.setValue(info.token, forHTTPHeaderField: "X-Recorder-Token")
+        startReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        startReq.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "meetingId": "meeting-test-1",
+            "mode": "dual",
+            "outputDir": tempDir.path,
+        ])
+        if let (d, _) = try? await URLSession.shared.data(for: startReq),
+           let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            startResult = json
+        }
+
+        var stopReq = URLRequest(url: base.appendingPathComponent("stop"))
+        stopReq.httpMethod = "POST"
+        stopReq.setValue(info.token, forHTTPHeaderField: "X-Recorder-Token")
+        if let (d, _) = try? await URLSession.shared.data(for: stopReq),
+           let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            stopResult = json
+        }
+        sema.signal()
+    }
+
+    check(sema.wait(timeout: .now() + 5) == .success, "bridge RPC timed out")
+    check(unauthorizedStatus == 401, "expected 401 for bad token, got \(unauthorizedStatus)")
+    check((startResult["meetingId"] as? String) == "meeting-test-1", "start RPC returned meetingId")
+    check((stopResult["durationMs"] as? Int) == 1200, "stop RPC returned durationMs")
 }
 
 print("Swift QuickClipCore tests: \(passed) passed, \(failed) failed")

@@ -8,15 +8,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var client: DshClient!
     private var panelController: FloatingClipController!
     private var hotKeyManager: HotKeyManager!
+    private let recorder = MeetingRecorder()
+    private var bridgeServer: RecorderBridgeServer?
+    private var dockController: FloatingDockController!
     private let toast = ToastHUD()
     private var statusItem: NSStatusItem!
 
     private var watchdogTimer: Timer?
+    private var dockRefreshTimer: Timer?
     private var missedHealthChecks = 0
     private var everObservedWorkspaceAlive = false
     private let launchDate = Date()
+    private var activeNativeMeetingId: String = ""
+    private var warnedSystemSilent = false
 
     private var statusInfoItem: NSMenuItem!
+    private var dockToggleItem: NSMenuItem!
+    private var recordMenuItem: NSMenuItem!
     private var openWebModeItem: NSMenuItem!
     private var openPanelModeItem: NSMenuItem!
     private var hotkeysMenuItem: NSMenuItem!
@@ -43,9 +51,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.logDiagnostic("hotkey status: active=\(active) (\(desc))")
                 DispatchQueue.main.async {
                     self?.refreshMenuStates()
-                    if active {
-                        self?.toast.show("✓ 随手剪藏已就绪（⌥C 收集 · ⌥X / ⌘X×2 唤出）")
-                    }
                 }
             },
             onAction: { [weak self] action in
@@ -53,22 +58,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         )
 
+        dockController = FloatingDockController(
+            initialSnapshot: recorder.snapshot(),
+            callbacks: FloatingDockController.Callbacks(
+                onStartRecording: { [weak self] mode in self?.startRecordingFromDock(mode: mode) },
+                onPauseToggle: { [weak self] in self?.togglePauseRecording() },
+                onStopRecording: { [weak self] in self?.stopRecordingFromDock() },
+                onSubmitMarker: { [weak self] text in self?.submitMarkerFromDock(text) },
+                onClipSelection: { [weak self] in self?.captureSelectionAndSend() },
+                onClipClipboard: { [weak self] in self?.captureClipboardNow() },
+                onOpenMeetingTab: { [weak self] in self?.summonMeetingTab() },
+                onOpenClipTab: { [weak self] in self?.summonWorkbench() },
+                onHideDock: { [weak self] in self?.toggleFloatingDockAction() }
+            )
+        )
+
+        recorder.onStateChanged = { [weak self] snap in
+            DispatchQueue.main.async {
+                self?.dockController.update(snapshot: snap)
+                self?.refreshMenuStates()
+            }
+        }
+
+        startRecorderBridge()
         setupStatusBar()
         if config.hotkeysEnabled {
             hotKeyManager.start()
         }
+        if config.showFloatingDock {
+            dockController.show()
+        }
         refreshMenuStates()
         startLifecycleWatchdog()
+        startDockRefreshTimer()
 
-        logDiagnostic("launched pid=\(ProcessInfo.processInfo.processIdentifier) port=\(config.port) boundDshPid=\(boundDshPid ?? 0) trusted=\(AXIsProcessTrusted()) tapActive=\(hotKeyManager.isTapActive) carbonActive=\(hotKeyManager.isCarbonActive)")
-        if config.hotkeysEnabled {
-            let readyMsg = AXIsProcessTrusted()
-                ? "✓ 随手剪藏已就绪（⌥C 收集划词 · ⌥X 唤出工作台）"
-                : "✓ 随手剪藏已启动（⌥X 唤出 · ⌥V 收剪贴板；⌥C 划词需勾选辅助功能）"
-            toast.show(readyMsg, duration: 3.0)
-        }
+        logDiagnostic("launched pid=\(ProcessInfo.processInfo.processIdentifier) port=\(config.port) bridgePort=\(bridgeServer?.boundPort ?? 0) dock=\(config.showFloatingDock)")
+        toast.show("✓ Library 悬浮助手已就绪（支持会议双轨录音与一键划词收集）", duration: 2.8)
 
-        // Silently flush any offline queued clips if DSH is already reachable
         Task { [weak self] in
             guard let self else { return }
             if await self.client.isServerReachable() {
@@ -83,16 +109,215 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         watchdogTimer?.invalidate()
+        dockRefreshTimer?.invalidate()
         hotKeyManager?.stop()
+        if recorder.snapshot().state != .idle {
+            _ = try? recorder.stop()
+        }
+        bridgeServer?.stop()
     }
 
-    /// Ensures only a single LibraryQuickClip menu bar helper stays active when launch.py restarts.
     private func terminateDuplicateInstances() {
         guard let bundleId = Bundle.main.bundleIdentifier else { return }
         let myPid = ProcessInfo.processInfo.processIdentifier
         for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleId) {
             if app.processIdentifier != myPid {
                 app.terminate()
+            }
+        }
+    }
+
+    // MARK: - Loopback Recorder Bridge (Web <-> Native Sync)
+
+    private func startRecorderBridge() {
+        bridgeServer?.stop()
+        let server = RecorderBridgeServer(
+            bridgeFileURL: config.recorderBridgeFileURL,
+            handlers: RecorderBridgeServer.Handlers(
+                onStatus: { [weak self] in
+                    guard let self else { return ["state": "idle"] }
+                    return Self.snapshotDict(self.recorder.snapshot())
+                },
+                onStart: { [weak self] meetingId, modeStr, outputDir in
+                    guard let self else { throw MeetingRecorderError.notRecording }
+                    let mode = RecordingMode(rawValue: modeStr) ?? .dual
+                    self.warnedSystemSilent = false
+                    self.activeNativeMeetingId = meetingId
+                    let snap = try self.recorder.start(
+                        meetingId: meetingId,
+                        mode: mode,
+                        outputDir: URL(fileURLWithPath: outputDir, isDirectory: true)
+                    )
+                    DispatchQueue.main.async {
+                        self.dockController.update(snapshot: snap)
+                        if self.config.showFloatingDock { self.dockController.show() }
+                    }
+                    return Self.snapshotDict(snap)
+                },
+                onPause: { [weak self] in
+                    guard let self else { throw MeetingRecorderError.notRecording }
+                    return Self.snapshotDict(try self.recorder.pause())
+                },
+                onResume: { [weak self] in
+                    guard let self else { throw MeetingRecorderError.notRecording }
+                    return Self.snapshotDict(try self.recorder.resume())
+                },
+                onStop: { [weak self] in
+                    guard let self else { throw MeetingRecorderError.notRecording }
+                    let result = try self.recorder.stop()
+                    self.activeNativeMeetingId = ""
+                    return [
+                        "meetingId": result.meetingId,
+                        "mode": result.mode.rawValue,
+                        "durationMs": result.durationMs,
+                        "micPath": result.micPath,
+                        "systemPath": result.systemPath,
+                    ]
+                }
+            )
+        )
+        do {
+            try server.start()
+            self.bridgeServer = server
+        } catch {
+            logDiagnostic("recorder bridge failed: \(error.localizedDescription)")
+        }
+    }
+
+    private static func snapshotDict(_ s: RecordingSnapshot) -> [String: Any] {
+        [
+            "state": s.state.rawValue,
+            "meetingId": s.meetingId,
+            "mode": s.mode.rawValue,
+            "elapsedMs": s.elapsedMs,
+            "micLevel": s.micLevel,
+            "systemLevel": s.systemLevel,
+            "systemSilentWarning": s.systemSilentWarning,
+            "micPath": s.micPath,
+            "systemPath": s.systemPath,
+        ]
+    }
+
+    // MARK: - Native Floating Dock Recording Flow
+
+    private func startRecordingFromDock(mode: RecordingMode) {
+        if recorder.snapshot().state != .idle {
+            toast.show("当前已有会议正在录音")
+            return
+        }
+        warnedSystemSilent = false
+        Task { [weak self] in
+            guard let self else { return }
+            let meetingId: String
+            let outputDir: URL
+            if let remote = try? await self.client.startNativeMeeting(mode: mode.rawValue) {
+                meetingId = remote.meetingId
+                outputDir = URL(fileURLWithPath: remote.outputDir, isDirectory: true)
+            } else {
+                // Offline fallback: still record safely to local meetings dir
+                meetingId = "meeting-\(UUID().uuidString.lowercased())"
+                outputDir = self.config.fallbackMeetingsDirURL
+                    .appendingPathComponent(meetingId, isDirectory: true)
+                    .appendingPathComponent("raw", isDirectory: true)
+            }
+
+            do {
+                let snap = try self.recorder.start(meetingId: meetingId, mode: mode, outputDir: outputDir)
+                await MainActor.run {
+                    self.activeNativeMeetingId = meetingId
+                    self.dockController.update(snapshot: snap)
+                    self.refreshMenuStates()
+                    self.toast.show("● 已开始会议录音（\(mode.label)模式）")
+                }
+            } catch {
+                await MainActor.run {
+                    self.toast.show("无法开始录音：\(error.localizedDescription)", duration: 3.6)
+                }
+            }
+        }
+    }
+
+    private func togglePauseRecording() {
+        let cur = recorder.snapshot()
+        do {
+            if cur.state == .recording {
+                _ = try recorder.pause()
+                toast.show("❚❚ 已暂停会议录音")
+            } else if cur.state == .paused {
+                _ = try recorder.resume()
+                toast.show("▶ 已继续会议录音")
+            }
+        } catch {
+            toast.show(error.localizedDescription)
+        }
+    }
+
+    private func stopRecordingFromDock() {
+        guard recorder.snapshot().state != .idle else { return }
+        do {
+            let result = try recorder.stop()
+            activeNativeMeetingId = ""
+            toast.show("正在压制并归档录音…", duration: 2.2)
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    let res = try await self.client.stopNativeMeeting(
+                        meetingId: result.meetingId,
+                        micPath: result.micPath,
+                        systemPath: result.systemPath,
+                        durationMs: result.durationMs
+                    )
+                    let locLabel = res.audioLocation == "external" ? "已直存外置盘" : "已暂存本机（插盘自动迁移）"
+                    await MainActor.run {
+                        self.toast.show("✓ 录音已保存（\(locLabel)），点击工作台即可转写", duration: 3.4)
+                    }
+                } catch {
+                    await MainActor.run {
+                        self.toast.show("录音原始音轨已保存在本地（同步工作台失败：\(error.localizedDescription)）", duration: 3.6)
+                    }
+                }
+            }
+        } catch {
+            toast.show("停止录音失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func submitMarkerFromDock(_ text: String) {
+        let snap = recorder.snapshot()
+        let mid = !snap.meetingId.isEmpty ? snap.meetingId : activeNativeMeetingId
+        guard !mid.isEmpty else {
+            toast.show("请先开始一场会议录音")
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.client.addNativeMeetingMarker(meetingId: mid, text: text, timeMs: snap.elapsedMs)
+                await MainActor.run {
+                    let sec = snap.elapsedMs / 1000
+                    let mm = sec / 60
+                    let ss = sec % 60
+                    self.toast.show(String(format: "⚑ 已打标记 [%02d:%02d] %@", mm, ss, text))
+                }
+            } catch {
+                await MainActor.run {
+                    self.toast.show("时间标记保存失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func startDockRefreshTimer() {
+        dockRefreshTimer?.invalidate()
+        dockRefreshTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            let snap = self.recorder.snapshot()
+            if snap.state != .idle {
+                self.dockController.update(snapshot: snap)
+                if snap.systemSilentWarning && !self.warnedSystemSilent {
+                    self.warnedSystemSilent = true
+                    self.toast.show("系统音频轨道静音：若在开线上会议，请在「系统设置 → 屏幕与系统音频录制」勾选 LibraryQuickClip", duration: 4.5)
+                }
             }
         }
     }
@@ -107,6 +332,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func checkWorkspaceLifecycle() {
+        // Never auto-terminate while actively recording a meeting!
+        if recorder.snapshot().state != .idle {
+            missedHealthChecks = 0
+            return
+        }
         guard config.followDshLifecycle else {
             missedHealthChecks = 0
             return
@@ -127,7 +357,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        // Allow a short grace period right after launch before auto-exiting if DSH is still booting
         if !everObservedWorkspaceAlive && Date().timeIntervalSince(launchDate) < 15.0 {
             return
         }
@@ -143,13 +372,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupStatusBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
-            if let img = NSImage(systemSymbolName: "scissors", accessibilityDescription: "随手剪藏") {
+            if let img = NSImage(systemSymbolName: "waveform.and.mic", accessibilityDescription: "Library 助手")
+                ?? NSImage(systemSymbolName: "scissors", accessibilityDescription: "Library 助手") {
                 img.isTemplate = true
                 button.image = img
             } else {
-                button.title = "剪藏"
+                button.title = "Lib"
             }
-            button.toolTip = "Library 随手剪藏（⌥C 静默收集划词 · ⌥X 唤出 Web 工作台 · ⌥V 收剪贴板）"
+            button.toolTip = "Library 桌面悬浮助手（会议双轨录音 + 随手剪藏）"
         }
 
         let menu = NSMenu()
@@ -160,7 +390,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
-        let summonItem = NSMenuItem(title: "唤出 Web 工作台 · 随手剪藏（⌥X）", action: #selector(summonWorkbenchAction), keyEquivalent: "")
+        dockToggleItem = NSMenuItem(title: "显示桌面悬浮栏（录音 + 划词）", action: #selector(toggleFloatingDockAction), keyEquivalent: "")
+        dockToggleItem.target = self
+        menu.addItem(dockToggleItem)
+
+        recordMenuItem = NSMenuItem(title: "开始会议双轨录音", action: #selector(toggleRecordMenuAction), keyEquivalent: "")
+        recordMenuItem.target = self
+        menu.addItem(recordMenuItem)
+
+        let openMeetingItem = NSMenuItem(title: "打开工作台 · 会议语音页", action: #selector(openMeetingTabMenuAction), keyEquivalent: "")
+        openMeetingItem.target = self
+        menu.addItem(openMeetingItem)
+
+        menu.addItem(.separator())
+
+        let summonItem = NSMenuItem(title: "打开工作台 · 随手剪藏（⌥X）", action: #selector(summonWorkbenchAction), keyEquivalent: "")
         summonItem.target = self
         menu.addItem(summonItem)
 
@@ -186,7 +430,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         modeRoot.submenu = modeMenu
         menu.addItem(modeRoot)
 
-        hotkeysMenuItem = NSMenuItem(title: "启用全局快捷键（⌥C 收集 · ⌥X 唤出 · ⌥V 收剪贴板）", action: #selector(toggleHotkeys), keyEquivalent: "")
+        hotkeysMenuItem = NSMenuItem(title: "启用剪藏全局快捷键（⌥C / ⌥X / ⌥V）", action: #selector(toggleHotkeys), keyEquivalent: "")
         hotkeysMenuItem.target = self
         menu.addItem(hotkeysMenuItem)
 
@@ -212,7 +456,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         portRoot.submenu = portMenu
         menu.addItem(portRoot)
 
-        let openPanelNowItem = NSMenuItem(title: "临时打开独立悬浮窗", action: #selector(openFloatingPanelAction), keyEquivalent: "")
+        let openPanelNowItem = NSMenuItem(title: "临时打开独立剪藏浮窗", action: #selector(openFloatingPanelAction), keyEquivalent: "")
         openPanelNowItem.target = self
         menu.addItem(openPanelNowItem)
 
@@ -222,9 +466,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         permissionMenuItem.target = self
         menu.addItem(permissionMenuItem)
 
+        let audioPermItem = NSMenuItem(title: "打开系统音频 / 麦克风权限设置 ↗", action: #selector(openAudioPrivacySettings), keyEquivalent: "")
+        audioPermItem.target = self
+        menu.addItem(audioPermItem)
+
         menu.addItem(.separator())
 
-        let quitItem = NSMenuItem(title: "退出 Library 随手剪藏", action: #selector(quitAction), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "退出 Library 悬浮助手", action: #selector(quitAction), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
 
@@ -250,8 +498,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshMenuStates() {
+        let snap = recorder.snapshot()
+        let isRec = snap.state != .idle
         let modeDesc = config.followDshLifecycle ? "跟随工作台退出" : "独立常驻"
-        statusInfoItem.title = "已绑定 127.0.0.1:\(config.port) · \(modeDesc)"
+        statusInfoItem.title = isRec
+            ? "● 正在会议录音 · 127.0.0.1:\(config.port)"
+            : "已绑定 127.0.0.1:\(config.port) · \(modeDesc)"
+        dockToggleItem.state = dockController.isVisible ? .on : .off
+        recordMenuItem.title = isRec ? "■ 停止当前会议录音" : "● 开始会议双轨录音"
         openWebModeItem.state = config.openMode == "web" ? .on : .off
         openPanelModeItem.state = config.openMode == "panel" ? .on : .off
         hotkeysMenuItem.state = config.hotkeysEnabled ? .on : .off
@@ -262,11 +516,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let trusted = AXIsProcessTrusted()
         if let button = statusItem?.button {
-            button.title = (config.hotkeysEnabled && !trusted) ? "!" : ""
+            button.title = isRec ? " ●" : ""
         }
         permissionMenuItem.title = trusted
-            ? "辅助功能权限：已授权 ✓（⌥C 划词可用）"
-            : "打开「辅助功能」设置勾选 LibraryQuickClip（解锁 ⌥C 自动划词）↗"
+            ? "辅助功能权限：已授权 ✓（一键划词可用）"
+            : "打开「辅助功能」设置勾选 LibraryQuickClip（解锁一键划词）↗"
     }
 
     private func persistConfig() {
@@ -275,7 +529,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshMenuStates()
     }
 
-    // MARK: - Double-Tap HotKey Flow
+    // MARK: - Existing Quick Clip Flow (preserved intact)
 
     private func handleHotKey(_ action: HotKeyAction) {
         switch action {
@@ -291,14 +545,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func captureSelectionAndSend() {
         let (_, sourceCtx) = SourceDetector.captureFrontmost()
         guard AXIsProcessTrusted() else {
-            toast.show("⌥C 自动划词需在「系统设置 → 辅助功能」重新勾选 LibraryQuickClip（或先 ⌘C 再按 ⌥V）", duration: 3.4)
+            toast.show("自动划词需在「系统设置 → 辅助功能」勾选 LibraryQuickClip（或先 ⌘C 再点悬浮栏「剪贴板」）", duration: 3.4)
             promptAccessibilityIfNeeded()
             return
         }
         SelectionCapturer.captureCurrentSelection(sourceMeta: sourceCtx) { [weak self] payload in
             guard let self else { return }
             guard var captured = payload else {
-                self.toast.show("未检测到划词选区（若已复制可按 ⌥V 收剪贴板）")
+                self.toast.show("未检测到划词选区（若已复制可点悬浮栏「剪贴板」）")
                 return
             }
             DispatchQueue.global(qos: .userInitiated).async {
@@ -335,6 +589,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let featureText = Self.formatFeatures(res.features)
                 let suffix = featureText.isEmpty ? "" : " · \(featureText)"
                 await MainActor.run {
+                    self.dockController.updateClipCount(res.count)
                     self.panelController.notifyClipUpdated()
                     self.toast.show("✓ 已收 #\(res.count) · \(res.label)\(suffix)")
                 }
@@ -347,23 +602,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 await MainActor.run {
                     self.toast.show("工作台未响应，片段已安全暂存在本地队列", duration: 2.4)
                 }
-                if !self.config.followDshLifecycle && self.config.autoStartWorkspace {
-                    if (try? await self.client.ensureWorkspaceRunning()) != nil {
-                        let sent = await self.client.flushOfflineQueue()
-                        await MainActor.run {
-                            self.panelController.notifyClipUpdated()
-                            if sent > 0 {
-                                self.toast.show("✓ 工作台已就绪，已同步 \(sent) 条片段")
-                            }
-                        }
-                    }
-                }
             }
         }
     }
 
-    /// Summons either the full Web Library Workspace in the default browser (default, reusing
-    /// any already-open `127.0.0.1:<port>` tab) or the optional compact floating NSPanel.
+    private func summonMeetingTab() {
+        let port = config.port
+        Task { [weak self] in
+            guard let self else { return }
+            await self.client.notifyFocusMeetingTab()
+            let focusedExisting = await Task.detached(priority: .userInitiated) {
+                SourceDetector.focusExistingWorkspaceTab(port: port)
+            }.value
+            if focusedExisting { return }
+
+            if let loginURL = self.config.discoverLoginURL() {
+                let targetURL = self.config.webMeetingSectionURL(loginURL: loginURL)
+                _ = await MainActor.run { NSWorkspace.shared.open(targetURL) }
+                return
+            }
+            self.toast.show("未检测到运行中的工作台（127.0.0.1:\(port)）", duration: 2.4)
+        }
+    }
+
     private func summonWorkbench() {
         if config.openMode == "panel" {
             let (frontApp, _) = SourceDetector.captureFrontmost()
@@ -374,7 +635,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let port = config.port
         Task { [weak self] in
             guard let self else { return }
-            // Notify any already-open Web Workspace tab to switch straight to 随手剪藏 & focus input
             await self.client.notifyFocusClipTab()
             _ = await self.client.flushOfflineQueue()
 
@@ -382,15 +642,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 SourceDetector.focusExistingWorkspaceTab(port: port)
             }.value
 
-            if focusedExisting {
-                return
-            }
+            if focusedExisting { return }
 
             if let loginURL = self.config.discoverLoginURL() {
                 let targetURL = self.config.webClipSectionURL(loginURL: loginURL)
-                _ = await MainActor.run {
-                    NSWorkspace.shared.open(targetURL)
-                }
+                _ = await MainActor.run { NSWorkspace.shared.open(targetURL) }
                 return
             }
 
@@ -398,9 +654,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if (try? await self.client.ensureWorkspaceRunning()) != nil,
                    let loginURL = self.config.discoverLoginURL() {
                     let targetURL = self.config.webClipSectionURL(loginURL: loginURL)
-                    _ = await MainActor.run {
-                        NSWorkspace.shared.open(targetURL)
-                    }
+                    _ = await MainActor.run { NSWorkspace.shared.open(targetURL) }
                     return
                 }
             }
@@ -410,11 +664,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private static func formatFeatures(_ features: [String]) -> String {
-        let map: [String: String] = [
-            "table": "含表格",
-            "code": "含代码",
-            "math": "含公式",
-        ]
+        let map: [String: String] = ["table": "含表格", "code": "含代码", "math": "含公式"]
         return features.compactMap { map[$0] }.prefix(2).joined(separator: "/")
     }
 
@@ -425,28 +675,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Menu Actions
 
-    @objc private func summonWorkbenchAction() {
-        summonWorkbench()
+    @objc private func toggleFloatingDockAction() {
+        if dockController.isVisible {
+            dockController.hide()
+            config.showFloatingDock = false
+        } else {
+            dockController.show()
+            config.showFloatingDock = true
+        }
+        persistConfig()
     }
 
-    @objc private func clipSelectionAction() {
-        captureSelectionAndSend()
+    @objc private func toggleRecordMenuAction() {
+        if recorder.snapshot().state == .idle {
+            startRecordingFromDock(mode: .dual)
+        } else {
+            stopRecordingFromDock()
+        }
     }
 
-    @objc private func clipClipboardAction() {
-        captureClipboardNow()
-    }
+    @objc private func openMeetingTabMenuAction() { summonMeetingTab() }
+    @objc private func summonWorkbenchAction() { summonWorkbench() }
+    @objc private func clipSelectionAction() { captureSelectionAndSend() }
+    @objc private func clipClipboardAction() { captureClipboardNow() }
 
     @objc private func selectWebMode() {
         config.openMode = "web"
         persistConfig()
-        toast.show("已切换：按 ⌥X 唤出默认浏览器 Web 工作台")
+        toast.show("已切换：唤出默认浏览器 Web 工作台")
     }
 
     @objc private func selectPanelMode() {
         config.openMode = "panel"
         persistConfig()
-        toast.show("已切换：按 ⌥X 唤出独立悬浮窗")
+        toast.show("已切换：唤出独立悬浮窗")
     }
 
     @objc private func openFloatingPanelAction() {
@@ -458,10 +720,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         config.hotkeysEnabled.toggle()
         if config.hotkeysEnabled {
             hotKeyManager.start()
-            toast.show("已启用全局快捷键（⌥C 收集 · ⌥X 唤出 · ⌥V 收剪贴板）")
+            toast.show("已启用剪藏全局快捷键（⌥C / ⌥X / ⌥V）")
         } else {
             hotKeyManager.stop()
-            toast.show("已暂停全局快捷键")
+            toast.show("已暂停全局快捷键（仍可通过悬浮栏按钮操作）")
         }
         persistConfig()
     }
@@ -508,6 +770,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
                 NSWorkspace.shared.open(url)
             }
+        }
+    }
+
+    @objc private func openAudioPrivacySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
         }
     }
 

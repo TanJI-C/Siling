@@ -545,6 +545,17 @@ function NotesScreen({ slotsById, activeId, compact, onSelect }) {
           >
             随手剪藏 · 跨端整理指令
           </Hotspot>
+          <Hotspot
+            id="meeting.minutes"
+            activeId={activeId}
+            compact={compact}
+            slotsById={slotsById}
+            onSelect={onSelect}
+            className="pm-hotspot-block"
+            badge="会议语音页"
+          >
+            会议语音 · 智能纪要指令
+          </Hotspot>
         </aside>
       </div>
     </div>

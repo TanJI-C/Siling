@@ -7,6 +7,7 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
     public var hotkeysEnabled: Bool
     public var openMode: String // "web" (default browser workbench) | "panel" (floating NSPanel)
     public var alwaysOnTop: Bool
+    public var showFloatingDock: Bool
     public var followDshLifecycle: Bool
     public var autoStartWorkspace: Bool
     public var doubleTapThresholdMs: Int
@@ -18,6 +19,7 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         hotkeysEnabled: Bool = true,
         openMode: String = "web",
         alwaysOnTop: Bool = true,
+        showFloatingDock: Bool = true,
         followDshLifecycle: Bool = true,
         autoStartWorkspace: Bool = false,
         doubleTapThresholdMs: Int = 420
@@ -28,6 +30,7 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         self.hotkeysEnabled = hotkeysEnabled
         self.openMode = openMode
         self.alwaysOnTop = alwaysOnTop
+        self.showFloatingDock = showFloatingDock
         self.followDshLifecycle = followDshLifecycle
         self.autoStartWorkspace = autoStartWorkspace
         self.doubleTapThresholdMs = doubleTapThresholdMs
@@ -35,7 +38,7 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case workspaceCheckout, libraryRoot, port, hotkeysEnabled, openMode,
-             alwaysOnTop, followDshLifecycle, autoStartWorkspace, doubleTapThresholdMs
+             alwaysOnTop, showFloatingDock, followDshLifecycle, autoStartWorkspace, doubleTapThresholdMs
     }
 
     public init(from decoder: Decoder) throws {
@@ -46,6 +49,7 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         self.hotkeysEnabled = try c.decodeIfPresent(Bool.self, forKey: .hotkeysEnabled) ?? true
         self.openMode = try c.decodeIfPresent(String.self, forKey: .openMode) ?? "web"
         self.alwaysOnTop = try c.decodeIfPresent(Bool.self, forKey: .alwaysOnTop) ?? true
+        self.showFloatingDock = try c.decodeIfPresent(Bool.self, forKey: .showFloatingDock) ?? true
         self.followDshLifecycle = try c.decodeIfPresent(Bool.self, forKey: .followDshLifecycle) ?? true
         self.autoStartWorkspace = try c.decodeIfPresent(Bool.self, forKey: .autoStartWorkspace) ?? false
         self.doubleTapThresholdMs = try c.decodeIfPresent(Int.self, forKey: .doubleTapThresholdMs) ?? 420
@@ -86,6 +90,16 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
             .appendingPathComponent("data/runtime/clips/pending-native.jsonl")
     }
 
+    public var recorderBridgeFileURL: URL {
+        URL(fileURLWithPath: libraryRoot)
+            .appendingPathComponent("data/runtime/meetings/recorder-bridge.json")
+    }
+
+    public var fallbackMeetingsDirURL: URL {
+        URL(fileURLWithPath: libraryRoot)
+            .appendingPathComponent("data/runtime/meetings", isDirectory: true)
+    }
+
     public var baseOriginURL: URL {
         URL(string: "http://127.0.0.1:\(port)")!
     }
@@ -100,6 +114,12 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         let base = (loginURL ?? discoverLoginURL() ?? baseOriginURL).absoluteString
         let stripped = base.split(separator: "#", maxSplits: 1).first.map(String.init) ?? base
         return URL(string: stripped + "#section=clip") ?? baseOriginURL
+    }
+
+    public func webMeetingSectionURL(loginURL: URL? = nil) -> URL {
+        let base = (loginURL ?? discoverLoginURL() ?? baseOriginURL).absoluteString
+        let stripped = base.split(separator: "#", maxSplits: 1).first.map(String.init) ?? base
+        return URL(string: stripped + "#section=meeting") ?? baseOriginURL
     }
 
     public static func discover(executablePath: String? = nil) -> ClipperConfig {

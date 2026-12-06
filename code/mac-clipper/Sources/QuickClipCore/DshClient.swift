@@ -10,6 +10,19 @@ public struct ClipAddResponse: Codable, Equatable, Sendable {
     public let revision: Int
 }
 
+public struct NativeMeetingStartResponse: Codable, Equatable, Sendable {
+    public let meetingId: String
+    public let title: String
+    public let outputDir: String
+}
+
+public struct NativeMeetingStopResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let meetingId: String
+    public let durationMs: Int
+    public let audioLocation: String
+}
+
 public struct ClipRemoteConfig: Codable, Equatable, Sendable {
     public let enabled: Bool
     public let defaultTarget: String
@@ -150,9 +163,9 @@ public final class DshClient: @unchecked Sendable {
         }
     }
 
-    private func postClipRaw(body: [String: Any], retryAuth: Bool = true) async throws -> [String: Any] {
+    private func postJsonRaw(path: String, body: [String: Any], retryAuth: Bool = true) async throws -> [String: Any] {
         let cookies = try await ensureAuthenticated()
-        let url = config.baseOriginURL.appendingPathComponent("api/library.clip")
+        let url = config.baseOriginURL.appendingPathComponent(path)
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -172,7 +185,7 @@ public final class DshClient: @unchecked Sendable {
         if http.statusCode == 401 && retryAuth {
             clearCookies()
             _ = try await ensureAuthenticated(forceRefresh: true)
-            return try await postClipRaw(body: body, retryAuth: false)
+            return try await postJsonRaw(path: path, body: body, retryAuth: false)
         }
         let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         if http.statusCode >= 400 {
@@ -183,6 +196,14 @@ public final class DshClient: @unchecked Sendable {
             throw DshClientError.apiError(msg)
         }
         return parsed
+    }
+
+    private func postClipRaw(body: [String: Any], retryAuth: Bool = true) async throws -> [String: Any] {
+        try await postJsonRaw(path: "api/library.clip", body: body, retryAuth: retryAuth)
+    }
+
+    private func postMeetingRaw(body: [String: Any], retryAuth: Bool = true) async throws -> [String: Any] {
+        try await postJsonRaw(path: "api/library.meeting", body: body, retryAuth: retryAuth)
     }
 
     public func addClip(_ payload: CapturedClipPayload) async throws -> ClipAddResponse {
@@ -214,6 +235,52 @@ public final class DshClient: @unchecked Sendable {
         _ = try? await postClipRaw(body: [
             "session": "native-clipper",
             "op": "focus",
+        ])
+    }
+
+    /// Signals any open Web Library Workspace tab to jump immediately to the Meeting Voice section.
+    public func notifyFocusMeetingTab() async {
+        _ = try? await postMeetingRaw(body: [
+            "session": "native-clipper",
+            "op": "focus",
+        ])
+    }
+
+    public func startNativeMeeting(mode: String) async throws -> NativeMeetingStartResponse {
+        let parsed = try await postMeetingRaw(body: [
+            "session": "native-clipper",
+            "op": "nativeStart",
+            "mode": mode,
+        ])
+        let encoded = try JSONSerialization.data(withJSONObject: parsed)
+        return try JSONDecoder().decode(NativeMeetingStartResponse.self, from: encoded)
+    }
+
+    public func stopNativeMeeting(
+        meetingId: String,
+        micPath: String,
+        systemPath: String,
+        durationMs: Int
+    ) async throws -> NativeMeetingStopResponse {
+        let parsed = try await postMeetingRaw(body: [
+            "session": "native-clipper",
+            "op": "nativeStop",
+            "meetingId": meetingId,
+            "micPath": micPath,
+            "systemPath": systemPath,
+            "durationMs": durationMs,
+        ])
+        let encoded = try JSONSerialization.data(withJSONObject: parsed)
+        return try JSONDecoder().decode(NativeMeetingStopResponse.self, from: encoded)
+    }
+
+    public func addNativeMeetingMarker(meetingId: String, text: String, timeMs: Int) async throws {
+        _ = try await postMeetingRaw(body: [
+            "session": "native-clipper",
+            "op": "nativeMarker",
+            "meetingId": meetingId,
+            "text": text,
+            "timeMs": timeMs,
         ])
     }
 
