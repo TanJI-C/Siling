@@ -1859,11 +1859,20 @@ body[data-ds-dark-theme] .uaw-readonly-dock {
   flex-direction: column;
   gap: 12px;
 }
+.uaw-turn.is-inherited {
+  opacity: 0.88;
+}
 
-/* Right-aligned soft DSH User Bubble */
+/* Right-aligned soft DSH User Bubble + Action Row + Inline Edit Card */
 .uaw-msg-user {
   display: flex;
-  justify-content: flex-end;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+.uaw-msg-user.is-editing {
+  width: 100%;
+  align-items: stretch;
 }
 .uaw-msg-bubble {
   max-width: 80%;
@@ -1895,7 +1904,151 @@ body[data-ds-dark-theme] .uaw-readonly-dock {
 .uaw-msg-assistant {
   width: 100%;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
   color: var(--dsw-alias-label-primary, #0f1115);
+}
+
+/* Shared DSH-style Message IconActions Row (Copy / Edit / Branch) */
+.uaw-msg-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-height: 28px;
+}
+.uaw-msg-actions.is-user {
+  justify-content: flex-end;
+  padding-right: 2px;
+}
+.uaw-msg-actions.is-assistant {
+  justify-content: flex-start;
+  margin-left: -6px;
+}
+@media (hover: hover) {
+  [data-actions-reveal='hover'] .uaw-msg-actions {
+    opacity: 0;
+    transition: opacity 100ms ease;
+  }
+  [data-actions-reveal='hover']:hover .uaw-msg-actions,
+  [data-actions-reveal='hover']:focus-within .uaw-msg-actions,
+  [data-actions-reveal='hover'] .uaw-msg-actions:has(.is-copied) {
+    opacity: 1;
+  }
+}
+.uaw-msg-act {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: var(--dsw-radius-sm, 8px);
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary, #81858c);
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+.uaw-msg-act:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.06));
+  color: var(--dsw-alias-label-primary, #0f1115);
+}
+.uaw-msg-act.is-copied {
+  color: var(--dsw-alias-state-success-primary, #16a34a);
+}
+.uaw-msg-act:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.uaw-msg-actions-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: 6px;
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-caption, #adb2b8);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Inline User Message Edit & Resend Card */
+.uaw-msg-edit-card {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 18px;
+  background: var(--dsw-specific-input-major, #ffffff);
+  border: 1px solid var(--dsw-alias-state-business-primary, #4176e6);
+  box-shadow: var(--dsw-elevation-soft, 0 2px 14px rgba(15, 17, 21, 0.06));
+}
+.uaw-msg-edit-input {
+  width: 100%;
+  min-height: 44px;
+  max-height: 320px;
+  padding: 2px 4px;
+  border: none;
+  outline: none;
+  resize: none;
+  background: transparent;
+  color: var(--dsw-alias-label-primary, #0f1115);
+  font: inherit;
+  font-size: 14px;
+  line-height: 22px;
+  caret-color: var(--dsw-alias-state-business-primary, #4176e6);
+}
+.uaw-msg-edit-atts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.uaw-msg-edit-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding-top: 4px;
+  border-top: 0.5px solid var(--dsw-alias-border-l1, rgba(0, 0, 0, 0.06));
+}
+.uaw-msg-edit-hint {
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-tertiary, #81858c);
+}
+.uaw-msg-edit-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.uaw-msg-edit-btn {
+  height: 28px;
+  padding: 0 12px;
+  font-size: 12.5px;
+  border-radius: 9px;
+}
+
+/* Forked / Branched Session Inherited History Divider (DSH Mirror) */
+.uaw-inherited-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 2px 0;
+  color: var(--dsw-alias-label-tertiary, #81858c);
+  font-size: 12px;
+}
+.uaw-inherited-line {
+  flex: 1;
+  height: 1px;
+  background: var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08));
+}
+.uaw-inherited-caption {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
 }
 
 /* Consecutive Tool/Reasoning Process Run Group (Exact DSH ChatGroupSeat.module.css) */

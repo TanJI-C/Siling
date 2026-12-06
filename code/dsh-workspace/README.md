@@ -16,7 +16,7 @@
   - `agent-plugins/antigravity/`（`unified-agent-antigravity` 插件）对接原生 `agy acp --stdio`（ACP JSON-RPC 2.0）与 `agy usage --json`，保留 Google 账号/订阅层级、多模型组实时配额、`model`/`thought_level`/`mode` 双向同步、原生 Slash 命令、图片附件及交互式权限审批。
   - 未来接入新的 Agent 运行时，只需新建一个 `export const inject = ['agentHub']` 的 Cordis 插件并实现 `agent-hub/contract.mjs` 契约，无需修改核心枢纽或前端。
 - **统一会话管理与显式跨 Agent 迁移**：左侧栏聚合全部已接入 Agent 的运行时卡片、剩余额度条与历史会话，支持按 Agent/状态筛选、按时间/Agent/目录分组、置顶、重命名、归档与原生 Fork；严格区分「新建会话时切换默认 Agent」与「保留原会话不变、将上下文与血缘链接交接到目标 Agent 的新会话（Session Handoff）」。
-- **高质量交互与远程服务器 CLI**：支持流式 Markdown、KaTeX 公式、语法高亮代码块、点击 `file:line` / `file://` 芯片在右侧检视器直接定位源码行、终端输出与彩色文件 Diff 卡片、交互式审批与问答、Git Worktree 一键开新会话，以及通过 OpenSSH 隧道（Codex + Antigravity）或 Codex 原生 WebSocket 接入远程服务器 CLI。
+- **高质量交互与远程服务器 CLI**：支持流式 Markdown、KaTeX 公式、语法高亮代码块、用户消息一键复制与内联编辑重新发送（支持 Codex 原生 `thread/revert` 原地回退重发与其他运行时无损分支继承重发）、Agent 回复一键复制与按轮次开启分支会话（支持 Codex 原生 `thread/fork(lastTurnId)` 与通用上下文继承分支，并在侧栏树与顶栏保留血缘链接）、点击 `file:line` / `file://` 芯片在右侧检视器直接定位源码行、终端输出与彩色文件 Diff 卡片、交互式审批与问答、Git Worktree 一键开新会话，以及通过 OpenSSH 隧道（Codex + Antigravity）或 Codex 原生 WebSocket 接入远程服务器 CLI。
 
 验证命令：
 

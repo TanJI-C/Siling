@@ -1939,7 +1939,11 @@ export function UawSidebar({
               ) : isWaiting ? (
                 <span className="uaw-dot is-auth_required" />
               ) : isChildSubtopic ? (
-                <CornerDownRightIcon size={12} className="uaw-subtopic-branch-ic" />
+                s.topicKind === 'branch' ? (
+                  <ForkIcon size={12} className="uaw-subtopic-branch-ic" />
+                ) : (
+                  <CornerDownRightIcon size={12} className="uaw-subtopic-branch-ic" />
+                )
               ) : s.topicKind === 'home' ? (
                 <HomeIcon size={13} />
               ) : s.topicKind === 'automation' ? (

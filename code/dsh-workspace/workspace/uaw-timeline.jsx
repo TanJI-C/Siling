@@ -18,9 +18,12 @@ import {
   CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
+  CloseIcon,
   CopyIcon,
+  EditIcon,
   ExternalLinkIcon,
   FileDiffIcon,
+  ForkIcon,
   GlobeIcon,
   ImageIcon,
   ListChecksIcon,
@@ -32,6 +35,354 @@ import {
   TerminalIcon,
   WrenchIcon,
 } from './uaw-icons.jsx'
+
+async function copyTextToClipboard(text) {
+  const value = String(text ?? '')
+  if (!value) return false
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(value)
+      return true
+    } catch {
+      // Fall back to execCommand below
+    }
+  }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = value
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    ta.style.pointerEvents = 'none'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    return ok
+  } catch {
+    return false
+  }
+}
+
+function CopyActionButton({ text = '', label = '复制内容', className = '' }) {
+  const [copied, setCopied] = useState(false)
+  const timerRef = useRef(null)
+
+  useEffect(() => () => clearTimeout(timerRef.current), [])
+
+  const handleCopy = async () => {
+    const ok = await copyTextToClipboard(text)
+    if (!ok) return
+    setCopied(true)
+    clearTimeout(timerRef.current)
+    timerRef.current = setTimeout(() => setCopied(false), 1500)
+  }
+
+  return (
+    <button
+      type="button"
+      className={'uaw-msg-act' + (copied ? ' is-copied' : '') + (className ? ' ' + className : '')}
+      data-uaw-msg-action="copy"
+      aria-label={copied ? '已复制' : label}
+      title={copied ? '已复制' : label}
+      onClick={() => void handleCopy()}
+    >
+      {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
+    </button>
+  )
+}
+
+function InheritedHistoryDivider({ count = 0, reason = 'branch' }) {
+  const caption =
+    reason === 'edit_resend'
+      ? `以上为分支继承的历史上下文${count > 0 ? `（${count} 轮）` : ''} · 以下为编辑重发`
+      : `以上为分支继承的历史上下文${count > 0 ? `（${count} 轮）` : ''}`
+  return (
+    <div className="uaw-inherited-divider" role="separator" aria-label={caption} data-uaw-inherited-divider="">
+      <span className="uaw-inherited-line" aria-hidden="true" />
+      <span className="uaw-inherited-caption">
+        <ForkIcon size={12} />
+        <span>{caption}</span>
+      </span>
+      <span className="uaw-inherited-line" aria-hidden="true" />
+    </div>
+  )
+}
+
+function UserMessageItem({
+  item,
+  turn,
+  turnIndex,
+  isLatestUser = false,
+  isInherited = false,
+  isReadOnly = false,
+  isSessionRunning = false,
+  editing = false,
+  supportsInPlaceRevert = false,
+  onStartEdit,
+  onCancelEdit,
+  onSubmitEdit,
+  onOpenFile,
+}) {
+  const [draftText, setDraftText] = useState(item.text || '')
+  const [draftAtts, setDraftAtts] = useState(() => (Array.isArray(item.attachments) ? item.attachments : []))
+  const [submitting, setSubmitting] = useState(false)
+  const [editError, setEditError] = useState('')
+  const textareaRef = useRef(null)
+
+  const itemRef = useRef(item)
+  itemRef.current = item
+
+  useEffect(() => {
+    if (!editing) return
+    const latest = itemRef.current
+    setDraftText(latest.text || '')
+    setDraftAtts(Array.isArray(latest.attachments) ? latest.attachments : [])
+    setEditError('')
+    setSubmitting(false)
+    const el = textareaRef.current
+    if (el) {
+      el.focus()
+      const end = (latest.text || '').length
+      el.setSelectionRange(end, end)
+      el.style.height = 'auto'
+      el.style.height = `${Math.max(44, Math.min(el.scrollHeight, 320))}px`
+    }
+  }, [editing, item.id])
+
+  useEffect(() => {
+    if (!editing) return
+    const el = textareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.max(44, Math.min(el.scrollHeight, 320))}px`
+  }, [draftText, editing])
+
+  const canSubmit = Boolean(draftText.trim() || draftAtts.length > 0) && !submitting
+
+  const handleSubmit = async () => {
+    if (!canSubmit || !onSubmitEdit) return
+    setSubmitting(true)
+    setEditError('')
+    try {
+      await onSubmitEdit({
+        turnId: turn.id,
+        turnIndex,
+        text: draftText.trim(),
+        attachments: draftAtts,
+      })
+      onCancelEdit?.()
+    } catch (err) {
+      setEditError(err?.message || '重新发送失败')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  if (editing) {
+    return (
+      <div className="uaw-msg uaw-msg-user is-editing" data-uaw-user-editing="">
+        <div className="uaw-msg-edit-card">
+          <textarea
+            ref={textareaRef}
+            className="uaw-msg-edit-input"
+            data-uaw-edit-input=""
+            rows={2}
+            disabled={submitting}
+            value={draftText}
+            placeholder="编辑消息内容…"
+            onChange={(e) => setDraftText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && !submitting) {
+                e.preventDefault()
+                onCancelEdit?.()
+              } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                e.preventDefault()
+                void handleSubmit()
+              }
+            }}
+          />
+
+          {draftAtts.length > 0 && (
+            <div className="uaw-msg-edit-atts">
+              {draftAtts.map((att, idx) => (
+                <span key={`${att.path || att.name || idx}-${idx}`} className="uaw-chip">
+                  <PaperclipIcon size={11} />
+                  <span>{att.name || att.path || '附件'}</span>
+                  <button
+                    type="button"
+                    aria-label={`移除附件 ${att.name || att.path || ''}`}
+                    disabled={submitting}
+                    onClick={() => setDraftAtts((prev) => prev.filter((_, i) => i !== idx))}
+                  >
+                    <CloseIcon size={11} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+
+          {editError && (
+            <div className="uaw-composer-err" role="alert">
+              {editError}
+            </div>
+          )}
+
+          <div className="uaw-msg-edit-foot">
+            <span className="uaw-msg-edit-hint">
+              {supportsInPlaceRevert
+                ? '将回退至此轮并重新发送（不撤销本地文件改动）'
+                : '将保留原会话，从本轮前开启新分支并重发'}
+            </span>
+            <div className="uaw-msg-edit-acts">
+              <button
+                type="button"
+                className="uaw-btn uaw-btn-secondary uaw-msg-edit-btn"
+                data-uaw-edit-cancel=""
+                disabled={submitting}
+                onClick={() => onCancelEdit?.()}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="uaw-btn uaw-btn-primary uaw-msg-edit-btn"
+                data-uaw-edit-submit=""
+                disabled={!canSubmit}
+                title="保存并重新发送 (⌘/Ctrl+Enter)"
+                onClick={() => void handleSubmit()}
+              >
+                {submitting ? '重发中…' : '保存并重发'}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  const showEdit = !isInherited && !isReadOnly && Boolean(onStartEdit)
+  const hasText = Boolean(String(item.text || '').trim())
+
+  return (
+    <div
+      className="uaw-msg uaw-msg-user"
+      data-actions-reveal={isLatestUser ? 'always' : 'hover'}
+    >
+      <div className="uaw-msg-bubble">
+        <div className="uaw-user-text">{item.text}</div>
+        {Array.isArray(item.attachments) && item.attachments.length > 0 && (
+          <div className="uaw-msg-atts">
+            {item.attachments.map((att, i) =>
+              att.assetUrl && (att.isImage || att.kind === 'image') ? (
+                <img key={i} className="uaw-att-thumb" src={att.assetUrl} alt={att.name || 'image'} />
+              ) : (
+                <button
+                  key={i}
+                  type="button"
+                  className="uaw-code-loc"
+                  onClick={() => att.path && onOpenFile?.({ filePath: att.path })}
+                >
+                  <PaperclipIcon size={12} /> {att.name || att.path}
+                </button>
+              ),
+            )}
+          </div>
+        )}
+      </div>
+
+      {(hasText || showEdit) && (
+        <div className="uaw-msg-actions is-user" role="group" aria-label="用户消息操作">
+          {hasText && <CopyActionButton text={item.text} label="复制消息内容" />}
+          {showEdit && (
+            <button
+              type="button"
+              className="uaw-msg-act"
+              data-uaw-msg-action="edit"
+              disabled={isSessionRunning}
+              aria-label="编辑消息并重新发送"
+              title={isSessionRunning ? '等待当前回复完成后可编辑' : '编辑消息并重新发送'}
+              onClick={() => onStartEdit?.()}
+            >
+              <EditIcon size={14} />
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function AssistantMessageItem({
+  item,
+  turn,
+  turnIndex,
+  isLatestTurn = false,
+  isLastAssistantInTurn = false,
+  isInherited = false,
+  isReadOnly = false,
+  isTurnRunning = false,
+  branchingTurnId = '',
+  providerMeta = null,
+  session = null,
+  turnFooterMeta = null,
+  onBranchTurn,
+  onOpenHandoff,
+  onOpenFile,
+}) {
+  const hasText = Boolean(String(item.text || '').trim())
+  const canBranch =
+    isLastAssistantInTurn &&
+    !isInherited &&
+    (isReadOnly ? Boolean(onOpenHandoff) : Boolean(onBranchTurn))
+  const isThisBranching = branchingTurnId === turn.id
+  const branchDisabled = isTurnRunning || Boolean(branchingTurnId)
+  const branchTitle = isReadOnly
+    ? '提取此对话上下文交给 Codex / Antigravity 分支继续'
+    : isTurnRunning
+      ? '等待当前回复完成后可分支'
+      : !isLatestTurn && !providerMeta?.capabilities?.sessionForkAtTurn
+        ? '从本轮回复开启新分支会话（继承至此轮的上下文）'
+        : '从本轮回复开启新分支会话（保留原会话不变）'
+
+  const showActions = !item.streaming && (hasText || canBranch || Boolean(turnFooterMeta))
+
+  return (
+    <div
+      className="uaw-msg uaw-msg-assistant"
+      data-actions-reveal={isLatestTurn && isLastAssistantInTurn && !isInherited ? 'always' : 'hover'}
+    >
+      <UawMarkdown text={item.text} streaming={item.streaming} onOpenFile={onOpenFile} />
+      {showActions && (
+        <div className="uaw-msg-actions is-assistant" role="group" aria-label="Agent 回复操作">
+          {hasText && <CopyActionButton text={item.text} label="复制回复内容" />}
+          {canBranch && (
+            <button
+              type="button"
+              className="uaw-msg-act"
+              data-uaw-msg-action="branch"
+              disabled={branchDisabled}
+              aria-label="从此回复分支"
+              title={branchTitle}
+              onClick={() => {
+                if (isReadOnly) {
+                  onOpenHandoff?.(session)
+                } else {
+                  void onBranchTurn?.({ turnId: turn.id, turnIndex })
+                }
+              }}
+            >
+              {isThisBranching ? <span className="uaw-spin-xs" /> : <ForkIcon size={14} />}
+            </button>
+          )}
+          {isLastAssistantInTurn && turnFooterMeta && (
+            <span className="uaw-msg-actions-meta">{turnFooterMeta}</span>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
 
 function DisclosureRow({ icon, title, summary, meta, open, onToggle, streaming = false, expandable = true }) {
   const Tag = expandable ? 'button' : 'div'
@@ -473,39 +824,71 @@ function ApprovalDock({ requests = [], onRespondApproval, onRespondUserInput }) 
   )
 }
 
-function renderSingleItem(item, { onOpenFile }) {
+function renderSingleItem(item, ctx) {
+  const {
+    onOpenFile,
+    turn,
+    turnIndex,
+    isLatestTurn,
+    isLatestUserItem,
+    isLastAssistantInTurn,
+    isInherited,
+    isReadOnly,
+    isSessionRunning,
+    isTurnRunning,
+    editingKey,
+    onStartEdit,
+    onCancelEdit,
+    onSubmitEdit,
+    branchingTurnId,
+    onBranchTurn,
+    onOpenHandoff,
+    session,
+    providerMeta,
+    turnFooterMeta,
+  } = ctx
+
   if (item.type === 'user_message') {
+    const itemEditKey = `${turn?.id || turnIndex}:${item.id}`
     return (
-      <div key={item.id} className="uaw-msg uaw-msg-user">
-        <div className="uaw-msg-bubble">
-          <div className="uaw-user-text">{item.text}</div>
-          {Array.isArray(item.attachments) && item.attachments.length > 0 && (
-            <div className="uaw-msg-atts">
-              {item.attachments.map((att, i) =>
-                att.assetUrl && att.isImage ? (
-                  <img key={i} className="uaw-att-thumb" src={att.assetUrl} alt={att.name || 'image'} />
-                ) : (
-                  <button
-                    key={i}
-                    type="button"
-                    className="uaw-code-loc"
-                    onClick={() => att.path && onOpenFile?.({ filePath: att.path })}
-                  >
-                    <PaperclipIcon size={12} /> {att.name || att.path}
-                  </button>
-                ),
-              )}
-            </div>
-          )}
-        </div>
-      </div>
+      <UserMessageItem
+        key={item.id}
+        item={item}
+        turn={turn}
+        turnIndex={turnIndex}
+        isLatestUser={Boolean(isLatestUserItem)}
+        isInherited={Boolean(isInherited)}
+        isReadOnly={Boolean(isReadOnly)}
+        isSessionRunning={Boolean(isSessionRunning)}
+        editing={editingKey === itemEditKey}
+        supportsInPlaceRevert={Boolean(providerMeta?.capabilities?.turnRevert)}
+        onStartEdit={onSubmitEdit ? () => onStartEdit?.(itemEditKey) : null}
+        onCancelEdit={onCancelEdit}
+        onSubmitEdit={onSubmitEdit}
+        onOpenFile={onOpenFile}
+      />
     )
   }
   if (item.type === 'assistant_message') {
     return (
-      <div key={item.id} className="uaw-msg uaw-msg-assistant">
-        <UawMarkdown text={item.text} streaming={item.streaming} onOpenFile={onOpenFile} />
-      </div>
+      <AssistantMessageItem
+        key={item.id}
+        item={item}
+        turn={turn}
+        turnIndex={turnIndex}
+        isLatestTurn={Boolean(isLatestTurn)}
+        isLastAssistantInTurn={Boolean(isLastAssistantInTurn)}
+        isInherited={Boolean(isInherited)}
+        isReadOnly={Boolean(isReadOnly)}
+        isTurnRunning={Boolean(isTurnRunning)}
+        branchingTurnId={branchingTurnId}
+        providerMeta={providerMeta}
+        session={session}
+        turnFooterMeta={turnFooterMeta}
+        onBranchTurn={onBranchTurn}
+        onOpenHandoff={onOpenHandoff}
+        onOpenFile={onOpenFile}
+      />
     )
   }
   if (item.type === 'reasoning') return <ReasoningBlock key={item.id} item={item} />
@@ -594,17 +977,27 @@ export function UawTimeline({
   onOpenFile,
   onJumpSession,
   onOpenHandoff,
+  onBranchTurn,
+  onEditResendTurn,
   onRespondApproval,
   onRespondUserInput,
 }) {
   const bottomRef = useRef(null)
   const containerRef = useRef(null)
   const stickBottomRef = useRef(true)
+  const [editingKey, setEditingKey] = useState('')
+  const [branchingTurnId, setBranchingTurnId] = useState('')
 
+  useEffect(() => {
+    setEditingKey('')
+    setBranchingTurnId('')
+  }, [session?.sessionKey])
+
+  const inheritedTurns = Array.isArray(session?.inheritedTurns) ? session.inheritedTurns : []
   const turns = Array.isArray(session?.turns) ? session.turns : []
   const lastTurn = turns[turns.length - 1]
   const lastItem = lastTurn?.items?.[lastTurn.items.length - 1]
-  const streamSignature = `${turns.length}:${lastTurn?.items?.length || 0}:${lastItem?.text?.length || 0}:${lastItem?.output?.length || 0}:${pendingRequests.length}`
+  const streamSignature = `${inheritedTurns.length}:${turns.length}:${lastTurn?.items?.length || 0}:${lastItem?.text?.length || 0}:${lastItem?.output?.length || 0}:${pendingRequests.length}`
 
   useEffect(() => {
     if (stickBottomRef.current) {
@@ -616,6 +1009,158 @@ export function UawTimeline({
     const el = e.currentTarget
     stickBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 96
   }
+
+  const isReadOnly = Boolean(session?.readOnly || providerMeta?.capabilities?.readOnly)
+  const isSessionRunning =
+    session?.status === 'running' ||
+    session?.status === 'waiting_approval' ||
+    session?.status === 'waiting_input' ||
+    turns.some((t) => t.status === 'running')
+
+  // Identify the latest user message in live turns so its action row stays persistently visible
+  let latestUserKey = ''
+  for (let i = turns.length - 1; i >= 0 && !latestUserKey; i--) {
+    const items = turns[i]?.items || []
+    for (let j = items.length - 1; j >= 0; j--) {
+      if (items[j]?.type === 'user_message') {
+        latestUserKey = `${turns[i].id}:${items[j].id}`
+        break
+      }
+    }
+  }
+
+  const triggerBranchTurn = async (payload) => {
+    if (!onBranchTurn || branchingTurnId) return
+    setBranchingTurnId(payload.turnId || `idx-${payload.turnIndex}`)
+    try {
+      await onBranchTurn(payload)
+    } finally {
+      setBranchingTurnId('')
+    }
+  }
+
+  const renderTurnSection = (turn, turnIdx, { isInherited = false, listLength = 0 } = {}) => {
+    const isLatestTurn = !isInherited && turnIdx === listLength - 1
+    const isTurnRunning = !isInherited && turn.status === 'running'
+    const items = Array.isArray(turn.items) ? turn.items : []
+    const segments = segmentTurnItems(items, {
+      detailMode,
+      isTurnRunning,
+      isLatestTurn,
+    })
+
+    let lastAssistantItemId = null
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (items[i]?.type === 'assistant_message') {
+        lastAssistantItemId = items[i].id
+        break
+      }
+    }
+    const hasCompletedFooterMeta =
+      !isTurnRunning && (turn.status === 'interrupted' || turn.durationMs != null || turn.usage?.totalTokens > 0)
+    const turnFooterMeta = hasCompletedFooterMeta ? (
+      <>
+        {turn.status === 'interrupted' && <span className="uaw-pill-muted">已中断</span>}
+        {turn.durationMs != null && <span>{formatDuration(turn.durationMs)}</span>}
+        {turn.usage?.totalTokens > 0 && (
+          <span>
+            {formatTokens(turn.usage.totalTokens)} tokens
+            {turn.usage.inputTokens
+              ? ` (${formatTokens(turn.usage.inputTokens)} in / ${formatTokens(turn.usage.outputTokens)} out)`
+              : ''}
+          </span>
+        )}
+      </>
+    ) : null
+
+    const showStandaloneTurnFoot =
+      isTurnRunning ||
+      (!lastAssistantItemId &&
+        (hasCompletedFooterMeta || (!isInherited && (isReadOnly ? Boolean(onOpenHandoff) : Boolean(onBranchTurn)))))
+
+    return (
+      <section
+        key={(isInherited ? 'inh-' : '') + turn.id}
+        className={'uaw-turn is-' + (turn.status || 'completed') + (isInherited ? ' is-inherited' : '')}
+        data-uaw-turn-id={turn.id}
+        data-uaw-turn-index={turnIdx}
+      >
+        {segments.map((seg) =>
+          seg.kind === 'process_group' ? (
+            <ProcessRunGroup key={seg.id} segment={seg} onOpenFile={onOpenFile} />
+          ) : (
+            renderSingleItem(seg.item, {
+              onOpenFile,
+              turn,
+              turnIndex: turnIdx,
+              isLatestTurn,
+              isLatestUserItem: !isInherited && `${turn.id}:${seg.item.id}` === latestUserKey,
+              isLastAssistantInTurn: seg.item.type === 'assistant_message' && seg.item.id === lastAssistantItemId,
+              isInherited,
+              isReadOnly,
+              isSessionRunning,
+              isTurnRunning,
+              editingKey,
+              onStartEdit: setEditingKey,
+              onCancelEdit: () => setEditingKey(''),
+              onSubmitEdit: onEditResendTurn,
+              branchingTurnId,
+              onBranchTurn: onBranchTurn ? triggerBranchTurn : null,
+              onOpenHandoff,
+              session,
+              providerMeta,
+              turnFooterMeta: seg.item.id === lastAssistantItemId ? turnFooterMeta : null,
+            })
+          ),
+        )}
+
+        {turn.error && (
+          <div className="uaw-notice is-error" role="alert">
+            <strong>执行异常：</strong> {turn.error}
+          </div>
+        )}
+
+        {showStandaloneTurnFoot && (
+          <div className="uaw-turn-foot">
+            {isTurnRunning ? (
+              <span className="uaw-running-text">
+                <span className="uaw-spin-xs" aria-hidden="true" />
+                <span>{providerMeta?.shortName || 'Agent'} 正在思考与执行…</span>
+              </span>
+            ) : (
+              <>
+                {!lastAssistantItemId && !isInherited && (isReadOnly ? Boolean(onOpenHandoff) : Boolean(onBranchTurn)) && (
+                  <button
+                    type="button"
+                    className="uaw-msg-act"
+                    data-uaw-msg-action="branch"
+                    disabled={Boolean(branchingTurnId)}
+                    aria-label="从此回复分支"
+                    title={isReadOnly ? '提取上下文交给 Codex / Antigravity 分支继续' : '从本轮开启新分支会话'}
+                    onClick={() => {
+                      if (isReadOnly) onOpenHandoff?.(session)
+                      else void triggerBranchTurn({ turnId: turn.id, turnIndex: turnIdx })
+                    }}
+                  >
+                    {branchingTurnId === turn.id ? <span className="uaw-spin-xs" /> : <ForkIcon size={14} />}
+                  </button>
+                )}
+                {turnFooterMeta}
+              </>
+            )}
+          </div>
+        )}
+      </section>
+    )
+  }
+
+  const nativeBranchSplitIdx =
+    inheritedTurns.length === 0 &&
+    typeof session?.branchedFrom?.inheritedTurnCount === 'number' &&
+    session.branchedFrom.inheritedTurnCount > 0 &&
+    session.branchedFrom.inheritedTurnCount <= turns.length
+      ? session.branchedFrom.inheritedTurnCount - 1
+      : -1
 
   return (
     <div className="uaw-timeline-wrap">
@@ -699,7 +1244,37 @@ export function UawTimeline({
             </div>
           )}
 
-          {turns.length === 0 ? (
+          {session?.branchedFrom && !session?.handoffFrom && (
+            <div className="uaw-handoff-banner uaw-branch-banner" data-uaw-branch-banner="">
+              <span className="uaw-handoff-copy">
+                <ForkIcon size={14} />
+                <span>
+                  已从 <strong>{session.branchedFrom.title || '原会话'}</strong>
+                  {typeof session.branchedFrom.turnIndex === 'number'
+                    ? session.branchedFrom.reason === 'edit_resend'
+                      ? ` 第 ${session.branchedFrom.turnIndex + 1} 轮编辑重发`
+                      : ` 第 ${session.branchedFrom.turnIndex + 1} 轮分支`
+                    : ' 分支'}
+                </span>
+                {session.branchedFrom.mode === 'context_prefix' && (
+                  <span className="uaw-pill-muted">上下文继承</span>
+                )}
+              </span>
+              {session.branchedFrom.sessionKey && (
+                <button
+                  type="button"
+                  className="uaw-link-btn"
+                  data-uaw-jump-parent=""
+                  onClick={() => onJumpSession?.(session.branchedFrom.sessionKey)}
+                >
+                  <span>查看原会话</span>
+                  <ExternalLinkIcon size={12} />
+                </button>
+              )}
+            </div>
+          )}
+
+          {inheritedTurns.length === 0 && turns.length === 0 ? (
             <div className="uaw-empty-thread">
               <RuntimeMark providerId={session?.providerId} size={28} />
               <h3>{providerMeta?.name || session?.providerId}</h3>
@@ -709,54 +1284,31 @@ export function UawTimeline({
               </p>
             </div>
           ) : (
-            turns.map((turn, turnIdx) => {
-              const isLatestTurn = turnIdx === turns.length - 1
-              const isTurnRunning = turn.status === 'running'
-              const segments = segmentTurnItems(turn.items || [], {
-                detailMode,
-                isTurnRunning,
-                isLatestTurn,
-              })
-              return (
-                <section key={turn.id} className={'uaw-turn is-' + (turn.status || 'completed')}>
-                  {segments.map((seg) =>
-                    seg.kind === 'process_group' ? (
-                      <ProcessRunGroup key={seg.id} segment={seg} onOpenFile={onOpenFile} />
-                    ) : (
-                      renderSingleItem(seg.item, { onOpenFile })
-                    ),
+            <>
+              {inheritedTurns.length > 0 && (
+                <>
+                  {inheritedTurns.map((turn, idx) =>
+                    renderTurnSection(turn, idx, { isInherited: true, listLength: inheritedTurns.length }),
                   )}
+                  <InheritedHistoryDivider
+                    count={inheritedTurns.length}
+                    reason={session?.branchedFrom?.reason}
+                  />
+                </>
+              )}
 
-                  {turn.error && (
-                    <div className="uaw-notice is-error" role="alert">
-                      <strong>执行异常：</strong> {turn.error}
-                    </div>
+              {turns.map((turn, turnIdx) => (
+                <React.Fragment key={turn.id}>
+                  {renderTurnSection(turn, turnIdx, { isInherited: false, listLength: turns.length })}
+                  {turnIdx === nativeBranchSplitIdx && (
+                    <InheritedHistoryDivider
+                      count={session.branchedFrom.inheritedTurnCount}
+                      reason={session.branchedFrom.reason}
+                    />
                   )}
-
-                  {(turn.durationMs != null || turn.usage || turn.status === 'running') && (
-                    <div className="uaw-turn-foot">
-                      {turn.status === 'running' ? (
-                        <span className="uaw-running-text">
-                          <span className="uaw-spin-xs" aria-hidden="true" />
-                          <span>{providerMeta?.shortName || 'Agent'} 正在思考与执行…</span>
-                        </span>
-                      ) : (
-                        <>
-                          {turn.status === 'interrupted' && <span className="uaw-pill-muted">已中断</span>}
-                          {turn.durationMs != null && <span>{formatDuration(turn.durationMs)}</span>}
-                          {turn.usage?.totalTokens > 0 && (
-                            <span>
-                              {formatTokens(turn.usage.totalTokens)} tokens
-                              {turn.usage.inputTokens ? ` (${formatTokens(turn.usage.inputTokens)} in / ${formatTokens(turn.usage.outputTokens)} out)` : ''}
-                            </span>
-                          )}
-                        </>
-                      )}
-                    </div>
-                  )}
-                </section>
-              )
-            })
+                </React.Fragment>
+              ))}
+            </>
           )}
           <div ref={bottomRef} />
         </div>

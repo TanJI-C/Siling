@@ -473,6 +473,14 @@ export class AgentHub {
     const now = new Date().toISOString()
 
     if (event.type === 'turn.started') {
+      const cleanInitial = Array.isArray(event.initialItems)
+        ? event.initialItems.map((it) =>
+            it?.type === 'user_message' ? { ...it, text: stripBranchContextEnvelope(it.text) } : it,
+          )
+        : []
+      if (Array.isArray(event.initialItems)) {
+        event = { ...event, initialItems: cleanInitial }
+      }
       this.activeRuns.set(sessionKey, {
         sessionKey,
         providerId,
@@ -491,12 +499,18 @@ export class AgentHub {
               id: event.turnId,
               status: 'running',
               startedAt: now,
-              items: event.initialItems || [],
+              items: cleanInitial,
             }),
           )
         }
       }
     } else if (event.type === 'item.upsert') {
+      if (event.item?.type === 'user_message' && typeof event.item.text === 'string') {
+        event = {
+          ...event,
+          item: { ...event.item, text: stripBranchContextEnvelope(event.item.text) },
+        }
+      }
       if (live) {
         const turn = this._ensureTurn(live, event.turnId, now)
         const idx = turn.items.findIndex((it) => it.id === event.item.id)
@@ -843,6 +857,7 @@ export class AgentHub {
       tags: Array.isArray(meta.tags) ? meta.tags : [],
       handoffFrom: meta.handoffFrom || null,
       handoffTo: Array.isArray(meta.handoffTo) ? meta.handoffTo : [],
+      branchedFrom: meta.branchedFrom || null,
       parentSessionKey: meta.parentSessionKey || null,
       topicKind: meta.topicKind || 'normal',
       botId: meta.botId || null,
@@ -1345,6 +1360,7 @@ export class AgentHub {
   }
 
   _decorateDetail(detail) {
+    const meta = this.store.getSessionMeta(detail.sessionKey) || {}
     const overlay = this._mergeOverlay(
       normalizeProviderSession(detail.providerId, detail.targetId, detail) || {
         sessionKey: detail.sessionKey,
@@ -1357,14 +1373,32 @@ export class AgentHub {
     const pendingRequests = [...this.pendingRequests.values()].filter(
       (r) => r.sessionKey === detail.sessionKey,
     )
+    const cleanTurns = Array.isArray(detail.turns)
+      ? detail.turns.map((turn) => ({
+          ...turn,
+          items: Array.isArray(turn.items)
+            ? turn.items.map((it) =>
+                it?.type === 'user_message' && typeof it.text === 'string'
+                  ? { ...it, text: stripBranchContextEnvelope(it.text) }
+                  : it,
+              )
+            : [],
+        }))
+      : []
     return {
       ...detail,
       ...overlay,
+      turns: cleanTurns,
+      inheritedTurns: Array.isArray(meta.inheritedTurns) ? meta.inheritedTurns : [],
+      pendingBranchContext: Boolean(meta.pendingBranchContext && !meta.branchContextInjected),
       pendingRequests,
     }
   }
 
-  async sendPrompt(sessionKey, { text = '', attachments = [], references = [], model, effort, mode, sandbox } = {}) {
+  async sendPrompt(
+    sessionKey,
+    { text = '', displayText = undefined, attachments = [], references = [], model, effort, mode, sandbox } = {},
+  ) {
     await this.store.load()
     const { providerId, targetId, nativeSessionId } = parseSessionKey(sessionKey)
     const { provider } = this._getProvider(providerId)
@@ -1372,11 +1406,24 @@ export class AgentHub {
       await this.loadSession(sessionKey).catch(() => {})
     }
 
-    // If this session belongs to a Persistent Bot and has not received its first-turn
-    // SOUL.md + fenced MEMORY.md preamble yet, prepend it transparently.
+    // Preserve clean user-visible text when preambles or branch context envelopes are injected
+    const visibleText = typeof displayText === 'string' ? displayText : stripBranchContextEnvelope(text)
     let effectiveText = text
     const meta = this.store.getSessionMeta(sessionKey) || {}
-    if (meta.botId && !meta.preambleInjected && String(text || '').trim()) {
+
+    // If this session was branched via context-prefix fallback and hasn't sent its first turn yet,
+    // transparently prepend the inherited conversation prefix so the composer stays clean.
+    if (meta.pendingBranchContext && !meta.branchContextInjected && String(effectiveText || '').trim()) {
+      effectiveText = `${meta.pendingBranchContext}\n\n${effectiveText}`
+      await this.store.patchSessionMeta(sessionKey, {
+        branchContextInjected: true,
+        pendingBranchContext: '',
+      })
+    }
+
+    // If this session belongs to a Persistent Bot and has not received its first-turn
+    // SOUL.md + fenced MEMORY.md preamble yet, prepend it transparently.
+    if (meta.botId && !meta.preambleInjected && String(effectiveText || '').trim()) {
       const bot = this.store.getBot(meta.botId)
       if (bot) {
         try {
@@ -1389,7 +1436,7 @@ export class AgentHub {
             openItems,
             cliPath: UAW_CLI_PATH,
           })
-          effectiveText = `${preamble}\n\n---\n\n${text}`
+          effectiveText = `${preamble}\n\n---\n\n${effectiveText}`
           await this.store.patchSessionMeta(sessionKey, { preambleInjected: true })
         } catch {
           // Non-fatal: still send user's prompt directly
@@ -1399,7 +1446,7 @@ export class AgentHub {
 
     const res = await provider.sendPrompt(
       nativeSessionId,
-      { text: effectiveText, attachments, references },
+      { text: effectiveText, displayText: visibleText, attachments, references },
       { targetId, model, effort, mode, sandbox },
     )
     return { sessionKey, ...res }
@@ -1425,25 +1472,409 @@ export class AgentHub {
     return { ok: true, sessionKey }
   }
 
-  async forkSession(sessionKey) {
+  async forkSession(sessionKey, { turnId = null, turnIndex = null, title = '' } = {}) {
+    await this.store.load()
     const { providerId, targetId, nativeSessionId } = parseSessionKey(sessionKey)
     const { provider, meta } = this._getProvider(providerId)
-    if (!meta.capabilities.sessionFork || typeof provider.forkSession !== 'function') {
-      throw new Error(`Provider "${providerId}" 不支持原生 Fork`)
+    if (meta.capabilities.readOnly) {
+      throw new Error('只读会话不支持直接分支，请使用「迁移 Agent」继续')
     }
-    const detail = await provider.forkSession(nativeSessionId, { targetId })
-    const newKey = makeSessionKey(providerId, targetId, detail.nativeSessionId)
-    const full = {
-      ...detail,
-      sessionKey: newKey,
+
+    const source = this.liveSessions.get(sessionKey) || (await this.loadSession(sessionKey))
+    const sourceMeta = this.store.getSessionMeta(sessionKey) || {}
+    const sourceTurns = Array.isArray(source.turns) ? source.turns : []
+    const sourceInherited = Array.isArray(sourceMeta.inheritedTurns) ? sourceMeta.inheritedTurns : []
+
+    let resolvedIdx = null
+    if (turnId) {
+      const found = sourceTurns.findIndex((t) => t.id === turnId)
+      if (found < 0) throw new Error(`未找到指定的回复轮次: ${turnId}`)
+      resolvedIdx = found
+    } else if (typeof turnIndex === 'number' && Number.isInteger(turnIndex)) {
+      if (turnIndex < 0 || turnIndex >= sourceTurns.length) {
+        throw new Error(`指定的轮次索引越界: ${turnIndex}`)
+      }
+      resolvedIdx = turnIndex
+    }
+
+    if (resolvedIdx !== null && sourceTurns[resolvedIdx]?.status === 'running') {
+      throw new Error('当前回复仍在生成中，请等待完成后再分支')
+    }
+
+    const isTail = resolvedIdx === null || resolvedIdx === sourceTurns.length - 1
+    const baseTitle =
+      String(source.title || '新会话')
+        .replace(/^\[分支(?:\s*#\d+)?\]\s*/, '')
+        .trim() || '会话'
+    const branchTitle = (
+      String(title || '').trim() ||
+      (!isTail && resolvedIdx !== null ? `[分支 #${resolvedIdx + 1}] ${baseTitle}` : `[分支] ${baseTitle}`)
+    ).slice(0, 120)
+
+    let branchMode = ''
+    let full = null
+    let newKey = ''
+    let alreadyCreatedEvent = false
+    let inheritedTurns = []
+    let pendingBranchContext = ''
+
+    // 1. Native mid-turn fork (e.g. Codex thread/fork with lastTurnId)
+    if (!isTail && meta.capabilities.sessionForkAtTurn && typeof provider.forkSession === 'function') {
+      try {
+        const detail = await provider.forkSession(nativeSessionId, {
+          targetId,
+          lastTurnId: sourceTurns[resolvedIdx].id,
+        })
+        newKey = makeSessionKey(providerId, targetId, detail.nativeSessionId)
+        full = {
+          ...detail,
+          sessionKey: newKey,
+          providerId,
+          targetId,
+          turns: Array.isArray(detail.turns) ? detail.turns.map(normalizeTurn) : [],
+        }
+        branchMode = 'native_turn'
+      } catch (err) {
+        this.recordDiagnostic(
+          providerId,
+          'warn',
+          `Native turn-level fork failed for ${nativeSessionId}, falling back to context-prefix branch: ${err?.message || err}`,
+        )
+      }
+    }
+
+    // 2. Native full-session fork at tail (Codex & Antigravity)
+    if (!full && isTail && meta.capabilities.sessionFork && typeof provider.forkSession === 'function') {
+      const detail = await provider.forkSession(nativeSessionId, { targetId })
+      newKey = makeSessionKey(providerId, targetId, detail.nativeSessionId)
+      full = {
+        ...detail,
+        sessionKey: newKey,
+        providerId,
+        targetId,
+        turns: Array.isArray(detail.turns) ? detail.turns.map(normalizeTurn) : [],
+      }
+      branchMode = 'native_full'
+      // If the source session itself had overlay inherited turns, carry them forward too
+      if (sourceInherited.length > 0) {
+        inheritedTurns = sourceInherited
+      }
+    }
+
+    // 3. Universal context-prefix branch fallback (e.g. Antigravity mid-conversation fork or runtimes without native fork)
+    if (!full) {
+      const targetIdx = resolvedIdx !== null ? resolvedIdx : sourceTurns.length - 1
+      const combinedTurns = [...sourceInherited, ...(targetIdx >= 0 ? sourceTurns.slice(0, targetIdx + 1) : [])]
+      const created = await this.createSession({
+        providerId,
+        targetId,
+        cwd: source.cwd || this.defaultCwd,
+        model: source.model || undefined,
+        effort: source.effort || undefined,
+        mode: source.mode || undefined,
+        sandbox: source.sandbox || undefined,
+        title: branchTitle,
+      })
+      newKey = created.sessionKey
+      full = this.liveSessions.get(newKey) || created
+      alreadyCreatedEvent = true
+      branchMode = 'context_prefix'
+      inheritedTurns = sanitizeTurnsForOverlay(combinedTurns)
+      pendingBranchContext =
+        combinedTurns.length > 0
+          ? buildBranchContextPrompt({
+              source,
+              sourceProviderName: meta.name,
+              turns: combinedTurns,
+              reason: 'branch',
+            })
+          : ''
+    }
+
+    const inheritedTurnCount =
+      branchMode === 'context_prefix'
+        ? inheritedTurns.length
+        : sourceInherited.length + (resolvedIdx !== null ? resolvedIdx + 1 : full.turns.length)
+    const branchedFrom = {
+      sessionKey,
       providerId,
-      targetId,
-      turns: Array.isArray(detail.turns) ? detail.turns.map(normalizeTurn) : [],
+      title: source.title || '',
+      turnId: resolvedIdx !== null ? sourceTurns[resolvedIdx]?.id || null : sourceTurns.at(-1)?.id || null,
+      turnIndex: resolvedIdx !== null ? resolvedIdx : Math.max(0, sourceTurns.length - 1),
+      totalTurns: sourceTurns.length,
+      inheritedTurnCount,
+      mode: branchMode,
+      reason: 'branch',
+      createdAt: new Date().toISOString(),
     }
+
+    const metaPatch = {
+      parentSessionKey: sessionKey,
+      topicKind: 'branch',
+      branchedFrom,
+      ...(sourceMeta.botId ? { botId: sourceMeta.botId } : {}),
+      ...(sourceMeta.worktreePath
+        ? {
+            worktreePath: sourceMeta.worktreePath,
+            worktreeBranch: sourceMeta.worktreeBranch || '',
+            worktreeBindSource: sourceMeta.worktreeBindSource || 'manual',
+          }
+        : {}),
+      ...(inheritedTurns.length > 0 ? { inheritedTurns } : {}),
+      ...(pendingBranchContext ? { pendingBranchContext, branchContextInjected: false } : {}),
+    }
+
+    // Apply branch title natively when supported, otherwise via overlay alias
+    if (branchMode !== 'context_prefix') {
+      if (meta.capabilities.sessionRename === 'native' && typeof provider.renameSession === 'function') {
+        await provider.renameSession(full.nativeSessionId, branchTitle, { targetId }).catch(() => {
+          metaPatch.alias = branchTitle
+        })
+        full.title = branchTitle
+      } else {
+        metaPatch.alias = branchTitle
+      }
+    } else {
+      metaPatch.alias = branchTitle
+    }
+
+    await this.store.patchSessionMeta(newKey, metaPatch)
     this.liveSessions.set(newKey, full)
     const merged = this._decorateDetail(full)
-    this.emitEvent('session.created', { session: merged })
-    return merged
+
+    if (alreadyCreatedEvent) {
+      this.emitEvent('session.updated', {
+        sessionKey: newKey,
+        patch: {
+          title: merged.title,
+          parentSessionKey: sessionKey,
+          topicKind: 'branch',
+          branchedFrom,
+        },
+      })
+    } else {
+      this.emitEvent('session.created', { session: merged })
+    }
+    return { ...merged, branchMode }
+  }
+
+  /**
+   * Edit a previously sent user message and resend from that turn.
+   *
+   * Strategy cascade by provider capability:
+   * 1. Native in-place revert (`turnRevert` + `revertTurn()`): rewinds thread history
+   *    to before the edited turn and sends the edited prompt in the same session.
+   * 2. Native mid-turn fork before the turn (`sessionForkAtTurn`) + send in forked session.
+   * 3. Universal non-destructive branch + structured prior-turn context prefix + send.
+   */
+  async editAndResendTurn(
+    sessionKey,
+    { turnId = null, turnIndex = null, text = '', attachments = [], references = [], model, effort, mode, sandbox } = {},
+  ) {
+    await this.store.load()
+    const cleanText = String(text || '').trim()
+    const safeAttachments = Array.isArray(attachments) ? attachments : []
+    const safeReferences = Array.isArray(references) ? references : []
+    if (!cleanText && safeAttachments.length === 0 && safeReferences.length === 0) {
+      throw new Error('消息内容不能为空')
+    }
+
+    const { providerId, targetId, nativeSessionId } = parseSessionKey(sessionKey)
+    const { provider, meta } = this._getProvider(providerId)
+    if (meta.capabilities.readOnly) {
+      throw new Error('只读会话不支持编辑消息重发')
+    }
+    if (this.activeRuns.has(sessionKey)) {
+      throw new Error('当前会话正在执行中，请先停止后再编辑重发')
+    }
+
+    const source = this.liveSessions.get(sessionKey) || (await this.loadSession(sessionKey))
+    if (source.status === 'running') {
+      throw new Error('当前会话正在执行中，请先停止后再编辑重发')
+    }
+
+    const sourceMeta = this.store.getSessionMeta(sessionKey) || {}
+    const sourceTurns = Array.isArray(source.turns) ? source.turns : []
+    const sourceInherited = Array.isArray(sourceMeta.inheritedTurns) ? sourceMeta.inheritedTurns : []
+
+    let targetIdx = -1
+    if (turnId) {
+      targetIdx = sourceTurns.findIndex((t) => t.id === turnId)
+    } else if (typeof turnIndex === 'number' && Number.isInteger(turnIndex)) {
+      if (turnIndex >= 0 && turnIndex < sourceTurns.length) targetIdx = turnIndex
+    }
+    if (targetIdx < 0) {
+      throw new Error('未找到要编辑的消息轮次')
+    }
+    const targetTurn = sourceTurns[targetIdx]
+
+    // Strategy 1: Native in-place revert + resend (e.g. Codex thread/revert)
+    if (meta.capabilities.turnRevert && typeof provider.revertTurn === 'function') {
+      try {
+        const reverted = await provider.revertTurn(nativeSessionId, targetTurn.id, { targetId })
+        const fullReverted = {
+          ...reverted,
+          sessionKey,
+          providerId,
+          targetId,
+          turns: Array.isArray(reverted.turns) ? reverted.turns.map(normalizeTurn) : [],
+        }
+        this.liveSessions.set(sessionKey, fullReverted)
+        const reloadedDetail = this._decorateDetail(fullReverted)
+        this.emitEvent('session.reloaded', { sessionKey, session: reloadedDetail })
+
+        const sendRes = await this.sendPrompt(sessionKey, {
+          text: cleanText,
+          displayText: cleanText,
+          attachments: safeAttachments,
+          references: safeReferences,
+          model,
+          effort,
+          mode,
+          sandbox,
+        })
+        const afterSend = this._decorateDetail(this.liveSessions.get(sessionKey) || fullReverted)
+        return {
+          mode: 'revert_in_place',
+          sessionKey,
+          session: afterSend,
+          turnId: sendRes.turnId || null,
+        }
+      } catch (err) {
+        this.recordDiagnostic(
+          providerId,
+          'warn',
+          `Native revertTurn failed for ${nativeSessionId}, falling back to branch-and-resend: ${err?.message || err}`,
+        )
+      }
+    }
+
+    const baseTitle =
+      String(source.title || '新会话')
+        .replace(/^\[分支(?:\s*#\d+)?\]\s*/, '')
+        .trim() || '会话'
+    const branchTitle = `[分支 #${targetIdx + 1}] ${baseTitle}`.slice(0, 120)
+
+    // Strategy 2: Native mid-turn fork before targetTurn + send (when targetIdx > 0)
+    if (targetIdx > 0 && meta.capabilities.sessionForkAtTurn && typeof provider.forkSession === 'function') {
+      try {
+        const prevTurn = sourceTurns[targetIdx - 1]
+        const forked = await this.forkSession(sessionKey, {
+          turnId: prevTurn.id,
+          title: branchTitle,
+        })
+        const existingBranched = this.store.getSessionMeta(forked.sessionKey)?.branchedFrom || {}
+        await this.store.patchSessionMeta(forked.sessionKey, {
+          branchedFrom: { ...existingBranched, reason: 'edit_resend', editedTurnIndex: targetIdx },
+        })
+        const sendRes = await this.sendPrompt(forked.sessionKey, {
+          text: cleanText,
+          displayText: cleanText,
+          attachments: safeAttachments,
+          references: safeReferences,
+          model,
+          effort,
+          mode,
+          sandbox,
+        })
+        const decorated = this._decorateDetail(this.liveSessions.get(forked.sessionKey) || forked)
+        return {
+          mode: 'fork_and_send',
+          sessionKey: forked.sessionKey,
+          session: decorated,
+          turnId: sendRes.turnId || null,
+        }
+      } catch (err) {
+        this.recordDiagnostic(
+          providerId,
+          'warn',
+          `Fork-before-turn fallback failed for ${nativeSessionId}: ${err?.message || err}`,
+        )
+      }
+    }
+
+    // Strategy 3: Universal non-destructive branch + structured context prefix + send
+    const priorTurns = [...sourceInherited, ...sourceTurns.slice(0, targetIdx)]
+    const created = await this.createSession({
+      providerId,
+      targetId,
+      cwd: source.cwd || this.defaultCwd,
+      model: model || source.model || undefined,
+      effort: effort || source.effort || undefined,
+      mode: mode || source.mode || undefined,
+      sandbox: sandbox || source.sandbox || undefined,
+      title: branchTitle,
+    })
+
+    const inheritedTurns = priorTurns.length > 0 ? sanitizeTurnsForOverlay(priorTurns) : []
+    const contextPrefix =
+      priorTurns.length > 0
+        ? buildBranchContextPrompt({
+            source,
+            sourceProviderName: meta.name,
+            turns: priorTurns,
+            reason: 'edit_resend',
+          })
+        : ''
+    const branchedFrom = {
+      sessionKey,
+      providerId,
+      title: source.title || '',
+      turnId: targetTurn.id,
+      turnIndex: targetIdx,
+      totalTurns: sourceTurns.length,
+      inheritedTurnCount: inheritedTurns.length,
+      mode: priorTurns.length > 0 ? 'context_prefix' : 'fresh_branch',
+      reason: 'edit_resend',
+      createdAt: new Date().toISOString(),
+    }
+
+    await this.store.patchSessionMeta(created.sessionKey, {
+      parentSessionKey: sessionKey,
+      topicKind: 'branch',
+      branchedFrom,
+      alias: branchTitle,
+      ...(sourceMeta.botId ? { botId: sourceMeta.botId } : {}),
+      ...(sourceMeta.worktreePath
+        ? {
+            worktreePath: sourceMeta.worktreePath,
+            worktreeBranch: sourceMeta.worktreeBranch || '',
+            worktreeBindSource: sourceMeta.worktreeBindSource || 'manual',
+          }
+        : {}),
+      ...(inheritedTurns.length > 0 ? { inheritedTurns } : {}),
+      branchContextInjected: true,
+      pendingBranchContext: '',
+    })
+
+    this.emitEvent('session.updated', {
+      sessionKey: created.sessionKey,
+      patch: {
+        title: branchTitle,
+        parentSessionKey: sessionKey,
+        topicKind: 'branch',
+        branchedFrom,
+      },
+    })
+
+    const promptToSend = contextPrefix ? `${contextPrefix}\n\n${cleanText}` : cleanText
+    const sendRes = await this.sendPrompt(created.sessionKey, {
+      text: promptToSend,
+      displayText: cleanText,
+      attachments: safeAttachments,
+      references: safeReferences,
+      model,
+      effort,
+      mode,
+      sandbox,
+    })
+    const decorated = this._decorateDetail(this.liveSessions.get(created.sessionKey) || created)
+    return {
+      mode: 'branch_and_send',
+      sessionKey: created.sessionKey,
+      session: decorated,
+      turnId: sendRes.turnId || null,
+    }
   }
 
   async renameSession(sessionKey, title) {
@@ -3311,6 +3742,168 @@ export class AgentHub {
       logs: this.diagnosticLog.slice(-100),
     }
   }
+}
+
+export const BRANCH_CONTEXT_START = '<!-- uaw-branch-context:start -->'
+export const BRANCH_CONTEXT_END = '<!-- uaw-branch-context:end -->'
+
+const BRANCH_CONTEXT_RE = /^\s*<!-- uaw-branch-context:start -->[\s\S]*?<!-- uaw-branch-context:end -->\s*(?:---\s*)?/
+
+export function stripBranchContextEnvelope(text = '') {
+  const s = String(text ?? '')
+  if (!s.includes(BRANCH_CONTEXT_START)) return s
+  return s.replace(BRANCH_CONTEXT_RE, '')
+}
+
+export function sanitizeTurnsForOverlay(turns = [], maxTurns = 30) {
+  const list = Array.isArray(turns) ? turns.slice(-maxTurns) : []
+  return list.map((turn, idx) => ({
+    id: String(turn?.id || `inherited-${idx + 1}`),
+    status: turn?.status || 'completed',
+    startedAt: turn?.startedAt || null,
+    completedAt: turn?.completedAt || null,
+    durationMs: typeof turn?.durationMs === 'number' ? turn.durationMs : null,
+    usage: turn?.usage || null,
+    items: (Array.isArray(turn?.items) ? turn.items : [])
+      .map((it) => {
+        if (!it || typeof it !== 'object') return null
+        if (it.type === 'user_message') {
+          return {
+            id: it.id,
+            type: 'user_message',
+            text: stripBranchContextEnvelope(it.text || '').slice(0, 12_000),
+            attachments: Array.isArray(it.attachments) ? it.attachments.slice(0, 12) : [],
+            createdAt: it.createdAt || null,
+          }
+        }
+        if (it.type === 'assistant_message') {
+          return {
+            id: it.id,
+            type: 'assistant_message',
+            text: String(it.text || '').slice(0, 24_000),
+            streaming: false,
+            createdAt: it.createdAt || null,
+          }
+        }
+        if (it.type === 'reasoning') {
+          return {
+            id: it.id,
+            type: 'reasoning',
+            summary: String(it.summary || '').slice(0, 1200),
+            text: String(it.text || '').slice(0, 3000),
+            streaming: false,
+          }
+        }
+        if (it.type === 'command_execution') {
+          return {
+            id: it.id,
+            type: 'command_execution',
+            command: String(it.command || '').slice(0, 600),
+            cwd: it.cwd || '',
+            status: it.status || 'completed',
+            exitCode: typeof it.exitCode === 'number' ? it.exitCode : null,
+            output: String(it.output || '').slice(0, 2000),
+            durationMs: typeof it.durationMs === 'number' ? it.durationMs : null,
+          }
+        }
+        if (it.type === 'file_change') {
+          return {
+            id: it.id,
+            type: 'file_change',
+            status: it.status || 'completed',
+            changes: (Array.isArray(it.changes) ? it.changes : []).slice(0, 20).map((c) => ({
+              path: String(c.path || ''),
+              kind: c.kind || 'modify',
+              diff: String(c.diff || '').slice(0, 3000),
+              additions: c.additions || 0,
+              deletions: c.deletions || 0,
+            })),
+          }
+        }
+        if (it.type === 'tool_call') {
+          return {
+            id: it.id,
+            type: 'tool_call',
+            name: it.name || 'tool',
+            server: it.server || undefined,
+            title: it.title || it.name || 'Tool',
+            status: it.status || 'completed',
+            output: String(it.output || '').slice(0, 1200),
+          }
+        }
+        if (it.type === 'plan' || it.type === 'web_search' || it.type === 'system_notice') {
+          return it
+        }
+        return null
+      })
+      .filter(Boolean),
+  }))
+}
+
+export function buildBranchContextPrompt({
+  source,
+  sourceProviderName = 'Agent',
+  turns = null,
+  upToTurnIndex = null,
+  reason = 'branch',
+}) {
+  const allTurns = Array.isArray(turns)
+    ? turns
+    : Array.isArray(source?.turns)
+      ? typeof upToTurnIndex === 'number'
+        ? source.turns.slice(0, upToTurnIndex + 1)
+        : source.turns
+      : []
+
+  const slice = allTurns.slice(-16)
+  const modifiedFiles = new Set()
+  for (const turn of slice) {
+    for (const item of turn.items || []) {
+      if (item.type === 'file_change' && Array.isArray(item.changes)) {
+        for (const ch of item.changes) {
+          if (ch.path) modifiedFiles.add(`${ch.kind || 'modify'}: ${ch.path}`)
+        }
+      }
+    }
+  }
+
+  const heading =
+    reason === 'edit_resend'
+      ? `# Branched Conversation Context (Edited Message Resend)`
+      : `# Branched Conversation Context`
+
+  const lines = [
+    BRANCH_CONTEXT_START,
+    heading,
+    '',
+    `- **Source Session**: ${source?.title || source?.nativeSessionId || 'Previous Session'}`,
+    ...(source?.cwd ? [`- **Working Directory**: \`${source.cwd}\``] : []),
+    `- **Inherited Turns**: ${slice.length} turn(s) prior to this point`,
+  ]
+
+  if (modifiedFiles.size > 0) {
+    lines.push('', '## Files Modified Before Branch Point')
+    for (const f of [...modifiedFiles].slice(0, 30)) lines.push(`- \`${f}\``)
+  }
+
+  lines.push('', '## Prior Conversation Transcript')
+  for (const [idx, turn] of slice.entries()) {
+    lines.push('', `### Turn ${idx + 1}`)
+    for (const item of turn.items || []) {
+      if (item.type === 'user_message' && item.text?.trim()) {
+        lines.push(`**User**:\n${stripBranchContextEnvelope(item.text).trim().slice(0, 3000)}`)
+      } else if (item.type === 'assistant_message' && item.text?.trim()) {
+        lines.push(`**${sourceProviderName}**:\n${item.text.trim().slice(0, 4000)}`)
+      }
+    }
+  }
+
+  lines.push(
+    '',
+    'Above is the exact prior conversation history inherited by this branch. Treat it as already established context, and respond directly to the user message that follows below.',
+    BRANCH_CONTEXT_END,
+  )
+  return lines.join('\n')
 }
 
 export function buildHandoffPrompt({

@@ -103,9 +103,9 @@ export function normalizeCodexItem(item) {
       for (const b of blocks) {
         if (b?.type === 'text' && typeof b.text === 'string') textParts.push(b.text)
         else if (b?.type === 'localImage' && b.path) {
-          attachments.push({ kind: 'image', path: b.path, name: b.path.split('/').pop() })
+          attachments.push({ kind: 'image', isImage: true, path: b.path, name: b.path.split('/').pop() })
         } else if (b?.type === 'image' && b.url) {
-          attachments.push({ kind: 'image', url: b.url, name: 'image' })
+          attachments.push({ kind: 'image', isImage: true, url: b.url, name: 'image' })
         } else if (b?.type === 'mention' && b.path) {
           attachments.push({ kind: 'file', path: b.path, name: b.name || b.path })
         }
@@ -340,6 +340,8 @@ export class CodexProvider {
       sessionList: true,
       sessionResume: true,
       sessionFork: true,
+      sessionForkAtTurn: true,
+      turnRevert: true,
       sessionRename: 'native',
       sessionArchive: 'native',
       sessionCompact: true,
@@ -372,7 +374,7 @@ export class CodexProvider {
       { field: 'effort', label: 'Reasoning Effort', mode: 'bidirectional', source: 'config/read + turn/start' },
       { field: 'approvalPolicy', label: '权限审批策略', mode: 'bidirectional', source: 'config/read + thread/start' },
       { field: 'sandbox', label: '沙箱模式', mode: 'bidirectional', source: 'config/read + thread/start' },
-      { field: 'sessions', label: '原生历史会话', mode: 'bidirectional', source: 'thread/list + thread/read + thread/resume' },
+      { field: 'sessions', label: '原生历史会话', mode: 'bidirectional', source: 'thread/list + thread/read + thread/resume + thread/fork + thread/revert' },
     ]
 
     /** @type {Map<string, object>} targetId -> connection state */
@@ -657,6 +659,10 @@ export class CodexProvider {
         const st = params?.status?.type || params?.status
         const mapped = st === 'active' || st === 'running' ? 'running' : st === 'systemError' ? 'error' : 'idle'
         this.hostApi?.emitSessionEvent(targetId, threadId, { type: 'session.status', status: mapped })
+        break
+      }
+      case 'thread/reverted': {
+        this.threadState.set(tKey, { ...state, activeTurnId: null })
         break
       }
       case 'turn/completed': {
@@ -1069,13 +1075,34 @@ export class CodexProvider {
     }
   }
 
-  async forkSession(nativeSessionId, { targetId = 'local' } = {}) {
+  async forkSession(nativeSessionId, { targetId = 'local', lastTurnId = null } = {}) {
     const conn = await this._ensureConnection(targetId)
-    const res = await conn.rpc.request('thread/fork', { threadId: nativeSessionId })
+    const params = {
+      threadId: nativeSessionId,
+      ...(lastTurnId ? { lastTurnId } : {}),
+    }
+    const res = await conn.rpc.request('thread/fork', params)
     const forkedId = res?.thread?.id
     if (!forkedId) throw new Error('Codex 未返回 Fork 后的线程 ID')
     conn.loadedThreads.add(forkedId)
     return this.loadSession(forkedId, { targetId })
+  }
+
+  async revertTurn(nativeSessionId, beforeTurnId, { targetId = 'local' } = {}) {
+    if (!beforeTurnId) throw new Error('缺少要回退的轮次 ID (beforeTurnId)')
+    const conn = await this._ensureConnection(targetId)
+    if (!conn.loadedThreads.has(nativeSessionId)) {
+      await conn.rpc.request('thread/resume', { threadId: nativeSessionId, excludeTurns: true })
+      conn.loadedThreads.add(nativeSessionId)
+    }
+    await conn.rpc.request('thread/revert', {
+      threadId: nativeSessionId,
+      beforeTurnId,
+    })
+    const tKey = this._threadKey(targetId, nativeSessionId)
+    const state = this.threadState.get(tKey) || {}
+    this.threadState.set(tKey, { ...state, activeTurnId: null })
+    return this.loadSession(nativeSessionId, { targetId })
   }
 
   async renameSession(nativeSessionId, title, { targetId = 'local' } = {}) {
@@ -1098,8 +1125,11 @@ export class CodexProvider {
     }
     if (text) items.push({ type: 'text', text })
     for (const att of Array.isArray(input.attachments) ? input.attachments : []) {
-      if (att.isImage && att.path) {
+      const isImg = Boolean(att.isImage || att.kind === 'image')
+      if (isImg && att.path) {
         items.push({ type: 'localImage', path: att.path })
+      } else if (isImg && att.url) {
+        items.push({ type: 'image', url: att.url })
       } else if (att.path) {
         items.push({ type: 'text', text: `[Attached file: ${att.path}]` })
       }

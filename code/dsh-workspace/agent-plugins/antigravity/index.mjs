@@ -235,6 +235,8 @@ export class AntigravityProvider {
       sessionList: true,
       sessionResume: true,
       sessionFork: true,
+      sessionForkAtTurn: false,
+      turnRevert: false,
       sessionRename: 'overlay', // ACP does not expose a native rename RPC
       sessionArchive: 'overlay', // ACP does not expose a native archive RPC
       sessionCompact: true,
@@ -1116,15 +1118,18 @@ export class AntigravityProvider {
 
   async forkSession(nativeSessionId, { targetId = 'local' } = {}) {
     const conn = await this._ensureConnection(targetId)
-    const prev = this.sessions.get(this._sKey(targetId, nativeSessionId))
+    const sKey = this._sKey(targetId, nativeSessionId)
+    const prev = this.sessions.get(sKey)
+    const cachedMeta = this.sessionMetaCache.get(sKey)
+    const cwd = prev?.cwd || cachedMeta?.cwd || process.cwd()
     const res = await conn.rpc.request('session/fork', {
       sessionId: nativeSessionId,
-      cwd: prev?.cwd || process.cwd(),
+      cwd,
       mcpServers: [],
     })
     const newId = res?.sessionId
     if (!newId) throw new Error('Antigravity ACP 未返回 Fork 后的 sessionId')
-    return this.loadSession(newId, { targetId, cwd: prev?.cwd || '' })
+    return this.loadSession(newId, { targetId, cwd })
   }
 
   async _buildAcpPrompt(input = {}) {
@@ -1138,7 +1143,8 @@ export class AntigravityProvider {
     if (text) blocks.push({ type: 'text', text })
 
     for (const att of Array.isArray(input.attachments) ? input.attachments : []) {
-      if (att.isImage && att.path) {
+      const isImg = Boolean(att.isImage || att.kind === 'image')
+      if (isImg && att.path) {
         try {
           const buf = await readFile(att.path)
           blocks.push({
@@ -1195,7 +1201,7 @@ export class AntigravityProvider {
         {
           id: `${turnId}-user`,
           type: 'user_message',
-          text: String(input.text || ''),
+          text: String(input.displayText ?? input.text ?? ''),
           attachments: input.attachments || [],
           createdAt: new Date().toISOString(),
         },

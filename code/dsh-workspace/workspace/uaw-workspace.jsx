@@ -640,6 +640,10 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                 ...(prev.sessions || []).filter((s) => s.sessionKey !== payload.session.sessionKey),
               ],
             }))
+          } else if (type === 'session.reloaded' && payload.session) {
+            if (activeSessionKeyRef.current === payload.sessionKey) {
+              setActiveSession(payload.session)
+            }
           } else if (type === 'session.updated') {
             setSessions((prev) =>
               prev.map((s) => (s.sessionKey === payload.sessionKey ? { ...s, ...payload.patch } : s)),
@@ -1041,6 +1045,57 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     return res
   }, [])
 
+  const handleBranchTurn = useCallback(async ({ turnId = null, turnIndex = null } = {}) => {
+    const current = activeSessionRef.current
+    if (!current?.sessionKey) return null
+    setSessionError('')
+    try {
+      const forked = await uawRpc('sessions.fork', {
+        sessionKey: current.sessionKey,
+        turnId,
+        turnIndex,
+      })
+      setActiveBotStudioId('')
+      setActiveSessionKey(forked.sessionKey)
+      setActiveSession(forked)
+      setSessions((prev) => [forked, ...prev.filter((s) => s.sessionKey !== forked.sessionKey)])
+      try { sessionStorage.setItem('uaw.activeSession', forked.sessionKey) } catch {}
+      return forked
+    } catch (err) {
+      setSessionError(err.message)
+      throw err
+    }
+  }, [])
+
+  const handleEditResendTurn = useCallback(async ({ turnId = null, turnIndex = null, text = '', attachments = [] } = {}) => {
+    const current = activeSessionRef.current
+    if (!current?.sessionKey) return null
+    setSessionError('')
+    try {
+      const res = await uawRpc('turns.editResend', {
+        sessionKey: current.sessionKey,
+        turnId,
+        turnIndex,
+        text,
+        attachments,
+      })
+      if (res?.session) {
+        setActiveBotStudioId('')
+        setActiveSessionKey(res.session.sessionKey)
+        setActiveSession(res.session)
+        setSessions((prev) => [
+          res.session,
+          ...prev.filter((s) => s.sessionKey !== res.session.sessionKey),
+        ])
+        try { sessionStorage.setItem('uaw.activeSession', res.session.sessionKey) } catch {}
+      }
+      return res
+    } catch (err) {
+      setSessionError(err.message)
+      throw err
+    }
+  }, [])
+
   const handleLoadDiagnostics = useCallback(async () => {
     try {
       const d = await uawRpc('diagnostics.get')
@@ -1238,11 +1293,11 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                 <button
                   type="button"
                   className="uaw-ctx-crumb-btn"
-                  title="返回父话题"
+                  title={activeSession.topicKind === 'branch' ? '返回原会话' : '返回父话题'}
                   onClick={() => void openSession(activeSession.parentSessionKey)}
                 >
                   <ArrowLeftIcon size={11} />
-                  <span>父话题</span>
+                  <span>{activeSession.topicKind === 'branch' ? '原会话' : '父话题'}</span>
                 </button>
               )}
               <RuntimeMark providerId={activeSession.providerId} size={15} className="uaw-chat-heading-ic" />
@@ -1343,9 +1398,16 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               title="在当前 Agent 中原生 Fork 此会话"
               aria-label="Fork 会话"
               onClick={async () => {
-                const forked = await uawRpc('sessions.fork', { sessionKey: activeSession.sessionKey })
-                setActiveSessionKey(forked.sessionKey)
-                setActiveSession(forked)
+                try {
+                  setSessionError('')
+                  const forked = await uawRpc('sessions.fork', { sessionKey: activeSession.sessionKey })
+                  setActiveSessionKey(forked.sessionKey)
+                  setActiveSession(forked)
+                  setSessions((prev) => [forked, ...prev.filter((s) => s.sessionKey !== forked.sessionKey)])
+                  try { sessionStorage.setItem('uaw.activeSession', forked.sessionKey) } catch {}
+                } catch (err) {
+                  setSessionError(err.message)
+                }
               }}
             >
               <ForkIcon size={15} />
@@ -1913,6 +1975,8 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                   onOpenFile={handleOpenFile}
                   onJumpSession={(key) => void openSession(key)}
                   onOpenHandoff={(s, preferredTarget) => openHandoffFor(s, preferredTarget || '')}
+                  onBranchTurn={handleBranchTurn}
+                  onEditResendTurn={handleEditResendTurn}
                   onRespondApproval={async (requestId, decision) => {
                     await uawRpc('approvals.respond', { requestId, decision })
                   }}

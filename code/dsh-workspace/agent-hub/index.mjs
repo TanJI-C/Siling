@@ -199,7 +199,11 @@ async function dispatchRpc(hub, op, body = {}) {
     case 'sessions.load':
       return hub.loadSession(body.sessionKey, { cwd: body.cwd || '' })
     case 'sessions.fork':
-      return hub.forkSession(body.sessionKey)
+      return hub.forkSession(body.sessionKey, {
+        turnId: body.turnId || null,
+        turnIndex: typeof body.turnIndex === 'number' ? body.turnIndex : null,
+        title: body.title || '',
+      })
     case 'sessions.rename':
       return hub.renameSession(body.sessionKey, body.title)
     case 'sessions.archive':
@@ -234,6 +238,18 @@ async function dispatchRpc(hub, op, body = {}) {
       })
     case 'turns.send':
       return hub.sendPrompt(body.sessionKey, body)
+    case 'turns.editResend':
+      return hub.editAndResendTurn(body.sessionKey, {
+        turnId: body.turnId || null,
+        turnIndex: typeof body.turnIndex === 'number' ? body.turnIndex : null,
+        text: body.text || '',
+        attachments: Array.isArray(body.attachments) ? body.attachments : [],
+        references: Array.isArray(body.references) ? body.references : [],
+        model: body.model,
+        effort: body.effort,
+        mode: body.mode,
+        sandbox: body.sandbox,
+      })
     case 'turns.interrupt':
       return hub.interruptSession(body.sessionKey)
     case 'turns.steer':

@@ -48,6 +48,8 @@ const CAPABILITY_LABELS = [
   ['sessionList', '原生历史会话发现'],
   ['sessionResume', '原生会话恢复'],
   ['sessionFork', '原生会话 Fork'],
+  ['sessionForkAtTurn', '按回复轮次原生分支'],
+  ['turnRevert', '原地回退编辑重发'],
   ['sessionRename', '会话重命名'],
   ['sessionArchive', '会话归档'],
   ['streaming', '流式输出'],
