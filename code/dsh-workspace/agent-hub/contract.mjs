@@ -251,6 +251,7 @@ export function normalizeSessionSummary(providerId, targetId, raw = {}) {
     mode: raw.mode || null,
     source: raw.source || null,
     archivedNative: Boolean(raw.archivedNative),
+    blank: Boolean(raw.blank),
     gitInfo: raw.gitInfo || null,
     ephemeral: Boolean(raw.ephemeral),
     workspaceOrigin,

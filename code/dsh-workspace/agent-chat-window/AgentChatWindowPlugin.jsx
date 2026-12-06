@@ -247,14 +247,21 @@ export const AgentChatWindow = forwardRef(function AgentChatWindow(
   const handleSelectHistory = useCallback(
     (sessionRow) => {
       if (!sessionRow?.sessionKey) return
+      const resolvedProvider = sessionRow.providerId || sessionRow.sessionKey.split(':')[0] || activeProviderId
       setHistorySelectionByTab((prev) => ({
         ...prev,
-        [tabKey]: { sessionKey: sessionRow.sessionKey, providerId: sessionRow.providerId },
+        [tabKey]: {
+          sessionKey: sessionRow.sessionKey,
+          providerId: resolvedProvider,
+          cwd: sessionRow.cwd || cwd,
+          title: sessionRow.title || '',
+          workspaceOrigin: sessionRow.workspaceOrigin || null,
+        },
       }))
       setOverrideSessionByTab((prev) => ({ ...prev, [tabKey]: sessionRow.sessionKey }))
       onSelectHistorySession?.(sessionRow, tabKey)
     },
-    [tabKey, onSelectHistorySession],
+    [tabKey, activeProviderId, cwd, onSelectHistorySession],
   )
 
   const handlePin = useCallback(async (key, pinned) => {
@@ -369,12 +376,14 @@ export const AgentChatWindow = forwardRef(function AgentChatWindow(
       <ChatSessionView
         ref={chatRef}
         workspaceId={workspaceId}
-        cwd={cwd}
+        cwd={historySelection?.cwd || cwd}
         sessionKey={effectiveSessionKey}
         nativeSessionId={activeTab?.nativeSessionId || ''}
         providerId={activeProviderId}
+        isExistingSession={Boolean(historySelection?.sessionKey)}
+        sessionTitle={historySelection?.title || ''}
         allowRuntimeSwitch={activeTab?.allowRuntimeSwitch !== false}
-        workspaceOrigin={effectiveOrigin}
+        workspaceOrigin={historySelection?.workspaceOrigin || effectiveOrigin}
         workspaceContext={workspaceContext}
         quickActions={effectiveQuickActions}
         contextStrip={effectiveContextStrip}

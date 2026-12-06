@@ -18,6 +18,11 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { normalizeQuotaBucket, normalizeTurn } from '../../agent-hub/contract.mjs'
 import { enrichedEnv, JsonRpcClient, shellQuote, spawnStdioProcess } from '../../agent-hub/jsonrpc.mjs'
+import {
+  applyUnifiedPermissionToConfig,
+  resolveUnifiedPermissionPatch,
+  toNativePermission,
+} from '../../agent-hub/permissions.mjs'
 
 const execFileAsync = promisify(execFile)
 
@@ -888,6 +893,18 @@ export class AntigravityProvider {
         )
       }
 
+      // In unified `full-access` mode, auto-select the ACP allow option for this session
+      const sessionState = this.sessions.get(this._sKey(targetId, sessionId))
+      const activeProfile = sessionState?.permissionProfile || this.defaultConfig?.permissionProfile || ''
+      if (activeProfile === 'full-access') {
+        const allowOpt =
+          options.find((o) => /allow_always/i.test(o.kind || o.id)) ||
+          options.find((o) => /allow/i.test(o.kind || o.id))
+        if (allowOpt?.id) {
+          return Promise.resolve({ outcome: { outcome: 'selected', optionId: allowOpt.id } })
+        }
+      }
+
       const diffs = extractAcpToolDiffs(toolCall.content)
       return new Promise((resolve, reject) => {
         this.pendingPermissions.set(requestId, {
@@ -1051,44 +1068,68 @@ export class AntigravityProvider {
   async getConfig(targetId = 'local', nativeSessionId = null) {
     if (nativeSessionId) {
       const s = this.sessions.get(this._sKey(targetId, nativeSessionId))
-      if (s?.config) return { ...s.config, syncContract: this.syncContract }
+      if (s?.config) {
+        return applyUnifiedPermissionToConfig(
+          'antigravity',
+          { ...s.config, syncContract: this.syncContract },
+          { profileOverride: s.permissionProfile || '' },
+        )
+      }
     }
     // Check if any active session already gave us authoritative ACP configOptions
     for (const s of this.sessions.values()) {
       if (s.config) {
-        return {
-          ...s.config,
-          current: {
-            ...s.config.current,
-            ...(this.defaultConfig.model ? { model: this.defaultConfig.model } : {}),
-            ...(this.defaultConfig.effort ? { effort: this.defaultConfig.effort } : {}),
-            ...(this.defaultConfig.mode ? { mode: this.defaultConfig.mode } : {}),
+        return applyUnifiedPermissionToConfig(
+          'antigravity',
+          {
+            ...s.config,
+            current: {
+              ...s.config.current,
+              ...(this.defaultConfig.model ? { model: this.defaultConfig.model } : {}),
+              ...(this.defaultConfig.effort ? { effort: this.defaultConfig.effort } : {}),
+              ...(this.defaultConfig.mode ? { mode: this.defaultConfig.mode } : {}),
+            },
+            syncContract: this.syncContract,
           },
-          syncContract: this.syncContract,
-        }
+          { profileOverride: this.defaultConfig.permissionProfile || '' },
+        )
       }
     }
     const fallbackModels = await this._fetchFallbackModels(targetId)
     const parsed = parseAcpConfigOptions([], null, null, fallbackModels)
-    return {
-      ...parsed,
-      current: {
-        ...parsed.current,
-        ...(this.defaultConfig.model ? { model: this.defaultConfig.model } : {}),
-        ...(this.defaultConfig.effort ? { effort: this.defaultConfig.effort } : {}),
-        ...(this.defaultConfig.mode ? { mode: this.defaultConfig.mode } : {}),
+    return applyUnifiedPermissionToConfig(
+      'antigravity',
+      {
+        ...parsed,
+        current: {
+          ...parsed.current,
+          ...(this.defaultConfig.model ? { model: this.defaultConfig.model } : {}),
+          ...(this.defaultConfig.effort ? { effort: this.defaultConfig.effort } : {}),
+          ...(this.defaultConfig.mode ? { mode: this.defaultConfig.mode } : {}),
+        },
+        syncContract: this.syncContract,
       },
-      syncContract: this.syncContract,
-    }
+      { profileOverride: this.defaultConfig.permissionProfile || '' },
+    )
   }
 
   async updateConfig(patch = {}, targetId = 'local', nativeSessionId = null) {
+    const permRes = resolveUnifiedPermissionPatch(
+      patch,
+      this.defaultConfig?.permissionProfile || this.defaultConfig?.mode || 'default',
+    )
+    const nativePerm = permRes.changed ? toNativePermission('antigravity', permRes.profile) : null
+
     if (!nativeSessionId) {
       this.defaultConfig = {
         ...this.defaultConfig,
         ...(patch.model ? { model: patch.model } : {}),
         ...(patch.effort ? { effort: patch.effort } : {}),
-        ...(patch.mode ? { mode: patch.mode } : {}),
+        ...(nativePerm
+          ? { mode: nativePerm.mode, permissionProfile: nativePerm.profile }
+          : patch.mode
+            ? { mode: patch.mode }
+            : {}),
       }
       return this.getConfig(targetId, null)
     }
@@ -1113,15 +1154,20 @@ export class AntigravityProvider {
 
     if (patch.model) await applyOpt('model', patch.model)
     if (patch.effort) await applyOpt('thought_level', patch.effort)
-    if (patch.mode) await applyOpt('mode', patch.mode)
+    if (nativePerm?.mode) {
+      state.permissionProfile = nativePerm.profile
+      await applyOpt('mode', nativePerm.mode)
+    } else if (patch.mode) {
+      await applyOpt('mode', patch.mode)
+    }
 
     if (latestOptions) {
       state.config = {
         ...parseAcpConfigOptions(latestOptions, null, null, this.cachedFallbackModels),
         syncContract: this.syncContract,
       }
-      this.sessions.set(sKey, state)
     }
+    this.sessions.set(sKey, state)
     return this.getConfig(targetId, nativeSessionId)
   }
 
@@ -1165,7 +1211,7 @@ export class AntigravityProvider {
     })
   }
 
-  async createSession({ targetId = 'local', cwd, model, effort, mode } = {}) {
+  async createSession({ targetId = 'local', cwd, model, effort, mode, permissionProfile } = {}) {
     const conn = await this._ensureConnection(targetId)
     const effectiveCwd = cwd || process.cwd()
     const res = await conn.rpc.request('session/new', {
@@ -1184,6 +1230,7 @@ export class AntigravityProvider {
       ...parseAcpConfigOptions(res.configOptions, res.models, res.modes, this.cachedFallbackModels),
       syncContract: this.syncContract,
     }
+    const desiredProfile = permissionProfile || this.defaultConfig.permissionProfile || ''
     const sKey = this._sKey(targetId, sessionId)
     this.sessions.set(sKey, {
       cwd: effectiveCwd,
@@ -1192,22 +1239,25 @@ export class AntigravityProvider {
       replayCollector: null,
       commands: [],
       config,
+      permissionProfile: desiredProfile || undefined,
       turns: [],
     })
 
     // Apply requested overrides if different from session defaults
     const desiredModel = model || this.defaultConfig.model
     const desiredEffort = effort || this.defaultConfig.effort
-    const desiredMode = mode || this.defaultConfig.mode
+    const desiredMode = mode || (desiredProfile ? toNativePermission('antigravity', desiredProfile).mode : this.defaultConfig.mode)
     if (
       (desiredModel && desiredModel !== config.current.model) ||
       (desiredEffort && desiredEffort !== config.current.effort) ||
-      (desiredMode && desiredMode !== config.current.mode)
+      (desiredMode && desiredMode !== config.current.mode) ||
+      desiredProfile
     ) {
       config = await this.updateConfig(
         {
           ...(desiredModel && desiredModel !== config.current.model ? { model: desiredModel } : {}),
           ...(desiredEffort && desiredEffort !== config.current.effort ? { effort: desiredEffort } : {}),
+          ...(desiredProfile ? { permissionProfile: desiredProfile } : {}),
           ...(desiredMode && desiredMode !== config.current.mode ? { mode: desiredMode } : {}),
         },
         targetId,
@@ -1379,11 +1429,12 @@ export class AntigravityProvider {
     }
 
     // Apply per-prompt config overrides if passed
-    if (opts.model || opts.effort || opts.mode) {
+    if (opts.model || opts.effort || opts.mode || opts.permissionProfile) {
       await this.updateConfig(
         {
           ...(opts.model ? { model: opts.model } : {}),
           ...(opts.effort ? { effort: opts.effort } : {}),
+          ...(opts.permissionProfile ? { permissionProfile: opts.permissionProfile } : {}),
           ...(opts.mode ? { mode: opts.mode } : {}),
         },
         targetId,

@@ -32,6 +32,8 @@ export const ChatSessionView = forwardRef(function ChatSessionView(
     sessionKey = '',
     nativeSessionId = '',
     providerId = 'dsh',
+    isExistingSession = false,
+    sessionTitle = '',
     allowRuntimeSwitch = true,
     workspaceOrigin = null,
     workspaceContext = null,
@@ -59,6 +61,7 @@ export const ChatSessionView = forwardRef(function ChatSessionView(
   const [error, setError] = useState('')
   const [draft, setDraft] = useState('')
   const [config, setConfig] = useState(null)
+  const [configProviderId, setConfigProviderId] = useState('')
   const [selectedModel, setSelectedModel] = useState('')
   const [selectedEffort, setSelectedEffort] = useState('')
   const [selectedMode, setSelectedMode] = useState('')
@@ -106,9 +109,10 @@ export const ChatSessionView = forwardRef(function ChatSessionView(
   // Sync shared timeline detailMode live across Agent Base & all workspace chat windows
   useEffect(() => subscribeSharedDetailMode(setDetailMode), [])
 
-  const applyConfigSnapshot = useCallback((cfg, fallback = null) => {
+  const applyConfigSnapshot = useCallback((cfg, fallback = null, ownerProviderId = '') => {
     if (!cfg) return
     setConfig(cfg)
+    if (ownerProviderId) setConfigProviderId(ownerProviderId)
     const cur = cfg.current || cfg
     setSelectedModel(cur.model || fallback?.model || '')
     setSelectedEffort(cur.effort || fallback?.effort || '')
@@ -129,21 +133,27 @@ export const ChatSessionView = forwardRef(function ChatSessionView(
       setSession(null)
     }
     setLoading(true)
-    uawRpc('sessions.load', { sessionKey, cwd, optional: true })
+    uawRpc('sessions.load', { sessionKey, cwd, optional: !isExistingSession })
       .then((detail) => {
         if (!alive) return
         if (!detail || detail.exists === false) {
           setSession(null)
+          if (isExistingSession) {
+            setError('无法加载所选会话，请确认对应运行时已连接')
+          }
           return
         }
         setSession(detail)
         if (detail?.config) {
-          applyConfigSnapshot(detail.config, detail)
+          applyConfigSnapshot(detail.config, detail, detail.providerId || effectiveProviderId)
         }
       })
-      .catch(() => {
+      .catch((err) => {
         if (!alive) return
         setSession(null)
+        if (isExistingSession) {
+          setError(err?.message || '加载所选会话失败')
+        }
       })
       .finally(() => {
         if (alive) setLoading(false)
@@ -151,23 +161,29 @@ export const ChatSessionView = forwardRef(function ChatSessionView(
     return () => {
       alive = false
     }
-  }, [sessionKey, cwd, applyConfigSnapshot])
+  }, [sessionKey, cwd, isExistingSession, applyConfigSnapshot])
 
   // Load provider config when session doesn't yet carry its own config or when provider changes
+  const providerStatusState = providerMeta?.status?.state || ''
   useEffect(() => {
     if (!effectiveProviderId) return undefined
     let alive = true
+    if (configProviderId && configProviderId !== effectiveProviderId) {
+      setConfig(null)
+      setSelectedModel('')
+      setSelectedEffort('')
+    }
     const keyForConfig = session?.sessionKey || null
     uawRpc('config.get', { providerId: effectiveProviderId, targetId: 'local', sessionKey: keyForConfig })
       .then((cfg) => {
         if (!alive || !cfg) return
-        applyConfigSnapshot(cfg)
+        applyConfigSnapshot(cfg, null, effectiveProviderId)
       })
       .catch(() => {})
     return () => {
       alive = false
     }
-  }, [effectiveProviderId, session?.sessionKey, applyConfigSnapshot])
+  }, [effectiveProviderId, session?.sessionKey, providerStatusState, applyConfigSnapshot])
 
   // Subscribe to shared SSE stream for live session deltas & config updates
   useEffect(() => {
@@ -205,6 +221,12 @@ export const ChatSessionView = forwardRef(function ChatSessionView(
           }
         } else if (type === 'session.updated' && payload?.sessionKey === curKey && payload.patch) {
           setSession((prev) => (prev ? { ...prev, ...payload.patch } : prev))
+        } else if (type === 'preferences.updated' && payload?.preferences?.defaultPermissionProfile && !sessionRef.current?.sessionKey) {
+          uawRpc('config.get', { providerId: effectiveProviderId, targetId: 'local', sessionKey: null })
+            .then((cfg) => {
+              if (cfg) applyConfigSnapshot(cfg)
+            })
+            .catch(() => {})
         }
       },
     })
@@ -366,6 +388,7 @@ export const ChatSessionView = forwardRef(function ChatSessionView(
   const displaySession = session || {
     sessionKey: sessionKey || '',
     providerId: effectiveProviderId,
+    title: sessionTitle || '',
     cwd,
     status: 'idle',
     turns: [],
@@ -472,7 +495,7 @@ export const ChatSessionView = forwardRef(function ChatSessionView(
         </div>
       )}
 
-      {effectiveProviderId === 'dsh' && config && (!config.models || config.models.length === 0) && (
+      {effectiveProviderId === 'dsh' && config && configProviderId === 'dsh' && (!config.models || config.models.length === 0) && (
         <div className="acw-config-hint" role="note">
           <span>DSH 尚未配置模型 / API Key，可点击右侧配置或切换 Codex / Antigravity</span>
           {onOpenSettings && (

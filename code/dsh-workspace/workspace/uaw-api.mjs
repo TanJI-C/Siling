@@ -266,6 +266,11 @@ function _applyStreamEventToCache(ev) {
       ...prev,
       pendingRequests: (prev.pendingRequests || []).filter((r) => r.requestId !== payload.requestId),
     }))
+  } else if (type === 'preferences.updated' && payload?.preferences) {
+    patchCachedBootstrap((prev) => ({
+      ...prev,
+      preferences: { ...(prev.preferences || {}), ...payload.preferences },
+    }))
   }
 }
 

@@ -93,6 +93,8 @@ export function PermissionPicker({
   sandbox = '',
   modes = [],
   mode = '',
+  nativePermissionSummary = '',
+  permissionUnified = false,
   disabled = false,
   placement = 'top',
   align = 'start',
@@ -182,15 +184,15 @@ export function PermissionPicker({
     /danger|bypass|full[-_]?access/i.test(String(activeMode?.id || ''))
 
   const triggerTooltip = [
-    activeSandbox ? `沙箱：${activeSandbox.name || activeSandbox.id}` : '',
-    activeMode ? `审批：${activeMode.name || activeMode.id}` : '',
+    activeMode ? `权限模式：${activeMode.name || activeMode.id}` : '',
+    nativePermissionSummary || (activeSandbox ? `沙箱：${activeSandbox.name || activeSandbox.id}` : ''),
   ]
     .filter(Boolean)
     .join(' · ')
 
   const applyDual = (nextSandbox, nextMode) => {
     if (onPermissionChange) {
-      onPermissionChange({ sandbox: nextSandbox, mode: nextMode })
+      onPermissionChange({ sandbox: nextSandbox, mode: nextMode, permissionProfile: nextMode })
       return
     }
     if (nextSandbox && nextSandbox !== (activeSandbox?.id || sandbox)) {
@@ -207,8 +209,8 @@ export function PermissionPicker({
   }
 
   const applyMode = (nextMode) => {
-    if (onModeChange) onModeChange(nextMode)
-    else onPermissionChange?.({ mode: nextMode })
+    if (onPermissionChange) onPermissionChange({ mode: nextMode, permissionProfile: nextMode })
+    else onModeChange?.(nextMode)
   }
 
   const currentSummary = [activeSandbox?.description, activeMode?.description].filter(Boolean).join(' · ')
@@ -362,13 +364,18 @@ export function PermissionPicker({
               </div>
             </>
           ) : canMode ? (
-            /* Single-dimension Mode Provider (e.g. Antigravity) */
+            /* Unified Permission & Execution Mode Selector (shared identically by Codex, Antigravity & DSH) */
             <>
-              <div className="uaw-menu-group-label">权限与执行模式</div>
+              <div className="uaw-perm-header-row">
+                <div className="uaw-menu-group-label">权限与执行模式</div>
+                {permissionUnified && <span className="uaw-perm-unified-tag">统一权限</span>}
+              </div>
               <div className="uaw-select-pop-scroll" role="listbox" aria-label="权限与执行模式">
                 {modes.map((opt) => {
                   const selected = opt.id === (activeMode?.id || mode)
                   const label = compactOptionLabel(opt.name || opt.label || opt.id)
+                  const dangerOpt = opt.tone === 'danger' || /danger|bypass|full[-_]?access/i.test(String(opt.id || ''))
+                  const toneCls = opt.tone ? ` is-tone-${opt.tone}` : ''
                   return (
                     <button
                       key={opt.id}
@@ -377,12 +384,17 @@ export function PermissionPicker({
                       aria-selected={selected}
                       data-option-value={opt.id}
                       data-mode-value={opt.id}
-                      className={'uaw-menu-item uaw-select-opt' + (selected ? ' is-selected' : '')}
+                      className={
+                        'uaw-menu-item uaw-select-opt uaw-perm-opt' +
+                        (selected ? ' is-selected' : '') +
+                        (dangerOpt ? ' is-danger' : '')
+                      }
                       onClick={() => {
                         applyMode(opt.id)
                         setOpen(false)
                       }}
                     >
+                      <span className={'uaw-perm-tone-dot' + toneCls} aria-hidden="true" />
                       <div className="uaw-menu-item-copy">
                         <strong>{label}</strong>
                         {opt.description && <small>{opt.description}</small>}
@@ -392,6 +404,11 @@ export function PermissionPicker({
                   )
                 })}
               </div>
+              {nativePermissionSummary && (
+                <div className="uaw-perm-native-foot" title={nativePermissionSummary}>
+                  {nativePermissionSummary}
+                </div>
+              )}
             </>
           ) : (
             /* Sandbox-only Provider */
@@ -977,6 +994,8 @@ export function UawComposer({
               sandbox={selectedSandbox}
               modes={modes}
               mode={selectedMode}
+              nativePermissionSummary={config?.nativePermissionSummary || ''}
+              permissionUnified={Boolean(config?.permissionUnified)}
               disabled={disabled}
               placement={menuPlacement}
               align="start"

@@ -15,6 +15,12 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { normalizeQuotaBucket, normalizeTurn } from '../../agent-hub/contract.mjs'
 import { enrichedEnv, JsonRpcClient, spawnStdioProcess } from '../../agent-hub/jsonrpc.mjs'
+import {
+  applyUnifiedPermissionToConfig,
+  inferUnifiedPermissionProfile,
+  resolveUnifiedPermissionPatch,
+  toNativePermission,
+} from '../../agent-hub/permissions.mjs'
 
 const execFileAsync = promisify(execFile)
 
@@ -561,28 +567,39 @@ export class CodexProvider {
             { id: 'xhigh', label: 'xhigh' },
           ]
 
-      return {
-        source: 'codex:local-cache',
-        current: {
-          model: currentModel,
-          effort: override?.effort || cfgEffort || matchedModel?.defaultEffort || 'medium',
-          mode: override?.approvalPolicy || cfgApproval || 'on-request',
-          sandbox: override?.sandbox || cfgSandbox || 'workspace-write',
+      const nativeMode = override?.approvalPolicy || cfgApproval || 'on-request'
+      const nativeSandbox = override?.sandbox || cfgSandbox || 'workspace-write'
+      const resolvedProfile =
+        override?.permissionProfile ||
+        inferUnifiedPermissionProfile('codex', { current: { mode: nativeMode, sandbox: nativeSandbox } }, 'default')
+
+      return applyUnifiedPermissionToConfig(
+        'codex',
+        {
+          source: 'codex:local-cache',
+          current: {
+            model: currentModel,
+            effort: override?.effort || cfgEffort || matchedModel?.defaultEffort || 'medium',
+            mode: nativeMode,
+            sandbox: nativeSandbox,
+            permissionProfile: resolvedProfile,
+          },
+          models,
+          efforts,
+          modes: [
+            { id: 'on-request', name: '按需审批 (on-request)', description: '写入/命令按策略询问用户审批' },
+            { id: 'untrusted', name: '严格审批 (untrusted)', description: '非白名单命令均需确认' },
+            { id: 'never', name: '自动执行 (never)', description: '不弹审批确认，受沙箱约束执行' },
+          ],
+          sandboxes: [
+            { id: 'read-only', name: '只读 (read-only)', description: '仅允许读取文件，禁止写入' },
+            { id: 'workspace-write', name: '工作区可写 (workspace-write)', description: '仅允许修改当前工作目录内文件' },
+            { id: 'danger-full-access', name: '完全访问 (full-access)', description: '无沙箱限制，谨慎使用' },
+          ],
+          syncContract: this.syncContract,
         },
-        models,
-        efforts,
-        modes: [
-          { id: 'on-request', name: '按需审批 (on-request)', description: '写入/命令按策略询问用户审批' },
-          { id: 'untrusted', name: '严格审批 (untrusted)', description: '非白名单命令均需确认' },
-          { id: 'never', name: '自动执行 (never)', description: '不弹审批确认，受沙箱约束执行' },
-        ],
-        sandboxes: [
-          { id: 'read-only', name: '只读 (read-only)', description: '仅允许读取文件，禁止写入' },
-          { id: 'workspace-write', name: '工作区可写 (workspace-write)', description: '仅允许修改当前工作目录内文件' },
-          { id: 'danger-full-access', name: '完全访问 (full-access)', description: '无沙箱限制，谨慎使用' },
-        ],
-        syncContract: this.syncContract,
-      }
+        { profileOverride: resolvedProfile },
+      )
     } catch {
       return null
     }
@@ -976,6 +993,12 @@ export class CodexProvider {
     ) {
       const isCmd = method.includes('command') || method.includes('Command')
       const isPerm = method.includes('permissions')
+      // In unified `accept-edits` mode, automatically accept workspace file edits
+      // while keeping shell command & extra permission approvals interactive.
+      const threadMeta = this.threadState.get(this._threadKey(targetId, threadId))
+      if (!isCmd && !isPerm && threadMeta?.permissionProfile === 'accept-edits') {
+        return { decision: 'accept' }
+      }
       const options = isPerm
         ? [
             { id: 'accept', label: '授予本次权限', tone: 'primary' },
@@ -1184,41 +1207,60 @@ export class CodexProvider {
           { id: 'xhigh', label: 'xhigh' },
         ]
 
-    return {
-      source: 'codex:config/read+model/list',
-      current: {
-        model: currentModel,
-        effort: override?.effort || cfg.model_reasoning_effort || matchedModel?.defaultEffort || 'medium',
-        mode: override?.approvalPolicy || cfg.approval_policy || 'on-request',
-        sandbox: override?.sandbox || cfg.sandbox_mode || 'workspace-write',
+    const nativeMode = override?.approvalPolicy || cfg.approval_policy || 'on-request'
+    const nativeSandbox = override?.sandbox || cfg.sandbox_mode || 'workspace-write'
+    const resolvedProfile =
+      override?.permissionProfile ||
+      inferUnifiedPermissionProfile('codex', { current: { mode: nativeMode, sandbox: nativeSandbox } }, 'default')
+
+    return applyUnifiedPermissionToConfig(
+      'codex',
+      {
+        source: 'codex:config/read+model/list',
+        current: {
+          model: currentModel,
+          effort: override?.effort || cfg.model_reasoning_effort || matchedModel?.defaultEffort || 'medium',
+          mode: nativeMode,
+          sandbox: nativeSandbox,
+          permissionProfile: resolvedProfile,
+        },
+        models,
+        efforts,
+        modes: [
+          { id: 'on-request', name: '按需审批 (on-request)', description: '写入/命令按策略询问用户审批' },
+          { id: 'untrusted', name: '严格审批 (untrusted)', description: '非白名单命令均需确认' },
+          { id: 'never', name: '自动执行 (never)', description: '不弹审批确认，受沙箱约束执行' },
+        ],
+        sandboxes: [
+          { id: 'read-only', name: '只读 (read-only)', description: '仅允许读取文件，禁止写入' },
+          { id: 'workspace-write', name: '工作区可写 (workspace-write)', description: '仅允许修改当前工作目录内文件' },
+          { id: 'danger-full-access', name: '完全访问 (full-access)', description: '无沙箱限制，谨慎使用' },
+        ],
+        syncContract: this.syncContract,
       },
-      models,
-      efforts,
-      modes: [
-        { id: 'on-request', name: '按需审批 (on-request)', description: '写入/命令按策略询问用户审批' },
-        { id: 'untrusted', name: '严格审批 (untrusted)', description: '非白名单命令均需确认' },
-        { id: 'never', name: '自动执行 (never)', description: '不弹审批确认，受沙箱约束执行' },
-      ],
-      sandboxes: [
-        { id: 'read-only', name: '只读 (read-only)', description: '仅允许读取文件，禁止写入' },
-        { id: 'workspace-write', name: '工作区可写 (workspace-write)', description: '仅允许修改当前工作目录内文件' },
-        { id: 'danger-full-access', name: '完全访问 (full-access)', description: '无沙箱限制，谨慎使用' },
-      ],
-      syncContract: this.syncContract,
-    }
+      { profileOverride: resolvedProfile },
+    )
   }
 
   async updateConfig(patch = {}, targetId = 'local', nativeSessionId = null) {
     const conn = await this._ensureConnection(targetId)
+    const prevThread = nativeSessionId ? this.threadState.get(this._threadKey(targetId, nativeSessionId)) || {} : {}
+    const permRes = resolveUnifiedPermissionPatch(patch, prevThread.permissionProfile || 'default')
+    const nativePerm = permRes.changed ? toNativePermission('codex', permRes.profile) : null
+
     if (nativeSessionId) {
       const tKey = this._threadKey(targetId, nativeSessionId)
-      const prev = this.threadState.get(tKey) || {}
       this.threadState.set(tKey, {
-        ...prev,
+        ...prevThread,
         ...(patch.model !== undefined ? { model: patch.model } : {}),
         ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
-        ...(patch.mode !== undefined ? { approvalPolicy: patch.mode } : {}),
-        ...(patch.sandbox !== undefined ? { sandbox: patch.sandbox } : {}),
+        ...(nativePerm
+          ? {
+              permissionProfile: nativePerm.profile,
+              approvalPolicy: nativePerm.approvalPolicy,
+              sandbox: nativePerm.sandbox,
+            }
+          : {}),
       })
     }
 
@@ -1226,8 +1268,8 @@ export class CodexProvider {
       const writes = []
       if (patch.model) writes.push(['model', patch.model])
       if (patch.effort) writes.push(['model_reasoning_effort', patch.effort])
-      if (patch.mode) writes.push(['approval_policy', patch.mode])
-      if (patch.sandbox) writes.push(['sandbox_mode', patch.sandbox])
+      if (nativePerm?.approvalPolicy) writes.push(['approval_policy', nativePerm.approvalPolicy])
+      if (nativePerm?.sandbox) writes.push(['sandbox_mode', nativePerm.sandbox])
       for (const [keyPath, value] of writes) {
         await conn.rpc.request('config/value/write', {
           keyPath,
@@ -1289,13 +1331,17 @@ export class CodexProvider {
     }))
   }
 
-  async createSession({ targetId = 'local', cwd, model, effort, mode, sandbox } = {}) {
+  async createSession({ targetId = 'local', cwd, model, effort, mode, sandbox, permissionProfile } = {}) {
     const conn = await this._ensureConnection(targetId)
+    const permRes = resolveUnifiedPermissionPatch({ permissionProfile, mode, sandbox }, 'default')
+    const nativePerm = permRes.changed ? toNativePermission('codex', permRes.profile) : null
+    const effectiveMode = nativePerm?.approvalPolicy || mode || undefined
+    const effectiveSandbox = nativePerm?.sandbox || sandbox || undefined
     const params = {
       cwd: cwd || process.cwd(),
       ...(model ? { model } : {}),
-      ...(mode ? { approvalPolicy: mode } : {}),
-      ...(sandbox ? { sandbox } : {}),
+      ...(effectiveMode ? { approvalPolicy: effectiveMode } : {}),
+      ...(effectiveSandbox ? { sandbox: effectiveSandbox } : {}),
     }
     const res = await conn.rpc.request('thread/start', params)
     const thread = res?.thread || {}
@@ -1305,8 +1351,9 @@ export class CodexProvider {
     this.threadState.set(tKey, {
       model: res?.model || model || thread.model || null,
       effort: res?.reasoningEffort || effort || thread.reasoningEffort || null,
-      approvalPolicy: res?.approvalPolicy || mode || null,
-      sandbox: res?.sandbox?.type || sandbox || null,
+      approvalPolicy: res?.approvalPolicy || effectiveMode || null,
+      sandbox: res?.sandbox?.type || effectiveSandbox || null,
+      permissionProfile: nativePerm?.profile || permissionProfile || null,
       activeTurnId: null,
       cwd: thread.cwd || params.cwd || '',
       title: thread.name || '新 Codex 会话',
@@ -1477,9 +1524,14 @@ export class CodexProvider {
 
     const tKey = this._threadKey(targetId, nativeSessionId)
     const state = this.threadState.get(tKey) || {}
+    const permRes = resolveUnifiedPermissionPatch(
+      { permissionProfile: opts.permissionProfile, mode: opts.mode, sandbox: opts.sandbox },
+      state.permissionProfile || 'default',
+    )
+    const nativePerm = permRes.changed ? toNativePermission('codex', permRes.profile) : null
     const model = opts.model || state.model || undefined
     const effort = opts.effort || state.effort || undefined
-    const approvalPolicy = opts.mode || state.approvalPolicy || undefined
+    const approvalPolicy = nativePerm?.approvalPolicy || opts.mode || state.approvalPolicy || undefined
 
     const userInput = this._buildUserInput(input)
     const res = await conn.rpc.request('turn/start', {
@@ -1490,7 +1542,17 @@ export class CodexProvider {
       ...(approvalPolicy ? { approvalPolicy } : {}),
     })
     const turnId = res?.turn?.id || `turn-${Date.now()}`
-    this.threadState.set(tKey, { ...state, activeTurnId: turnId })
+    this.threadState.set(tKey, {
+      ...state,
+      ...(nativePerm
+        ? {
+            permissionProfile: nativePerm.profile,
+            approvalPolicy: nativePerm.approvalPolicy,
+            sandbox: nativePerm.sandbox,
+          }
+        : {}),
+      activeTurnId: turnId,
+    })
     return { turnId }
   }
 
