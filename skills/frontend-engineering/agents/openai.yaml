@@ -1,0 +1,4 @@
+interface:
+  display_name: "Frontend Engineering · 前端布局与组件规范"
+  short_description: "以 Source First 开源对标、完整能力契约、真实浏览器视觉闭环与独立审查交付成熟前端体验"
+  default_prompt: "Use $frontend-engineering and follow docs/FRONTEND_ENGINEERING_GUIDE.md (Source First, Spec First, real-browser visual verification, and independent review) to design, implement, and verify this frontend feature or component."
