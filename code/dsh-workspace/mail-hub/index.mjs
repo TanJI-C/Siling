@@ -70,7 +70,7 @@ export async function apply(ctx, config = {}) {
 
           unsubscribe = hub.subscribe(sendEvent)
           heartbeat = setInterval(() => {
-            write(`: ping ${Date.now()}\n\n`)
+            write(`event: ping\ndata: ${JSON.stringify({ ts: Date.now(), seq: hub.seq })}\n\n`)
           }, 15_000)
           heartbeat.unref?.()
 
@@ -376,6 +376,15 @@ async function dispatchMailRpc(hub, op, body, origin) {
       return await hub.syncAccount(body.accountId, { reason: 'manual', limitPerFolder: body.limitPerFolder })
     case 'sync.all':
       return await hub.syncAll({ reason: 'manual' })
+    case 'account.reconnect':
+      return await hub.reconnectAccount(body.accountId, { sync: body.sync !== false })
+    case 'keepalive.status':
+      return hub.getKeepAliveStatus()
+    case 'keepalive.wake':
+      return await hub.wakeAllAccounts({
+        reason: String(body.reason || 'client-wake'),
+        forceReconnect: Boolean(body.forceReconnect),
+      })
     case 'threads.list':
       return hub.listThreads(body)
     case 'thread.get':

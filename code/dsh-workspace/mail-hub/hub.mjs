@@ -12,11 +12,12 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import MarkdownIt from 'markdown-it'
 import { CredentialStore } from './credentials.mjs'
-import { ImapSmtpTransport } from './imap-client.mjs'
+import { classifyImapError, computeBackoffMs, ImapSmtpTransport, isOAuthAccount } from './imap-client.mjs'
 import { OAuthManager } from './oauth.mjs'
 import {
   formatAddressDisplay,
@@ -33,6 +34,18 @@ const md = new MarkdownIt({ html: false, linkify: true, breaks: true })
 const MAX_EXCERPTS = 24
 const MAX_EXCERPT_CHARS = 4000
 const MAX_EXCERPT_TOTAL = 16000
+
+const DEFAULT_KEEPALIVE_OPTIONS = {
+  degradeThreshold: 3,
+  recoveryBaseMs: 5_000,
+  recoveryRateLimitBaseMs: 10_000,
+  recoveryMaxMs: 120_000,
+  wakeCheckIntervalMs: 15_000,
+  wakeJumpThresholdMs: 35_000,
+  wakeCooldownMs: 15_000,
+  startupSyncDelayMs: 1_500,
+  healthEmitThrottleMs: 10_000,
+}
 
 function parseRecipientInput(value) {
   if (!value) return []
@@ -86,10 +99,16 @@ export class MailHub {
     transport = null,
     fetchImpl = globalThis.fetch,
     enableBackgroundSync = true,
+    keepAliveOptions = {},
   }) {
     this.dataDir = resolve(dataDir)
     this.libraryRoot = libraryRoot ? resolve(libraryRoot) : ''
     this.enableBackgroundSync = enableBackgroundSync
+    this.keepAliveOptions = {
+      ...DEFAULT_KEEPALIVE_OPTIONS,
+      ...(keepAliveOptions || {}),
+      useWatcherLock: keepAliveOptions?.useWatcherLock ?? !transport,
+    }
     this.store = new MailStore({ dataDir: this.dataDir })
     this.credentials = new CredentialStore({ dataDir: this.dataDir, backend: credentialBackend })
     this.oauth = new OAuthManager({ credentials: this.credentials, fetchImpl })
@@ -101,24 +120,93 @@ export class MailHub {
     this.syncLocks = new Map() // accountId -> Promise
     this.idleStoppers = new Map() // accountId -> () => Promise<void>
     this.pollTimers = new Map() // accountId -> Timeout
+    this.recoveryTimers = new Map() // accountId -> Timeout
+    this.startupTimers = new Map() // accountId -> Timeout
+    this.keepAliveStates = new Map() // accountId -> KeepAliveHealth
+    this._healthLastEmitAt = new Map() // accountId -> timestamp
+    this._watcherLockPath = join(this.dataDir, 'watcher.lock')
+    this._ownsWatcherLock = false
+    this._watchersActive = false
+    this._wakeTimer = null
+    this._lastWakeTick = Date.now()
+    this._lastWakeRunAt = 0
     this.chatContexts = new Map() // sessionId -> { version, accountId, folderRole, folderId, threadId, messageId, query, excerpts, updatedAt }
     this.disposed = false
   }
 
   async init() {
     await this.store.init()
+    for (const acc of this.store.listAccounts()) {
+      this._getKeepAliveState(acc)
+    }
     if (this.enableBackgroundSync) {
-      this._startWatchersForEnabledAccounts()
+      if (!this.keepAliveOptions.useWatcherLock || this._tryAcquireWatcherLock()) {
+        this._watchersActive = true
+        this._startWakeDetector()
+        this._startWatchersForEnabledAccounts()
+      }
+    }
+  }
+
+  _tryAcquireWatcherLock() {
+    if (this._ownsWatcherLock) return true
+    try {
+      if (existsSync(this._watcherLockPath)) {
+        const raw = JSON.parse(readFileSync(this._watcherLockPath, 'utf8'))
+        const ownerPid = Number(raw?.pid)
+        if (ownerPid && ownerPid !== process.pid) {
+          try {
+            process.kill(ownerPid, 0)
+            return false
+          } catch {
+            // Stale lock from exited process — reclaim below
+          }
+        }
+      }
+      writeFileSync(
+        this._watcherLockPath,
+        JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }),
+        'utf8',
+      )
+      this._ownsWatcherLock = true
+      return true
+    } catch {
+      return true
+    }
+  }
+
+  _releaseWatcherLock() {
+    if (!this._ownsWatcherLock) return
+    this._ownsWatcherLock = false
+    try {
+      if (existsSync(this._watcherLockPath)) {
+        const raw = JSON.parse(readFileSync(this._watcherLockPath, 'utf8'))
+        if (Number(raw?.pid) === process.pid) {
+          unlinkSync(this._watcherLockPath)
+        }
+      }
+    } catch {
+      // ignore
     }
   }
 
   async dispose() {
     this.disposed = true
+    if (this._wakeTimer) {
+      clearInterval(this._wakeTimer)
+      this._wakeTimer = null
+    }
     for (const timer of this.pollTimers.values()) clearInterval(timer)
     this.pollTimers.clear()
+    for (const timer of this.recoveryTimers.values()) clearTimeout(timer)
+    this.recoveryTimers.clear()
+    for (const timer of this.startupTimers.values()) clearTimeout(timer)
+    this.startupTimers.clear()
     const stops = [...this.idleStoppers.values()].map((fn) => Promise.resolve(fn()).catch(() => {}))
     this.idleStoppers.clear()
     await Promise.all(stops)
+    await this.transport.dispose?.().catch(() => {})
+    this._releaseWatcherLock()
     this.subscribers.clear()
     this.store.close()
   }
@@ -154,15 +242,229 @@ export class MailHub {
     return this.eventRing.filter((ev) => ev.seq > sinceSeq)
   }
 
-  // ────────────────────────── Background Sync & Watchers ──────────────────────────
+  // ────────────────────────── Background Sync, Keep-Alive & Watchers ──────────────────────────
 
-  _startWatchersForEnabledAccounts() {
-    for (const acc of this.store.listAccounts()) {
-      if (acc.enabled) this._ensureAccountWatcher(acc)
+  _getKeepAliveState(accountOrId) {
+    const id = typeof accountOrId === 'string' ? accountOrId : accountOrId?.id
+    if (!id) return null
+    let st = this.keepAliveStates.get(id)
+    if (!st) {
+      const acc = typeof accountOrId === 'object' ? accountOrId : this.store.getAccount(id)
+      const initialState = !acc?.enabled
+        ? 'disabled'
+        : acc.lastSyncStatus === 'ok'
+          ? 'connected'
+          : acc.lastSyncStatus === 'reconnecting'
+            ? 'reconnecting'
+            : acc.lastSyncStatus === 'error'
+              ? 'degraded'
+              : 'idle'
+      st = {
+        accountId: id,
+        state: initialState,
+        mode: acc?.enabled ? 'noop-heartbeat' : 'poll-only',
+        lastConnectedAt: null,
+        lastHeartbeatAt: null,
+        lastSuccessAt: acc?.lastSyncAt || null,
+        lastErrorAt: acc?.lastError ? acc.updatedAt || Date.now() : null,
+        lastError: acc?.lastError || '',
+        lastErrorKind: '',
+        consecutiveFailures: 0,
+        reconnectAttempts: 0,
+        totalReconnects: 0,
+        nextRetryAt: null,
+        latencyMs: null,
+        autoRecoveryActive: false,
+        updatedAt: Date.now(),
+      }
+      this.keepAliveStates.set(id, st)
+    }
+    return st
+  }
+
+  _clearRecoveryTimer(accountId) {
+    const t = this.recoveryTimers.get(accountId)
+    if (t) {
+      clearTimeout(t)
+      this.recoveryTimers.delete(accountId)
     }
   }
 
+  _clearStartupTimer(accountId) {
+    const t = this.startupTimers.get(accountId)
+    if (t) {
+      clearTimeout(t)
+      this.startupTimers.delete(accountId)
+    }
+  }
+
+  async _emitHealthUpdate(accountId, { force = false } = {}) {
+    if (this.disposed) return
+    const now = Date.now()
+    const last = this._healthLastEmitAt.get(accountId) || 0
+    if (!force && now - last < this.keepAliveOptions.healthEmitThrottleMs) return
+    this._healthLastEmitAt.set(accountId, now)
+    const acc = this.store.getAccount(accountId)
+    if (!acc) return
+    const enriched = await this.enrichAccount(acc)
+    this.emit('account.health', {
+      accountId,
+      keepAlive: enriched.keepAlive,
+      account: enriched,
+    })
+  }
+
+  _updateKeepAlive(accountId, patch = {}, { emit = true, forceEmit = false } = {}) {
+    const st = this._getKeepAliveState(accountId)
+    if (!st) return null
+    const prevState = st.state
+    const prevFailures = st.consecutiveFailures || 0
+    const prevErr = st.lastError
+    const prevNextRetry = st.nextRetryAt
+    const prevMode = st.mode
+
+    Object.assign(st, patch, { updatedAt: Date.now() })
+    if (
+      st.state === 'connected' &&
+      (prevState === 'reconnecting' ||
+        prevState === 'degraded' ||
+        prevState === 'auth_error' ||
+        (prevState === 'syncing' && prevFailures > 0))
+    ) {
+      st.totalReconnects += 1
+    }
+
+    const significantChange =
+      prevState !== st.state ||
+      prevErr !== st.lastError ||
+      prevNextRetry !== st.nextRetryAt ||
+      prevMode !== st.mode
+
+    if (emit && (forceEmit || significantChange)) {
+      void this._emitHealthUpdate(accountId, { force: forceEmit || significantChange }).catch(() => {})
+    } else if (emit) {
+      void this._emitHealthUpdate(accountId, { force: false }).catch(() => {})
+    }
+    return st
+  }
+
+  _scheduleRecovery(accountId, classified) {
+    if (!this.enableBackgroundSync || this.disposed) return null
+    if (!classified?.retryable) return null
+    const account = this.store.getAccount(accountId)
+    if (!account?.enabled || !account.imap?.host) return null
+
+    this._clearRecoveryTimer(accountId)
+    const st = this._getKeepAliveState(account)
+    const baseMs =
+      classified.kind === 'rate_limit'
+        ? this.keepAliveOptions.recoveryRateLimitBaseMs
+        : this.keepAliveOptions.recoveryBaseMs
+    const attemptIndex = Math.max(0, (st.reconnectAttempts || 1) - 1)
+    const delayMs = computeBackoffMs(attemptIndex, {
+      baseMs,
+      maxMs: this.keepAliveOptions.recoveryMaxMs,
+      factor: 1.9,
+      jitterRatio: 0.2,
+    })
+    const nextRetryAt = Date.now() + delayMs
+
+    this._updateKeepAlive(
+      accountId,
+      {
+        nextRetryAt,
+        autoRecoveryActive: true,
+      },
+      { emit: true, forceEmit: true },
+    )
+
+    const timer = setTimeout(() => {
+      this.recoveryTimers.delete(accountId)
+      if (this.disposed) return
+      const fresh = this.store.getAccount(accountId)
+      if (!fresh?.enabled || !fresh.imap?.host) return
+      void (async () => {
+        try {
+          if (typeof this.transport.probeAccount === 'function') {
+            await this.transport.probeAccount(fresh, { forceReconnect: true, checkInbox: false })
+          }
+          await this.syncAccount(accountId, { reason: 'recovery' })
+        } catch (err) {
+          // If probeAccount itself failed before syncAccount ran, handle failure & keep recovery loop alive
+          if (!this.recoveryTimers.has(accountId)) {
+            const info = classifyImapError(err)
+            if (info.retryable) {
+              const cur = this._getKeepAliveState(fresh)
+              cur.consecutiveFailures += 1
+              cur.reconnectAttempts += 1
+              const shouldDegrade =
+                !fresh.lastSyncAt || cur.consecutiveFailures >= this.keepAliveOptions.degradeThreshold
+              this._updateKeepAlive(
+                accountId,
+                {
+                  state: shouldDegrade ? 'degraded' : 'reconnecting',
+                  lastErrorAt: Date.now(),
+                  lastError: info.shortMessage,
+                  lastErrorKind: info.kind,
+                },
+                { emit: true, forceEmit: true },
+              )
+              if (shouldDegrade) {
+                this.store.updateAccountSyncStatus(accountId, { status: 'error', error: info.shortMessage })
+              } else {
+                this.store.updateAccountSyncStatus(accountId, { status: 'reconnecting', error: '' })
+              }
+              this._scheduleRecovery(accountId, info)
+            } else {
+              this._updateKeepAlive(
+                accountId,
+                {
+                  state: info.requiresReauth ? 'auth_error' : 'degraded',
+                  lastErrorAt: Date.now(),
+                  lastError: info.shortMessage,
+                  lastErrorKind: info.kind,
+                  autoRecoveryActive: false,
+                  nextRetryAt: null,
+                },
+                { emit: true, forceEmit: true },
+              )
+              this.store.updateAccountSyncStatus(accountId, { status: 'error', error: info.shortMessage })
+            }
+          }
+        }
+      })()
+    }, delayMs)
+    timer.unref?.()
+    this.recoveryTimers.set(accountId, timer)
+    return nextRetryAt
+  }
+
+  _startWakeDetector() {
+    if (this._wakeTimer || this.disposed) return
+    const checkMs = Math.max(200, Number(this.keepAliveOptions.wakeCheckIntervalMs) || 15_000)
+    const jumpMs = Math.max(checkMs * 2, Number(this.keepAliveOptions.wakeJumpThresholdMs) || 35_000)
+    this._lastWakeTick = Date.now()
+    this._wakeTimer = setInterval(() => {
+      const now = Date.now()
+      const elapsed = now - this._lastWakeTick
+      this._lastWakeTick = now
+      if (!this.disposed && elapsed > jumpMs) {
+        void this.wakeAllAccounts({ reason: 'system-wake', forceReconnect: true }).catch(() => {})
+      }
+    }, checkMs)
+    this._wakeTimer.unref?.()
+  }
+
+  _startWatchersForEnabledAccounts() {
+    const enabled = this.store.listAccounts().filter((a) => a.enabled)
+    enabled.forEach((acc, idx) => {
+      this._ensureAccountWatcher(acc, { startupCatchUpDelayMs: this.keepAliveOptions.startupSyncDelayMs + idx * 600 })
+    })
+  }
+
   _stopAccountWatcher(accountId) {
+    this._clearRecoveryTimer(accountId)
+    this._clearStartupTimer(accountId)
     const timer = this.pollTimers.get(accountId)
     if (timer) {
       clearInterval(timer)
@@ -175,16 +477,35 @@ export class MailHub {
     }
   }
 
-  _ensureAccountWatcher(account) {
+  _ensureAccountWatcher(account, { startupCatchUpDelayMs = null } = {}) {
     if (!this.enableBackgroundSync || this.disposed) return
+    if (this.keepAliveOptions.useWatcherLock && !this._ownsWatcherLock) {
+      if (!this._tryAcquireWatcherLock()) return
+      this._watchersActive = true
+      this._startWakeDetector()
+    }
     this._stopAccountWatcher(account.id)
-    if (!account.enabled || !account.imap?.host) return
+    if (!account.enabled || !account.imap?.host) {
+      this._updateKeepAlive(account.id, { state: 'disabled', autoRecoveryActive: false, nextRetryAt: null }, { emit: true, forceEmit: true })
+      return
+    }
+
+    this._getKeepAliveState(account)
 
     const intervalMs = Math.max(45_000, (Number(account.syncIntervalSec) || 180) * 1000)
     const timer = setInterval(() => {
-      if (!this.disposed) {
-        void this.syncAccount(account.id, { reason: 'poll' }).catch(() => {})
-      }
+      if (this.disposed) return
+      const fresh = this.store.getAccount(account.id)
+      if (!fresh?.enabled) return
+      const st = this._getKeepAliveState(fresh)
+      // Don't spam auth-failed accounts on background timer
+      if (st.state === 'auth_error') return
+      void (async () => {
+        if (isOAuthAccount(fresh)) {
+          await this.oauth.ensureAccessToken(fresh).catch(() => {})
+        }
+        await this.syncAccount(fresh.id, { reason: 'poll' })
+      })().catch(() => {})
     }, intervalMs)
     timer.unref?.()
     this.pollTimers.set(account.id, timer)
@@ -201,9 +522,289 @@ export class MailHub {
           }, 1200)
           debounce.unref?.()
         },
-        () => {},
+        (err, classified) => {
+          if (this.disposed) return
+          const info = classified || classifyImapError(err)
+          const st = this._getKeepAliveState(account.id)
+          if (!info.retryable) {
+            this._clearRecoveryTimer(account.id)
+            this.store.updateAccountSyncStatus(account.id, { status: 'error', error: info.shortMessage })
+            this._updateKeepAlive(
+              account.id,
+              {
+                state: info.requiresReauth ? 'auth_error' : 'degraded',
+                lastErrorAt: Date.now(),
+                lastError: info.shortMessage,
+                lastErrorKind: info.kind,
+                autoRecoveryActive: false,
+                nextRetryAt: null,
+              },
+              { emit: true, forceEmit: true },
+            )
+          } else {
+            this._updateKeepAlive(
+              account.id,
+              {
+                lastErrorAt: Date.now(),
+                lastError: info.shortMessage,
+                lastErrorKind: info.kind,
+                ...(st.state === 'connected' ? { state: 'reconnecting', autoRecoveryActive: true } : {}),
+              },
+              { emit: true, forceEmit: st.state === 'connected' },
+            )
+          }
+        },
+        (health) => {
+          if (this.disposed || !health) return
+          const st = this._getKeepAliveState(account.id)
+          const wasUnhealthy = st.state === 'reconnecting' || st.state === 'degraded' || st.state === 'auth_error'
+          if (health.state === 'connected') {
+            this._clearRecoveryTimer(account.id)
+            const fresh = this.store.getAccount(account.id)
+            if (fresh && (fresh.lastSyncStatus === 'error' || fresh.lastSyncStatus === 'reconnecting')) {
+              this.store.updateAccountSyncStatus(account.id, { status: 'ok', error: '' })
+            }
+            this._updateKeepAlive(
+              account.id,
+              {
+                state: this.syncLocks.has(account.id) ? 'syncing' : 'connected',
+                mode: health.mode || st.mode,
+                lastConnectedAt: health.connectedAt || st.lastConnectedAt || Date.now(),
+                lastHeartbeatAt: health.lastHeartbeatAt || Date.now(),
+                latencyMs: health.latencyMs ?? st.latencyMs,
+                consecutiveFailures: 0,
+                reconnectAttempts: 0,
+                lastError: '',
+                lastErrorKind: '',
+                nextRetryAt: null,
+                autoRecoveryActive: false,
+              },
+              { emit: true, forceEmit: wasUnhealthy },
+            )
+            // After recovering from a disconnect, run a catch-up sync so no mail arriving during downtime is missed
+            if (wasUnhealthy && !this.syncLocks.has(account.id)) {
+              void this.syncAccount(account.id, { reason: 'recovery' }).catch(() => {})
+            }
+          } else if (health.state === 'reconnecting') {
+            const fresh = this.store.getAccount(account.id)
+            const nextFails = Math.max(st.consecutiveFailures, Number(health.consecutiveFailures || 0))
+            const shouldDegrade =
+              fresh && (!fresh.lastSyncAt || nextFails >= this.keepAliveOptions.degradeThreshold)
+            if (shouldDegrade && fresh.lastSyncStatus !== 'error') {
+              this.store.updateAccountSyncStatus(account.id, {
+                status: 'error',
+                error: health.lastError || st.lastError || '连接中断，正在自动重连保活',
+              })
+            } else if (!shouldDegrade && fresh?.lastSyncStatus === 'ok') {
+              this.store.updateAccountSyncStatus(account.id, { status: 'reconnecting', error: '' })
+            }
+            this._updateKeepAlive(
+              account.id,
+              {
+                state: shouldDegrade ? 'degraded' : 'reconnecting',
+                mode: health.mode || st.mode,
+                consecutiveFailures: nextFails,
+                reconnectAttempts: Math.max(st.reconnectAttempts, nextFails),
+                lastErrorAt: Date.now(),
+                lastError: health.lastError || st.lastError,
+                lastErrorKind: health.lastErrorKind || st.lastErrorKind || 'transient',
+                nextRetryAt: health.nextRetryAt ?? st.nextRetryAt,
+                autoRecoveryActive: true,
+              },
+              { emit: true, forceEmit: true },
+            )
+          } else if (health.state === 'auth_error') {
+            this._clearRecoveryTimer(account.id)
+            this.store.updateAccountSyncStatus(account.id, {
+              status: 'error',
+              error: health.lastError || '邮箱认证失效，请重新检查授权码或 OAuth 授权',
+            })
+            this._updateKeepAlive(
+              account.id,
+              {
+                state: 'auth_error',
+                lastErrorAt: Date.now(),
+                lastError: health.lastError || st.lastError,
+                lastErrorKind: 'auth',
+                autoRecoveryActive: false,
+                nextRetryAt: null,
+              },
+              { emit: true, forceEmit: true },
+            )
+          }
+        },
       )
-      this.idleStoppers.set(account.id, stop)
+      this.idleStoppers.set(account.id, () => {
+        if (debounce) {
+          clearTimeout(debounce)
+          debounce = null
+        }
+        return stop()
+      })
+    }
+
+    if (startupCatchUpDelayMs !== null && startupCatchUpDelayMs >= 0) {
+      const needsCatchUp =
+        !account.lastSyncAt ||
+        account.lastSyncStatus === 'error' ||
+        account.lastSyncStatus === 'reconnecting' ||
+        Date.now() - account.lastSyncAt > 30_000
+      if (needsCatchUp) {
+        const stTimer = setTimeout(() => {
+          this.startupTimers.delete(account.id)
+          if (this.disposed) return
+          const fresh = this.store.getAccount(account.id)
+          if (fresh?.enabled) {
+            void this.syncAccount(fresh.id, { reason: 'startup' }).catch(() => {})
+          }
+        }, startupCatchUpDelayMs)
+        stTimer.unref?.()
+        this.startupTimers.set(account.id, stTimer)
+      }
+    }
+  }
+
+  /**
+   * Wake up and proactively verify/heal all enabled accounts (called on macOS sleep/wake
+   * clock-jump detection, browser `online` recovery, or returning to a long-hidden tab).
+   */
+  async wakeAllAccounts({ reason = 'wake', forceReconnect = false } = {}) {
+    if (this.disposed) return { woken: 0, results: [] }
+    const now = Date.now()
+    if (!forceReconnect && now - this._lastWakeRunAt < this.keepAliveOptions.wakeCooldownMs) {
+      return { woken: 0, skipped: true, reason: 'cooldown', results: [] }
+    }
+    this._lastWakeRunAt = now
+
+    const accounts = this.store.listAccounts().filter((a) => a.enabled && a.imap?.host)
+    const results = []
+    for (const acc of accounts) {
+      const st = this._getKeepAliveState(acc)
+      if (st.state === 'auth_error' && !forceReconnect) {
+        results.push({ accountId: acc.id, skipped: true, reason: 'auth_error' })
+        continue
+      }
+      this._clearRecoveryTimer(acc.id)
+      try {
+        if (isOAuthAccount(acc)) {
+          await this.oauth.ensureAccessToken(acc).catch(() => {})
+        }
+        let probe = null
+        if (typeof this.transport.probeAccount === 'function') {
+          const shouldReconnect =
+            forceReconnect || st.state === 'reconnecting' || st.state === 'degraded' || st.state === 'idle'
+          probe = await this.transport.probeAccount(acc, {
+            forceReconnect: shouldReconnect,
+            checkInbox: true,
+          })
+        }
+        const staleSync = !acc.lastSyncAt || Date.now() - acc.lastSyncAt > 60_000
+        if (forceReconnect || st.state !== 'connected' || probe?.inboxChanged || staleSync) {
+          await this.syncAccount(acc.id, { reason })
+        }
+        results.push({ accountId: acc.id, ok: true, probe })
+      } catch (err) {
+        const info = classifyImapError(err)
+        if (info.retryable) this._scheduleRecovery(acc.id, info)
+        results.push({ accountId: acc.id, ok: false, error: info.shortMessage })
+      }
+    }
+    return { woken: results.filter((r) => r.ok).length, results }
+  }
+
+  /**
+   * Explicitly reconnect and re-activate keep-alive for a single account (manual one-click action).
+   */
+  async reconnectAccount(accountId, { sync = true } = {}) {
+    const account = this.store.getAccount(accountId)
+    if (!account) throw new Error('邮箱账号不存在')
+    if (!account.enabled) throw new Error('该邮箱账号已禁用，请在账号设置中先启用')
+    if (!account.imap?.host) throw new Error('未配置 IMAP 服务器地址')
+
+    this._clearRecoveryTimer(accountId)
+    this._updateKeepAlive(
+      accountId,
+      {
+        state: 'connecting',
+        consecutiveFailures: 0,
+        reconnectAttempts: 0,
+        lastError: '',
+        lastErrorKind: '',
+        nextRetryAt: null,
+        autoRecoveryActive: false,
+      },
+      { emit: true, forceEmit: true },
+    )
+
+    let probe = null
+    try {
+      if (isOAuthAccount(account)) {
+        await this.oauth.ensureAccessToken(account, { forceRefresh: false })
+      }
+      if (typeof this.transport.probeAccount === 'function') {
+        probe = await this.transport.probeAccount(account, { forceReconnect: true, checkInbox: false })
+      } else if (typeof this.transport.invalidateSession === 'function') {
+        await this.transport.invalidateSession(accountId)
+      }
+      if (this.enableBackgroundSync && !this.idleStoppers.has(accountId)) {
+        this._ensureAccountWatcher(account)
+      }
+      let syncRes = null
+      if (sync) {
+        syncRes = await this.syncAccount(accountId, { reason: 'manual' })
+      } else {
+        this.store.updateAccountSyncStatus(accountId, { status: 'ok', error: '' })
+        this._updateKeepAlive(
+          accountId,
+          {
+            state: 'connected',
+            lastConnectedAt: Date.now(),
+            lastHeartbeatAt: Date.now(),
+            latencyMs: probe?.latencyMs ?? null,
+            lastError: '',
+            lastErrorKind: '',
+            nextRetryAt: null,
+            autoRecoveryActive: false,
+          },
+          { emit: true, forceEmit: true },
+        )
+      }
+      const enriched = await this.enrichAccount(this.store.getAccount(accountId))
+      return { ok: true, account: enriched, probe, sync: syncRes }
+    } catch (err) {
+      const info = classifyImapError(err)
+      this.store.updateAccountSyncStatus(accountId, { status: 'error', error: info.shortMessage })
+      this._updateKeepAlive(
+        accountId,
+        {
+          state: info.requiresReauth ? 'auth_error' : 'degraded',
+          lastErrorAt: Date.now(),
+          lastError: info.shortMessage,
+          lastErrorKind: info.kind,
+          consecutiveFailures: this.keepAliveOptions.degradeThreshold,
+          reconnectAttempts: 1,
+          autoRecoveryActive: info.retryable,
+        },
+        { emit: true, forceEmit: true },
+      )
+      if (info.retryable) this._scheduleRecovery(accountId, info)
+      throw err
+    }
+  }
+
+  getKeepAliveStatus() {
+    const accounts = this.store.listAccounts().map((acc) => ({
+      id: acc.id,
+      name: acc.name,
+      email: acc.email,
+      enabled: acc.enabled,
+      lastSyncAt: acc.lastSyncAt,
+      lastSyncStatus: acc.lastSyncStatus,
+      keepAlive: { ...this._getKeepAliveState(acc) },
+    }))
+    return {
+      watcherActive: this._watchersActive,
+      accounts,
     }
   }
 
@@ -214,10 +815,12 @@ export class MailHub {
     const secrets = await this.credentials.get(account.id)
     const folders = this.store.listFolders(account.id)
     const inbox = folders.find((f) => f.role === 'inbox')
+    const keepAlive = { ...this._getKeepAliveState(account) }
     return {
       ...account,
       credentials: this.credentials.summarize(secrets),
       syncing: this.syncLocks.has(account.id),
+      keepAlive,
       unreadCount: inbox ? inbox.unreadCount : folders.reduce((sum, f) => sum + (f.role === 'trash' || f.role === 'junk' ? 0 : f.unreadCount), 0),
       folders,
     }
@@ -244,6 +847,7 @@ export class MailHub {
   }
 
   async saveAccount(input) {
+    const prevAccount = input.id ? this.store.getAccount(input.id) : null
     const preset = getPreset(input.presetId)
     const normalized = {
       ...input,
@@ -278,7 +882,8 @@ export class MailHub {
       secretPatch.oauthClientSecret = input.oauthClientSecret
     }
 
-    if (Object.keys(secretPatch).length > 0 || clearFields.length > 0) {
+    const secretsChanged = Object.keys(secretPatch).length > 0 || clearFields.length > 0
+    if (secretsChanged) {
       await this.credentials.set(account.id, secretPatch, { clearFields })
     }
 
@@ -287,16 +892,58 @@ export class MailHub {
       this.store.upsertFolder(account.id, { path: 'INBOX', name: '收件箱', role: 'inbox' })
     }
 
-    if (account.enabled) this._ensureAccountWatcher(account)
-    else this._stopAccountWatcher(account.id)
+    const connectionConfigChanged =
+      !prevAccount ||
+      secretsChanged ||
+      prevAccount.enabled !== account.enabled ||
+      prevAccount.authType !== account.authType ||
+      prevAccount.username !== account.username ||
+      prevAccount.imap.host !== account.imap.host ||
+      prevAccount.imap.port !== account.imap.port ||
+      prevAccount.imap.secure !== account.imap.secure
 
-    const enriched = await this.enrichAccount(account)
+    if (connectionConfigChanged) {
+      this._stopAccountWatcher(account.id)
+      await this.transport.invalidateSession?.(account.id).catch(() => {})
+      if (account.enabled) {
+        if (prevAccount && (prevAccount.lastSyncStatus === 'error' || prevAccount.lastSyncStatus === 'reconnecting')) {
+          this.store.updateAccountSyncStatus(account.id, { status: 'idle', error: '' })
+        }
+        this._updateKeepAlive(
+          account.id,
+          {
+            state: 'connecting',
+            consecutiveFailures: 0,
+            reconnectAttempts: 0,
+            lastError: '',
+            lastErrorKind: '',
+            nextRetryAt: null,
+            autoRecoveryActive: false,
+          },
+          { emit: false },
+        )
+        this._ensureAccountWatcher(account)
+      } else {
+        this._updateKeepAlive(
+          account.id,
+          { state: 'disabled', autoRecoveryActive: false, nextRetryAt: null },
+          { emit: false },
+        )
+      }
+    } else if (account.enabled && prevAccount.syncIntervalSec !== account.syncIntervalSec) {
+      this._ensureAccountWatcher(account)
+    }
+
+    const enriched = await this.enrichAccount(this.store.getAccount(account.id))
     this.emit('account.updated', { account: enriched, counts: this.store.getUnifiedCounts() })
     return { account: enriched }
   }
 
   async deleteAccount(accountId) {
     this._stopAccountWatcher(accountId)
+    await this.transport.invalidateSession?.(accountId).catch(() => {})
+    this.keepAliveStates.delete(accountId)
+    this._healthLastEmitAt.delete(accountId)
     await this.credentials.remove(accountId)
     await this.store.deleteAccount(accountId)
     this.emit('account.deleted', { accountId, counts: this.store.getUnifiedCounts() })
@@ -362,7 +1009,22 @@ export class MailHub {
     const result = await this.oauth.handleCallback(params)
     const account = this.store.getAccount(result.accountId)
     if (account) {
+      await this.transport.invalidateSession?.(account.id).catch(() => {})
       this.store.updateAccountSyncStatus(account.id, { status: 'idle', error: '' })
+      this._updateKeepAlive(
+        account.id,
+        {
+          state: 'connecting',
+          consecutiveFailures: 0,
+          reconnectAttempts: 0,
+          lastError: '',
+          lastErrorKind: '',
+          nextRetryAt: null,
+          autoRecoveryActive: false,
+        },
+        { emit: false },
+      )
+      if (account.enabled) this._ensureAccountWatcher(account)
       const enriched = await this.enrichAccount(this.store.getAccount(account.id))
       this.emit('account.oauth.completed', { account: enriched })
       // Kick off an initial sync asynchronously
@@ -384,8 +1046,14 @@ export class MailHub {
       return await this.syncLocks.get(accountId)
     }
 
+    const isBackground = reason !== 'manual'
+    const hadPriorSuccess = Boolean(account.lastSyncAt)
+
     const promise = (async () => {
-      this.store.updateAccountSyncStatus(accountId, { status: 'syncing', error: '' })
+      if (!isBackground || !hadPriorSuccess) {
+        this.store.updateAccountSyncStatus(accountId, { status: 'syncing', error: '' })
+      }
+      this._updateKeepAlive(accountId, { state: 'syncing' }, { emit: false })
       this.emit('sync.started', { accountId, reason })
       try {
         const stats = await this.transport.syncAccount(account, {
@@ -419,20 +1087,86 @@ export class MailHub {
           },
         })
 
+        const now = Date.now()
+        this._clearRecoveryTimer(accountId)
         this.store.updateAccountSyncStatus(accountId, {
           status: 'ok',
           error: '',
-          lastSyncAt: Date.now(),
+          lastSyncAt: now,
         })
+        this._updateKeepAlive(
+          accountId,
+          {
+            state: 'connected',
+            lastConnectedAt: this._getKeepAliveState(accountId)?.lastConnectedAt || now,
+            lastHeartbeatAt: now,
+            lastSuccessAt: now,
+            consecutiveFailures: 0,
+            reconnectAttempts: 0,
+            lastError: '',
+            lastErrorKind: '',
+            nextRetryAt: null,
+            autoRecoveryActive: false,
+          },
+          { emit: false },
+        )
         const enriched = await this.enrichAccount(this.store.getAccount(accountId))
         const counts = this.store.getUnifiedCounts()
         this.emit('sync.completed', { accountId, stats, account: enriched, counts })
         return { ok: true, accountId, stats }
       } catch (err) {
-        const msg = err?.message || String(err)
-        this.store.updateAccountSyncStatus(accountId, { status: 'error', error: msg })
+        const classified = classifyImapError(err)
+        const st = this._getKeepAliveState(accountId)
+        const nextFails = (st?.consecutiveFailures || 0) + 1
+
+        if (!classified.retryable) {
+          this._clearRecoveryTimer(accountId)
+          this.store.updateAccountSyncStatus(accountId, { status: 'error', error: classified.shortMessage })
+          this._updateKeepAlive(
+            accountId,
+            {
+              state: classified.requiresReauth ? 'auth_error' : 'degraded',
+              consecutiveFailures: nextFails,
+              lastErrorAt: Date.now(),
+              lastError: classified.shortMessage,
+              lastErrorKind: classified.kind,
+              nextRetryAt: null,
+              autoRecoveryActive: false,
+            },
+            { emit: false },
+          )
+        } else {
+          const nextAttempts = (st?.reconnectAttempts || 0) + 1
+          const stayReconnecting =
+            isBackground && hadPriorSuccess && nextFails < this.keepAliveOptions.degradeThreshold
+          this.store.updateAccountSyncStatus(accountId, {
+            status: stayReconnecting ? 'reconnecting' : 'error',
+            error: stayReconnecting ? '' : classified.shortMessage,
+          })
+          this._updateKeepAlive(
+            accountId,
+            {
+              state: stayReconnecting ? 'reconnecting' : 'degraded',
+              consecutiveFailures: nextFails,
+              reconnectAttempts: nextAttempts,
+              lastErrorAt: Date.now(),
+              lastError: classified.shortMessage,
+              lastErrorKind: classified.kind,
+              autoRecoveryActive: true,
+            },
+            { emit: false },
+          )
+          this._scheduleRecovery(accountId, classified)
+        }
+
         const enriched = await this.enrichAccount(this.store.getAccount(accountId))
-        this.emit('sync.error', { accountId, error: msg, account: enriched })
+        this.emit('sync.error', {
+          accountId,
+          error: classified.shortMessage,
+          errorKind: classified.kind,
+          retryable: classified.retryable,
+          account: enriched,
+        })
         throw err
       } finally {
         this.syncLocks.delete(accountId)
@@ -533,6 +1267,7 @@ export class MailHub {
     const ids = Array.isArray(messageIds) ? messageIds : [messageIds]
     const updated = []
     const warnings = []
+    const remoteBatches = new Map() // `${accountId}::${folderId}` -> { account, folder, items: [{ uid, subject }] }
 
     for (const id of ids) {
       const msg = this.store.getMessage(id, { includeBody: false })
@@ -547,15 +1282,41 @@ export class MailHub {
       const next = this.store.updateMessageFlags(id, { isRead, isStarred, labels: nextLabels })
       updated.push(next)
 
-      // Best-effort remote IMAP writeback
       if ((isRead !== undefined || isStarred !== undefined) && msg.uid > 0) {
-        const account = this.store.getAccount(msg.accountId)
-        const folder = this.store.getFolder(msg.folderId)
-        if (account?.enabled && account.imap?.host && folder?.path && typeof this.transport.setFlags === 'function') {
+        const key = `${msg.accountId}::${msg.folderId}`
+        let batch = remoteBatches.get(key)
+        if (!batch) {
+          batch = {
+            account: this.store.getAccount(msg.accountId),
+            folder: this.store.getFolder(msg.folderId),
+            items: [],
+          }
+          remoteBatches.set(key, batch)
+        }
+        batch.items.push({ uid: msg.uid, subject: msg.subject })
+      }
+    }
+
+    // Best-effort batched remote IMAP writeback over the account's single persistent session
+    for (const { account, folder, items } of remoteBatches.values()) {
+      if (!account?.enabled || !account.imap?.host || !folder?.path) continue
+      if (items.length > 1 && typeof this.transport.setFlagsBatch === 'function') {
+        try {
+          await this.transport.setFlagsBatch(
+            account,
+            folder.path,
+            items.map((it) => it.uid),
+            { isRead, isStarred },
+          )
+        } catch (err) {
+          warnings.push(`远端批量状态写回失败 (${items.length} 封): ${err?.message || err}`)
+        }
+      } else if (typeof this.transport.setFlags === 'function') {
+        for (const it of items) {
           try {
-            await this.transport.setFlags(account, folder.path, msg.uid, { isRead, isStarred })
+            await this.transport.setFlags(account, folder.path, it.uid, { isRead, isStarred })
           } catch (err) {
-            warnings.push(`远端状态写回失败 (${msg.subject}): ${err?.message || err}`)
+            warnings.push(`远端状态写回失败 (${it.subject}): ${err?.message || err}`)
           }
         }
       }

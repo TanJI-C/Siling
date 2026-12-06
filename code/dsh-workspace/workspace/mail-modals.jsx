@@ -5,7 +5,7 @@
  */
 
 import React, { useEffect, useMemo, useState } from 'react'
-import { mailRpc } from './mail-api.mjs'
+import { formatKeepAliveMode, formatRelativeAgo, mailRpc } from './mail-api.mjs'
 
 const QUICK_PROVIDERS = [
   { id: 'gmail', label: '谷歌邮箱', sub: 'Gmail', color: '#ea4335' },
@@ -70,11 +70,13 @@ export function AccountModal({
   const [alternateHosts, setAlternateHosts] = useState([])
 
   const [testing, setTesting] = useState(false)
+  const [reconnecting, setReconnecting] = useState(false)
   const [testResult, setTestResult] = useState(null)
   const [saving, setSaving] = useState(false)
   const [oauthBusy, setOauthBusy] = useState(false)
   const [error, setError] = useState('')
   const [savedAccountId, setSavedAccountId] = useState(initialAccount?.id || '')
+  const [liveKeepAlive, setLiveKeepAlive] = useState(initialAccount?.keepAlive || null)
 
   useEffect(() => {
     if (!open) return
@@ -224,7 +226,7 @@ export function AccountModal({
       })
       setTestResult({
         ok: true,
-        message: `IMAP 连接成功（${res.folderCount} 个文件夹，${res.latencyMs}ms）${
+        message: `IMAP 连接成功（${res.folderCount} 个文件夹，${formatKeepAliveMode(res.keepAliveMode)}，${res.latencyMs}ms）${
           res.smtpOk ? ' · SMTP 验证通过' : res.smtpWarning ? ` · SMTP 提醒：${res.smtpWarning}` : ''
         }`,
       })
@@ -271,6 +273,26 @@ export function AccountModal({
     }
   }
 
+  async function handleReconnectNow() {
+    if (!savedAccountId || reconnecting) return
+    setReconnecting(true)
+    setError('')
+    setTestResult(null)
+    try {
+      const res = await mailRpc('account.reconnect', { accountId: savedAccountId, sync: true })
+      if (res?.account?.keepAlive) setLiveKeepAlive(res.account.keepAlive)
+      setTestResult({
+        ok: true,
+        message: `保活连接已重新建立（${formatKeepAliveMode(res?.account?.keepAlive?.mode || res?.probe?.mode)}）并完成增量同步`,
+      })
+      onSaved?.(res.account, { triggerSync: false })
+    } catch (err) {
+      setError(err.message || '立即重连失败')
+    } finally {
+      setReconnecting(false)
+    }
+  }
+
   async function handleDelete() {
     if (!initialAccount?.id) return
     if (!window.confirm(`确定移除邮箱「${initialAccount.name} (${initialAccount.email})」及本地缓存邮件吗？远端服务器上的邮件不会被删除。`)) {
@@ -307,6 +329,50 @@ export function AccountModal({
         </div>
 
         <div className="mail-modal-body">
+          {isEdit && liveKeepAlive && (
+            <div className="mail-health-box">
+              <div className="mail-health-row">
+                <span className="mail-health-title">
+                  连接保活状态：
+                  <strong>
+                    {liveKeepAlive.state === 'connected'
+                      ? '在线保活中'
+                      : liveKeepAlive.state === 'reconnecting'
+                        ? '连接波动 · 自动重连保活中'
+                        : liveKeepAlive.state === 'syncing'
+                          ? '正在同步'
+                          : liveKeepAlive.state === 'auth_error'
+                            ? '认证失效（需更新密码/授权）'
+                            : liveKeepAlive.state === 'degraded'
+                              ? '连接异常（持续自动重试中）'
+                              : liveKeepAlive.state === 'disabled'
+                                ? '已停用'
+                                : '待机'}
+                  </strong>
+                </span>
+                <button
+                  type="button"
+                  className="mail-mini-btn"
+                  disabled={reconnecting || !enabled}
+                  onClick={handleReconnectNow}
+                >
+                  {reconnecting ? '重连中…' : '↻ 立即重连保活'}
+                </button>
+              </div>
+              <div className="mail-health-meta">
+                <span>模式：{formatKeepAliveMode(liveKeepAlive.mode)}</span>
+                <span>
+                  最近心跳：{formatRelativeAgo(liveKeepAlive.lastHeartbeatAt)}
+                  {liveKeepAlive.latencyMs != null ? ` (${liveKeepAlive.latencyMs}ms)` : ''}
+                </span>
+                <span>已自动恢复：{liveKeepAlive.totalReconnects || 0} 次</span>
+              </div>
+              {liveKeepAlive.lastError && (
+                <div className="mail-health-err">最近记录：{liveKeepAlive.lastError}</div>
+              )}
+            </div>
+          )}
+
           {!isEdit && (
             <div className="mail-preset-grid" role="group" aria-label="快捷选择邮箱类型">
               {QUICK_PROVIDERS.map((qp) => (
@@ -524,7 +590,7 @@ export function AccountModal({
               {isEdit && (
                 <label className="mail-check">
                   <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
-                  <span>启用后台自动同步与 IDLE 监听</span>
+                  <span>启用后台自动同步与自动保活（IDLE / NOOP 心跳）</span>
                 </label>
               )}
             </div>
