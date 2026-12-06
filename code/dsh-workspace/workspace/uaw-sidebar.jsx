@@ -22,15 +22,20 @@ import { UawContextMenu } from './uaw-context-menu.jsx'
 import { SettingsIcon } from './workbench.jsx'
 import {
   ArchiveIcon,
+  BellIcon,
+  BotIcon,
+  CalendarClockIcon,
   CheckIcon,
   CloseIcon,
   CopyIcon,
+  CornerDownRightIcon,
   EditIcon,
   FlatListIcon,
   FolderIcon,
   FolderOpenIcon,
   ForkIcon,
   GitBranchIcon,
+  HomeIcon,
   LayersIcon,
   MoreHorizontalIcon,
   NewChatIcon,
@@ -47,11 +52,15 @@ import {
   TriangleRightIcon,
   WorkspaceTreeIcon,
 } from './uaw-icons.jsx'
+import { BotAvatar } from './uaw-bot-studio.jsx'
+import { WORKTREE_STATUS_META } from './uaw-worktree-modals.jsx'
 import {
   abbreviateHomePath,
+  buildSessionSubtopicForest,
   canonicalProjectPath,
   collectDiscoveredWorkspaces,
   deriveProjectGroups,
+  groupProjectSessionsByWorktree,
   normalizePosixPath,
   pathBasename,
   requiredWatermark,
@@ -1009,7 +1018,12 @@ export function UawSidebar({
   homeDir = '',
   customWorkspaces = [],
   hiddenWorkspaces = [],
+  worktreeMeta = {},
+  liveWorktrees = [],
+  bots = [],
+  items = [],
   activeSessionKey = '',
+  activeBotStudioId = '',
   selectedNewProviderId = '',
   sseStatus = 'connected',
   refreshing = false,
@@ -1020,6 +1034,14 @@ export function UawSidebar({
   onRenameSession,
   onArchiveSession,
   onForkSession,
+  onCreateSubtopic,
+  onCreateWorktree,
+  onDeleteWorktree,
+  onUpdateWorktreeMeta,
+  onBindSessionWorktree,
+  onOpenBotStudio,
+  onOpenBotHome,
+  onOpenCreateBot,
   onOpenHandoff,
   onHandoffSession,
   onAddWorkspace,
@@ -1031,6 +1053,13 @@ export function UawSidebar({
   onRefreshAll,
 }) {
   const triggerHandoff = onHandoffSession || onOpenHandoff
+
+  const [botsSectionOpen, setBotsSectionOpen] = useState(true)
+  const [expandedBots, setExpandedBots] = useState({})
+  const [expandedWtSection, setExpandedWtSection] = useState({})
+  const [expandedWorktrees, setExpandedWorktrees] = useState({})
+  const [expandedSubtopics, setExpandedSubtopics] = useState({})
+  const [needsYouOpen, setNeedsYouOpen] = useState(false)
 
   const [query, setQuery] = useState('')
   const [searchOpen, setSearchOpen] = useState(false)
@@ -1195,9 +1224,59 @@ export function UawSidebar({
     })
   }, [effectiveSessions, query, agentFilter, statusFilter])
 
+  const botHomeDirSet = useMemo(() => {
+    const set = new Set()
+    for (const b of bots || []) {
+      if (b.homeDir) set.add(normalizePosixPath(b.homeDir))
+    }
+    return set
+  }, [bots])
+
+  const workspaceSessions = useMemo(
+    () =>
+      filtered.filter((s) => {
+        if (s.botId && !s.worktreePath) return false
+        const normCwd = normalizePosixPath(s.cwd)
+        if (normCwd && botHomeDirSet.has(normCwd)) return false
+        return true
+      }),
+    [filtered, botHomeDirSet],
+  )
+
+  const needsYouEntries = useMemo(() => {
+    const out = []
+    for (const s of effectiveSessions) {
+      if (!s.archived && (s.status === 'waiting_approval' || s.status === 'waiting_input')) {
+        out.push({
+          id: `sess:${s.sessionKey}`,
+          kind: 'session',
+          title: s.title,
+          sub: s.status === 'waiting_approval' ? '等待权限审批' : '等待你的回答',
+          sessionKey: s.sessionKey,
+          providerId: s.providerId,
+        })
+      }
+    }
+    const botById = new Map((bots || []).map((b) => [b.id, b]))
+    for (const it of items || []) {
+      if (it.status === 'needs_you') {
+        const b = it.ownerBotId ? botById.get(it.ownerBotId) : null
+        out.push({
+          id: `item:${it.id}`,
+          kind: 'item',
+          title: `#${it.number} ${it.title}`,
+          sub: it.question?.prompt || (b ? `${b.name} · 等你拍板` : '工作项等你拍板'),
+          botId: it.ownerBotId || '',
+          sessionKey: it.sessionKey || '',
+        })
+      }
+    }
+    return out
+  }, [effectiveSessions, items, bots])
+
   const tree = useMemo(
     () =>
-      deriveProjectGroups(filtered, {
+      deriveProjectGroups(workspaceSessions, {
         homeDir,
         groupBy,
         providerMap,
@@ -1210,7 +1289,7 @@ export function UawSidebar({
         includeHidden: statusFilter === 'archived',
       }),
     [
-      filtered,
+      workspaceSessions,
       homeDir,
       groupBy,
       providerMap,
@@ -1416,6 +1495,75 @@ export function UawSidebar({
         { type: 'divider' },
       ]
 
+      if (onCreateSubtopic) {
+        items.push({
+          id: 'subtopic',
+          label: '开启子话题 / 派发子任务…',
+          icon: <CornerDownRightIcon size={14} />,
+          onSelect: () => onCreateSubtopic(s),
+        })
+      }
+
+      if (onBindSessionWorktree && (s.targetId || 'local') === 'local' && s.cwd) {
+        const projPath = canonicalProjectPath(s.cwd, homeDir)
+        const wtMap = new Map()
+        for (const w of liveWorktrees || []) {
+          if (!w?.path || w.isPrimary) continue
+          const normW = normalizePosixPath(w.path)
+          const parent = canonicalProjectPath(normW, homeDir)
+          if (projPath && (parent === projPath || normalizePosixPath(w.repoRoot) === projPath)) {
+            wtMap.set(normW, {
+              path: normW,
+              label: worktreeMeta?.[normW]?.displayName || w.displayName || w.branch || normW.split('/').pop(),
+            })
+          }
+        }
+        for (const [wtPath, meta] of Object.entries(worktreeMeta || {})) {
+          const normW = normalizePosixPath(wtPath)
+          if (!normW || wtMap.has(normW)) continue
+          if (projPath && (normalizePosixPath(meta?.repoRoot) === projPath || canonicalProjectPath(normW, homeDir) === projPath)) {
+            wtMap.set(normW, {
+              path: normW,
+              label: meta?.displayName || normW.split('/').pop(),
+            })
+          }
+        }
+
+        const currentBound = normalizePosixPath(s.worktreePath || '')
+        const normSessionCwd = normalizePosixPath(s.cwd)
+        const hasManualUnbind = Boolean(currentBound && currentBound !== normSessionCwd)
+        const otherWts = [...wtMap.values()].filter((w) => w.path !== currentBound && w.path !== normSessionCwd)
+
+        if (hasManualUnbind || otherWts.length > 0) {
+          items.push({ type: 'divider' })
+          if (hasManualUnbind) {
+            items.push({
+              id: 'wt-unbind',
+              label: '解除 Worktree 绑定（回到主仓库）',
+              icon: <GitBranchIcon size={14} />,
+              onSelect: async () => {
+                await onBindSessionWorktree(s.sessionKey, '', {
+                  source: 'manual',
+                  dismissPath: currentBound,
+                })
+                showToast('已解除 Worktree 绑定')
+              },
+            })
+          }
+          for (const wt of otherWts.slice(0, 5)) {
+            items.push({
+              id: `wt-bind:${wt.path}`,
+              label: `归入 Worktree：${wt.label}`,
+              icon: <GitBranchIcon size={14} />,
+              onSelect: async () => {
+                await onBindSessionWorktree(s.sessionKey, wt.path, { source: 'manual' })
+                showToast(`已归入工作树 ${wt.label}`)
+              },
+            })
+          }
+        }
+      }
+
       if (p?.capabilities?.sessionFork && onForkSession) {
         items.push({
           id: 'fork',
@@ -1462,7 +1610,19 @@ export function UawSidebar({
         items,
       })
     },
-    [providerMap, handlePinSession, onArchiveSession, onForkSession, triggerHandoff, showToast],
+    [
+      providerMap,
+      handlePinSession,
+      onArchiveSession,
+      onForkSession,
+      onCreateSubtopic,
+      onBindSessionWorktree,
+      liveWorktrees,
+      worktreeMeta,
+      homeDir,
+      triggerHandoff,
+      showToast,
+    ],
   )
 
   const openProjectContextMenu = useCallback(
@@ -1483,6 +1643,16 @@ export function UawSidebar({
             onStartNewInProject?.(node.cwd, node.targetId || 'local')
           },
         },
+        ...(onCreateWorktree && (node.targetId || 'local') === 'local'
+          ? [
+              {
+                id: 'new-worktree',
+                label: '新建并行 Worktree…',
+                icon: <GitBranchIcon size={14} />,
+                onSelect: () => onCreateWorktree(node.cwd),
+              },
+            ]
+          : []),
         {
           id: 'copy-path',
           label: '复制目录路径',
@@ -1554,9 +1724,12 @@ export function UawSidebar({
     await onRenameSession?.(sessionKey, next)
   }
 
-  const renderSessionRow = (s, { depth = 0, groupKey = '__flat__', groupSessions = [], inProject = false } = {}) => {
+  const renderSessionRow = (
+    s,
+    { depth = 0, groupKey = '__flat__', groupSessions = [], inProject = false, subtopicNode = null, isChildSubtopic = false } = {},
+  ) => {
     const p = providerMap.get(s.providerId)
-    const isSelected = s.sessionKey === activeSessionKey
+    const isSelected = s.sessionKey === activeSessionKey && !activeBotStudioId
     const isRenaming = renamingKey === s.sessionKey
     const isWaiting = s.status === 'waiting_approval' || s.status === 'waiting_input'
     const isRunning = s.status === 'running'
@@ -1564,6 +1737,14 @@ export function UawSidebar({
     const isContextOpen = contextMenu?.targetKey === s.sessionKey
     const badge = p?.badge || s.providerId.slice(0, 3).toUpperCase()
     const abbrCwd = s.cwd ? abbreviateHomePath(s.cwd, homeDir) : ''
+    const hasSubtopics = Boolean(subtopicNode && subtopicNode.children?.length > 0)
+    const subtopicsOpen = hasSubtopics
+      ? Object.prototype.hasOwnProperty.call(expandedSubtopics, s.sessionKey)
+        ? Boolean(expandedSubtopics[s.sessionKey])
+        : subtopicNode.children.some((c) => c.session.sessionKey === activeSessionKey) ||
+          subtopicNode.waitingChildren > 0 ||
+          subtopicNode.runningChildren > 0
+      : false
 
     const sameGroupDrag =
       dragSession && dragSession.groupKey === groupKey && Boolean(dragSession.pinned) === Boolean(s.pinned)
@@ -1573,149 +1754,201 @@ export function UawSidebar({
         : ''
 
     return (
-      <div
-        key={s.sessionKey}
-        data-session-key={s.sessionKey}
-        data-provider-id={s.providerId}
-        data-pinned={isPinned ? 'true' : undefined}
-        draggable={!isRenaming}
-        onContextMenu={(e) => openSessionContextMenu(e, s)}
-        onDragStart={(e) => {
-          e.stopPropagation()
-          e.dataTransfer.effectAllowed = 'move'
-          e.dataTransfer.setData('text/plain', s.sessionKey)
-          setDragSession({
-            sessionKey: s.sessionKey,
-            groupKey,
-            pinned: Boolean(s.pinned),
-            overKey: null,
-            half: 'before',
-          })
-        }}
-        onDragOver={(e) => {
-          if (!sameGroupDrag || dragSession.sessionKey === s.sessionKey) return
-          e.preventDefault()
-          e.stopPropagation()
-          e.dataTransfer.dropEffect = 'move'
-          const half = pointerHalf(e)
-          setDragSession((cur) =>
-            cur && cur.overKey === s.sessionKey && cur.half === half
-              ? cur
-              : cur
-                ? { ...cur, overKey: s.sessionKey, half }
-                : null,
-          )
-        }}
-        onDrop={(e) => {
-          if (!sameGroupDrag || dragSession.sessionKey === s.sessionKey) return
-          e.preventDefault()
-          e.stopPropagation()
-          const half = pointerHalf(e)
-          commitSessionDrop(groupKey, dragSession.sessionKey, s.sessionKey, half, groupSessions)
-          setDragSession(null)
-        }}
-        onDragEnd={() => setDragSession(null)}
-        style={depth > 0 ? { '--uaw-indent': `${depth * 14}px` } : undefined}
-        className={
-          'uaw-session-row' +
-          (inProject ? ' is-in-project' : '') +
-          (isSelected ? ' is-active' : '') +
-          (isPinned ? ' is-pinned' : '') +
-          (isWaiting ? ' is-waiting' : '') +
-          (s.archived ? ' is-archived' : '') +
-          (isContextOpen ? ' is-context-open' : '') +
-          (dragSession?.sessionKey === s.sessionKey ? ' is-dragging' : '') +
-          (dropMarker === 'before' ? ' is-drop-before' : '') +
-          (dropMarker === 'after' ? ' is-drop-after' : '')
-        }
-      >
-        <button
-          type="button"
-          className="uaw-session-main"
-          title={`${p?.name || s.providerId} · ${s.title}${abbrCwd ? `\n${abbrCwd}` : ''}`}
-          onClick={() => onSelectSession?.(s.sessionKey)}
-        >
-          <span className="uaw-session-lead" aria-hidden="true">
-            {isRunning ? (
-              <span className="uaw-spin-xs" />
-            ) : isWaiting ? (
-              <span className="uaw-dot is-auth_required" />
-            ) : (
-              <RuntimeMark providerId={s.providerId} size={14} />
-            )}
-          </span>
-          {isRenaming ? (
-            <input
-              className="uaw-inline-rename"
-              autoFocus
-              value={renameDraft}
-              onMouseDown={(e) => e.stopPropagation()}
-              onClick={(e) => e.stopPropagation()}
-              onContextMenu={(e) => e.stopPropagation()}
-              onChange={(e) => setRenameDraft(e.target.value)}
-              onBlur={() => void commitRename(s.sessionKey)}
-              onKeyUp={(e) => e.stopPropagation()}
-              onKeyDown={(e) => {
-                if (e.key === ' ') e.stopPropagation()
-                if (e.key === 'Enter') {
-                  e.preventDefault()
-                  e.stopPropagation()
-                  void commitRename(s.sessionKey)
-                } else if (e.key === 'Escape') {
-                  e.stopPropagation()
-                  setRenamingKey('')
-                }
-              }}
-            />
-          ) : (
-            <span className="uaw-session-title">{s.title}</span>
-          )}
-          <span className="uaw-session-trailing">
-            {isPinned && (
-              <span className="uaw-pin-persistent" title="已置顶">
-                <PinIcon size={11} className="uaw-pin-ic is-pinned" />
-              </span>
-            )}
-            {agentFilter === 'all' && <span className="uaw-session-badge">{badge}</span>}
-            <span className="uaw-session-time">{formatRelativeTime(s.updatedAt || s.createdAt)}</span>
-          </span>
-        </button>
-
-        {/* Minimal Session Hover Actions: ONLY Pin + Archive (rename / fork / handoff / copy live in right-click menu) */}
+      <React.Fragment key={s.sessionKey}>
         <div
-          className="uaw-session-actions"
-          role="group"
-          aria-label="会话快捷操作"
-          onClick={(e) => e.stopPropagation()}
+          data-session-key={s.sessionKey}
+          data-provider-id={s.providerId}
+          data-pinned={isPinned ? 'true' : undefined}
+          draggable={!isRenaming}
+          onContextMenu={(e) => openSessionContextMenu(e, s)}
+          onDragStart={(e) => {
+            e.stopPropagation()
+            e.dataTransfer.effectAllowed = 'move'
+            e.dataTransfer.setData('text/plain', s.sessionKey)
+            setDragSession({
+              sessionKey: s.sessionKey,
+              groupKey,
+              pinned: Boolean(s.pinned),
+              overKey: null,
+              half: 'before',
+            })
+          }}
+          onDragOver={(e) => {
+            if (!sameGroupDrag || dragSession.sessionKey === s.sessionKey) return
+            e.preventDefault()
+            e.stopPropagation()
+            e.dataTransfer.dropEffect = 'move'
+            const half = pointerHalf(e)
+            setDragSession((cur) =>
+              cur && cur.overKey === s.sessionKey && cur.half === half
+                ? cur
+                : cur
+                  ? { ...cur, overKey: s.sessionKey, half }
+                  : null,
+            )
+          }}
+          onDrop={(e) => {
+            if (!sameGroupDrag || dragSession.sessionKey === s.sessionKey) return
+            e.preventDefault()
+            e.stopPropagation()
+            const half = pointerHalf(e)
+            commitSessionDrop(groupKey, dragSession.sessionKey, s.sessionKey, half, groupSessions)
+            setDragSession(null)
+          }}
+          onDragEnd={() => setDragSession(null)}
+          style={depth > 0 ? { '--uaw-indent': `${depth * 14}px` } : undefined}
+          className={
+            'uaw-session-row' +
+            (inProject ? ' is-in-project' : '') +
+            (isChildSubtopic ? ' is-subtopic-child' : '') +
+            (isSelected ? ' is-active' : '') +
+            (isPinned ? ' is-pinned' : '') +
+            (isWaiting ? ' is-waiting' : '') +
+            (s.archived ? ' is-archived' : '') +
+            (isContextOpen ? ' is-context-open' : '') +
+            (dragSession?.sessionKey === s.sessionKey ? ' is-dragging' : '') +
+            (dropMarker === 'before' ? ' is-drop-before' : '') +
+            (dropMarker === 'after' ? ' is-drop-after' : '')
+          }
         >
+          {hasSubtopics && (
+            <button
+              type="button"
+              className="uaw-subtopic-toggle"
+              title={subtopicsOpen ? '收起子话题' : `展开 ${subtopicNode.totalDescendants} 个子话题`}
+              aria-label={subtopicsOpen ? '收起子话题' : '展开子话题'}
+              onClick={(e) => {
+                e.stopPropagation()
+                setExpandedSubtopics((prev) => ({ ...prev, [s.sessionKey]: !subtopicsOpen }))
+              }}
+            >
+              <TriangleRightIcon size={9} className={'uaw-tri' + (subtopicsOpen ? ' is-open' : '')} />
+            </button>
+          )}
           <button
             type="button"
-            data-uaw-action="pin"
-            className={s.pinned ? 'is-pinned' : ''}
-            title={s.pinned ? '取消置顶' : '置顶'}
-            aria-label={s.pinned ? '取消置顶' : '置顶'}
-            aria-pressed={Boolean(s.pinned)}
-            onClick={(e) => {
-              e.stopPropagation()
-              void handlePinSession(s.sessionKey, !s.pinned)
-            }}
+            className="uaw-session-main"
+            title={`${p?.name || s.providerId} · ${s.title}${abbrCwd ? `\n${abbrCwd}` : ''}`}
+            onClick={() => onSelectSession?.(s.sessionKey)}
           >
-            <PinIcon size={13} />
+            <span className="uaw-session-lead" aria-hidden="true">
+              {isRunning ? (
+                <span className="uaw-spin-xs" />
+              ) : isWaiting ? (
+                <span className="uaw-dot is-auth_required" />
+              ) : isChildSubtopic ? (
+                <CornerDownRightIcon size={12} className="uaw-subtopic-branch-ic" />
+              ) : s.topicKind === 'home' ? (
+                <HomeIcon size={13} />
+              ) : s.topicKind === 'automation' ? (
+                <CalendarClockIcon size={13} />
+              ) : (
+                <RuntimeMark providerId={s.providerId} size={14} />
+              )}
+            </span>
+            {isRenaming ? (
+              <input
+                className="uaw-inline-rename"
+                autoFocus
+                value={renameDraft}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
+                onContextMenu={(e) => e.stopPropagation()}
+                onChange={(e) => setRenameDraft(e.target.value)}
+                onBlur={() => void commitRename(s.sessionKey)}
+                onKeyUp={(e) => e.stopPropagation()}
+                onKeyDown={(e) => {
+                  if (e.key === ' ') e.stopPropagation()
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    void commitRename(s.sessionKey)
+                  } else if (e.key === 'Escape') {
+                    e.stopPropagation()
+                    setRenamingKey('')
+                  }
+                }}
+              />
+            ) : (
+              <span className="uaw-session-title">{s.title}</span>
+            )}
+            <span className="uaw-session-trailing">
+              {hasSubtopics && !subtopicsOpen && (
+                <span
+                  className={
+                    'uaw-subtopic-count-pill' +
+                    (subtopicNode.waitingChildren > 0
+                      ? ' is-warn'
+                      : subtopicNode.runningChildren > 0
+                        ? ' is-info'
+                        : '')
+                  }
+                  title={`${subtopicNode.totalDescendants} 个子话题`}
+                >
+                  +{subtopicNode.totalDescendants}
+                </span>
+              )}
+              {isPinned && (
+                <span className="uaw-pin-persistent" title="已置顶">
+                  <PinIcon size={11} className="uaw-pin-ic is-pinned" />
+                </span>
+              )}
+              {agentFilter === 'all' && !isChildSubtopic && <span className="uaw-session-badge">{badge}</span>}
+              <span className="uaw-session-time">{formatRelativeTime(s.updatedAt || s.createdAt)}</span>
+            </span>
           </button>
-          <button
-            type="button"
-            data-uaw-action="archive"
-            title={s.archived ? '恢复归档' : '归档'}
-            aria-label={s.archived ? '恢复归档' : '归档'}
-            onClick={(e) => {
-              e.stopPropagation()
-              void onArchiveSession?.(s.sessionKey, !s.archived)
-            }}
+
+          {/* Minimal Session Hover Actions: Pin + Archive */}
+          <div
+            className="uaw-session-actions"
+            role="group"
+            aria-label="会话快捷操作"
+            onClick={(e) => e.stopPropagation()}
           >
-            {s.archived ? <RestoreIcon size={13} /> : <ArchiveIcon size={13} />}
-          </button>
+            <button
+              type="button"
+              data-uaw-action="pin"
+              className={s.pinned ? 'is-pinned' : ''}
+              title={s.pinned ? '取消置顶' : '置顶'}
+              aria-label={s.pinned ? '取消置顶' : '置顶'}
+              aria-pressed={Boolean(s.pinned)}
+              onClick={(e) => {
+                e.stopPropagation()
+                void handlePinSession(s.sessionKey, !s.pinned)
+              }}
+            >
+              <PinIcon size={13} />
+            </button>
+            <button
+              type="button"
+              data-uaw-action="archive"
+              title={s.archived ? '恢复归档' : '归档'}
+              aria-label={s.archived ? '恢复归档' : '归档'}
+              onClick={(e) => {
+                e.stopPropagation()
+                void onArchiveSession?.(s.sessionKey, !s.archived)
+              }}
+            >
+              {s.archived ? <RestoreIcon size={13} /> : <ArchiveIcon size={13} />}
+            </button>
+          </div>
         </div>
-      </div>
+
+        {hasSubtopics && subtopicsOpen && (
+          <div className="uaw-subtopic-children">
+            {subtopicNode.children.map((childNode) =>
+              renderSessionRow(childNode.session, {
+                depth: depth + 1,
+                groupKey,
+                groupSessions,
+                inProject,
+                subtopicNode: childNode,
+                isChildSubtopic: true,
+              }),
+            )}
+          </div>
+        )}
+      </React.Fragment>
     )
   }
 
@@ -1871,56 +2104,259 @@ export function UawSidebar({
           )}
         </div>
 
-        {/* Expanded Children: clearly indented beneath parent project with subtle vertical guide */}
-        {expanded && (
-          <div className="uaw-project-children" role="group">
-            {(node.children || []).map((child) => renderProjectGroup(child, depth + 1, node.key, node.children))}
-            {visible.rows.map((s) =>
-              renderSessionRow(s, {
-                depth,
-                groupKey: node.key,
-                groupSessions: node.sessions,
-                inProject: true,
-              }),
-            )}
-            {visible.rows.length === 0 && (node.children || []).length === 0 && node.cwd && (
-              <button
-                type="button"
-                className="uaw-project-empty-new"
-                onClick={() => onStartNewInProject?.(node.cwd, node.targetId || 'local')}
-              >
-                <PlusIcon size={12} />
-                <span>在此工作区新建会话</span>
-              </button>
-            )}
-            {canToggleOverflow && (
-              <button
-                type="button"
-                className="uaw-overflow-btn"
-                aria-expanded={allShown}
-                onClick={() => {
-                  if (allShown) {
-                    setWatermarks((prev) => {
-                      const next = { ...prev }
-                      delete next[node.key]
-                      return next
-                    })
-                  } else {
-                    setWatermarks((prev) => ({
-                      ...prev,
-                      [node.key]:
-                        visible.hiddenCount <= SESSION_WATERMARK_STEP
-                          ? Infinity
-                          : effectiveMark + SESSION_WATERMARK_STEP,
-                    }))
-                  }
-                }}
-              >
-                {allShown ? '收起' : `展开其余 ${visible.hiddenCount} 条`}
-              </button>
-            )}
-          </div>
-        )}
+        {/* Expanded Children: clearly indented beneath parent project with Worktrees & Sub-topics */}
+        {expanded && (() => {
+          const split =
+            !node.isUngrouped && !isAgentGroup && node.cwd
+              ? groupProjectSessionsByWorktree(node.cwd, node.sessions, {
+                  worktreeMetaMap: worktreeMeta,
+                  liveWorktrees,
+                })
+              : { primarySessions: node.sessions, worktrees: [] }
+
+          const primaryForest = buildSessionSubtopicForest(split.primarySessions)
+          const visibleForest = watermarkRows(primaryForest, effectiveMark)
+          const hasOverflow =
+            watermarkRows(primaryForest, Math.max(SESSION_WATERMARK_BASE, autoReq)).hiddenCount > 0
+          const allForestShown = visibleForest.hiddenCount === 0
+
+          return (
+            <div className="uaw-project-children" role="group">
+              {/* Collapsible Linked Git Worktrees Drawer (cleanly aligned under this repo, never confused with subdirs!) */}
+              {split.worktrees.length > 0 && (() => {
+                const wtSectionHasActive = split.worktrees.some(
+                  (w) =>
+                    w.sessions.some((s) => s.sessionKey === activeSessionKey) ||
+                    w.runningCount > 0 ||
+                    w.waitingCount > 0,
+                )
+                const wtSectionOpen = Object.prototype.hasOwnProperty.call(expandedWtSection, node.key)
+                  ? Boolean(expandedWtSection[node.key])
+                  : split.worktrees.length <= 2 || wtSectionHasActive
+
+                return (
+                  <div
+                    className="uaw-wt-section-wrap"
+                    style={{ '--uaw-indent': `${depth * 14}px` }}
+                  >
+                    <div
+                      className={'uaw-wt-section-row' + (wtSectionOpen ? ' is-open' : '')}
+                      onClick={() =>
+                        setExpandedWtSection((prev) => ({ ...prev, [node.key]: !wtSectionOpen }))
+                      }
+                    >
+                      <span className="uaw-wt-tree-chev" aria-hidden="true">
+                        <TriangleRightIcon size={9} className={'uaw-tri' + (wtSectionOpen ? ' is-open' : '')} />
+                      </span>
+                      <GitBranchIcon size={12} className="uaw-wt-tree-ic" />
+                      <span className="uaw-wt-section-label">并行工作树</span>
+                      <span className="uaw-wt-section-pill">{split.worktrees.length}</span>
+                      {onCreateWorktree && (node.targetId || 'local') === 'local' && (
+                        <button
+                          type="button"
+                          className="uaw-wt-section-add"
+                          title={`在 ${node.label} 中新建并行 Worktree`}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onCreateWorktree(node.cwd)
+                          }}
+                        >
+                          <PlusIcon size={12} />
+                        </button>
+                      )}
+                    </div>
+
+                    {wtSectionOpen &&
+                      split.worktrees.map((wt) => {
+                        const wtOpen = Object.prototype.hasOwnProperty.call(expandedWorktrees, wt.path)
+                          ? Boolean(expandedWorktrees[wt.path])
+                          : wt.sessions.some((s) => s.sessionKey === activeSessionKey) ||
+                            wt.runningCount > 0 ||
+                            wt.waitingCount > 0
+                        const wtStMeta = WORKTREE_STATUS_META[wt.status] || WORKTREE_STATUS_META['in-progress']
+                        const wtForest = buildSessionSubtopicForest(wt.sessions)
+                        return (
+                          <div
+                            key={wt.path}
+                            className="uaw-wt-tree-group"
+                            data-worktree-path={wt.path}
+                            style={{ '--uaw-indent': `${(depth + 1) * 14}px` }}
+                          >
+                            <div
+                              className={'uaw-wt-tree-row' + (wtOpen ? ' is-expanded' : '')}
+                              title={`${wt.displayName}${wt.comment ? `\n${wt.comment}` : ''}\n${wt.path}`}
+                              onClick={() => setExpandedWorktrees((prev) => ({ ...prev, [wt.path]: !wtOpen }))}
+                              onContextMenu={(e) => {
+                                e.preventDefault()
+                                e.stopPropagation()
+                                const wtItems = [
+                                  {
+                                    id: 'wt-new-session',
+                                    label: '在此 Worktree 新建会话',
+                                    icon: <NewChatIcon size={14} />,
+                                    onSelect: () => onStartNewInProject?.(wt.path, node.targetId || 'local'),
+                                  },
+                                  {
+                                    id: 'wt-copy-path',
+                                    label: '复制 Worktree 路径',
+                                    icon: <CopyIcon size={14} />,
+                                    onSelect: async () => {
+                                      const ok = await copyTextToClipboard(wt.path)
+                                      if (ok) showToast('已复制 Worktree 路径')
+                                    },
+                                  },
+                                  ...(onUpdateWorktreeMeta
+                                    ? [
+                                        { type: 'divider' },
+                                        {
+                                          id: 'wt-st-review',
+                                          label: '标记为「待审阅」',
+                                          icon: <CheckIcon size={14} />,
+                                          onSelect: () => void onUpdateWorktreeMeta(wt.path, { status: 'in-review' }),
+                                        },
+                                        {
+                                          id: 'wt-st-done',
+                                          label: '标记为「已完成」',
+                                          icon: <CheckIcon size={14} />,
+                                          onSelect: () => void onUpdateWorktreeMeta(wt.path, { status: 'completed' }),
+                                        },
+                                      ]
+                                    : []),
+                                  ...(onDeleteWorktree
+                                    ? [
+                                        { type: 'divider' },
+                                        {
+                                          id: 'wt-delete',
+                                          label: '安全删除此 Worktree…',
+                                          icon: <TrashMiniIcon size={14} />,
+                                          danger: true,
+                                          onSelect: () => onDeleteWorktree({ ...wt, repoRoot: node.cwd }),
+                                        },
+                                      ]
+                                    : []),
+                                ]
+                                setContextMenu({
+                                  x: e.clientX,
+                                  y: e.clientY,
+                                  targetKey: wt.path,
+                                  ariaLabel: `Worktree 操作：${wt.displayName}`,
+                                  items: wtItems,
+                                })
+                              }}
+                            >
+                              <span className="uaw-wt-tree-chev" aria-hidden="true">
+                                <TriangleRightIcon size={9} className={'uaw-tri' + (wtOpen ? ' is-open' : '')} />
+                              </span>
+                              <span
+                                className={'uaw-wt-mini-dot is-' + wtStMeta.tone}
+                                title={`状态：${wtStMeta.label}${wt.comment ? ` · ${wt.comment}` : ''}`}
+                              />
+                              <span className="uaw-wt-tree-name">{wt.displayName}</span>
+                              <span className="uaw-wt-tree-count">
+                                {wt.waitingCount > 0 ? (
+                                  <span className="uaw-dot is-auth_required" />
+                                ) : wt.runningCount > 0 ? (
+                                  <span className="uaw-spin-xs" />
+                                ) : wt.sessions.length > 0 ? (
+                                  wt.sessions.length
+                                ) : null}
+                              </span>
+                              <span className="uaw-wt-tree-actions" onClick={(e) => e.stopPropagation()}>
+                                <button
+                                  type="button"
+                                  className="uaw-project-new-btn"
+                                  title={`在 Worktree「${wt.displayName}」中新建会话`}
+                                  onClick={() => onStartNewInProject?.(wt.path, node.targetId || 'local')}
+                                >
+                                  <NewChatIcon size={13} />
+                                </button>
+                              </span>
+                            </div>
+
+                            {wtOpen && (
+                              <div className="uaw-wt-tree-children">
+                                {wtForest.length === 0 ? (
+                                  <button
+                                    type="button"
+                                    className="uaw-project-empty-new"
+                                    onClick={() => onStartNewInProject?.(wt.path, node.targetId || 'local')}
+                                  >
+                                    <PlusIcon size={11} />
+                                    <span>在此 Worktree 新建会话</span>
+                                  </button>
+                                ) : (
+                                  wtForest.map((subNode) =>
+                                    renderSessionRow(subNode.session, {
+                                      depth: depth + 1,
+                                      groupKey: wt.path,
+                                      groupSessions: wt.sessions,
+                                      inProject: true,
+                                      subtopicNode: subNode,
+                                    }),
+                                  )
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })}
+                  </div>
+                )
+              })()}
+
+              {(node.children || []).map((child) => renderProjectGroup(child, depth + 1, node.key, node.children))}
+
+              {/* Primary checkout sessions with nested sub-topics */}
+              {visibleForest.rows.map((subNode) =>
+                renderSessionRow(subNode.session, {
+                  depth,
+                  groupKey: node.key,
+                  groupSessions: split.primarySessions,
+                  inProject: true,
+                  subtopicNode: subNode,
+                }),
+              )}
+
+              {visibleForest.rows.length === 0 && split.worktrees.length === 0 && (node.children || []).length === 0 && node.cwd && (
+                <button
+                  type="button"
+                  className="uaw-project-empty-new"
+                  onClick={() => onStartNewInProject?.(node.cwd, node.targetId || 'local')}
+                >
+                  <PlusIcon size={12} />
+                  <span>在此工作区新建会话</span>
+                </button>
+              )}
+
+              {hasOverflow && (
+                <button
+                  type="button"
+                  className="uaw-overflow-btn"
+                  aria-expanded={allForestShown}
+                  onClick={() => {
+                    if (allForestShown) {
+                      setWatermarks((prev) => {
+                        const next = { ...prev }
+                        delete next[node.key]
+                        return next
+                      })
+                    } else {
+                      setWatermarks((prev) => ({
+                        ...prev,
+                        [node.key]:
+                          visibleForest.hiddenCount <= SESSION_WATERMARK_STEP
+                            ? Infinity
+                            : effectiveMark + SESSION_WATERMARK_STEP,
+                      }))
+                    }
+                  }}
+                >
+                  {allForestShown ? '收起' : `展开其余 ${visibleForest.hiddenCount} 条`}
+                </button>
+              )}
+            </div>
+          )
+        })()}
       </div>
     )
   }
@@ -1931,85 +2367,268 @@ export function UawSidebar({
       style={{ width: `${width}px` }}
       aria-label="多 Agent 运行时与统一项目会话管理"
     >
-      {/* Primary New Session Pill (matches DSH .newSession) */}
-      <div className="uaw-side-new-wrap">
+      {/* Compact Action Strip: New Session + All-Sessions Pill */}
+      <div className="uaw-side-top-row">
         <button
           type="button"
-          className="uaw-new-btn"
-          onClick={() => onStartNew?.(selectedNewProviderId || providers[0]?.id || 'codex')}
+          className="uaw-new-btn is-compact"
+          onClick={() =>
+            onStartNew?.(
+              agentFilter !== 'all' ? agentFilter : selectedNewProviderId || providers[0]?.id || 'codex',
+            )
+          }
         >
-          <PlusCircleIcon size={16} />
+          <PlusCircleIcon size={15} />
           <span>新会话</span>
         </button>
-      </div>
-
-      {/* Borderless Nav & Native Runtime Panel List */}
-      <nav className="uaw-side-nav" aria-label="运行时与工具导航">
         <button
           type="button"
-          className={'uaw-nav-row' + (agentFilter === 'all' && statusFilter === 'active' ? ' is-active' : '')}
+          className={'uaw-all-chip' + (agentFilter === 'all' && statusFilter === 'active' ? ' is-active' : '')}
+          title={`显示全部活跃会话（共 ${activeSessionsTotal} 条）`}
           onClick={() => {
             setAgentFilter('all')
             setStatusFilter('active')
           }}
         >
-          <LayersIcon size={16} className="uaw-nav-icon" />
-          <span className="uaw-nav-label">全部会话</span>
-          <span className="uaw-nav-trailing">{activeSessionsTotal}</span>
+          <span>全部</span>
+          <span className="uaw-all-chip-count">{activeSessionsTotal}</span>
         </button>
+      </div>
 
-        {providers.map((p) => {
-          const state = p.status?.state || 'unavailable'
-          const pct = primaryQuotaPercent(p.quota)
-          const isFiltered = agentFilter === p.id
-          return (
-            <div
-              key={p.id}
-              data-runtime-id={p.id}
-              className={
-                'uaw-nav-entry uaw-rt-card' +
-                (isFiltered ? ' is-active' : '') +
-                (state === 'unavailable' ? ' is-offline' : '')
-              }
-            >
-              <button
-                type="button"
-                className="uaw-nav-row"
-                title={`${p.name} · ${p.status?.account?.planType || (state === 'ready' ? '已就绪' : '未连接')}${pct !== null ? ` · 剩余配额 ${pct}%` : ''}`}
-                onClick={() => {
-                  setAgentFilter((cur) => (cur === p.id ? 'all' : p.id))
-                  if (!activeSessionKey) onStartNew?.(p.id)
-                }}
+      {/* Compact 2-Column Native Runtime Filter & Quota Grid */}
+      <nav className="uaw-side-nav is-compact" aria-label="运行时与工具导航">
+        <div className="uaw-rt-grid">
+          {providers.map((p) => {
+            const state = p.status?.state || 'unavailable'
+            const pct = primaryQuotaPercent(p.quota)
+            const isFiltered = agentFilter === p.id
+            return (
+              <div
+                key={p.id}
+                data-runtime-id={p.id}
+                className={
+                  'uaw-rt-chip uaw-rt-card' +
+                  (isFiltered ? ' is-active' : '') +
+                  (state === 'unavailable' ? ' is-offline' : '')
+                }
               >
-                <RuntimeMark providerId={p.id} size={16} className="uaw-nav-icon" />
-                <span className="uaw-nav-label">{p.name}</span>
-                <span className="uaw-nav-trailing uaw-rt-trailing">
-                  <span className={'uaw-dot is-' + state} aria-hidden="true" />
-                  {pct !== null ? <span>{pct}%</span> : state !== 'ready' ? <span>离线</span> : null}
-                </span>
-              </button>
+                <button
+                  type="button"
+                  className="uaw-rt-chip-main"
+                  title={`${p.name} · ${p.status?.account?.planType || (state === 'ready' ? '已就绪' : '未连接')}${pct !== null ? ` · 剩余配额 ${pct}%` : ''}（点击筛选）`}
+                  onClick={() => {
+                    setAgentFilter((cur) => (cur === p.id ? 'all' : p.id))
+                    if (!activeSessionKey) onStartNew?.(p.id)
+                  }}
+                >
+                  <RuntimeMark providerId={p.id} size={13} className="uaw-rt-chip-ic" />
+                  <span className="uaw-rt-chip-name">{String(p.name || p.id).replace(/\s+CLI$/i, '')}</span>
+                  <span className="uaw-rt-chip-meta">
+                    <span className={'uaw-dot is-' + state} aria-hidden="true" />
+                    {pct !== null ? <span>{pct}%</span> : state !== 'ready' ? <span>离线</span> : null}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="uaw-rt-chip-add"
+                  title={`新建 ${p.name} 会话`}
+                  aria-label={`新建 ${p.name} 会话`}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    onStartNew?.(p.id)
+                  }}
+                >
+                  <PlusIcon size={12} />
+                </button>
+              </div>
+            )
+          })}
+        </div>
+
+        {/* Attention Banner: Needs You (only rendered when approvals or Bot decisions await you) */}
+        {needsYouEntries.length > 0 && (
+          <div className="uaw-needs-you-wrap">
+            <button
+              type="button"
+              className={'uaw-needs-you-bar' + (needsYouOpen ? ' is-open' : '')}
+              data-uaw-needs-you-toggle=""
+              onClick={() => setNeedsYouOpen((v) => !v)}
+            >
+              <BellIcon size={12} />
+              <span className="uaw-needs-you-label">待你确认（Needs You）</span>
+              <span className="uaw-needs-you-badge">{needsYouEntries.length}</span>
+            </button>
+            {needsYouOpen && (
+              <div className="uaw-needs-you-list">
+                {needsYouEntries.slice(0, 8).map((entry) => (
+                  <button
+                    key={entry.id}
+                    type="button"
+                    className="uaw-needs-you-item"
+                    onClick={() => {
+                      if (entry.kind === 'item' && entry.botId) {
+                        onOpenBotStudio?.(entry.botId)
+                      } else if (entry.sessionKey) {
+                        onSelectSession?.(entry.sessionKey)
+                      }
+                    }}
+                  >
+                    <strong>{entry.title}</strong>
+                    <small>{entry.sub}</small>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </nav>
+
+      {/* Persistent Bots Section: Single compact strip when empty; collapsible list when populated */}
+      <div className={'uaw-side-bots-block' + (bots.length === 0 ? ' is-empty' : '')} data-uaw-bots-section="">
+        <div className="uaw-side-sec-head uaw-bots-sec-head">
+          {bots.length > 0 ? (
+            <button
+              type="button"
+              className="uaw-bots-sec-toggle"
+              aria-expanded={botsSectionOpen}
+              onClick={() => setBotsSectionOpen((v) => !v)}
+            >
+              <TriangleRightIcon size={9} className={'uaw-tri' + (botsSectionOpen ? ' is-open' : '')} />
+              <span className="uaw-side-sec-title">常驻 Bots · {bots.length}</span>
+            </button>
+          ) : (
+            <span className="uaw-bots-sec-empty-label">
+              <BotIcon size={12} />
+              <span className="uaw-side-sec-title">常驻 Bots</span>
+            </span>
+          )}
+          <div className="uaw-side-sec-tools">
+            {bots.length === 0 ? (
               <button
                 type="button"
-                className="uaw-nav-quick-add"
-                title={`新建 ${p.name} 会话`}
-                aria-label={`新建 ${p.name} 会话`}
-                onClick={(e) => {
-                  e.stopPropagation()
-                  onStartNew?.(p.id)
-                }}
+                className="uaw-bots-inline-new"
+                data-uaw-add-bot=""
+                title="创建常驻 Bot（SOUL.md + 长期记忆 + 定时计划）"
+                onClick={() => onOpenCreateBot?.()}
+              >
+                <PlusIcon size={11} />
+                <span>新建</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="uaw-ghost-icon is-sm"
+                data-uaw-add-bot=""
+                title="创建常驻 Bot（SOUL.md + 长期记忆 + 定时计划）"
+                aria-label="创建常驻 Bot"
+                onClick={() => onOpenCreateBot?.()}
               >
                 <PlusIcon size={14} />
               </button>
-            </div>
-          )
-        })}
+            )}
+          </div>
+        </div>
 
-        <button type="button" className="uaw-nav-row uaw-footer-btn" onClick={onOpenTargets}>
-          <ServerIcon size={16} className="uaw-nav-icon" />
-          <span className="uaw-nav-label">远程服务器 CLI</span>
-          {remoteCount > 0 && <span className="uaw-nav-trailing">{remoteCount}</span>}
-        </button>
-      </nav>
+        {botsSectionOpen && bots.length > 0 && (
+          <div className="uaw-bots-list">
+            {bots.map((bot) => {
+                const isBotExpanded = Boolean(expandedBots[bot.id])
+                const isStudioActive = activeBotStudioId === bot.id
+                const botSessions = effectiveSessions.filter((s) => s.botId === bot.id && !s.archived)
+                const botForest = buildSessionSubtopicForest(botSessions)
+                const liveNeedsYou =
+                  (items || []).filter((it) => it.ownerBotId === bot.id && it.status === 'needs_you').length +
+                  botSessions.filter((s) => s.status === 'waiting_approval' || s.status === 'waiting_input').length
+                const liveRunning = botSessions.filter((s) => s.status === 'running').length
+                return (
+                  <div key={bot.id} className="uaw-bot-group" data-bot-id={bot.id}>
+                    <div className={'uaw-bot-row' + (isStudioActive ? ' is-active' : '')}>
+                      <button
+                        type="button"
+                        className="uaw-bot-expand-btn"
+                        aria-label={isBotExpanded ? '收起 Bot 话题' : '展开 Bot 话题'}
+                        onClick={() =>
+                          setExpandedBots((prev) => ({ ...prev, [bot.id]: !isBotExpanded }))
+                        }
+                      >
+                        <TriangleRightIcon size={9} className={'uaw-tri' + (isBotExpanded ? ' is-open' : '')} />
+                      </button>
+                      <button
+                        type="button"
+                        className="uaw-bot-row-main"
+                        title={`${bot.name} — 点击打开 Bot 工作室`}
+                        onClick={() => onOpenBotStudio?.(bot.id)}
+                      >
+                        <BotAvatar icon={bot.icon} accent={bot.accent} size={18} paused={bot.paused} />
+                        <span className="uaw-bot-row-name">{bot.name}</span>
+                        <span className="uaw-bot-row-trailing">
+                          {liveNeedsYou > 0 ? (
+                            <span className="uaw-needs-you-mini" title={`${liveNeedsYou} 项等你拍板`}>
+                              {liveNeedsYou}
+                            </span>
+                          ) : liveRunning > 0 ? (
+                            <span className="uaw-spin-xs" />
+                          ) : botSessions.length > 0 ? (
+                            <span className="uaw-project-count">{botSessions.length}</span>
+                          ) : null}
+                        </span>
+                      </button>
+                      <span className="uaw-bot-row-actions">
+                        <button
+                          type="button"
+                          className="uaw-project-new-btn"
+                          title={`打开「${bot.name}」主对话`}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void onOpenBotHome?.(bot.id)
+                          }}
+                        >
+                          <HomeIcon size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className="uaw-project-new-btn"
+                          title={`在「${bot.name}」下新建子话题`}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onCreateSubtopic?.(null, bot)
+                          }}
+                        >
+                          <PlusIcon size={13} />
+                        </button>
+                      </span>
+                    </div>
+
+                    {isBotExpanded && (
+                      <div className="uaw-bot-row-children">
+                        {botForest.length === 0 ? (
+                          <button
+                            type="button"
+                            className="uaw-project-empty-new"
+                            onClick={() => void onOpenBotHome?.(bot.id)}
+                          >
+                            <HomeIcon size={11} />
+                            <span>开启主对话</span>
+                          </button>
+                        ) : (
+                          botForest.map((subNode) =>
+                            renderSessionRow(subNode.session, {
+                              depth: 1,
+                              groupKey: `bot:${bot.id}`,
+                              groupSessions: botSessions,
+                              inProject: true,
+                              subtopicNode: subNode,
+                            }),
+                          )
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+          </div>
+        )}
+      </div>
 
       {/* `工作区` Section Header with Add Workspace (`+`), Search, Cleanup, View Options, Sync */}
       <div className={'uaw-side-sec-head' + (searchOpen ? ' is-search-open' : '')} ref={filterMenuRef}>
@@ -2290,9 +2909,19 @@ export function UawSidebar({
           onClick={onOpenInspector}
           title="查看运行状态、原生配额与工作台设置"
         >
-          <MoreHorizontalIcon size={16} className="uaw-nav-icon" />
+          <MoreHorizontalIcon size={15} className="uaw-nav-icon" />
           <span className="uaw-nav-label">状态与额度</span>
           {sseStatus !== 'connected' && <span className="uaw-dot is-auth_required" title="正在重连事件流" />}
+        </button>
+        <button
+          type="button"
+          className="uaw-ghost-icon uaw-footer-btn uaw-remote-footer-btn"
+          aria-label="远程服务器 CLI"
+          title={remoteCount > 0 ? `远程服务器 CLI（已配置 ${remoteCount} 台）` : '远程服务器 CLI 连接管理'}
+          onClick={onOpenTargets}
+        >
+          <ServerIcon size={15} />
+          {remoteCount > 0 && <span className="uaw-remote-count-badge">{remoteCount}</span>}
         </button>
         <button
           type="button"

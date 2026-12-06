@@ -635,6 +635,90 @@ export function CheckCircleIcon(props) {
   )
 }
 
+export function BotIcon(props) {
+  return (
+    <Svg {...props}>
+      <rect x="4" y="7" width="16" height="12" rx="4" />
+      <path d="M12 3v4M9 12.5h.01M15 12.5h.01M9.5 15.8c.7.6 1.6.9 2.5.9s1.8-.3 2.5-.9" />
+      <path d="M2 12.5h2M20 12.5h2" />
+    </Svg>
+  )
+}
+
+export function HomeIcon(props) {
+  return (
+    <Svg {...props}>
+      <path d="m3 10.5 9-7.5 9 7.5" />
+      <path d="M5.5 9.5V20a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1V9.5" />
+      <path d="M9.5 21v-6.5h5V21" />
+    </Svg>
+  )
+}
+
+export function CompassIcon(props) {
+  return (
+    <Svg {...props}>
+      <circle cx="12" cy="12" r="9" />
+      <polygon points="15.8,8.2 13.7,13.7 8.2,15.8 10.3,10.3" />
+    </Svg>
+  )
+}
+
+export function CornerDownRightIcon(props) {
+  return (
+    <Svg {...props}>
+      <path d="M5 5v6a3 3 0 0 0 3 3h11" />
+      <path d="m15 10 4 4-4 4" />
+    </Svg>
+  )
+}
+
+export function PlayIcon(props) {
+  return (
+    <Svg {...props}>
+      <polygon points="7,5 19,12 7,19" />
+    </Svg>
+  )
+}
+
+export function PauseIcon(props) {
+  return (
+    <Svg {...props}>
+      <rect x="6" y="5" width="4" height="14" rx="1" />
+      <rect x="14" y="5" width="4" height="14" rx="1" />
+    </Svg>
+  )
+}
+
+export function CalendarClockIcon(props) {
+  return (
+    <Svg {...props}>
+      <path d="M8 3v3M16 3v3M4 9h16" />
+      <path d="M12 20H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v5" />
+      <circle cx="17" cy="17" r="4" />
+      <path d="M17 15v2l1.2 1" />
+    </Svg>
+  )
+}
+
+export function BookOpenIcon(props) {
+  return (
+    <Svg {...props}>
+      <path d="M3 5.5A2.5 2.5 0 0 1 5.5 3H12v17H5.5A2.5 2.5 0 0 0 3 22V5.5Z" />
+      <path d="M21 5.5A2.5 2.5 0 0 0 18.5 3H12v17h6.5A2.5 2.5 0 0 1 21 22V5.5Z" />
+    </Svg>
+  )
+}
+
+export function BellIcon(props) {
+  return (
+    <Svg {...props}>
+      <path d="M6 9a6 6 0 1 1 12 0c0 5 2 6.5 2 6.5H4s2-1.5 2-6.5" />
+      <path d="M9.5 19a2.5 2.5 0 0 0 5 0" />
+    </Svg>
+  )
+}
+
 export function RuntimeMark({ providerId = '', size = 16, className = '' }) {
   if (providerId === 'codex') {
     return (

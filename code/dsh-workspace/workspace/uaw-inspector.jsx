@@ -553,6 +553,9 @@ export function UawInspector({
   filePreviewError = '',
   onOpenFile,
   onNewSessionInCwd,
+  onCreateWorktree,
+  onDeleteWorktree,
+  onUpdateWorktreeMeta,
   onClose,
 }) {
   // Normalize any legacy tab ids (`workspace` / `runtime` / `diag`) cleanly to `'git'`
@@ -644,6 +647,9 @@ export function UawInspector({
             onRefreshGit={onRefreshGit}
             onOpenFile={onOpenFile}
             onNewSessionInCwd={onNewSessionInCwd}
+            onCreateWorktree={onCreateWorktree}
+            onDeleteWorktree={onDeleteWorktree}
+            onUpdateWorktreeMeta={onUpdateWorktreeMeta}
           />
         ) : (
           <FileExplorerPane

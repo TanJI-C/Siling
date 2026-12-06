@@ -567,3 +567,158 @@ export function requiredWatermark(sessions = [], activeSessionKey = '') {
   }
   return Math.max(req, pinnedPrefix)
 }
+
+/**
+ * Extract the exact linked worktree directory (`<repo>/.worktrees/<name>`) from a cwd,
+ * or return `''` if the cwd belongs to the primary checkout or non-worktree directory.
+ */
+export function extractWorktreePath(cwd = '') {
+  const norm = normalizePosixPath(cwd)
+  if (!norm) return ''
+  const m = /^(.+?\/\.worktrees\/[^/]+)(?:\/.*)?$/.exec(norm)
+  return m ? m[1] : ''
+}
+
+/**
+ * Group a list of sessions into a parent -> child sub-topic forest based on `parentSessionKey`.
+ * Preserves input ordering at the root level and attaches `{ children, runningChildren, waitingChildren }`.
+ */
+export function buildSessionSubtopicForest(sessions = []) {
+  const byKey = new Map()
+  for (const s of sessions || []) {
+    if (s?.sessionKey) byKey.set(s.sessionKey, s)
+  }
+
+  const childrenMap = new Map()
+  const roots = []
+  for (const s of sessions || []) {
+    const parentKey = s?.parentSessionKey
+    if (parentKey && parentKey !== s.sessionKey && byKey.has(parentKey)) {
+      if (!childrenMap.has(parentKey)) childrenMap.set(parentKey, [])
+      childrenMap.get(parentKey).push(s)
+    } else {
+      roots.push(s)
+    }
+  }
+
+  const decorate = (s, visited = new Set()) => {
+    if (visited.has(s.sessionKey)) {
+      return { session: s, children: [], runningChildren: 0, waitingChildren: 0, totalDescendants: 0 }
+    }
+    const nextVisited = new Set(visited)
+    nextVisited.add(s.sessionKey)
+    const kids = (childrenMap.get(s.sessionKey) || []).map((k) => decorate(k, nextVisited))
+    let runningChildren = 0
+    let waitingChildren = 0
+    let totalDescendants = kids.length
+    for (const k of kids) {
+      if (k.session.status === 'running') runningChildren += 1
+      if (k.session.status === 'waiting_approval' || k.session.status === 'waiting_input') {
+        waitingChildren += 1
+      }
+      runningChildren += k.runningChildren
+      waitingChildren += k.waitingChildren
+      totalDescendants += k.totalDescendants
+    }
+    return {
+      session: s,
+      children: kids,
+      runningChildren,
+      waitingChildren,
+      totalDescendants,
+    }
+  }
+
+  return roots.map((r) => decorate(r))
+}
+
+/**
+ * Split a project node's sessions into primary-checkout sessions + linked Git worktree buckets,
+ * enriched with persisted `worktreeMetaMap` and live discovered worktrees.
+ */
+export function groupProjectSessionsByWorktree(
+  projectPath = '',
+  sessions = [],
+  { worktreeMetaMap = {}, liveWorktrees = [] } = {},
+) {
+  const normProject = normalizePosixPath(projectPath)
+  const primarySessions = []
+  const wtBuckets = new Map()
+
+  const ensureBucket = (wtPath, seed = {}) => {
+    const norm = normalizePosixPath(wtPath)
+    if (!norm || norm === normProject) return null
+    if (!wtBuckets.has(norm)) {
+      const meta = worktreeMetaMap[norm] || {}
+      const folderName = pathBasename(norm)
+      wtBuckets.set(norm, {
+        path: norm,
+        branch: seed.branch || meta.displayName || folderName,
+        displayName: meta.displayName || seed.displayName || seed.branch || folderName,
+        status: meta.status || seed.status || 'in-progress',
+        comment: meta.comment || seed.comment || '',
+        baseRef: meta.baseRef || seed.baseRef || '',
+        head: seed.head || '',
+        isLive: Boolean(seed.isLive),
+        sessions: [],
+        runningCount: 0,
+        waitingCount: 0,
+      })
+    } else if (seed.branch || seed.head || seed.isLive) {
+      const cur = wtBuckets.get(norm)
+      if (seed.branch) cur.branch = seed.branch
+      if (seed.head) cur.head = seed.head
+      if (seed.isLive) cur.isLive = true
+    }
+    return wtBuckets.get(norm)
+  }
+
+  // Register live worktrees discovered by git for this repo
+  for (const w of liveWorktrees || []) {
+    if (!w?.path || w.isPrimary) continue
+    const normW = normalizePosixPath(w.path)
+    const parent = canonicalProjectPath(normW)
+    if (normProject && (parent === normProject || normalizePosixPath(w.repoRoot) === normProject)) {
+      ensureBucket(normW, {
+        branch: w.branch,
+        displayName: w.displayName,
+        status: w.status,
+        comment: w.comment,
+        baseRef: w.baseRef,
+        head: w.head,
+        isLive: true,
+      })
+    }
+  }
+
+  // Register metadata-tracked worktrees belonging to this repo
+  for (const [wtPath, meta] of Object.entries(worktreeMetaMap || {})) {
+    const normW = normalizePosixPath(wtPath)
+    if (normProject && (normalizePosixPath(meta?.repoRoot) === normProject || canonicalProjectPath(normW) === normProject)) {
+      ensureBucket(normW, meta)
+    }
+  }
+
+  // Route each session to its worktree bucket or primary checkout
+  for (const s of sessions || []) {
+    const wtPath = normalizePosixPath(s.worktreePath || extractWorktreePath(s.cwd))
+    if (wtPath && wtPath !== normProject) {
+      const b = ensureBucket(wtPath, { branch: s.worktreeBranch || s.gitInfo?.branch || '' })
+      if (b) {
+        b.sessions.push(s)
+        if (s.status === 'running') b.runningCount += 1
+        if (s.status === 'waiting_approval' || s.status === 'waiting_input') b.waitingCount += 1
+        continue
+      }
+    }
+    primarySessions.push(s)
+  }
+
+  const worktrees = [...wtBuckets.values()].sort((a, b) => {
+    if (a.waitingCount !== b.waitingCount) return b.waitingCount - a.waitingCount
+    if (a.runningCount !== b.runningCount) return b.runningCount - a.runningCount
+    return b.sessions.length - a.sessions.length || a.displayName.localeCompare(b.displayName)
+  })
+
+  return { primarySessions, worktrees }
+}

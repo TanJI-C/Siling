@@ -20,12 +20,15 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   CopyIcon,
+  EditIcon,
   ExternalLinkIcon,
   FileDiffIcon,
   GitBranchIcon,
   PlusIcon,
   RefreshIcon,
+  TrashIcon,
 } from './uaw-icons.jsx'
+import { WORKTREE_STATUS_META, WORKTREE_STATUS_ORDER } from './uaw-worktree-modals.jsx'
 
 export const LANE_COLORS = ['#5b8def', '#3fb950', '#a371f7', '#f0883e', '#e85d75', '#2dd4bf']
 
@@ -718,10 +721,15 @@ export function UawGitPanel({
   onRefreshGit,
   onOpenFile,
   onNewSessionInCwd,
+  onCreateWorktree,
+  onDeleteWorktree,
+  onUpdateWorktreeMeta,
 }) {
   const [subTab, setSubTab] = useState('changes') // 'changes' | 'graph' | 'worktrees'
   const [expandedFileKey, setExpandedFileKey] = useState('')
   const [diffCache, setDiffCache] = useState({}) // key -> { loading, diff, truncated, error }
+  const [editingWtPath, setEditingWtPath] = useState('')
+  const [wtCommentDraft, setWtCommentDraft] = useState('')
 
   const [selectedCommitHash, setSelectedCommitHash] = useState('')
   const [commitDetails, setCommitDetails] = useState({}) // hash -> { loading, data, error }
@@ -1323,38 +1331,150 @@ export function UawGitPanel({
         {/* SUB-VIEW 3: WORKTREES */}
         {subTab === 'worktrees' && (
           <div className="uaw-git-wt-wrap">
+            {gitInfo?.isGitRepo && targetId === 'local' && onCreateWorktree && (
+              <div className="uaw-wt-toolbar">
+                <span className="uaw-wt-toolbar-hint">并行分支隔离工作树</span>
+                <button
+                  type="button"
+                  className="uaw-mini-btn is-primary"
+                  data-uaw-create-worktree-btn=""
+                  onClick={() => onCreateWorktree(repoRoot || effectiveCwd)}
+                >
+                  <PlusIcon size={12} />
+                  <span>新建 Worktree</span>
+                </button>
+              </div>
+            )}
+
             {!gitInfo?.isGitRepo || worktrees.length === 0 ? (
               <div className="uaw-git-empty-card">
                 <GitBranchIcon size={18} />
                 <strong>暂无 Git Worktree 列表</strong>
-                <p>使用 <code>git worktree add</code> 创建并行分支工作树后将自动显示在此。</p>
+                <p>点击上方「新建 Worktree」创建并行分支工作树，多个 Agent 可互不干扰地并行工作。</p>
               </div>
             ) : (
               <div className="uaw-wt-list">
-                {worktrees.map((wt) => {
+                {worktrees.map((wt, idx) => {
                   const normWt = String(wt.path || '').replace(/\/+$/, '')
                   const normCur = String(effectiveCwd || '').replace(/\/+$/, '')
                   const isCurrent = Boolean(wt.isCurrent) || (Boolean(normCur) && normWt === normCur)
+                  const isPrimary = Boolean(wt.isPrimary) || idx === 0
                   const branchLabel = wt.branch || (wt.detached ? 'detached HEAD' : 'bare')
+                  const stId = wt.status || 'in-progress'
+                  const stMeta = WORKTREE_STATUS_META[stId] || WORKTREE_STATUS_META['in-progress']
+                  const isEditingComment = editingWtPath === wt.path
+
+                  const cycleStatus = () => {
+                    if (!onUpdateWorktreeMeta) return
+                    const curIdx = WORKTREE_STATUS_ORDER.indexOf(stId)
+                    const nextSt = WORKTREE_STATUS_ORDER[(curIdx + 1) % WORKTREE_STATUS_ORDER.length]
+                    void onUpdateWorktreeMeta(wt.path, { status: nextSt })
+                  }
+
+                  const saveComment = async () => {
+                    const nextText = wtCommentDraft.trim()
+                    setEditingWtPath('')
+                    if (onUpdateWorktreeMeta && nextText !== (wt.comment || '')) {
+                      await onUpdateWorktreeMeta(wt.path, { comment: nextText })
+                    }
+                  }
+
                   return (
-                    <div key={wt.path} className={'uaw-wt-row' + (isCurrent ? ' is-current' : '')}>
-                      <div className="uaw-wt-info">
+                    <div
+                      key={wt.path}
+                      className={'uaw-wt-card' + (isCurrent ? ' is-current' : '') + (isPrimary ? ' is-primary' : '')}
+                    >
+                      {/* Row 1: Full-width readable branch identity + badges + short SHA */}
+                      <div className="uaw-wt-card-head">
                         <div className="uaw-wt-title-line">
                           <GitBranchIcon size={13} className="uaw-wt-branch-ic" />
                           <strong title={branchLabel}>{branchLabel}</strong>
+                          {isPrimary && <span className="uaw-wt-primary-badge">主仓库</span>}
                           {isCurrent && <span className="uaw-wt-current-badge">当前</span>}
-                          {wt.head && <code className="uaw-wt-head">{wt.head.slice(0, 7)}</code>}
                         </div>
-                        <small title={wt.path}>{shortenWorktreePath(wt.path)}</small>
+                        {wt.head && <code className="uaw-wt-head">{wt.head.slice(0, 7)}</code>}
                       </div>
-                      <button
-                        type="button"
-                        className="uaw-mini-btn uaw-wt-action"
-                        onClick={() => onNewSessionInCwd?.(wt.path)}
-                      >
-                        <PlusIcon size={12} />
-                        <span>在此新建</span>
-                      </button>
+
+                      {/* Row 2: Compact path + base ref on left; status pill + actions on right */}
+                      <div className="uaw-wt-card-meta-row">
+                        <div className="uaw-wt-sub-line">
+                          <small title={wt.path}>{shortenWorktreePath(wt.path)}</small>
+                          {wt.baseRef && !isPrimary && (
+                            <span className="uaw-wt-base-tag" title={`切出基准: ${wt.baseRef}`}>
+                              ← {wt.baseRef}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="uaw-wt-card-actions">
+                          {!isPrimary && targetId === 'local' && onUpdateWorktreeMeta && (
+                            <button
+                              type="button"
+                              className={'uaw-wt-status-pill is-' + stMeta.tone}
+                              title="点击切换工作树状态"
+                              onClick={cycleStatus}
+                            >
+                              <span className="uaw-wt-status-dot" />
+                              <span>{stMeta.label}</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="uaw-mini-btn uaw-wt-action"
+                            title="在此工作树新建会话"
+                            onClick={() => onNewSessionInCwd?.(wt.path)}
+                          >
+                            <PlusIcon size={12} />
+                            <span>新会话</span>
+                          </button>
+                          {!isPrimary && targetId === 'local' && onDeleteWorktree && (
+                            <button
+                              type="button"
+                              className="uaw-ghost-icon is-sm uaw-wt-del-btn"
+                              title="安全删除 Worktree（含脏文件与本地忽略文件体检）"
+                              aria-label={`安全删除 Worktree ${branchLabel}`}
+                              onClick={() => onDeleteWorktree({ ...wt, repoRoot: repoRoot || effectiveCwd })}
+                            >
+                              <TrashIcon size={12} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {!isPrimary && targetId === 'local' && onUpdateWorktreeMeta && (
+                        <div className="uaw-wt-checkpoint-row">
+                          {isEditingComment ? (
+                            <input
+                              className="uaw-wt-comment-input"
+                              autoFocus
+                              placeholder="写一句当前进度 Checkpoint 备注…"
+                              value={wtCommentDraft}
+                              onChange={(e) => setWtCommentDraft(e.target.value)}
+                              onBlur={() => void saveComment()}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault()
+                                  void saveComment()
+                                } else if (e.key === 'Escape') {
+                                  setEditingWtPath('')
+                                }
+                              }}
+                            />
+                          ) : (
+                            <button
+                              type="button"
+                              className={'uaw-wt-comment-trigger' + (wt.comment ? ' has-comment' : '')}
+                              onClick={() => {
+                                setEditingWtPath(wt.path)
+                                setWtCommentDraft(wt.comment || '')
+                              }}
+                            >
+                              <EditIcon size={11} />
+                              <span>{wt.comment || '添加 Checkpoint 进度备注…'}</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                   )
                 })}

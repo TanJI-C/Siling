@@ -48,9 +48,13 @@ export const BUILTIN_LOCAL_TARGET = Object.freeze({
 })
 
 const DEFAULT_DATA = () => ({
-  version: 1,
+  version: 2,
   sessions: {},
   targets: {},
+  worktrees: {},
+  bots: {},
+  items: {},
+  nextItemNumber: 1,
   recentCwds: [],
   customWorkspaces: [],
   hiddenWorkspaces: [],
@@ -81,6 +85,13 @@ export class UawStore {
           ...parsed,
           sessions: parsed.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {},
           targets: parsed.targets && typeof parsed.targets === 'object' ? parsed.targets : {},
+          worktrees: parsed.worktrees && typeof parsed.worktrees === 'object' ? parsed.worktrees : {},
+          bots: parsed.bots && typeof parsed.bots === 'object' ? parsed.bots : {},
+          items: parsed.items && typeof parsed.items === 'object' ? parsed.items : {},
+          nextItemNumber:
+            typeof parsed.nextItemNumber === 'number' && parsed.nextItemNumber >= 1
+              ? Math.floor(parsed.nextItemNumber)
+              : 1,
           recentCwds: Array.isArray(parsed.recentCwds) ? parsed.recentCwds.filter((x) => typeof x === 'string') : [],
           customWorkspaces: dedupeWorkspacePaths(parsed.customWorkspaces),
           hiddenWorkspaces: dedupeWorkspacePaths(parsed.hiddenWorkspaces),
@@ -288,5 +299,243 @@ export class UawStore {
     }
     await this.save()
     return this.data.preferences
+  }
+
+  /* --------------------------------------------------------------------------
+   * Worktree Metadata (status, checkpoint comment, baseRef, parentWorktreePath)
+   * ------------------------------------------------------------------------ */
+
+  getWorktreeMetaMap() {
+    return { ...(this.data.worktrees || {}) }
+  }
+
+  getWorktreeMeta(worktreePath) {
+    const norm = normalizeWorkspacePath(worktreePath)
+    return norm ? this.data.worktrees[norm] || null : null
+  }
+
+  async upsertWorktreeMeta(worktreePath, patch = {}) {
+    await this.load()
+    const norm = normalizeWorkspacePath(worktreePath)
+    if (!norm) throw new Error('工作树路径不能为空')
+    const prev = this.data.worktrees[norm] || {}
+    const next = {
+      ...prev,
+      ...patch,
+      path: norm,
+      updatedAt: new Date().toISOString(),
+    }
+    this.data.worktrees[norm] = next
+    await this.save()
+    return next
+  }
+
+  async deleteWorktreeMeta(worktreePath) {
+    await this.load()
+    const norm = normalizeWorkspacePath(worktreePath)
+    if (!norm) return
+    if (this.data.worktrees[norm]) {
+      delete this.data.worktrees[norm]
+      await this.save()
+    }
+  }
+
+  /* --------------------------------------------------------------------------
+   * Persistent Bots Registry
+   * ------------------------------------------------------------------------ */
+
+  listBots() {
+    return Object.values(this.data.bots || {}).sort((a, b) =>
+      String(a.createdAt || '').localeCompare(String(b.createdAt || '')),
+    )
+  }
+
+  getBot(botId) {
+    return botId ? this.data.bots[botId] || null : null
+  }
+
+  async upsertBot(bot) {
+    await this.load()
+    if (!bot?.id) throw new Error('Bot 缺少 ID')
+    const now = new Date().toISOString()
+    const prev = this.data.bots[bot.id] || {}
+    const next = {
+      ...prev,
+      ...bot,
+      createdAt: prev.createdAt || bot.createdAt || now,
+      updatedAt: now,
+    }
+    this.data.bots[bot.id] = next
+    await this.save()
+    return next
+  }
+
+  async deleteBot(botId) {
+    await this.load()
+    if (!botId || !this.data.bots[botId]) return false
+    delete this.data.bots[botId]
+    await this.save()
+    return true
+  }
+
+  /* --------------------------------------------------------------------------
+   * Structured Work Items (tracked deliverables & Needs-You decision gates)
+   * ------------------------------------------------------------------------ */
+
+  listItems({ ownerBotId = null, sessionKey = null, includeClosed = true } = {}) {
+    let rows = Object.values(this.data.items || {})
+    if (ownerBotId) rows = rows.filter((it) => it.ownerBotId === ownerBotId)
+    if (sessionKey) {
+      rows = rows.filter(
+        (it) =>
+          it.sessionKey === sessionKey ||
+          it.parentSessionKey === sessionKey ||
+          (Array.isArray(it.links) && it.links.some((l) => l.kind === 'session' && l.ref === sessionKey)),
+      )
+    }
+    if (!includeClosed) {
+      rows = rows.filter((it) => it.status !== 'done' && it.status !== 'canceled')
+    }
+    const statusRank = { needs_you: 0, working: 1, waiting: 2, planned: 3, done: 4, canceled: 5 }
+    return rows.sort((a, b) => {
+      const ra = statusRank[a.status] ?? 9
+      const rb = statusRank[b.status] ?? 9
+      if (ra !== rb) return ra - rb
+      return Date.parse(b.updatedAt || b.createdAt || 0) - Date.parse(a.updatedAt || a.createdAt || 0)
+    })
+  }
+
+  getItem(itemIdOrNumber) {
+    if (!itemIdOrNumber && itemIdOrNumber !== 0) return null
+    if (typeof itemIdOrNumber === 'string' && this.data.items[itemIdOrNumber]) {
+      return this.data.items[itemIdOrNumber]
+    }
+    const num = Number(itemIdOrNumber)
+    if (Number.isInteger(num) && num > 0) {
+      return Object.values(this.data.items || {}).find((it) => it.number === num) || null
+    }
+    return null
+  }
+
+  async createItem({
+    ownerBotId = null,
+    sessionKey = null,
+    parentSessionKey = null,
+    title,
+    description = '',
+    doneMeans = '',
+    status = 'working',
+    question = null,
+    links = [],
+    actor = { kind: 'owner' },
+  } = {}) {
+    await this.load()
+    const cleanTitle = String(title || '').trim().slice(0, 200)
+    if (!cleanTitle) throw new Error('工作项标题不能为空')
+    const validStatuses = ['planned', 'working', 'waiting', 'needs_you', 'done', 'canceled']
+    const safeStatus = validStatuses.includes(status) ? status : 'working'
+    const now = new Date().toISOString()
+    const number = this.data.nextItemNumber || 1
+    this.data.nextItemNumber = number + 1
+    const id = `item-${number}-${Math.random().toString(36).slice(2, 7)}`
+    const item = {
+      id,
+      number,
+      ownerBotId: ownerBotId || null,
+      sessionKey: sessionKey || null,
+      parentSessionKey: parentSessionKey || null,
+      title: cleanTitle,
+      description: String(description || '').slice(0, 12_000),
+      doneMeans: String(doneMeans || '').slice(0, 1500),
+      status: safeStatus,
+      question: question || null,
+      answer: null,
+      links: Array.isArray(links) ? links.slice(0, 100) : [],
+      events: [
+        {
+          id: `ev-${Date.now().toString(36)}`,
+          kind: 'created',
+          actor,
+          text: cleanTitle,
+          createdAt: now,
+        },
+      ],
+      version: 1,
+      createdAt: now,
+      updatedAt: now,
+      closedAt: safeStatus === 'done' || safeStatus === 'canceled' ? now : null,
+    }
+    this.data.items[id] = item
+    await this.save()
+    return item
+  }
+
+  async updateItem(itemIdOrNumber, patch = {}, { expectedVersion = null, actor = { kind: 'owner' }, comment = '' } = {}) {
+    await this.load()
+    const existing = this.getItem(itemIdOrNumber)
+    if (!existing) throw new Error(`未找到工作项: ${itemIdOrNumber}`)
+    if (expectedVersion != null && Number(expectedVersion) !== existing.version) {
+      throw new Error(`工作项 #${existing.number} 已被更新（当前版本 v${existing.version}），请刷新后重试`)
+    }
+    const validStatuses = ['planned', 'working', 'waiting', 'needs_you', 'done', 'canceled']
+    const now = new Date().toISOString()
+    const nextStatus = patch.status && validStatuses.includes(patch.status) ? patch.status : existing.status
+    const wasClosed = existing.status === 'done' || existing.status === 'canceled'
+    const isNowClosed = nextStatus === 'done' || nextStatus === 'canceled'
+
+    const events = [...(existing.events || [])]
+    if (nextStatus !== existing.status) {
+      events.push({
+        id: `ev-${Date.now().toString(36)}-s`,
+        kind: 'status',
+        actor,
+        from: existing.status,
+        to: nextStatus,
+        text: comment ? String(comment).slice(0, 4000) : `状态变更为 ${nextStatus}`,
+        createdAt: now,
+      })
+    } else if (comment) {
+      events.push({
+        id: `ev-${Date.now().toString(36)}-c`,
+        kind: 'comment',
+        actor,
+        text: String(comment).slice(0, 4000),
+        createdAt: now,
+      })
+    }
+
+    const nextLinks = Array.isArray(patch.links) ? patch.links.slice(0, 100) : existing.links || []
+    if (patch.addLink && patch.addLink.kind && patch.addLink.ref) {
+      const existsLink = nextLinks.some((l) => l.kind === patch.addLink.kind && l.ref === patch.addLink.ref)
+      if (!existsLink) nextLinks.push(patch.addLink)
+    }
+
+    const next = {
+      ...existing,
+      title: typeof patch.title === 'string' && patch.title.trim() ? patch.title.trim().slice(0, 200) : existing.title,
+      description:
+        typeof patch.description === 'string' ? patch.description.slice(0, 12_000) : existing.description,
+      doneMeans: typeof patch.doneMeans === 'string' ? patch.doneMeans.slice(0, 1500) : existing.doneMeans,
+      status: nextStatus,
+      question: patch.question !== undefined ? patch.question : existing.question,
+      answer: patch.answer !== undefined ? patch.answer : existing.answer,
+      links: nextLinks,
+      events: events.slice(-80),
+      version: (existing.version || 1) + 1,
+      updatedAt: now,
+      closedAt: isNowClosed ? existing.closedAt || now : null,
+    }
+    this.data.items[existing.id] = next
+    await this.save()
+    return { item: next, justClosed: !wasClosed && isNowClosed }
+  }
+
+  async deleteItem(itemIdOrNumber) {
+    await this.load()
+    const existing = this.getItem(itemIdOrNumber)
+    if (!existing) return false
+    delete this.data.items[existing.id]
+    await this.save()
+    return true
   }
 }
