@@ -83,6 +83,35 @@ Markdown under `data/user/notes/views/` is generated; do not edit it directly.
 Notes are independent of paper cleanup and preference memory. Do not claim that
 linking a paper protects its source files from retention cleanup.
 
+## Frontend Layout & Standard Component Engineering
+
+For any frontend UI, layout, stylesheet, or interactive component change in
+`code/dsh-workspace/` or `code/frontend/`, follow
+`skills/frontend-engineering/SKILL.md` and the authoritative
+`docs/FRONTEND_ENGINEERING_GUIDE.md` (which defines lightweight vs. full tiers,
+source benchmarking, completeness contracts, visual design, and acceptance gates):
+
+- **Source First, not merely reuse first.** For full tasks (new pages, standard
+  components, substantial redesigns, or local components with missing standard
+  capabilities), inspect existing repo code and targeted real open-source
+  implementations/reference code (local `node_modules/`, core OSS files, or
+  application-level UI modules/workflows) before coding; do not substitute
+  READMEs, star counts, or memory. Follow the guide's `source-check: blocked`
+  fallback if external sources are inaccessible.
+- **Complete the feature, not just the literal prompt.** Infer baseline
+  `Core` / `Standard` capabilities from comparable implementations and user
+  workflows; state an internal Spec-First contract before coding, make routine
+  engineering/UX decisions autonomously, and never silently omit standard
+  behaviors or hide unfixed gaps as Non-Goals.
+- **Reuse & visual quality.** Reuse shared components and semantic tokens
+  (`--dsw-*` / `body[data-ds-dark-theme]` or `code/frontend/styles.css`); never
+  invent parallel Agent Chat windows or patch `code/deepseek-harness/`. Design
+  for information hierarchy, usability, and constrained viewports.
+- **Own the result end to end.** Run builds/tests, render and visually inspect
+  real browser screenshots across viewports/themes/stress states, perform an
+  independent review pass on full tasks, and report honest completion status
+  with evidence. Small low-risk fixes follow the guide's lightweight path.
+
 ## Repository Map
 
 - `papers/`: all local PDFs, paper collections, and paper-related attachments.
