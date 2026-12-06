@@ -6,7 +6,14 @@ import { ResearchDesk } from './research-desk.jsx'
 import { ReadingList } from './queue-view.jsx'
 import { AgentWorkspace, PrimaryConversation, libraryChatKind, useAgentPage } from './agent-workspace.jsx'
 import { PromptInspectorProvider } from './prompt-inspector.jsx'
-import { SettingsIcon, WorkspaceFrame, WorkspaceIcon, WorkspaceSwitcher, openDshSettings } from './workbench.jsx'
+import {
+  WorkspaceFrame,
+  WorkspaceIcon,
+  WorkspaceSettingsButton,
+  WorkspaceSwitcher,
+  openWorkspaceSettings,
+} from './workbench.jsx'
+import { UnifiedSettingsHost } from './unified-settings-host.jsx'
 import { UnifiedAgentWorkspace } from './uaw-workspace.jsx'
 import { prefetchUawBootstrap } from './uaw-api.mjs'
 import { MailWorkspace } from './mail-workspace.jsx'
@@ -457,15 +464,7 @@ function Workbench({ binding, ctx, insertQuestion, connect, chat, connected, mod
           <strong>Library Workspace</strong>
           <button onClick={modern}>返回论文库</button>
         </div>
-        <button
-          type="button"
-          className="lw-top-icon-btn"
-          aria-label="设置"
-          title="DSH 设置（主题、模型、快捷键）"
-          onClick={() => openDshSettings(ctx)}
-        >
-          <SettingsIcon size={15} />
-        </button>
+        <WorkspaceSettingsButton workspace="library" />
       </header>
       <WorkspaceFrame className="lw-layout">
         <nav className="lw-nav" aria-label="研究工作区">
@@ -838,13 +837,19 @@ export function apply(ctx) {
     syncWorkspaceHash('agents')
     ctx.layout.selectPanel(agentsPanel)
   }
-  const openUnifiedSettings = (tab = 'runtimes') => {
-    openAgents({ remember: false })
-    setTimeout(() => {
-      try {
-        window.dispatchEvent(new CustomEvent('uaw:open-settings', { detail: { tab } }))
-      } catch {}
-    }, 40)
+  const getCurrentWorkspace = () => {
+    const current = ctx.layout.panelInfo.getSnapshot().activePanelId
+    if (current === agentsPanel) return 'agents'
+    if (current === mailPanel) return 'mail'
+    if (current === personalPanel) return 'personal'
+    if (current === panel) return activeWorkspace === 'personal' ? 'personal' : 'library'
+    return 'agents'
+  }
+  const openUnifiedSettings = (tab = 'general', workspace = '') => {
+    openWorkspaceSettings({
+      workspace: workspace || getCurrentWorkspace(),
+      tab,
+    })
   }
 
   const openMail = ({ remember = true } = {}) => {
@@ -1232,7 +1237,7 @@ export function apply(ctx) {
               renderSlot={props.renderSlot}
               historyChat={wsKind === 'library' && libraryChatKind(sessionId) ? sessionId : ''}
               onOpenInAgentBase={(sessionKey) => openAgents({ sessionKey })}
-              onOpenSettings={() => openUnifiedSettings('runtimes')}
+              onOpenSettings={() => openUnifiedSettings('runtimes', wsKind === 'personal' ? 'personal' : 'library')}
             >
               {wsKind === 'personal' ? (
                 <PersonalDesk
@@ -1384,9 +1389,30 @@ export function apply(ctx) {
               onAgents={() => openAgents()}
               onPersonal={() => openPersonal(sessionId)}
               onOpenInAgentBase={(sessionKey) => openAgents({ sessionKey })}
-              onOpenSettings={() => openUnifiedSettings('runtimes')}
+              onOpenSettings={() => openUnifiedSettings('runtimes', 'mail')}
             />
           </div>
+        )
+      },
+    ),
+  )
+  // Single Global Unified Settings Center mounted once in `shell.overlay` so EVERY workspace
+  // opens the exact same modal right over the active workspace without jumping tabs.
+  ctx.slots.inject('shell.overlay', () =>
+    ctx.slots.register(
+      {
+        name: 'shell.overlay',
+        id: 'unified-settings-host',
+        order: 500,
+      },
+      function GlobalUnifiedSettingsSlot() {
+        return (
+          <UnifiedSettingsHost
+            ctx={ctx}
+            guest={guest}
+            getCurrentWorkspace={getCurrentWorkspace}
+            onOpenAgents={(opts) => openAgents(opts)}
+          />
         )
       },
     ),

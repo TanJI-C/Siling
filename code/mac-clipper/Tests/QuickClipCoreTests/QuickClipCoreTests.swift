@@ -358,6 +358,12 @@ runTest("parseCLIArgs and webClipSectionURL bind DSH lifecycle and preserve #sec
         parsed.config.webMeetingSectionURL(loginURL: login).absoluteString == "http://127.0.0.1:3082/?token=ABC#section=meeting",
         "meeting section hash appended"
     )
+
+    let hideParsed = ClipperConfig.parseCLIArgs(["LibraryQuickClip", "--hide-dock"], base: base)
+    check(hideParsed.config.showFloatingDock == false, "--hide-dock should disable showFloatingDock")
+    let showParsed = ClipperConfig.parseCLIArgs(["LibraryQuickClip", "--show-dock"], base: hideParsed.config)
+    check(showParsed.config.showFloatingDock == true, "--show-dock should enable showFloatingDock")
+    check(base.autoLaunchOnWorkspaceStart == true, "autoLaunchOnWorkspaceStart defaults to true")
 }
 
 runTest("PCM16WavWriter resamples stereo 48kHz floats into valid 16kHz mono PCM16 WAV") {
@@ -456,6 +462,90 @@ runTest("RecorderBridgeServer enforces token auth and handles status/start/stop 
     check(unauthorizedStatus == 401, "expected 401 for bad token, got \(unauthorizedStatus)")
     check((startResult["meetingId"] as? String) == "meeting-test-1", "start RPC returned meetingId")
     check((stopResult["durationMs"] as? Int) == 1200, "stop RPC returned durationMs")
+}
+
+runTest("RecorderBridgeServer handles assistant status, live config updates, and actions") {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("quickclip-assistant-bridge-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let bridgeFile = tempDir.appendingPathComponent("recorder-bridge.json")
+    var showDock = true
+    var openMode = "web"
+    var lastAction = ""
+
+    let server = RecorderBridgeServer(
+        bridgeFileURL: bridgeFile,
+        handlers: RecorderBridgeServer.Handlers(
+            onStatus: { ["state": "idle"] },
+            onStart: { _, _, _ in ["state": "recording"] },
+            onPause: { ["state": "paused"] },
+            onResume: { ["state": "recording"] },
+            onStop: { ["state": "idle"] },
+            onAssistantStatus: {
+                ["running": true, "supportsLiveControl": true, "dockVisible": showDock, "showFloatingDock": showDock, "openMode": openMode]
+            },
+            onAssistantConfig: { patch in
+                if let d = patch["showFloatingDock"] as? Bool { showDock = d }
+                if let m = patch["openMode"] as? String { openMode = m }
+                return ["running": true, "dockVisible": showDock, "showFloatingDock": showDock, "openMode": openMode]
+            },
+            onAssistantAction: { action, _ in
+                lastAction = action
+                return ["ok": true, "action": action]
+            }
+        )
+    )
+    try server.start()
+    defer { server.stop() }
+
+    let info = try JSONDecoder().decode(RecorderBridgeInfo.self, from: Data(contentsOf: bridgeFile))
+    let sema = DispatchSemaphore(value: 0)
+    var statusResult: [String: Any] = [:]
+    var configResult: [String: Any] = [:]
+    var actionResult: [String: Any] = [:]
+
+    Task {
+        let base = URL(string: "http://127.0.0.1:\(info.port)")!
+
+        var stReq = URLRequest(url: base.appendingPathComponent("assistant/status"))
+        stReq.setValue(info.token, forHTTPHeaderField: "X-Recorder-Token")
+        if let (d, _) = try? await URLSession.shared.data(for: stReq),
+           let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            statusResult = json
+        }
+
+        var cfgReq = URLRequest(url: base.appendingPathComponent("assistant/config"))
+        cfgReq.httpMethod = "POST"
+        cfgReq.setValue(info.token, forHTTPHeaderField: "X-Recorder-Token")
+        cfgReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        cfgReq.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "showFloatingDock": false,
+            "openMode": "panel",
+        ])
+        if let (d, _) = try? await URLSession.shared.data(for: cfgReq),
+           let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            configResult = json
+        }
+
+        var actReq = URLRequest(url: base.appendingPathComponent("assistant/action"))
+        actReq.httpMethod = "POST"
+        actReq.setValue(info.token, forHTTPHeaderField: "X-Recorder-Token")
+        actReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        actReq.httpBody = try? JSONSerialization.data(withJSONObject: ["action": "openPanel"])
+        if let (d, _) = try? await URLSession.shared.data(for: actReq),
+           let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            actionResult = json
+        }
+        sema.signal()
+    }
+
+    check(sema.wait(timeout: .now() + 5) == .success, "assistant bridge RPC timed out")
+    check((statusResult["supportsLiveControl"] as? Bool) == true, "assistant status reports live control")
+    check((configResult["showFloatingDock"] as? Bool) == false, "assistant config toggled dock off")
+    check((configResult["openMode"] as? String) == "panel", "assistant config switched openMode")
+    check((actionResult["action"] as? String) == "openPanel" && lastAction == "openPanel", "assistant action executed")
 }
 
 runTest("DockDragGestureTracker triggers action on short press with minor pointer jitter") {

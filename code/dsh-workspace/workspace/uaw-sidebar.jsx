@@ -3116,15 +3116,6 @@ export function UawSidebar({
           <ServerIcon size={15} />
           {remoteCount > 0 && <span className="uaw-remote-count-badge">{remoteCount}</span>}
         </button>
-        <button
-          type="button"
-          className="uaw-ghost-icon"
-          aria-label="设置"
-          title="设置（运行时、配额、外观与诊断）"
-          onClick={onOpenSettings}
-        >
-          <SettingsIcon size={15} />
-        </button>
       </div>
 
       {/* Portaled Right-Click Context Menu */}

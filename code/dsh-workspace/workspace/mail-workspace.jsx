@@ -12,7 +12,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AgentChatWindow } from '../agent-chat-window/index.mjs'
 import { uawRpc } from './uaw-api.mjs'
-import { WorkspaceSwitcher, SettingsIcon, openDshSettings } from './workbench.jsx'
+import { WorkspaceSwitcher, WorkspaceSettingsButton, openWorkspaceSettings } from './workbench.jsx'
 import { AccountModal, ExportNoteModal } from './mail-modals.jsx'
 import { MailComposer, MailThreadReader } from './mail-reader.jsx'
 import {
@@ -480,6 +480,15 @@ export function MailWorkspace({
     window.addEventListener('pointerup', onUp)
   }
 
+  useEffect(() => {
+    const onOpenAccountModal = (e) => {
+      const account = e?.detail?.account || null
+      setAccountModal(account ? { mode: 'edit', account } : { mode: 'add', account: null })
+    }
+    window.addEventListener('mail:open-account-modal', onOpenAccountModal)
+    return () => window.removeEventListener('mail:open-account-modal', onOpenAccountModal)
+  }, [])
+
   function toggleChat() {
     if (chatLayout.open) chatWinRef.current?.close()
     else chatWinRef.current?.open()
@@ -802,15 +811,7 @@ export function MailWorkspace({
           >
             ✦ AI 助手
           </button>
-          <button
-            type="button"
-            className="uaw-ghost-icon"
-            aria-label="打开统一 Agent 与模型设置"
-            title="Agent 运行时与 DSH 设置"
-            onClick={() => (onOpenSettings ? onOpenSettings() : openDshSettings(ctx))}
-          >
-            <SettingsIcon size={15} />
-          </button>
+          <WorkspaceSettingsButton workspace="mail" className="uaw-ghost-icon" />
         </div>
       </header>
 
@@ -1370,7 +1371,9 @@ export function MailWorkspace({
           return null
         }}
         onOpenInAgentBase={(sessionKey) => onOpenInAgentBase?.(sessionKey)}
-        onOpenSettings={() => (onOpenSettings ? onOpenSettings() : openDshSettings(ctx))}
+        onOpenSettings={() =>
+          onOpenSettings ? onOpenSettings() : openWorkspaceSettings({ workspace: 'mail', tab: 'runtimes' })
+        }
         onLayoutChange={setChatLayout}
       />
 

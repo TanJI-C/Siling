@@ -55,7 +55,6 @@ export function apply(ctx) {
       return typeof v === 'function' ? v.bind(target) : v
     },
   })
-
   // Shared lazy Workspace state (`./state.mjs`)
   let workInstance = null
   let workPromise = null
@@ -131,6 +130,12 @@ export function apply(ctx) {
         prompts,
         journals: { journal, notes },
       })
+    })
+
+  const ensureClipperControl = () =>
+    once('clipperControl', async () => {
+      const { registerClipperControl } = await import('./clipper-control.mjs')
+      return registerClipperControl(proxyCtx, papers)
     })
 
   const ensureMeeting = () =>
@@ -296,6 +301,7 @@ export function apply(ctx) {
   registerLazyRoute('/api/library.notes', ['POST'], ensureNotes)
   registerLazyRoute('/api/library.notes-asset', ['GET'], ensureNotes)
   registerLazyRoute('/api/library.clip', ['POST'], ensureClip)
+  registerLazyRoute('/api/library.clipper', ['POST'], ensureClipperControl)
   registerLazyRoute('/api/library.meeting', ['POST'], ensureMeeting)
   registerLazyRoute('/api/library.meeting-upload', ['POST'], ensureMeeting)
   registerLazyRoute('/api/library.meeting-asset', ['GET'], ensureMeeting)

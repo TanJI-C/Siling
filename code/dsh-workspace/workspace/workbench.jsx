@@ -67,6 +67,47 @@ export function openDshSettings(ctx) {
   )
 }
 
+export function openWorkspaceSettings({ workspace = '', tab = '', section = '' } = {}) {
+  try {
+    window.dispatchEvent(
+      new CustomEvent('workspace:open-settings', {
+        detail: {
+          workspace: typeof workspace === 'string' ? workspace : '',
+          tab: typeof tab === 'string' ? tab : '',
+          section: typeof section === 'string' ? section : '',
+        },
+      }),
+    )
+  } catch {
+    // ignore
+  }
+}
+
+export function WorkspaceSettingsButton({
+  workspace = 'agents',
+  tab = 'general',
+  className = 'lw-top-icon-btn',
+  title = '工作台设置（外观、悬浮助手、运行时与当前工作区设置）',
+  onClick,
+}) {
+  return (
+    <button
+      type="button"
+      className={className}
+      data-workspace-settings-trigger={workspace}
+      data-uaw-settings-trigger=""
+      aria-label="设置"
+      title={title}
+      onClick={() => {
+        if (onClick) onClick()
+        else openWorkspaceSettings({ workspace, tab })
+      }}
+    >
+      <SettingsIcon size={15} />
+    </button>
+  )
+}
+
 export function SettingsIcon({ size = 14 }) {
   return (
     <svg

@@ -16,19 +16,28 @@ public final class RecorderBridgeServer: @unchecked Sendable {
         public let onPause: () throws -> [String: Any]
         public let onResume: () throws -> [String: Any]
         public let onStop: () throws -> [String: Any]
+        public let onAssistantStatus: (() -> [String: Any])?
+        public let onAssistantConfig: ((_ patch: [String: Any]) throws -> [String: Any])?
+        public let onAssistantAction: ((_ action: String, _ payload: [String: Any]) throws -> [String: Any])?
 
         public init(
             onStatus: @escaping () -> [String: Any],
             onStart: @escaping (_ meetingId: String, _ mode: String, _ outputDir: String) throws -> [String: Any],
             onPause: @escaping () throws -> [String: Any],
             onResume: @escaping () throws -> [String: Any],
-            onStop: @escaping () throws -> [String: Any]
+            onStop: @escaping () throws -> [String: Any],
+            onAssistantStatus: (() -> [String: Any])? = nil,
+            onAssistantConfig: ((_ patch: [String: Any]) throws -> [String: Any])? = nil,
+            onAssistantAction: ((_ action: String, _ payload: [String: Any]) throws -> [String: Any])? = nil
         ) {
             self.onStatus = onStatus
             self.onStart = onStart
             self.onPause = onPause
             self.onResume = onResume
             self.onStop = onStop
+            self.onAssistantStatus = onAssistantStatus
+            self.onAssistantConfig = onAssistantConfig
+            self.onAssistantAction = onAssistantAction
         }
     }
 
@@ -215,6 +224,29 @@ public final class RecorderBridgeServer: @unchecked Sendable {
                 sendJSON(fd, status: 200, payload: try handlers.onResume())
             case ("POST", "/stop"):
                 sendJSON(fd, status: 200, payload: try handlers.onStop())
+            case ("GET", "/assistant/status"):
+                guard let fn = handlers.onAssistantStatus else {
+                    sendJSON(fd, status: 404, payload: ["error": "Assistant status not supported"])
+                    return
+                }
+                sendJSON(fd, status: 200, payload: fn())
+            case ("POST", "/assistant/config"):
+                guard let fn = handlers.onAssistantConfig else {
+                    sendJSON(fd, status: 404, payload: ["error": "Assistant config not supported"])
+                    return
+                }
+                sendJSON(fd, status: 200, payload: try fn(jsonBody))
+            case ("POST", "/assistant/action"):
+                guard let fn = handlers.onAssistantAction else {
+                    sendJSON(fd, status: 404, payload: ["error": "Assistant action not supported"])
+                    return
+                }
+                let action = jsonBody["action"] as? String ?? ""
+                guard !action.isEmpty else {
+                    sendJSON(fd, status: 400, payload: ["error": "缺少 action 参数"])
+                    return
+                }
+                sendJSON(fd, status: 200, payload: try fn(action, jsonBody))
             default:
                 sendJSON(fd, status: 404, payload: ["error": "Not found"])
             }

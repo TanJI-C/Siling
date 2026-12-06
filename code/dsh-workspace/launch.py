@@ -211,50 +211,64 @@ def main():
         elif not webbrowser.open(url):
             raise SystemExit(f"Could not open the system browser. DSH printed its login URL in {log}.")
     if sys.platform == "darwin" and not args.no_clipper:
-        canonical_clipper = Path.home() / "Applications" / "LibraryQuickClip.app"
-        checkout_clipper = CHECKOUT / "code/mac-clipper/build/LibraryQuickClip.app"
-        library_clipper = library / "code/mac-clipper/build/LibraryQuickClip.app"
-        clipper_app = next(
-            (p for p in (canonical_clipper, checkout_clipper, library_clipper) if p.is_dir()),
-            None,
-        )
-        if clipper_app is not None:
-            dsh_pid = ""
-            if pid_file.exists():
-                dsh_pid = pid_file.read_text(errors="replace").strip()
-            already_bound = False
+        clipper_cfg = {}
+        clipper_cfg_path = Path.home() / ".library-quick-clip.json"
+        if clipper_cfg_path.is_file():
             try:
-                ps_out = subprocess.check_output(["/bin/ps", "-axo", "command="], text=True, stderr=subprocess.DEVNULL)
-                exec_prefix = str(clipper_app / "Contents/MacOS/LibraryQuickClip")
-                for line in ps_out.splitlines():
-                    tokens = line.split()
-                    if exec_prefix in line and f"--port {args.port} " in f"{line} ":
-                        if not dsh_pid.isdigit() or (
-                            "--dsh-pid" in tokens and f"--dsh-pid {dsh_pid} " in f"{line} "
-                        ):
-                            already_bound = True
-                            break
-            except OSError:
+                loaded = json.loads(clipper_cfg_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    clipper_cfg = loaded
+            except (OSError, ValueError):
+                clipper_cfg = {}
+        auto_launch = clipper_cfg.get("autoLaunchOnWorkspaceStart", True)
+        if auto_launch is not False:
+            canonical_clipper = Path.home() / "Applications" / "LibraryQuickClip.app"
+            checkout_clipper = CHECKOUT / "code/mac-clipper/build/LibraryQuickClip.app"
+            library_clipper = library / "code/mac-clipper/build/LibraryQuickClip.app"
+            candidates = (
+                (checkout_clipper, canonical_clipper, library_clipper)
+                if linked
+                else (canonical_clipper, checkout_clipper, library_clipper)
+            )
+            clipper_app = next((p for p in candidates if p.is_dir()), None)
+            if clipper_app is not None:
+                dsh_pid = ""
+                if pid_file.exists():
+                    dsh_pid = pid_file.read_text(errors="replace").strip()
                 already_bound = False
-            if not already_bound:
-                clip_args = [
-                    "/usr/bin/open",
-                    "-n",
-                    "-g",
-                    "-a",
-                    str(clipper_app),
-                    "--args",
-                    "--port",
-                    str(args.port),
-                    "--workspace",
-                    str(CHECKOUT),
-                    "--library",
-                    str(library),
-                    "--follow-dsh",
-                ]
-                if dsh_pid.isdigit():
-                    clip_args.extend(["--dsh-pid", dsh_pid])
-                subprocess.run(clip_args, check=False)
+                try:
+                    ps_out = subprocess.check_output(["/bin/ps", "-axo", "command="], text=True, stderr=subprocess.DEVNULL)
+                    exec_prefix = str(clipper_app / "Contents/MacOS/LibraryQuickClip")
+                    for line in ps_out.splitlines():
+                        tokens = line.split()
+                        if exec_prefix in line and f"--port {args.port} " in f"{line} ":
+                            if not dsh_pid.isdigit() or (
+                                "--dsh-pid" in tokens and f"--dsh-pid {dsh_pid} " in f"{line} "
+                            ):
+                                already_bound = True
+                                break
+                except OSError:
+                    already_bound = False
+                if not already_bound:
+                    follow_dsh = clipper_cfg.get("followDshLifecycle", True) is not False
+                    clip_args = [
+                        "/usr/bin/open",
+                        "-n",
+                        "-g",
+                        "-a",
+                        str(clipper_app),
+                        "--args",
+                        "--port",
+                        str(args.port),
+                        "--workspace",
+                        str(CHECKOUT),
+                        "--library",
+                        str(library),
+                        "--follow-dsh" if follow_dsh else "--standalone",
+                    ]
+                    if dsh_pid.isdigit() and follow_dsh:
+                        clip_args.extend(["--dsh-pid", dsh_pid])
+                    subprocess.run(clip_args, check=False)
     print(f"Library Workspace is ready on local port {args.port}.")
 
 
