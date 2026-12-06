@@ -21,6 +21,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let launchDate = Date()
     private var activeNativeMeetingId: String = ""
     private var warnedSystemSilent = false
+    private var lastKnownAccessibilityTrusted = false
+    private var hasPromptedAccessibilityThisSession = false
+    private var isAccessibilityAlertShowing = false
 
     private var statusInfoItem: NSMenuItem!
     private var dockToggleItem: NSMenuItem!
@@ -31,6 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var followDshMenuItem: NSMenuItem!
     private var onTopMenuItem: NSMenuItem!
     private var permissionMenuItem: NSMenuItem!
+    private var resetPermissionMenuItem: NSMenuItem!
     private var port3081Item: NSMenuItem!
     private var port3082Item: NSMenuItem!
 
@@ -42,6 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let parsed = ClipperConfig.parseCLIArgs(CommandLine.arguments, base: discovered)
         config = parsed.config
         boundDshPid = parsed.dshPid ?? config.discoverDshPid()
+        lastKnownAccessibilityTrusted = AXIsProcessTrusted()
 
         client = DshClient(config: config)
         panelController = FloatingClipController(client: client)
@@ -50,7 +55,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onStatusChange: { [weak self] active, desc in
                 self?.logDiagnostic("hotkey status: active=\(active) (\(desc))")
                 DispatchQueue.main.async {
-                    self?.refreshMenuStates()
+                    guard let self else { return }
+                    let wasTrusted = self.lastKnownAccessibilityTrusted
+                    let nowTrusted = AXIsProcessTrusted()
+                    self.lastKnownAccessibilityTrusted = nowTrusted
+                    self.refreshMenuStates()
+                    if !wasTrusted && nowTrusted {
+                        self.hasPromptedAccessibilityThisSession = false
+                        self.toast.show("✓ 辅助功能权限已生效，⌥C 与悬浮栏「划词」立即可用", duration: 3.0)
+                    }
                 }
             },
             onAction: { [weak self] action in
@@ -92,7 +105,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startLifecycleWatchdog()
         startDockRefreshTimer()
 
-        logDiagnostic("launched pid=\(ProcessInfo.processInfo.processIdentifier) port=\(config.port) bridgePort=\(bridgeServer?.boundPort ?? 0) dock=\(config.showFloatingDock)")
+        logDiagnostic("launched pid=\(ProcessInfo.processInfo.processIdentifier) port=\(config.port) bridgePort=\(bridgeServer?.boundPort ?? 0) dock=\(config.showFloatingDock) trusted=\(AXIsProcessTrusted()) tapActive=\(hotKeyManager.isTapActive) carbonActive=\(hotKeyManager.isCarbonActive) bundle=\(Bundle.main.bundlePath)")
         toast.show("✓ Library 悬浮助手已就绪（支持会议双轨录音与一键划词收集）", duration: 2.8)
 
         Task { [weak self] in
@@ -466,6 +479,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         permissionMenuItem.target = self
         menu.addItem(permissionMenuItem)
 
+        resetPermissionMenuItem = NSMenuItem(title: "修复辅助功能失效（清除旧签名缓存并重授权）…", action: #selector(resetAndRequestAccessibilityPermission), keyEquivalent: "")
+        resetPermissionMenuItem.target = self
+        menu.addItem(resetPermissionMenuItem)
+
+        let revealAppItem = NSMenuItem(title: "在访达中显示 LibraryQuickClip.app", action: #selector(revealAppInFinderAction), keyEquivalent: "")
+        revealAppItem.target = self
+        menu.addItem(revealAppItem)
+
         let audioPermItem = NSMenuItem(title: "打开系统音频 / 麦克风权限设置 ↗", action: #selector(openAudioPrivacySettings), keyEquivalent: "")
         audioPermItem.target = self
         menu.addItem(audioPermItem)
@@ -515,12 +536,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         port3082Item.state = config.port == 3082 ? .on : .off
 
         let trusted = AXIsProcessTrusted()
+        lastKnownAccessibilityTrusted = trusted
         if let button = statusItem?.button {
             button.title = isRec ? " ●" : ""
         }
         permissionMenuItem.title = trusted
             ? "辅助功能权限：已授权 ✓（一键划词可用）"
             : "打开「辅助功能」设置勾选 LibraryQuickClip（解锁一键划词）↗"
+        resetPermissionMenuItem?.isHidden = trusted
     }
 
     private func persistConfig() {
@@ -545,8 +568,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func captureSelectionAndSend() {
         let (_, sourceCtx) = SourceDetector.captureFrontmost()
         guard AXIsProcessTrusted() else {
-            toast.show("自动划词需在「系统设置 → 辅助功能」勾选 LibraryQuickClip（或先 ⌘C 再点悬浮栏「剪贴板」）", duration: 3.4)
-            promptAccessibilityIfNeeded()
+            handleMissingAccessibilityPermission()
             return
         }
         SelectionCapturer.captureCurrentSelection(sourceMeta: sourceCtx) { [weak self] payload in
@@ -673,6 +695,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
     }
 
+    private func openAccessibilityPrivacySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func handleMissingAccessibilityPermission() {
+        hotKeyManager.ensurePermissionMonitoring()
+        if !hasPromptedAccessibilityThisSession {
+            hasPromptedAccessibilityThisSession = true
+            toast.show("请在「系统设置 → 辅助功能」勾选 LibraryQuickClip（勾选后自动生效；临时可先 ⌘C 再点「剪贴板」）", duration: 3.8)
+            promptAccessibilityIfNeeded()
+            return
+        }
+        showAccessibilityRepairAlert()
+    }
+
+    private func showAccessibilityRepairAlert() {
+        guard !isAccessibilityAlertShowing else { return }
+        isAccessibilityAlertShowing = true
+        defer { isAccessibilityAlertShowing = false }
+
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "LibraryQuickClip 的辅助功能权限仍未生效"
+        alert.informativeText = """
+        当前运行路径：\(Bundle.main.bundlePath)
+
+        如果「系统设置 → 隐私与安全性 → 辅助功能」中已看到 LibraryQuickClip 处于开启状态但依然弹窗，通常是旧版本或其他工作树的临时签名缓存冲突所致（直接拨动开关不会刷新签名）。
+
+        点击「重置旧权限并打开设置」将自动清除失效记录并打开设置，随后重新开启一次 LibraryQuickClip 即可生效；也可直接先 ⌘C 再按 ⌥V 或点击悬浮栏「剪贴板」（免权限）。
+        """
+        alert.addButton(withTitle: "重置旧权限并打开设置")
+        alert.addButton(withTitle: "在访达中显示应用并打开设置")
+        alert.addButton(withTitle: "暂不授权（用剪贴板）")
+
+        let response = alert.runModal()
+        switch response {
+        case .alertFirstButtonReturn:
+            performResetAndReauthorizeAccessibility()
+        case .alertSecondButtonReturn:
+            NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+            openAccessibilityPrivacySettings()
+        default:
+            break
+        }
+    }
+
+    private func performResetAndReauthorizeAccessibility() {
+        let bundleId = Bundle.main.bundleIdentifier ?? "com.library.quickclip"
+        hotKeyManager.ensurePermissionMonitoring()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+            proc.arguments = ["reset", "Accessibility", bundleId]
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = pipe
+            var exitCode: Int32 = -1
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                exitCode = proc.terminationStatus
+            } catch {
+                self?.logDiagnostic("tccutil reset failed: \(error.localizedDescription)")
+            }
+            let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            self?.logDiagnostic("tccutil reset Accessibility \(bundleId) status=\(exitCode) output=\(out)")
+
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.hasPromptedAccessibilityThisSession = true
+                self.promptAccessibilityIfNeeded()
+                self.openAccessibilityPrivacySettings()
+                self.toast.show("已清除旧权限缓存，请在打开的「辅助功能」中重新开启 LibraryQuickClip", duration: 4.0)
+            }
+        }
+    }
+
     // MARK: - Menu Actions
 
     @objc private func toggleFloatingDockAction() {
@@ -766,11 +869,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             refreshMenuStates()
             toast.show("辅助功能权限已授权 ✓（\(hotKeyManager.statusDescription)）")
         } else {
+            hotKeyManager.ensurePermissionMonitoring()
+            hasPromptedAccessibilityThisSession = true
             promptAccessibilityIfNeeded()
-            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-                NSWorkspace.shared.open(url)
-            }
+            openAccessibilityPrivacySettings()
         }
+    }
+
+    @objc private func resetAndRequestAccessibilityPermission() {
+        performResetAndReauthorizeAccessibility()
+    }
+
+    @objc private func revealAppInFinderAction() {
+        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
     }
 
     @objc private func openAudioPrivacySettings() {
