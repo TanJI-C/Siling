@@ -2,9 +2,13 @@ import { createHash, randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
+import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
-import lockfile from 'proper-lockfile'
 import { identity } from './paper-catalog.mjs'
+
+const _require = createRequire(import.meta.url)
+let _lockfile = null
+const lockfile = { lock: (...args) => (_lockfile ??= (_require('proper-lockfile').default || _require('proper-lockfile'))).lock(...args) }
 import { parsePreview } from '../paper-index/index.mjs'
 import { notesCli } from './notes.mjs'
 import { queueCommand } from './queue.mjs'

@@ -1,7 +1,11 @@
 import { open, readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
+import { createRequire } from 'node:module'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
-import { parse } from 'yaml'
+
+const _require = createRequire(import.meta.url)
+let _yamlMod = null
+const parse = (...args) => (_yamlMod ??= _require('yaml')).parse(...args)
 
 const roots = ['data/output/readings', 'papers', 'data/output/notes', '具身学习日志/专题笔记', '普通笔记/专题笔记']
 const fields = [

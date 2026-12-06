@@ -11,9 +11,10 @@
 
 import { execFile } from 'node:child_process'
 import { access, readFile, stat } from 'node:fs/promises'
-import { constants as fsConstants } from 'node:fs'
+import { constants as fsConstants, existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { normalizeQuotaBucket, normalizeTurn } from '../../agent-hub/contract.mjs'
 import { enrichedEnv, JsonRpcClient, shellQuote, spawnStdioProcess } from '../../agent-hub/jsonrpc.mjs'
@@ -283,6 +284,160 @@ export class AntigravityProvider {
     this.cachedFallbackModels = []
     this.cachedTier = null
     this.defaultConfig = { model: '', effort: 'high', mode: 'default' }
+    this._quotaCache = new Map()
+    this._quotaInFlight = new Map()
+    const envIdle = Number(process.env.UAW_AGENT_IDLE_TIMEOUT_MS)
+    this.idleTimeoutMs =
+      typeof config.idleTimeoutMs === 'number'
+        ? Math.max(0, config.idleTimeoutMs)
+        : Number.isFinite(envIdle) && envIdle >= 0
+          ? envIdle
+          : 120_000
+    this._idleSweepTimer = null
+  }
+
+  _hasReadyConnection(targetId = 'local') {
+    const c = this.connections.get(targetId)
+    return Boolean(c && c.ready && c.rpc && !c.rpc.closed)
+  }
+
+  _touchConnection(targetId = 'local') {
+    const c = this.connections.get(targetId)
+    if (c) c.lastActivityAt = Date.now()
+  }
+
+  _ensureIdleSweeper() {
+    if (this.idleTimeoutMs <= 0 || this._idleSweepTimer) return
+    const interval = Math.min(30_000, Math.max(5_000, Math.floor(this.idleTimeoutMs / 2)))
+    this._idleSweepTimer = setInterval(() => this._sweepIdleConnections(), interval)
+    this._idleSweepTimer.unref?.()
+  }
+
+  _hasBusyWork(targetId) {
+    for (const [sKey, st] of this.sessions.entries()) {
+      if (sKey.startsWith(`${targetId}:`) && (st?.activeTurnId || st?.replayCollector)) return true
+    }
+    for (const req of this.pendingPermissions.values()) {
+      if (req.targetId === targetId) return true
+    }
+    return false
+  }
+
+  _sweepIdleConnections() {
+    if (this.idleTimeoutMs <= 0) return
+    const now = Date.now()
+    for (const [targetId, conn] of [...this.connections.entries()]) {
+      if (!conn || !conn.ready) continue
+      if (this._hasBusyWork(targetId)) {
+        conn.lastActivityAt = now
+        continue
+      }
+      const idleFor = now - (conn.lastActivityAt || conn.connectedAt || now)
+      if (idleFor >= this.idleTimeoutMs) {
+        this.connections.delete(targetId)
+        try { conn.rpc?.close() } catch {}
+        try { conn.proc?.kill?.() } catch {}
+        this.hostApi?.logDiagnostic('info', `[${targetId}] Hibernated idle agy acp after ${Math.round(idleFor / 1000)}s`)
+      }
+    }
+    if (this.connections.size === 0 && this._idleSweepTimer) {
+      clearInterval(this._idleSweepTimer)
+      this._idleSweepTimer = null
+    }
+  }
+
+  _canUseLocalDiskFastPath(targetId) {
+    if (targetId !== 'local' || this.binaryOverride || this.appDataDir || this._hasReadyConnection(targetId)) {
+      return false
+    }
+    const target = this.hostApi?.getTarget?.(targetId)
+    return !target || target.kind === 'local'
+  }
+
+  async _readLocalStatusFast() {
+    if (!this.resolvedLocalBinary) {
+      this.resolvedLocalBinary = await discoverAgyBinary(this.binaryOverride)
+    }
+    if (!this.resolvedLocalBinary) return null
+    const agyDir = join(homedir(), '.gemini', 'antigravity')
+    const hasState =
+      existsSync(join(agyDir, 'installation_id')) ||
+      existsSync(join(agyDir, 'antigravity_state.pbtxt')) ||
+      existsSync(join(agyDir, 'conversation_summaries.db'))
+    if (!hasState) return null
+    const cachedQuota = this._quotaCache.get('local')?.data
+    const quotaOk = Boolean(cachedQuota && cachedQuota.status === 'SUCCESS')
+    return {
+      state: 'ready',
+      available: true,
+      authenticated: true,
+      version: this.localVersion || 'acp',
+      binary: this.resolvedLocalBinary,
+      account: {
+        type: 'google',
+        planType: this.cachedTier?.name || (quotaOk ? 'Google Account (已登录)' : 'Google Account'),
+        tierId: this.cachedTier?.id || '',
+        authMethods: ['google'],
+      },
+      transport: 'local',
+      pid: null,
+      hibernated: true,
+    }
+  }
+
+  async _readLocalSessionsFast() {
+    const dbPath = join(homedir(), '.gemini', 'antigravity', 'conversation_summaries.db')
+    if (!existsSync(dbPath)) return null
+    let db = null
+    try {
+      const { DatabaseSync } = await import('node:sqlite')
+      db = new DatabaseSync(dbPath, { readOnly: true })
+      const rows = db
+        .prepare(`
+          SELECT conversation_id, title, preview, last_modified_time, workspace_uris, status, app_data_dir
+          FROM conversation_summaries
+          WHERE (app_data_dir = 'antigravity' OR app_data_dir = '' OR app_data_dir IS NULL)
+          ORDER BY last_modified_time DESC
+          LIMIT 200
+        `)
+        .all()
+      return rows.map((r) => {
+        let cwd = ''
+        if (r.workspace_uris) {
+          try {
+            const uris = JSON.parse(r.workspace_uris)
+            if (Array.isArray(uris) && uris.length > 0 && typeof uris[0] === 'string') {
+              cwd = uris[0].startsWith('file://') ? fileURLToPath(uris[0]) : uris[0]
+            }
+          } catch {
+            // Ignore malformed workspace_uris
+          }
+        }
+        const title = r.title || 'Antigravity 会话'
+        let updatedAt = null
+        if (r.last_modified_time) {
+          const ts = Date.parse(String(r.last_modified_time).replace(' ', 'T'))
+          updatedAt = Number.isFinite(ts) ? new Date(ts).toISOString() : String(r.last_modified_time)
+        }
+        this.sessionMetaCache.set(this._sKey('local', r.conversation_id), { title, cwd, updatedAt })
+        return {
+          nativeSessionId: r.conversation_id,
+          targetId: 'local',
+          title,
+          preview: r.preview || '',
+          cwd,
+          createdAt: updatedAt,
+          updatedAt,
+          status: 'idle',
+          source: 'antigravity-acp',
+          archivedNative: false,
+        }
+      })
+    } catch {
+      return null
+    } finally {
+      try { db?.close() } catch {}
+    }
   }
 
   async init(hostApi) {
@@ -302,6 +457,10 @@ export class AntigravityProvider {
   }
 
   async dispose() {
+    if (this._idleSweepTimer) {
+      clearInterval(this._idleSweepTimer)
+      this._idleSweepTimer = null
+    }
     for (const req of this.pendingPermissions.values()) {
       req.reject(new Error('Antigravity plugin disposed'))
     }
@@ -320,6 +479,7 @@ export class AntigravityProvider {
   async _ensureConnection(targetId = 'local') {
     const existing = this.connections.get(targetId)
     if (existing && existing.ready && !existing.rpc.closed) {
+      existing.lastActivityAt = Date.now()
       return existing
     }
     if (existing?.connecting) {
@@ -378,6 +538,9 @@ export class AntigravityProvider {
         binaryUsed,
         ready: false,
         initResult: null,
+        loadedSessions: new Set(),
+        connectedAt: Date.now(),
+        lastActivityAt: Date.now(),
       }
       this.connections.set(targetId, conn)
 
@@ -412,6 +575,8 @@ export class AntigravityProvider {
       })
       conn.initResult = initResult
       conn.ready = true
+      conn.lastActivityAt = Date.now()
+      this._ensureIdleSweeper()
       this.hostApi?.logDiagnostic(
         'info',
         `[${targetId}] Connected to ${initResult?.agentInfo?.name || 'Antigravity ACP'} v${initResult?.agentInfo?.version || ''}`,
@@ -429,6 +594,7 @@ export class AntigravityProvider {
   }
 
   _handleNotification(targetId, method, params = {}) {
+    this._touchConnection(targetId)
     if (method !== 'session/update') return
     const sessionId = params?.sessionId
     const update = params?.update
@@ -811,14 +977,21 @@ export class AntigravityProvider {
   }
 
   async getRuntimeStatus(targetId = 'local') {
+    if (this._canUseLocalDiskFastPath(targetId)) {
+      const fast = await this._readLocalStatusFast()
+      if (fast) return fast
+    }
     try {
       const conn = await this._ensureConnection(targetId)
-      let quotaOk = false
-      try {
-        const q = await this.refreshQuota(targetId)
-        quotaOk = Boolean(q && q.status === 'SUCCESS')
-      } catch {
-        quotaOk = false
+      const cachedQuota = this._quotaCache.get(targetId)?.data || null
+      let quotaOk = Boolean(cachedQuota && cachedQuota.status === 'SUCCESS')
+      if (!quotaOk && !this.cachedTier) {
+        try {
+          const q = await this.refreshQuota(targetId)
+          quotaOk = Boolean(q && q.status === 'SUCCESS')
+        } catch {
+          quotaOk = false
+        }
       }
       return {
         state: quotaOk || this.cachedTier ? 'ready' : 'auth_required',
@@ -847,9 +1020,32 @@ export class AntigravityProvider {
     }
   }
 
-  async refreshQuota(targetId = 'local') {
-    const stdout = await this._runAgyCli(['usage', '--json'], targetId, 15_000)
-    return parseAgyUsageJson(stdout)
+  async refreshQuota(targetId = 'local', { passive = false, force = false } = {}) {
+    const cached = this._quotaCache.get(targetId)
+    if (!force && cached && Date.now() - cached.at < 60_000) {
+      return cached.data
+    }
+    if (passive && !this._hasReadyConnection(targetId)) {
+      return cached?.data || null
+    }
+    const inFlight = this._quotaInFlight.get(targetId)
+    if (inFlight) return inFlight
+    const task = (async () => {
+      const stdout = await this._runAgyCli(['usage', '--json'], targetId, 15_000)
+      const parsed = parseAgyUsageJson(stdout)
+      if (parsed) {
+        this._quotaCache.set(targetId, { data: parsed, at: Date.now() })
+      }
+      return parsed
+    })()
+    this._quotaInFlight.set(targetId, task)
+    try {
+      return await task
+    } finally {
+      if (this._quotaInFlight.get(targetId) === task) {
+        this._quotaInFlight.delete(targetId)
+      }
+    }
   }
 
   async getConfig(targetId = 'local', nativeSessionId = null) {
@@ -898,6 +1094,9 @@ export class AntigravityProvider {
     }
 
     const conn = await this._ensureConnection(targetId)
+    if (!conn.loadedSessions?.has(nativeSessionId)) {
+      await this.loadSession(nativeSessionId, { targetId }).catch(() => {})
+    }
     const sKey = this._sKey(targetId, nativeSessionId)
     const state = this.sessions.get(sKey) || {}
     let latestOptions = null
@@ -927,6 +1126,10 @@ export class AntigravityProvider {
   }
 
   async listSessions({ targetId = 'local' } = {}) {
+    if (this._canUseLocalDiskFastPath(targetId)) {
+      const fast = await this._readLocalSessionsFast()
+      if (fast) return fast
+    }
     const conn = await this._ensureConnection(targetId)
     const rows = []
     const seen = new Set()
@@ -971,6 +1174,7 @@ export class AntigravityProvider {
     })
     const sessionId = res?.sessionId
     if (!sessionId) throw new Error('Antigravity ACP 未返回 sessionId')
+    conn.loadedSessions?.add(sessionId)
 
     if (res?._meta?.antigravity?.tier) {
       this.cachedTier = res._meta.antigravity.tier
@@ -1090,6 +1294,7 @@ export class AntigravityProvider {
     if (loadRes?._meta?.antigravity?.tier) {
       this.cachedTier = loadRes._meta.antigravity.tier
     }
+    conn.loadedSessions?.add(nativeSessionId)
     if (loadRes?.configOptions || loadRes?.models || loadRes?.modes) {
       prev.config = {
         ...parseAcpConfigOptions(loadRes.configOptions, loadRes.models, loadRes.modes, this.cachedFallbackModels),
@@ -1168,7 +1373,7 @@ export class AntigravityProvider {
     const conn = await this._ensureConnection(targetId)
     const sKey = this._sKey(targetId, nativeSessionId)
     let state = this.sessions.get(sKey)
-    if (!state) {
+    if (!state || !conn.loadedSessions?.has(nativeSessionId)) {
       await this.loadSession(nativeSessionId, { targetId })
       state = this.sessions.get(sKey)
     }
@@ -1216,6 +1421,7 @@ export class AntigravityProvider {
         { timeoutMs: 0 }, // Long-running agentic turns may take many minutes
       )
       .then((res) => {
+        this._touchConnection(targetId)
         state.activeTurnId = null
         state.activeMsgItemId = null
         state.activeThoughtItemId = null
@@ -1239,6 +1445,7 @@ export class AntigravityProvider {
         })
       })
       .catch((err) => {
+        this._touchConnection(targetId)
         state.activeTurnId = null
         state.activeMsgItemId = null
         state.activeThoughtItemId = null

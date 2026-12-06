@@ -19,9 +19,26 @@
  *   token rotation before expiry.
  */
 
-import { ImapFlow } from 'imapflow'
-import nodemailer from 'nodemailer'
 import { normalizeFolderRole } from './presets.mjs'
+
+let _imapFlowMod = null
+let _nodemailerMod = null
+
+async function getImapFlow() {
+  if (!_imapFlowMod) {
+    const mod = await import('imapflow')
+    _imapFlowMod = mod.ImapFlow || mod.default?.ImapFlow || mod.default
+  }
+  return _imapFlowMod
+}
+
+async function getNodemailer() {
+  if (!_nodemailerMod) {
+    const mod = await import('nodemailer')
+    _nodemailerMod = mod.default || mod
+  }
+  return _nodemailerMod
+}
 
 const CLIENT_ID = {
   name: 'LibraryMail',
@@ -1028,7 +1045,7 @@ export class ImapSmtpTransport {
         ? { tls: { rejectUnauthorized: false } }
         : {}),
     }
-    const client = this.clientFactory ? this.clientFactory(config, account) : new ImapFlow(config)
+    const client = this.clientFactory ? this.clientFactory(config, account) : new (await getImapFlow())(config)
     // Prevent unhandled 'error' event crashes on abrupt remote disconnects
     client.on?.('error', () => {})
     return client
@@ -1040,6 +1057,7 @@ export class ImapSmtpTransport {
     const smtpAuth = auth.accessToken
       ? { type: 'OAuth2', user: auth.user, accessToken: auth.accessToken }
       : { user: auth.user, pass: auth.pass }
+    const nodemailer = await getNodemailer()
     return nodemailer.createTransport({
       host: account.smtp.host,
       port: Number(account.smtp.port) || 465,

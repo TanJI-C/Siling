@@ -1,7 +1,12 @@
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { join } from 'node:path'
-import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
+
+const _require = createRequire(import.meta.url)
+let _yamlMod = null
+const parseYaml = (...args) => (_yamlMod ??= _require('yaml')).parse(...args)
+const stringifyYaml = (...args) => (_yamlMod ??= _require('yaml')).stringify(...args)
 
 const FRONTMATTER_RE = /^\uFEFF?---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n|$)/
 const LEADING_H1_RE = /^(?:[ \t]*\r?\n)*#[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*(?:\r?\n|$)/

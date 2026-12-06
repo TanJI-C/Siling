@@ -2,9 +2,13 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, writeFile, rename, open } from 'node:fs/promises'
 import { dirname, join, resolve, relative, basename, extname, sep } from 'node:path'
 import { homedir } from 'node:os'
+import { createRequire } from 'node:module'
 import { Readable } from 'node:stream'
-import lockfile from 'proper-lockfile'
 import { registerCatalogSearch } from './catalog-agent.mjs'
+
+const _require = createRequire(import.meta.url)
+let _lockfile = null
+const lockfile = { lock: (...args) => (_lockfile ??= (_require('proper-lockfile').default || _require('proper-lockfile'))).lock(...args) }
 import { PaperCatalog } from './paper-catalog.mjs'
 import { parsePreview } from '../paper-index/index.mjs'
 import { notesCli } from './notes.mjs'
