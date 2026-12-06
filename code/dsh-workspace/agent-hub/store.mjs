@@ -8,9 +8,12 @@
  * - recent working directories & default workspace preferences
  */
 
+import { randomBytes } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+
+const MAX_CONSULT_HISTORY = 50
 
 export function normalizeWorkspacePath(rawPath = '') {
   const s = String(rawPath || '').trim()
@@ -58,6 +61,8 @@ const DEFAULT_DATA = () => ({
   recentCwds: [],
   customWorkspaces: [],
   hiddenWorkspaces: [],
+  companionToken: '',
+  consultHistory: [],
   preferences: {
     defaultProviderId: 'codex',
     defaultTargetId: 'local',
@@ -95,6 +100,10 @@ export class UawStore {
           recentCwds: Array.isArray(parsed.recentCwds) ? parsed.recentCwds.filter((x) => typeof x === 'string') : [],
           customWorkspaces: dedupeWorkspacePaths(parsed.customWorkspaces),
           hiddenWorkspaces: dedupeWorkspacePaths(parsed.hiddenWorkspaces),
+          companionToken: typeof parsed.companionToken === 'string' ? parsed.companionToken.trim() : '',
+          consultHistory: Array.isArray(parsed.consultHistory)
+            ? parsed.consultHistory.filter((x) => x && typeof x === 'object').slice(0, MAX_CONSULT_HISTORY)
+            : [],
           preferences: {
             ...DEFAULT_DATA().preferences,
             ...(parsed.preferences && typeof parsed.preferences === 'object' ? parsed.preferences : {}),
@@ -537,5 +546,34 @@ export class UawStore {
     delete this.data.items[existing.id]
     await this.save()
     return true
+  }
+
+  getCompanionToken() {
+    return typeof this.data.companionToken === 'string' ? this.data.companionToken : ''
+  }
+
+  async ensureCompanionToken() {
+    await this.load()
+    if (typeof this.data.companionToken === 'string' && /^[a-f0-9]{64}$/i.test(this.data.companionToken)) {
+      return this.data.companionToken
+    }
+    this.data.companionToken = randomBytes(32).toString('hex')
+    await this.save()
+    return this.data.companionToken
+  }
+
+  listConsultHistory(limit = MAX_CONSULT_HISTORY) {
+    const cap = Math.max(1, Math.min(MAX_CONSULT_HISTORY, Number(limit) || MAX_CONSULT_HISTORY))
+    return (this.data.consultHistory || []).slice(0, cap)
+  }
+
+  async appendConsultRecord(record) {
+    await this.load()
+    const clean = record && typeof record === 'object' ? record : null
+    if (!clean) return null
+    const rest = (this.data.consultHistory || []).filter((r) => r && r.id !== clean.id)
+    this.data.consultHistory = [clean, ...rest].slice(0, MAX_CONSULT_HISTORY)
+    await this.save()
+    return clean
   }
 }

@@ -88,9 +88,34 @@ export async function uawRpc(op, payload = {}, signal = null) {
           : s,
       ),
     }))
+  } else if (op === 'agents.consult' && _bootstrapCache && data?.record) {
+    patchCachedBootstrap((prev) => ({
+      ...prev,
+      consultLog: [data.record, ...(prev.consultLog || []).filter((r) => r.id !== data.record.id)].slice(0, 20),
+    }))
   }
 
   return data
+}
+
+export function uawConsultAgent(payload = {}, signal = null) {
+  return uawRpc('agents.consult', payload, signal)
+}
+
+export function uawGetConsultLog(limit = 50, signal = null) {
+  return uawRpc('agents.consultLog', { limit }, signal)
+}
+
+export function uawGetCompanionInfo(signal = null) {
+  return uawRpc('companion.info', {}, signal)
+}
+
+export function uawImportChatGpt(payload = {}, signal = null) {
+  return uawRpc('chatgpt.import', payload, signal)
+}
+
+export function uawDeleteChatGpt(id, signal = null) {
+  return uawRpc('chatgpt.delete', { id }, signal)
 }
 
 export async function uawUploadFile(file) {

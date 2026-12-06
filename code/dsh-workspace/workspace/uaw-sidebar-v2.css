@@ -856,3 +856,98 @@ body[data-ds-dark-theme] .uaw-cleanup-list {
   font-size: 12px;
   color: var(--dsw-alias-label-tertiary, #81858c);
 }
+
+/* ============================================================================
+ * 5. ChatGPT Web Companion Provider & Dedicated Folder Accents (Light & Dark)
+ * ============================================================================ */
+
+.uaw-dot.is-companion {
+  background: #10a37f;
+}
+body[data-ds-dark-theme] .uaw-dot.is-companion {
+  background: #34d399;
+}
+
+.uaw-dot.is-companion-offline {
+  background: var(--dsw-alias-state-warn-primary, #f59e0b);
+}
+body[data-ds-dark-theme] .uaw-dot.is-companion-offline {
+  background: #fbbf24;
+}
+
+.uaw-companion-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(16, 163, 127, 0.11);
+  color: #0d8a6a;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+body[data-ds-dark-theme] .uaw-companion-pill {
+  background: rgba(52, 211, 153, 0.14);
+  color: #5eead4;
+}
+
+.uaw-companion-pill.is-offline {
+  background: rgba(245, 158, 11, 0.12);
+  color: #b45309;
+}
+body[data-ds-dark-theme] .uaw-companion-pill.is-offline {
+  background: rgba(251, 191, 36, 0.14);
+  color: #fcd34d;
+}
+
+.uaw-nav-entry.is-web-companion .uaw-nav-icon {
+  color: #0f9674;
+}
+body[data-ds-dark-theme] .uaw-nav-entry.is-web-companion .uaw-nav-icon {
+  color: #34d399;
+}
+.uaw-nav-entry.is-web-companion.is-bridge-offline .uaw-nav-icon {
+  color: var(--dsw-alias-label-secondary, #61666b);
+}
+body[data-ds-dark-theme] .uaw-nav-entry.is-web-companion.is-bridge-offline .uaw-nav-icon {
+  color: rgba(255, 255, 255, 0.62);
+}
+
+.uaw-session-badge.is-gpt {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 4.5px;
+  border-radius: 4px;
+  background: rgba(16, 163, 127, 0.12);
+  color: #0c7e61;
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  line-height: 1;
+}
+body[data-ds-dark-theme] .uaw-session-badge.is-gpt {
+  background: rgba(52, 211, 153, 0.16);
+  color: #5eead4;
+}
+
+.uaw-project-row.is-web-companion .uaw-project-folder {
+  color: #0f9674;
+}
+.uaw-project-row.is-web-companion .uaw-project-folder.is-active {
+  color: #0b7a5e;
+}
+.uaw-project-row.is-web-companion:hover {
+  background: rgba(16, 163, 127, 0.07);
+}
+body[data-ds-dark-theme] .uaw-project-row.is-web-companion .uaw-project-folder {
+  color: #34d399;
+}
+body[data-ds-dark-theme] .uaw-project-row.is-web-companion .uaw-project-folder.is-active {
+  color: #5eead4;
+}
+body[data-ds-dark-theme] .uaw-project-row.is-web-companion:hover {
+  background: rgba(52, 211, 153, 0.09);
+}

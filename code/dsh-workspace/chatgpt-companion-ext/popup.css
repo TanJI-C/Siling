@@ -1,0 +1,352 @@
+:root {
+  color-scheme: light dark;
+  --bg: #f6f8fb;
+  --surface: #ffffff;
+  --surface-subtle: #f1f4f9;
+  --border: #dfe5ef;
+  --text: #0f172a;
+  --text-muted: #5b667a;
+  --accent: #10a37f;
+  --accent-hover: #0d8d6d;
+  --accent-soft: rgba(16, 163, 127, 0.12);
+  --danger: #e11d48;
+  --danger-soft: rgba(225, 29, 72, 0.12);
+  --warn: #d97706;
+  --warn-soft: rgba(217, 119, 6, 0.14);
+  --shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #11151c;
+    --surface: #181e28;
+    --surface-subtle: #1f2633;
+    --border: rgba(255, 255, 255, 0.1);
+    --text: #eef2f8;
+    --text-muted: #98a4b8;
+    --accent: #19c39b;
+    --accent-hover: #14ad89;
+    --accent-soft: rgba(25, 195, 155, 0.16);
+    --danger: #fb7185;
+    --danger-soft: rgba(251, 113, 133, 0.16);
+    --warn: #fbbf24;
+    --warn-soft: rgba(251, 191, 36, 0.16);
+    --shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  width: 340px;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Helvetica Neue", sans-serif;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.uaw-popup {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.uaw-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.uaw-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.uaw-ver-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+
+.uaw-subtitle {
+  margin: 2px 0 0;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.uaw-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.uaw-status-pill::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+}
+
+.uaw-status-pill.is-ok {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.uaw-status-pill.is-err {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.uaw-status-pill.is-idle {
+  color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.uaw-bridge-banner {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+}
+
+.uaw-bridge-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.uaw-bridge-banner.is-ready {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: rgba(16, 163, 127, 0.28);
+}
+
+.uaw-bridge-banner.is-warn {
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-color: rgba(217, 119, 6, 0.28);
+}
+
+.uaw-bridge-banner.is-err {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: rgba(225, 29, 72, 0.25);
+}
+
+.uaw-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.uaw-tab-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  background: var(--surface-subtle);
+  border-radius: 7px;
+  padding: 6px 8px;
+}
+
+.uaw-tab-hint.is-ready {
+  color: var(--text);
+}
+
+.uaw-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.uaw-btn {
+  width: 100%;
+  height: 34px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+}
+
+.uaw-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.uaw-btn-primary {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.uaw-btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.uaw-btn-secondary {
+  background: var(--surface-subtle);
+  color: var(--text);
+  border-color: var(--border);
+}
+
+.uaw-btn-secondary:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.uaw-btn-outline {
+  background: transparent;
+  color: var(--text);
+  border-color: var(--border);
+  height: 31px;
+}
+
+.uaw-btn-outline:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.uaw-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.uaw-section-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.uaw-health-meta,
+.uaw-last-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.uaw-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.uaw-last-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.uaw-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.uaw-label {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.uaw-input,
+.uaw-textarea {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface-subtle);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+  padding: 6px 8px;
+  outline: none;
+  transition: border-color 0.14s ease;
+}
+
+.uaw-textarea {
+  resize: vertical;
+  min-height: 44px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+}
+
+.uaw-input:focus,
+.uaw-textarea:focus {
+  border-color: var(--accent);
+}
+
+.uaw-token-wrap {
+  display: flex;
+  gap: 6px;
+}
+
+.uaw-icon-btn {
+  flex-shrink: 0;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.uaw-icon-btn:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.uaw-feedback {
+  font-size: 11.5px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  word-break: break-word;
+}
+
+.uaw-feedback.is-ok {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.uaw-feedback.is-err {
+  background: var(--danger-soft);
+  color: var(--danger);
+}

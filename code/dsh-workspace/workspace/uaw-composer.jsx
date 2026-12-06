@@ -13,17 +13,19 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { uawRpc, uawUploadFile } from './uaw-api.mjs'
 import { compactOptionLabel } from './uaw-menu-select.jsx'
-import { ModelEffortPicker } from './uaw-model-effort.jsx'
+import { ModelEffortPicker, WebModelEffortPicker } from './uaw-model-effort.jsx'
 import {
   ArrowUpIcon,
   AtSignIcon,
   CheckIcon,
   ChevronDownIcon,
   CloseIcon,
+  GlobeIcon,
   PaperclipIcon,
   PlusIcon,
   ShieldIcon,
   SlashIcon,
+  SparklesIcon,
   StopSquareIcon,
 } from './uaw-icons.jsx'
 
@@ -150,15 +152,16 @@ export function PermissionPicker({
     const onKey = (e) => {
       if (e.key === 'Escape') {
         e.preventDefault()
+        e.stopPropagation()
         setOpen(false)
         triggerRef.current?.focus()
       }
     }
     document.addEventListener('mousedown', onDown)
-    document.addEventListener('keydown', onKey)
+    document.addEventListener('keydown', onKey, true)
     return () => {
       document.removeEventListener('mousedown', onDown)
-      document.removeEventListener('keydown', onKey)
+      document.removeEventListener('keydown', onKey, true)
     }
   }, [open])
 
@@ -434,6 +437,7 @@ export function UawComposer({
   providerMeta,
   session,
   config = null,
+  onWebConfigApplied,
   selectedModel = '',
   selectedEffort = '',
   selectedMode = '',
@@ -446,6 +450,9 @@ export function UawComposer({
   onModeChange,
   onSandboxChange,
   onPermissionChange,
+  onOpenConsult,
+  onOpenBridgeSettings,
+  consultAvailable = true,
   draftText = '',
   onDraftChange,
   onSend,
@@ -458,6 +465,7 @@ export function UawComposer({
   const [references, setReferences] = useState([])
   const [uploading, setUploading] = useState(false)
   const [uploadError, setUploadError] = useState('')
+  const [webConfigBusy, setWebConfigBusy] = useState(false)
   const [sending, setSending] = useState(false)
   const [plusMenuOpen, setPlusMenuOpen] = useState(false)
 
@@ -476,6 +484,11 @@ export function UawComposer({
     session?.status === 'waiting_approval' ||
     session?.status === 'waiting_input'
   const caps = providerMeta?.capabilities || {}
+  const isChatGptWeb =
+    (session?.providerId || providerMeta?.id) === 'chatgpt-web' ||
+    Boolean(caps.bidirectionalWebBridge)
+  const webBridgeConnected = Boolean(providerMeta?.status?.bridgeConnected)
+  const webOpenTabCount = Number(providerMeta?.status?.openTabCount || 0)
   const commands = Array.isArray(session?.commands) ? session.commands : []
 
   const filteredCommands =
@@ -604,7 +617,7 @@ export function UawComposer({
 
   const submit = async (asSteer = false) => {
     const text = (draftText || '').trim()
-    if ((!text && attachments.length === 0 && references.length === 0) || sending || disabled) return
+    if ((!text && attachments.length === 0 && references.length === 0) || sending || disabled || (isChatGptWeb && webConfigBusy)) return
     setSending(true)
     setUploadError('')
     try {
@@ -776,11 +789,15 @@ export function UawComposer({
         value={draftText}
         placeholder={
           placeholder ||
-          (isRunning && caps.steerWhileRunning
-            ? `任务运行中：输入补充指令可中途引导 ${providerMeta?.shortName || ''}…`
-            : !session?.cwd && variant === 'hero'
-              ? `输入问题开启无工作区对话，或在上方选择工作目录协作代码…`
-              : `描述你想要构建的内容，/ 调用指令，@ 引用文件`)
+          (isChatGptWeb
+            ? isRunning
+              ? 'ChatGPT 网页正在回复中…'
+              : '向 Chrome 中已登录的 ChatGPT 网页发消息…'
+            : isRunning && caps.steerWhileRunning
+              ? `任务运行中：输入补充指令可中途引导 ${providerMeta?.shortName || ''}…`
+              : !session?.cwd && variant === 'hero'
+                ? `输入问题开启无工作区对话，或在上方选择工作目录协作代码…`
+                : `描述你想要构建的内容，/ 调用指令，@ 引用文件`)
         }
         onChange={(e) => handleTextChange(e.target.value)}
         onKeyDown={handleKeyDown}
@@ -821,32 +838,36 @@ export function UawComposer({
 
             {plusMenuOpen && (
               <div className="uaw-menu-pop uaw-plus-pop" role="menu">
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="uaw-menu-item"
-                  onClick={() => {
-                    setPlusMenuOpen(false)
-                    fileInputRef.current?.click()
-                  }}
-                >
-                  <PaperclipIcon size={14} />
-                  <span>{uploading ? '上传中…' : '上传图片或文件'}</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="uaw-menu-item"
-                  disabled={!session?.cwd}
-                  onClick={() => {
-                    setPlusMenuOpen(false)
-                    handleTextChange((draftText || '') + ((draftText || '').endsWith(' ') || !draftText ? '@' : ' @'))
-                    textareaRef.current?.focus()
-                  }}
-                >
-                  <AtSignIcon size={14} />
-                  <span>引用工作区文件 (@)</span>
-                </button>
+                {!isChatGptWeb && (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="uaw-menu-item"
+                      onClick={() => {
+                        setPlusMenuOpen(false)
+                        fileInputRef.current?.click()
+                      }}
+                    >
+                      <PaperclipIcon size={14} />
+                      <span>{uploading ? '上传中…' : '上传图片或文件'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="uaw-menu-item"
+                      disabled={!session?.cwd}
+                      onClick={() => {
+                        setPlusMenuOpen(false)
+                        handleTextChange((draftText || '') + ((draftText || '').endsWith(' ') || !draftText ? '@' : ' @'))
+                        textareaRef.current?.focus()
+                      }}
+                    >
+                      <AtSignIcon size={14} />
+                      <span>引用工作区文件 (@)</span>
+                    </button>
+                  </>
+                )}
                 {commands.length > 0 && (
                   <button
                     type="button"
@@ -863,38 +884,137 @@ export function UawComposer({
                     <span>原生斜杠命令 ({commands.length})</span>
                   </button>
                 )}
+                {onOpenConsult && consultAvailable && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="uaw-menu-item"
+                    onClick={() => {
+                      setPlusMenuOpen(false)
+                      onOpenConsult?.()
+                    }}
+                  >
+                    <SparklesIcon size={14} />
+                    <span>跨 Agent 优化 Prompt / 咨询…</span>
+                  </button>
+                )}
+                {isChatGptWeb && onOpenBridgeSettings && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="uaw-menu-item"
+                    onClick={() => {
+                      setPlusMenuOpen(false)
+                      onOpenBridgeSettings?.()
+                    }}
+                  >
+                    <GlobeIcon size={14} />
+                    <span>配置 Chrome 双向扩展桥接…</span>
+                  </button>
+                )}
               </div>
             )}
           </div>
 
-          {/* ONE Unified Permission Control (Sandbox + Approval Policy / Execution Mode) */}
-          <PermissionPicker
-            sandboxes={sandboxes}
-            sandbox={selectedSandbox}
-            modes={modes}
-            mode={selectedMode}
-            disabled={disabled}
-            placement={menuPlacement}
-            align="start"
-            onSandboxChange={effectiveSandboxHandler}
-            onModeChange={effectiveModeHandler}
-            onPermissionChange={onPermissionChange}
-          />
+          {/* ChatGPT Web Bidirectional Bridge Status Pill OR Unified Permission Control */}
+          {isChatGptWeb ? (
+            onOpenBridgeSettings ? (
+              <button
+                type="button"
+                className={
+                  'uaw-web-bridge-pill is-clickable ' +
+                  (webBridgeConnected ? 'is-online' : 'is-offline')
+                }
+                data-uaw-web-bridge-pill
+                title={
+                  providerMeta?.status?.detail ||
+                  (webBridgeConnected
+                    ? 'Chrome 伴随扩展双向桥接在线，可直接向 chatgpt.com 发消息'
+                    : '请点击配置并连接 Chrome v0.4.0 伴随扩展')
+                }
+                onClick={() => onOpenBridgeSettings?.()}
+              >
+                <span className={'uaw-dot ' + (webBridgeConnected ? 'is-ready' : 'is-auth_required')} />
+                <span>
+                  {webBridgeConnected
+                    ? webOpenTabCount > 0
+                      ? `ChatGPT 网页双向桥接 · ${webOpenTabCount} 标签页`
+                      : 'ChatGPT 网页双向桥接'
+                    : '请连接 Chrome 扩展'}
+                </span>
+              </button>
+            ) : (
+              <span
+                className={'uaw-web-bridge-pill ' + (webBridgeConnected ? 'is-online' : 'is-offline')}
+                data-uaw-web-bridge-pill
+                title={
+                  providerMeta?.status?.detail ||
+                  (webBridgeConnected
+                    ? 'Chrome 伴随扩展双向桥接在线，可直接向 chatgpt.com 发消息'
+                    : '请确保 Chrome 已加载 v0.4.0 伴随扩展并保持打开 chatgpt.com 标签页')
+                }
+              >
+                <span className={'uaw-dot ' + (webBridgeConnected ? 'is-ready' : 'is-auth_required')} />
+                <span>
+                  {webBridgeConnected
+                    ? webOpenTabCount > 0
+                      ? `ChatGPT 网页双向桥接 · ${webOpenTabCount} 标签页`
+                      : 'ChatGPT 网页双向桥接'
+                    : '请连接 Chrome 扩展'}
+                </span>
+              </span>
+            )
+          ) : (
+            <PermissionPicker
+              sandboxes={sandboxes}
+              sandbox={selectedSandbox}
+              modes={modes}
+              mode={selectedMode}
+              disabled={disabled}
+              placement={menuPlacement}
+              align="start"
+              onSandboxChange={effectiveSandboxHandler}
+              onModeChange={effectiveModeHandler}
+              onPermissionChange={onPermissionChange}
+            />
+          )}
+
+          {/* Cross-Agent Prompt Optimizer / Consult Trigger */}
+          {onOpenConsult && consultAvailable && (
+            <button
+              type="button"
+              className="uaw-ghost-select uaw-consult-trigger"
+              data-uaw-open-consult
+              disabled={disabled}
+              aria-label="跨 Agent 优化 Prompt"
+              title="调用另一个 Agent 或引用 ChatGPT 网页上下文优化当前 Prompt"
+              onClick={() => onOpenConsult?.()}
+            >
+              <SparklesIcon size={14} className="uaw-ghost-select-ic uaw-consult-ic" />
+              <span className="uaw-consult-trigger-label">优化 Prompt</span>
+            </button>
+          )}
         </div>
 
         <div className="uaw-composer-right">
-          {/* ONE Codex-style Unified Model + Reasoning Effort Slider */}
-          <ModelEffortPicker
-            models={models}
-            model={selectedModel}
-            efforts={efforts}
-            effort={selectedEffort}
-            disabled={disabled}
-            placement={menuPlacement}
-            align="end"
-            onModelChange={onSelectModel}
-            onEffortChange={onSelectEffort}
-          />
+          {/* ONE Codex-style Unified Model + Reasoning Effort Slider (when provider exposes models/efforts) */}
+          {isChatGptWeb ? (
+            <WebModelEffortPicker key={session?.sessionKey || 'new'} sessionKey={session?.sessionKey}
+              initialConfig={config} disabled={disabled || isRunning} placement={menuPlacement}
+              onApplied={onWebConfigApplied} onBusyChange={setWebConfigBusy} />
+          ) : (
+            <ModelEffortPicker
+              models={models}
+              model={selectedModel}
+              efforts={efforts}
+              effort={selectedEffort}
+              disabled={disabled}
+              placement={menuPlacement}
+              align="end"
+              onModelChange={onSelectModel}
+              onEffortChange={onSelectEffort}
+            />
+          )}
 
           {/* Mid-turn Steer button (Codex only when running & draft non-empty) */}
           {isRunning && caps.steerWhileRunning && hasContent && (
@@ -927,7 +1047,7 @@ export function UawComposer({
               data-uaw-send
               aria-label="发送消息"
               title="发送 (Enter)"
-              disabled={disabled || sending || isRunning || !hasContent}
+              disabled={disabled || sending || isRunning || (isChatGptWeb && webConfigBusy) || !hasContent}
               onClick={() => void submit(false)}
             >
               <ArrowUpIcon size={16} />

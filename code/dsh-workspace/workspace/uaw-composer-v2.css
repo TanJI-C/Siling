@@ -49,7 +49,7 @@
   padding: 0 7px 0 9px;
 }
 .uaw-me-model-name {
-  max-width: 175px;
+  max-width: 162px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -84,6 +84,32 @@
   background: color-mix(in srgb, #6d5ce7 14%, transparent);
   color: #5b47d6;
 }
+
+.uaw-delete-dialog {
+  width: min(390px, calc(100vw - 40px));
+  margin: auto;
+  padding: 20px;
+  border: 1px solid var(--dsw-alias-border, #7775);
+  border-radius: 14px;
+  color: var(--dsw-alias-label-primary, CanvasText);
+  background: var(--dsw-alias-bg-base, Canvas);
+}
+.uaw-delete-dialog::backdrop { background: #0007; }
+.uaw-delete-dialog h3 { margin: 0; font-size: 16px; }
+.uaw-delete-dialog p { margin: 14px 0; font-size: 14px; line-height: 1.55; }
+.uaw-delete-actions { display: flex; gap: 8px; justify-content: flex-end; }
+
+/* Controls reflect only the choices offered by the linked ChatGPT tab. */
+.uaw-select-pop.uaw-web-model-pop {
+  width: max-content;
+  min-width: 215px;
+  padding: 12px;
+  gap: 9px;
+  font-size: 13px;
+}
+.uaw-web-model-pop label { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.uaw-web-model-pop select { color: inherit; background: var(--dsw-specific-selector); border-radius: 6px; padding: 4px; }
+.uaw-web-model-pop [role="alert"] { max-width: 265px; white-space: normal; }
 
 /* Unified Model + Effort Frosted Popover */
 .uaw-select-pop.uaw-model-effort-pop {
@@ -366,7 +392,7 @@
   max-width: 100%;
 }
 .uaw-perm-label {
-  max-width: 196px;
+  max-width: 176px;
 }
 .uaw-perm-trigger.is-danger .uaw-perm-shield {
   color: var(--dsw-alias-state-warn-primary, #d97706);
@@ -686,4 +712,654 @@
 :is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-hero-ws-clear:hover {
   background: rgba(255, 255, 255, 0.12);
   color: #f8fafc;
+}
+
+/* ============================================================================
+ * 4. Cross-Agent Prompt Optimizer Trigger & Modal (`UawConsultModal`)
+ * ============================================================================ */
+
+.uaw-consult-trigger {
+  flex: 0 0 auto;
+  gap: 5px;
+  padding: 0 8px;
+}
+.uaw-consult-trigger .uaw-consult-ic {
+  color: var(--dsw-alias-state-business-primary, #4176e6);
+  opacity: 0.9;
+}
+.uaw-consult-trigger:hover:not(:disabled) {
+  color: var(--dsw-alias-state-business-primary, #4176e6);
+}
+.uaw-consult-trigger-label {
+  white-space: nowrap;
+}
+
+.uaw-consult-modal {
+  max-width: 740px;
+  transition: max-width 180ms ease;
+}
+.uaw-consult-modal.is-split {
+  max-width: 900px;
+}
+.uaw-consult-head {
+  padding: 16px 20px 13px;
+}
+.uaw-consult-head-copy {
+  min-width: 0;
+  flex: 1;
+}
+.uaw-consult-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.uaw-consult-title-row h3 {
+  margin: 0;
+}
+.uaw-consult-head-ic {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: var(--dsw-alias-state-business-tertiary, #e4edfd);
+  color: var(--dsw-alias-state-business-primary, #4176e6);
+  flex: none;
+}
+.uaw-consult-pair-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--dsw-specific-selector, #f5f6f7);
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08));
+  color: var(--dsw-alias-label-secondary, #61666b);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+.uaw-consult-pair-arrow {
+  color: var(--dsw-alias-label-tertiary, #81858c);
+}
+
+.uaw-consult-body {
+  gap: 12px;
+  padding: 14px 20px 16px;
+}
+
+/* Row 1: Consultant Provider + ModelEffortPicker */
+.uaw-consult-config-row {
+  position: relative;
+  z-index: 15;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--dsw-specific-sidebar-fill, #f9fafb);
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08));
+}
+.uaw-consult-providers {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.uaw-consult-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-tertiary, #81858c);
+  white-space: nowrap;
+}
+.uaw-consult-provider-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.uaw-consult-provider-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  background: var(--dsw-specific-input-major, #ffffff);
+  color: var(--dsw-alias-label-secondary, #61666b);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+.uaw-consult-provider-btn:hover:not(:disabled) {
+  border-color: var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.18));
+  color: var(--dsw-alias-label-primary, #0f1115);
+}
+.uaw-consult-provider-btn.is-active {
+  border-color: var(--dsw-alias-state-business-primary, #4176e6);
+  background: var(--dsw-alias-state-business-tertiary, #e4edfd);
+  color: var(--dsw-alias-label-primary-bluish, #0e3074);
+}
+.uaw-consult-provider-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.uaw-consult-cross-tag {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #4176e6) 12%, transparent);
+  color: var(--dsw-alias-state-business-primary, #4176e6);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.uaw-consult-model-slot {
+  display: flex;
+  align-items: center;
+  margin-left: auto;
+}
+.uaw-consult-model-slot .uaw-select-pop.uaw-model-effort-pop {
+  max-height: 318px;
+}
+.uaw-consult-model-slot .uaw-me-model-list {
+  max-height: 132px;
+}
+
+/* Row 2: Consultation Purpose Cards */
+.uaw-consult-purposes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.uaw-consult-purpose-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 11px;
+  border-radius: 11px;
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  background: transparent;
+  color: var(--dsw-alias-label-primary, #0f1115);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 110ms ease, border-color 110ms ease;
+}
+.uaw-consult-purpose-card:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.05));
+  border-color: var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.16));
+}
+.uaw-consult-purpose-card.is-active {
+  background: var(--dsw-alias-state-business-tertiary, #e4edfd);
+  border-color: var(--dsw-alias-state-business-primary, #4176e6);
+}
+.uaw-consult-purpose-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.uaw-consult-purpose-top strong {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.uaw-consult-purpose-check {
+  flex: none;
+  color: var(--dsw-alias-state-business-primary, #4176e6);
+}
+.uaw-consult-purpose-card small {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--dsw-alias-label-tertiary, #81858c);
+}
+
+/* Row 3: Optional Synced ChatGPT Web Reference Picker */
+.uaw-consult-refs {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: var(--dsw-specific-sidebar-fill, #f9fafb);
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08));
+}
+.uaw-consult-refs-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.uaw-consult-refs-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-secondary, #61666b);
+}
+.uaw-consult-ref-count {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, #10a37f 14%, transparent);
+  color: #0d8265;
+  font-size: 11px;
+  font-weight: 600;
+}
+.uaw-consult-refs-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.uaw-consult-ref-search {
+  height: 24px;
+  width: 156px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 0.5px solid var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.14));
+  background: var(--dsw-specific-input-major, #ffffff);
+  color: var(--dsw-alias-label-primary, #0f1115);
+  font: inherit;
+  font-size: 11.5px;
+  outline: none;
+}
+.uaw-consult-ref-search:focus {
+  border-color: var(--dsw-alias-state-business-primary, #4176e6);
+}
+.uaw-consult-refs-empty {
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-tertiary, #81858c);
+}
+.uaw-consult-ref-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 76px;
+  overflow-y: auto;
+}
+.uaw-consult-ref-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 240px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  background: var(--dsw-specific-input-major, #ffffff);
+  color: var(--dsw-alias-label-secondary, #61666b);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+.uaw-consult-ref-chip:hover:not(:disabled) {
+  border-color: var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.2));
+  color: var(--dsw-alias-label-primary, #0f1115);
+}
+.uaw-consult-ref-chip.is-selected {
+  border-color: #10a37f;
+  background: color-mix(in srgb, #10a37f 12%, transparent);
+  color: #0b6e55;
+  font-weight: 500;
+}
+.uaw-consult-ref-ic {
+  flex: none;
+  color: #10a37f;
+}
+.uaw-consult-ref-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.uaw-consult-ref-chip small {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--dsw-alias-label-tertiary, #81858c);
+}
+
+/* Row 4: Draft & Result Split Workspace */
+.uaw-consult-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.uaw-consult-workspace.is-split {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+  gap: 14px;
+}
+.uaw-consult-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.uaw-consult-pane-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 22px;
+}
+.uaw-consult-pane-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-secondary, #61666b);
+}
+.uaw-consult-pane-meta {
+  font-size: 11px;
+  color: var(--dsw-alias-label-tertiary, #81858c);
+  font-variant-numeric: tabular-nums;
+}
+.uaw-consult-pane-hint {
+  font-size: 11px;
+  color: var(--dsw-alias-label-caption, #adb2b8);
+}
+.uaw-consult-textarea {
+  min-height: 120px;
+  padding: 10px 12px;
+  line-height: 1.55;
+  resize: vertical;
+}
+.uaw-consult-workspace.is-split .uaw-consult-textarea {
+  min-height: 184px;
+}
+.uaw-consult-textarea.is-result {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary, #4176e6) 35%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-tertiary, #e4edfd) 24%, var(--dsw-specific-input-major, #ffffff));
+}
+.uaw-consult-result-meta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.uaw-consult-timer {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-state-business-primary, #4176e6);
+}
+.uaw-consult-loading {
+  min-height: 184px;
+  padding: 20px 16px;
+  border-radius: 12px;
+  border: 1px dashed var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.16));
+  background: var(--dsw-specific-sidebar-fill, #f9fafb);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  text-align: center;
+}
+.uaw-consult-loading strong {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary, #0f1115);
+}
+.uaw-consult-loading small {
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-tertiary, #81858c);
+}
+.uaw-consult-warn {
+  padding: 7px 10px;
+  font-size: 12px;
+}
+.uaw-consult-rationale {
+  border-radius: 10px;
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08));
+  background: var(--dsw-specific-sidebar-fill, #f9fafb);
+  font-size: 12px;
+}
+.uaw-consult-rationale summary {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 10px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-secondary, #61666b);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.uaw-consult-rationale summary::-webkit-details-marker {
+  display: none;
+}
+.uaw-consult-rat-chev {
+  transition: transform 130ms ease;
+}
+.uaw-consult-rationale[open] .uaw-consult-rat-chev {
+  transform: rotate(90deg);
+}
+.uaw-consult-rat-body {
+  padding: 0 12px 10px;
+  max-height: 130px;
+  overflow-y: auto;
+  color: var(--dsw-alias-label-secondary, #61666b);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.uaw-consult-foot {
+  justify-content: space-between;
+  align-items: center;
+  border-top: 0.5px solid var(--dsw-alias-border-l1, rgba(0, 0, 0, 0.06));
+  padding-top: 12px;
+}
+.uaw-consult-foot-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.uaw-consult-btn-spin {
+  border-color: rgba(255, 255, 255, 0.32);
+  border-top-color: #ffffff;
+}
+
+@media (max-width: 720px) {
+  .uaw-consult-purposes,
+  .uaw-consult-workspace.is-split {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Dark Mode for Cross-Agent Consult Trigger & Modal */
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-consult-trigger .uaw-consult-ic {
+  color: #8ab4ff;
+}
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-consult-trigger:hover:not(:disabled) {
+  color: #a8c7ff;
+}
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-consult-head-ic {
+  background: rgba(91, 138, 240, 0.22);
+  color: #93b8ff;
+}
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-consult-pair-badge {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.78);
+}
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-consult-provider-btn {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.11);
+  color: rgba(255, 255, 255, 0.78);
+}
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-consult-provider-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  color: #f8fafc;
+}
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-consult-provider-btn.is-active {
+  background: rgba(91, 138, 240, 0.22);
+  border-color: #6ea0ff;
+  color: #eef4ff;
+}
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-consult-cross-tag {
+  background: rgba(122, 168, 255, 0.22);
+  color: #b4ceff;
+}
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-consult-purpose-card {
+  border-color: rgba(255, 255, 255, 0.1);
+}
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-consult-purpose-card:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-consult-purpose-card.is-active {
+  background: rgba(91, 138, 240, 0.2);
+  border-color: #6ea0ff;
+}
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-consult-purpose-card.is-active strong {
+  color: #eef4ff;
+}
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-consult-purpose-check {
+  color: #8ab4ff;
+}
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-consult-ref-count {
+  background: rgba(16, 163, 127, 0.24);
+  color: #6ee7b7;
+}
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-consult-ref-chip {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.11);
+  color: rgba(255, 255, 255, 0.78);
+}
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-consult-ref-chip.is-selected {
+  border-color: #34d399;
+  background: rgba(16, 163, 127, 0.22);
+  color: #a7f3d0;
+}
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-consult-ref-ic {
+  color: #34d399;
+}
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-consult-textarea.is-result {
+  border-color: rgba(110, 160, 255, 0.42);
+  background: rgba(91, 138, 240, 0.08);
+}
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-consult-timer {
+  color: #93b8ff;
+}
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-consult-loading {
+  border-color: rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.03);
+}
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-consult-rationale {
+  border-color: rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+/* ============================================================================
+ * 5. ChatGPT Web Bidirectional Bridge Pills (Composer & Consult Modal)
+ * ============================================================================ */
+
+.uaw-web-bridge-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08));
+  background: var(--dsw-specific-selector, #f5f6f7);
+  color: var(--dsw-alias-label-secondary, #61666b);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.uaw-web-bridge-pill span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.uaw-web-bridge-pill.is-online {
+  border-color: color-mix(in srgb, #10a37f 26%, transparent);
+  background: color-mix(in srgb, #10a37f 9%, transparent);
+  color: #0b6e55;
+}
+.uaw-web-bridge-pill.is-offline {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #f59e0b) 32%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #f59e0b) 10%, transparent);
+  color: #b45309;
+}
+.uaw-web-bridge-pill.is-clickable {
+  cursor: pointer;
+  transition: filter 110ms ease, background-color 110ms ease;
+}
+.uaw-web-bridge-pill.is-clickable:hover {
+  filter: brightness(0.96);
+}
+
+.uaw-consult-web-slot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.uaw-consult-web-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: var(--dsw-specific-input-major, #ffffff);
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  color: var(--dsw-alias-label-secondary, #61666b);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.uaw-consult-bridge-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.uaw-consult-bridge-status.is-online {
+  background: color-mix(in srgb, #10a37f 11%, transparent);
+  color: #0b6e55;
+}
+.uaw-consult-bridge-status.is-offline {
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #f59e0b) 12%, transparent);
+  color: #b45309;
+}
+
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-web-bridge-pill.is-online,
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-consult-bridge-status.is-online {
+  background: rgba(16, 163, 127, 0.18);
+  border-color: rgba(52, 211, 153, 0.3);
+  color: #6ee7b7;
+}
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-web-bridge-pill.is-offline,
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-consult-bridge-status.is-offline {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(251, 191, 36, 0.3);
+  color: #fcd34d;
+}
+:is(body[data-ds-dark-theme], :root[data-theme="dark"]) .uaw-consult-web-pill {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.8);
 }

@@ -19,11 +19,15 @@ import {
   patchCachedBootstrap,
   prefetchUawBootstrap,
   shortCwd,
+  uawGetCompanionInfo,
+  uawGetConsultLog,
+  uawImportChatGpt,
   uawRpc,
 } from './uaw-api.mjs'
 import { UawSidebar } from './uaw-sidebar.jsx'
 import { UawTimeline } from './uaw-timeline.jsx'
 import { UawComposer } from './uaw-composer.jsx'
+import { UawConsultModal } from './uaw-consult-modal.jsx'
 import { UawInspector } from './uaw-inspector.jsx'
 import { UawSettingsModal } from './uaw-settings-modal.jsx'
 import { HandoffModal, TargetsModal } from './uaw-modals.jsx'
@@ -41,6 +45,7 @@ import {
   FolderIcon,
   ForkIcon,
   GitBranchIcon,
+  GlobeIcon,
   ListChecksIcon,
   MessageSquareIcon,
   PanelLeftIcon,
@@ -48,6 +53,7 @@ import {
   RuntimeMark,
   ServerIcon,
   SwapIcon,
+  WandIcon,
 } from './uaw-icons.jsx'
 
 const SIDEBAR_WIDTH_KEY = 'uaw.sidebar.width.v1'
@@ -107,12 +113,20 @@ function applyLiveEventToSession(session, event) {
     return { ...session, status: 'running', turns }
   }
 
-  if (event.type === 'item.upsert') {
+  if (event.type === 'item.upsert' || event.type === 'item.started' || event.type === 'item.completed') {
+    if (!event.item) return session
     const idx = ensureTurn(event.turnId)
     const items = turns[idx].items
-    const pos = items.findIndex((x) => x.id === event.item.id)
-    if (pos >= 0) items[pos] = { ...items[pos], ...event.item }
-    else items.push(event.item)
+    const streamingOverride =
+      event.type === 'item.started'
+        ? { streaming: true }
+        : event.type === 'item.completed'
+          ? { streaming: false }
+          : {}
+    const nextItem = { ...event.item, ...streamingOverride }
+    const pos = items.findIndex((x) => x.id === nextItem.id)
+    if (pos >= 0) items[pos] = { ...items[pos], ...nextItem }
+    else items.push(nextItem)
     return { ...session, turns }
   }
 
@@ -174,6 +188,9 @@ function applyLiveEventToSession(session, event) {
     return {
       ...session,
       ...(event.title ? { title: event.title } : {}),
+      ...(event.externalUrl ? { externalUrl: event.externalUrl } : {}),
+      ...(event.model ? { model: event.model } : {}),
+      ...(event.syncedAt ? { syncedAt: event.syncedAt } : {}),
       ...(event.diff !== undefined ? { turnDiff: event.diff } : {}),
       ...(event.plan !== undefined ? { plan: event.plan } : {}),
     }
@@ -220,6 +237,8 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   const [botAccents, setBotAccents] = useState(() => initialBoot?.botAccents || [])
   const [items, setItems] = useState(() => initialBoot?.items || [])
   const [activeBotStudioId, setActiveBotStudioId] = useState('')
+  const [companionInfo, setCompanionInfo] = useState(() => initialBoot?.companion || null)
+  const [consultLog, setConsultLog] = useState(() => initialBoot?.consultLog || [])
 
   const [activeSessionKey, setActiveSessionKey] = useState(() => {
     try {
@@ -233,12 +252,18 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   const [sessionError, setSessionError] = useState('')
 
   // Launchpad state (for new sessions on the centered Hero)
-  const [launchProviderId, setLaunchProviderId] = useState(
-    () => initialBoot?.preferences?.defaultProviderId || initialBoot?.providers?.[0]?.id || 'codex',
-  )
+  const [launchProviderId, setLaunchProviderId] = useState(() => {
+    const runnable = (initialBoot?.providers || []).filter(
+      (p) => !p.capabilities?.readOnly && p.id !== 'chatgpt-web',
+    )
+    const pref = initialBoot?.preferences?.defaultProviderId
+    if (pref && runnable.some((p) => p.id === pref)) return pref
+    return runnable[0]?.id || 'codex'
+  })
   const [launchTargetId, setLaunchTargetId] = useState('local')
   const [launchCwd, setLaunchCwd] = useState(() => initialBoot?.defaultCwd || '')
   const launchCwdClearedRef = useRef(false)
+  const [webDraftConfig, setWebDraftConfig] = useState(null)
   const [launchConfig, setLaunchConfig] = useState(null)
   const [launchModel, setLaunchModel] = useState('')
   const [launchEffort, setLaunchEffort] = useState('')
@@ -278,7 +303,13 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
 
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsTab, setSettingsTab] = useState('runtimes')
+  const [deleteTarget, setDeleteTarget] = useState(null)
+  const [deleting, setDeleting] = useState(false)
+  const deleteDialog = useRef(null)
+  useEffect(() => { if (deleteTarget) deleteDialog.current?.showModal() }, [deleteTarget])
+  const [consultModalOpen, setConsultModalOpen] = useState(false)
   const [handoffSource, setHandoffSource] = useState(null)
+  const [handoffTargetProvider, setHandoffTargetProvider] = useState('')
   const [targetsModalOpen, setTargetsModalOpen] = useState(false)
   const [createWorktreeRepo, setCreateWorktreeRepo] = useState('')
   const [deleteWorktreeTarget, setDeleteWorktreeTarget] = useState(null)
@@ -293,10 +324,30 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
 
   const providerMap = useMemo(() => new Map(providers.map((p) => [p.id, p])), [providers])
   const targetMap = useMemo(() => new Map(targets.map((t) => [t.id, t])), [targets])
+  const runnableProviders = useMemo(
+    () => providers.filter((p) => !p.capabilities?.readOnly || p.capabilities?.bidirectionalWebBridge || p.id === 'chatgpt-web'),
+    [providers],
+  )
+  const chatgptSessions = useMemo(
+    () => sessions.filter((s) => (s.providerId === 'chatgpt-web' || s.capabilities?.webCompanion || s.readOnly) && !s.archived),
+    [sessions],
+  )
+  const activeProviderForReadOnly = activeSession ? providerMap.get(activeSession.providerId) : null
+  const isActiveReadOnly = Boolean(
+    activeSession &&
+      activeSession.readOnly &&
+      activeSession.providerId !== 'chatgpt-web' &&
+      !activeProviderForReadOnly?.capabilities?.streaming,
+  )
 
   const openSettings = useCallback((tab = 'runtimes') => {
     setSettingsTab(tab || 'runtimes')
     setSettingsOpen(true)
+  }, [])
+
+  const openHandoffFor = useCallback((sessionObj, preferredTargetId = '') => {
+    setHandoffTargetProvider(preferredTargetId || '')
+    setHandoffSource(sessionObj || null)
   }, [])
 
   const updateDetailMode = useCallback((nextMode) => {
@@ -402,13 +453,21 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     if (Array.isArray(data.botTemplates)) setBotTemplates(data.botTemplates)
     if (Array.isArray(data.botAccents)) setBotAccents(data.botAccents)
     if (Array.isArray(data.items)) setItems(data.items)
+    if (data.companion && typeof data.companion === 'object') {
+      setCompanionInfo((prev) => ({ ...(prev || {}), ...data.companion }))
+    }
+    if (Array.isArray(data.consultLog)) setConsultLog(data.consultLog)
     setLaunchCwd((prev) => {
       if (launchCwdClearedRef.current) return prev
       return prev || data.defaultCwd || ''
     })
     setLaunchProviderId((prev) => {
-      if (data.providers?.some((p) => p.id === prev)) return prev
-      return data.preferences?.defaultProviderId || data.providers?.[0]?.id || 'codex'
+      const list = data.providers || []
+      if (prev && list.some((p) => p.id === prev)) return prev
+      const primary = list.filter((p) => !p.capabilities?.readOnly && p.id !== 'chatgpt-web')
+      const pref = data.preferences?.defaultProviderId
+      if (pref && primary.some((p) => p.id === pref)) return pref
+      return primary[0]?.id || list[0]?.id || 'codex'
     })
   }, [])
 
@@ -482,6 +541,24 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                 p.id === payload.providerId ? { ...p, status: payload.status } : p,
               ),
             }))
+            if (payload.providerId === 'chatgpt-web' && payload.status) {
+              const st = payload.status
+              const bridgePatch = {
+                ...(typeof st.bridgeConnected === 'boolean' ? { bridgeConnected: st.bridgeConnected } : {}),
+                ...(typeof st.openTabCount === 'number' ? { openTabCount: st.openTabCount } : {}),
+                ...(typeof st.extensionVersion === 'string' && st.extensionVersion
+                  ? { extensionVersion: st.extensionVersion }
+                  : {}),
+                ...(typeof st.syncedCount === 'number' ? { chatgptSyncedCount: st.syncedCount } : {}),
+              }
+              if (Object.keys(bridgePatch).length > 0) {
+                setCompanionInfo((prev) => ({ ...(prev || {}), ...bridgePatch }))
+                patchCachedBootstrap((prev) => ({
+                  ...prev,
+                  companion: { ...(prev.companion || {}), ...bridgePatch },
+                }))
+              }
+            }
           } else if (type === 'provider.quota') {
             setProviders((prev) =>
               prev.map((p) => (p.id === payload.providerId ? { ...p, quota: payload.quota } : p)),
@@ -530,6 +607,12 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
             if (Array.isArray(payload.sessions)) {
               setSessions(payload.sessions)
               patchCachedBootstrap((prev) => ({ ...prev, sessions: payload.sessions }))
+              const syncedChatGptCount = payload.sessions.filter(
+                (s) => (s.providerId === 'chatgpt-web' || s.readOnly) && !s.archived,
+              ).length
+              setCompanionInfo((prev) =>
+                prev ? { ...prev, chatgptSyncedCount: syncedChatGptCount } : prev,
+              )
               if (
                 activeSessionKeyRef.current &&
                 !activeSessionRef.current &&
@@ -538,6 +621,13 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                 void openSession(activeSessionKeyRef.current)
               }
             }
+          } else if ((type === 'consult.started' || type === 'consult.completed') && payload?.record) {
+            const rec = payload.record
+            setConsultLog((prev) => [rec, ...prev.filter((item) => item.id !== rec.id)].slice(0, 50))
+            patchCachedBootstrap((prev) => ({
+              ...prev,
+              consultLog: [rec, ...(prev.consultLog || []).filter((item) => item.id !== rec.id)].slice(0, 20),
+            }))
           } else if (type === 'session.created' && payload.session) {
             setSessions((prev) => [
               payload.session,
@@ -594,7 +684,11 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                     next.status = event.status === 'failed' ? 'error' : 'idle'
                     next.updatedAt = new Date().toISOString()
                   } else if (event.type === 'session.status') next.status = event.status
-                  else if (event.type === 'session.meta' && event.title) next.title = event.title
+                  else if (event.type === 'session.meta') {
+                    if (event.title) next.title = event.title
+                    if (event.externalUrl) next.externalUrl = event.externalUrl
+                    if (event.model) next.model = event.model
+                  }
                   return next
                 }),
               )
@@ -648,12 +742,13 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   const launchProviderState = providerMap.get(launchProviderId)?.status?.state || ''
   useEffect(() => {
     if (!launchProviderId || activeSessionKey) return
-    let alive = true
     setLaunchConfig(null)
     setLaunchModel('')
     setLaunchEffort('')
     setLaunchMode('')
     setLaunchSandbox('')
+    if (launchProviderId === 'chatgpt-web') return
+    let alive = true
     uawRpc('config.get', { providerId: launchProviderId, targetId: launchTargetId })
       .then((cfg) => {
         if (!alive) return
@@ -673,7 +768,9 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
 
   // If launchpad provider finishes warming after initial mount, hydrate config without wiping existing choices
   useEffect(() => {
-    if (!launchProviderId || activeSessionKey || launchProviderState !== 'ready') return
+    if (!launchProviderId || launchProviderId === 'chatgpt-web' || activeSessionKey || launchProviderState !== 'ready') {
+      return
+    }
     if (launchConfig?.models?.length || launchConfig?.modes?.length) return
     let alive = true
     uawRpc('config.get', { providerId: launchProviderId, targetId: launchTargetId })
@@ -790,15 +887,16 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     if (creating) return
     setCreating(true)
     setSessionError('')
+    const isWebBridge = launchProviderId === 'chatgpt-web'
     try {
       const created = await uawRpc('sessions.create', {
         providerId: launchProviderId,
-        targetId: launchTargetId,
-        cwd: launchCwd,
-        model: launchModel || undefined,
-        effort: launchEffort || undefined,
-        mode: launchMode || undefined,
-        sandbox: launchSandbox || undefined,
+        targetId: isWebBridge ? 'local' : launchTargetId,
+        cwd: isWebBridge ? '' : launchCwd,
+        model: isWebBridge ? webDraftConfig?.current?.model : launchModel || undefined,
+        effort: isWebBridge ? webDraftConfig?.current?.effort : launchEffort || undefined,
+        mode: isWebBridge ? undefined : launchMode || undefined,
+        sandbox: isWebBridge ? undefined : launchSandbox || undefined,
       })
       setActiveSessionKey(created.sessionKey)
       setActiveSession(created)
@@ -808,9 +906,9 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
         await uawRpc('turns.send', {
           sessionKey: created.sessionKey,
           ...initialPayload,
-          model: launchModel || undefined,
-          effort: launchEffort || undefined,
-          mode: launchMode || undefined,
+          model: isWebBridge ? webDraftConfig?.current?.model : launchModel || undefined,
+          effort: isWebBridge ? webDraftConfig?.current?.effort : launchEffort || undefined,
+          mode: isWebBridge ? undefined : launchMode || undefined,
         })
       }
     } catch (err) {
@@ -884,10 +982,12 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   const handleArchiveSession = useCallback(
     async (sessionKey, archived) => {
       const nextArchived = Boolean(archived)
+      try {
+        await uawRpc('sessions.updateMeta', { sessionKey, archived: nextArchived })
+      } catch (err) { setSessionError(err.message); return }
       setSessions((prev) =>
         prev.map((s) => (s.sessionKey === sessionKey ? { ...s, archived: nextArchived } : s)),
       )
-      await uawRpc('sessions.updateMeta', { sessionKey, archived: nextArchived })
       if (nextArchived && activeSessionKeyRef.current === sessionKey) {
         setActiveSessionKey('')
         setActiveSession(null)
@@ -896,6 +996,20 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     },
     [],
   )
+
+  const handleDeleteChat = useCallback(async session => {
+    setDeleting(true)
+    try {
+      await uawRpc('chatgpt.delete', { sessionKey: session.sessionKey })
+      setSessions(prev => prev.filter(s => s.sessionKey !== session.sessionKey))
+      if (activeSessionKeyRef.current === session.sessionKey) {
+        setActiveSessionKey('')
+        setActiveSession(null)
+        try { sessionStorage.removeItem('uaw.activeSession') } catch {}
+      }
+    } catch (err) { setSessionError(err.message) }
+    finally { setDeleting(false); setDeleteTarget(null) }
+  }, [])
 
   const handleAddWorkspace = useCallback(async (path) => {
     const res = await uawRpc('workspaces.add', { path })
@@ -936,12 +1050,103 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     }
   }, [])
 
+  const handleRefreshCompanion = useCallback(async () => {
+    try {
+      const [info, logRes] = await Promise.all([
+        uawGetCompanionInfo(),
+        uawGetConsultLog({ limit: 50 }).catch(() => null),
+      ])
+      if (info) setCompanionInfo(info)
+      if (Array.isArray(logRes?.items)) setConsultLog(logRes.items)
+      return info
+    } catch {
+      return null
+    }
+  }, [])
+
+  const handleImportChatGpt = useCallback(
+    async (payload) => {
+      const res = await uawImportChatGpt(payload)
+      void handleRefreshCompanion()
+      const importedKey = res?.session?.sessionKey || res?.synced?.[0]?.sessionKey
+      if (importedKey) {
+        setSettingsOpen(false)
+        void openSession(importedKey)
+      }
+      return res
+    },
+    [handleRefreshCompanion, openSession],
+  )
+
+  const focusComposerInput = useCallback(() => {
+    setTimeout(() => {
+      const el = document.querySelector('.uaw-composer-input')
+      if (el && typeof el.focus === 'function') {
+        el.focus()
+        try {
+          el.selectionStart = el.value.length
+          el.selectionEnd = el.value.length
+        } catch {}
+      }
+    }, 40)
+  }, [])
+
+  const handleApplyConsultPrompt = useCallback(
+    (text) => {
+      const next = String(text || '')
+      setConsultModalOpen(false)
+      if (activeSessionKeyRef.current && !isActiveReadOnly) {
+        setDrafts((prev) => ({ ...prev, [activeSessionKeyRef.current]: next }))
+      } else {
+        if (isActiveReadOnly) {
+          setActiveSessionKey('')
+          setActiveSession(null)
+          try { sessionStorage.removeItem('uaw.activeSession') } catch {}
+        }
+        setLaunchPrompt(next)
+      }
+      focusComposerInput()
+    },
+    [isActiveReadOnly, focusComposerInput],
+  )
+
+  const handleSendConsultPrompt = async (text) => {
+    const clean = String(text || '').trim()
+    setConsultModalOpen(false)
+    if (!clean) return
+    if (activeSessionKeyRef.current && !isActiveReadOnly) {
+      const key = activeSessionKeyRef.current
+      setDrafts((prev) => ({ ...prev, [key]: '' }))
+      await uawRpc('turns.send', { sessionKey: key, text: clean })
+    } else {
+      if (isActiveReadOnly) {
+        setActiveSessionKey('')
+        setActiveSession(null)
+        try { sessionStorage.removeItem('uaw.activeSession') } catch {}
+      }
+      await handleLaunchNewSession({ text: clean })
+    }
+  }
+
   const activeTarget = targetMap.get(currentTargetId)
   const activeTargetName = activeTarget?.name || currentTargetId
   const heroTarget = targetMap.get(launchTargetId)
-  const heroBadgeText =
-    activeProviderMeta?.status?.account?.planType ||
-    (activeProviderMeta?.status?.state === 'ready' ? '原生就绪' : activeProviderMeta?.protocol || '原生接入')
+  const isHeroChatGptWeb = launchProviderId === 'chatgpt-web'
+  const heroChatGptOnline = Boolean(
+    activeProviderMeta?.status?.bridgeConnected ?? companionInfo?.bridgeConnected,
+  )
+  const heroChatGptTabs =
+    typeof activeProviderMeta?.status?.openTabCount === 'number'
+      ? activeProviderMeta.status.openTabCount
+      : typeof companionInfo?.openTabCount === 'number'
+        ? companionInfo.openTabCount
+        : 0
+  const heroBadgeText = isHeroChatGptWeb
+    ? heroChatGptOnline
+      ? '双向桥接在线'
+      : '等待扩展连接'
+    : activeProviderMeta?.status?.account?.planType ||
+      (activeProviderMeta?.status?.state === 'ready' ? '原生就绪' : activeProviderMeta?.protocol || '原生接入')
 
   const launchCwdChoices = useMemo(() => {
     const norm = (p) => String(p || '').trim().replace(/\/+$/, '')
@@ -1118,6 +1323,19 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
             onChange={updateDetailMode}
           />
 
+          {runnableProviders.length > 0 && (
+            <button
+              type="button"
+              className="uaw-ghost-icon"
+              data-uaw-topbar-consult
+              title="跨 Agent 优化 Prompt / 咨询（支持引用 ChatGPT 网页讨论）"
+              aria-label="跨 Agent 优化 Prompt / 咨询"
+              onClick={() => setConsultModalOpen(true)}
+            >
+              <WandIcon size={15} />
+            </button>
+          )}
+
           {activeSession && activeProviderMeta?.capabilities?.sessionFork && (
             <button
               type="button"
@@ -1157,7 +1375,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               type="button"
               className="uaw-ghost-btn"
               title="保持原会话不变，将上下文交接到另一个 Agent 运行时"
-              onClick={() => setHandoffSource(activeSession)}
+              onClick={() => openHandoffFor(activeSession, '')}
             >
               <SwapIcon size={14} />
               <span>迁移 Agent</span>
@@ -1234,6 +1452,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               onPinSession={handlePinSession}
               onRenameSession={handleRenameSession}
               onArchiveSession={handleArchiveSession}
+              onDeleteChat={setDeleteTarget}
               onForkSession={async (key) => {
                 setActiveBotStudioId('')
                 const forked = await uawRpc('sessions.fork', { sessionKey: key })
@@ -1263,14 +1482,15 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                 }
               }}
               onOpenCreateBot={() => setCreateBotOpen(true)}
-              onOpenHandoff={(s) => setHandoffSource(s)}
-              onHandoffSession={(s) => setHandoffSource(s)}
+              onOpenHandoff={(s) => openHandoffFor(s, '')}
+              onHandoffSession={(s) => openHandoffFor(s, '')}
               onAddWorkspace={handleAddWorkspace}
               onRemoveWorkspace={handleRemoveWorkspace}
               onRestoreWorkspace={handleRestoreWorkspace}
               onOpenTargets={() => setTargetsModalOpen(true)}
+              onOpenBridgeSettings={() => openSettings('bridge')}
               onOpenInspector={() => openSettings('runtimes')}
-              onOpenSettings={() => openSettings('runtimes')}
+              onOpenSettings={(tab) => openSettings(typeof tab === 'string' && tab ? tab : 'runtimes')}
               onRefreshAll={() => void loadBootstrap({ refresh: true })}
             />
             <div
@@ -1358,17 +1578,21 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
 
                     {heroPicker === 'agent' && (
                       <div className="uaw-menu-pop uaw-picker-pop" role="listbox" aria-label="选择 Agent 运行时">
-                        <div className="uaw-menu-group-label">原生 Agent 运行时</div>
+                        <div className="uaw-menu-group-label">Agent 运行时</div>
                         {providers.map((p) => {
                           const selected = launchProviderId === p.id
                           const pct = primaryQuotaPct(p)
                           const st = p.status?.state || 'unavailable'
+                          const isWeb = p.id === 'chatgpt-web'
+                          const webOnline = Boolean(p.status?.bridgeConnected)
+                          const webTabs = typeof p.status?.openTabCount === 'number' ? p.status.openTabCount : 0
                           return (
                             <button
                               key={p.id}
                               type="button"
                               role="option"
                               aria-selected={selected}
+                              data-agent-option={p.id}
                               className={'uaw-menu-item uaw-agent-option' + (selected ? ' is-selected' : '')}
                               onClick={() => {
                                 setLaunchProviderId(p.id)
@@ -1379,19 +1603,61 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                               <div className="uaw-menu-item-copy">
                                 <strong>{p.name}</strong>
                                 <small>
-                                  {p.status?.account?.planType || (st === 'ready' ? '已就绪' : '未连接')}
-                                  {pct !== null ? ` · 剩余 ${pct}%` : ''}
+                                  {isWeb
+                                    ? webOnline
+                                      ? `双向桥接在线${webTabs > 0 ? ` · ${webTabs} 个标签页` : ''}`
+                                      : '等待 Chrome v0.4.0 扩展连接'
+                                    : `${p.status?.account?.planType || (st === 'ready' ? '已就绪' : '未连接')}${pct !== null ? ` · 剩余 ${pct}%` : ''}`}
                                 </small>
                               </div>
                               {selected && <CheckIcon size={14} className="uaw-menu-check" />}
                             </button>
                           )
                         })}
+                        <div className="uaw-menu-sep" />
+                        <button
+                          type="button"
+                          className="uaw-menu-item uaw-menu-action"
+                          onClick={() => {
+                            setHeroPicker('')
+                            openSettings('bridge')
+                          }}
+                        >
+                          <GlobeIcon size={14} />
+                          <span>配置或手动导入 ChatGPT 网页…</span>
+                        </button>
                       </div>
                     )}
                   </div>
 
-                  {/* 2. Workspace Directory / Workspace-less Chat / Git Worktree / Execution Host Picker */}
+                  {/* 2. Workspace Directory Picker OR Chrome Web Bridge Status Pill for ChatGPT Web */}
+                  {isHeroChatGptWeb ? (
+                    <>
+                      <span className="uaw-hero-web-pill" data-uaw-hero-web-context>
+                        <GlobeIcon size={13} />
+                        <span>Chrome 网页会话（无需本地目录）</span>
+                      </span>
+                      <button
+                        type="button"
+                        className={
+                          'uaw-hero-web-pill is-clickable ' +
+                          (heroChatGptOnline ? 'is-online' : 'is-offline')
+                        }
+                        data-uaw-hero-bridge-status={heroChatGptOnline ? 'online' : 'offline'}
+                        title="点击打开「协作与扩展」设置查看连接状态与配置"
+                        onClick={() => openSettings('bridge')}
+                      >
+                        <span className={'uaw-dot ' + (heroChatGptOnline ? 'is-ready' : 'is-degraded')} />
+                        <span>
+                          {heroChatGptOnline
+                            ? heroChatGptTabs > 0
+                              ? `扩展已在线 · ${heroChatGptTabs} 个标签页`
+                              : '扩展已在线 · 发送时自动打开'
+                            : '扩展未连接 · 点此配置'}
+                        </span>
+                      </button>
+                    </>
+                  ) : (
                   <div className="uaw-picker-wrap uaw-hero-ws-group">
                     <button
                       type="button"
@@ -1534,6 +1800,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                       </div>
                     )}
                   </div>
+                  )}
                 </div>
 
                 {sessionError && <div className="uaw-notice is-error uaw-hero-alert">{sessionError}</div>}
@@ -1543,15 +1810,17 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                   variant="hero"
                   providerMeta={activeProviderMeta}
                   session={{
-                    cwd: launchCwd,
-                    targetId: launchTargetId,
+                    providerId: launchProviderId,
+                    cwd: isHeroChatGptWeb ? '' : launchCwd,
+                    targetId: isHeroChatGptWeb ? 'local' : launchTargetId,
                     status: creating ? 'running' : 'idle',
                     model: launchModel,
                     effort: launchEffort,
                     mode: launchMode,
                     commands: [],
                   }}
-                  config={launchConfig}
+                  config={isHeroChatGptWeb ? webDraftConfig : launchConfig}
+                  onWebConfigApplied={setWebDraftConfig}
                   selectedModel={launchModel}
                   selectedEffort={launchEffort}
                   selectedMode={launchMode}
@@ -1564,6 +1833,9 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                     if (sandbox !== undefined) setLaunchSandbox(sandbox)
                     if (mode !== undefined) setLaunchMode(mode)
                   }}
+                  onOpenConsult={() => setConsultModalOpen(true)}
+                  onOpenBridgeSettings={() => openSettings('bridge')}
+                  consultAvailable={runnableProviders.length > 0}
                   draftText={launchPrompt}
                   onDraftChange={setLaunchPrompt}
                   disabled={creating || activeProviderMeta?.status?.state === 'unavailable'}
@@ -1640,6 +1912,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                   pendingRequests={sessionPendingRequests}
                   onOpenFile={handleOpenFile}
                   onJumpSession={(key) => void openSession(key)}
+                  onOpenHandoff={(s, preferredTarget) => openHandoffFor(s, preferredTarget || '')}
                   onRespondApproval={async (requestId, decision) => {
                     await uawRpc('approvals.respond', { requestId, decision })
                   }}
@@ -1670,16 +1943,25 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                       if (patch?.mode !== undefined) next.mode = patch.mode
                       if (Object.keys(next).length) void handleSessionConfigChange(next)
                     }}
+                    onOpenConsult={() => setConsultModalOpen(true)}
+                    onOpenBridgeSettings={() => openSettings('bridge')}
+                    consultAvailable={runnableProviders.length > 0}
                     draftText={drafts[activeSessionKey] || ''}
                     onDraftChange={(val) =>
                       setDrafts((prev) => ({ ...prev, [activeSessionKey]: val }))
                     }
                     disabled={!activeSession || sessionLoading}
                     onSend={async (payload) => {
-                      await uawRpc('turns.send', {
-                        sessionKey: activeSessionKey,
-                        ...payload,
-                      })
+                      setSessionError('')
+                      try {
+                        await uawRpc('turns.send', {
+                          sessionKey: activeSessionKey,
+                          ...payload,
+                        })
+                      } catch (err) {
+                        setSessionError(err.message)
+                        throw err
+                      }
                     }}
                     onSteer={async (payload) => {
                       await uawRpc('turns.steer', {
@@ -1694,22 +1976,30 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                   <button
                     type="button"
                     className="uaw-composer-caption"
-                    title="点击打开工作台设置查看运行时、配额与诊断"
-                    onClick={() => openSettings('runtimes')}
+                    title="点击打开工作台设置查看运行时、配额与扩展桥接"
+                    onClick={() => openSettings(activeSession?.providerId === 'chatgpt-web' ? 'bridge' : 'runtimes')}
                   >
                     <span>{activeProviderMeta?.name || activeSession?.providerId}</span>
                     <span>·</span>
-                    <span>{activeTargetName}</span>
-                    {activeSession?.worktreePath || activeSession?.cwd ? (
-                      <>
-                        <span>·</span>
-                        <span>{shortCwd(activeSession.worktreePath || activeSession.cwd)}</span>
-                      </>
-                    ) : (
-                      <>
-                        <span>·</span>
-                        <span>无工作区</span>
-                      </>
+                    <span>
+                      {activeSession?.providerId === 'chatgpt-web'
+                        ? activeProviderMeta?.status?.bridgeConnected
+                          ? 'Chrome 双向桥接在线'
+                          : 'Chrome 扩展未连接'
+                        : activeTargetName}
+                    </span>
+                    {activeSession?.providerId !== 'chatgpt-web' && (
+                      activeSession?.worktreePath || activeSession?.cwd ? (
+                        <>
+                          <span>·</span>
+                          <span>{shortCwd(activeSession.worktreePath || activeSession.cwd)}</span>
+                        </>
+                      ) : (
+                        <>
+                          <span>·</span>
+                          <span>无工作区</span>
+                        </>
+                      )
                     )}
                     {activeSession?.usage?.totalTokens > 0 && (
                       <>
@@ -1773,7 +2063,19 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
         )}
       </div>
 
-      {/* Dedicated Workspace Settings Modal (Runtimes, Quotas, Display, Sync, Capabilities, Diagnostics) */}
+      {/* Dedicated Workspace Settings Modal (Runtimes, Quotas, Display, Sync, Capabilities, Diagnostics, Bridge) */}
+      {deleteTarget && <dialog ref={deleteDialog} className="uaw-delete-dialog" aria-labelledby="uaw-delete-title"
+        onCancel={e => { e.preventDefault(); if (!deleting) setDeleteTarget(null) }}>
+        <h3 id="uaw-delete-title">删除「{deleteTarget.title}」？</h3>
+        <p>{deleteTarget.externalUrl?.includes('/c/')
+          ? '将同时从 ChatGPT 网页和工作台永久删除此对话。关联的定时任务会暂停。'
+          : '将从工作台永久删除此对话。'}此操作无法撤销。</p>
+        <div className="uaw-delete-actions">
+          <button type="button" className="uaw-btn" autoFocus disabled={deleting} onClick={() => setDeleteTarget(null)}>取消</button>
+          <button type="button" className="uaw-btn uaw-btn-danger" disabled={deleting}
+            onClick={() => void handleDeleteChat(deleteTarget)}>{deleting ? '正在删除…' : '永久删除'}</button>
+        </div>
+      </dialog>}
       <UawSettingsModal
         open={settingsOpen}
         initialTab={settingsTab}
@@ -1784,6 +2086,8 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
         sseStatus={sseStatus}
         detailMode={detailMode}
         hiddenWorkspaces={hiddenWorkspaces}
+        companionInfo={companionInfo}
+        consultLog={consultLog}
         onDetailModeChange={updateDetailMode}
         onRefreshStatus={async (pid) => {
           const st = await uawRpc('providers.status', { providerId: pid, targetId: currentTargetId })
@@ -1794,6 +2098,12 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
           if (q) setProviders((prev) => prev.map((p) => (p.id === pid ? { ...p, quota: q } : p)))
         }}
         onLoadDiagnostics={handleLoadDiagnostics}
+        onRefreshCompanion={handleRefreshCompanion}
+        onImportChatGpt={handleImportChatGpt}
+        onOpenConsult={() => {
+          setSettingsOpen(false)
+          setConsultModalOpen(true)
+        }}
         onOpenTargets={() => {
           setSettingsOpen(false)
           setTargetsModalOpen(true)
@@ -1802,13 +2112,31 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
         onClose={() => setSettingsOpen(false)}
       />
 
+      {/* Cross-Agent Prompt Optimizer & Consultation Modal */}
+      <UawConsultModal
+        open={consultModalOpen}
+        draftText={activeSessionKey && !isActiveReadOnly ? (drafts[activeSessionKey] || '') : launchPrompt}
+        currentProviderId={activeSession && !isActiveReadOnly ? activeSession.providerId : launchProviderId}
+        currentSessionKey={activeSessionKey && !isActiveReadOnly ? activeSessionKey : ''}
+        cwd={currentCwd}
+        providers={providers}
+        chatgptSessions={chatgptSessions}
+        onApplyPrompt={handleApplyConsultPrompt}
+        onSendPrompt={handleSendConsultPrompt}
+        onClose={() => setConsultModalOpen(false)}
+      />
+
       {/* Modals */}
       <HandoffModal
         open={Boolean(handoffSource)}
         sourceSession={handoffSource}
+        initialTargetProviderId={handoffTargetProvider}
         providers={providers}
         targets={targets}
-        onClose={() => setHandoffSource(null)}
+        onClose={() => {
+          setHandoffSource(null)
+          setHandoffTargetProvider('')
+        }}
         onCompleted={(res) => {
           if (res?.session) {
             setActiveSessionKey(res.session.sessionKey)

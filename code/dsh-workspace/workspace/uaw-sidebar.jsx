@@ -30,12 +30,14 @@ import {
   CopyIcon,
   CornerDownRightIcon,
   EditIcon,
+  ExternalLinkIcon,
   FlatListIcon,
   FolderIcon,
   FolderOpenIcon,
   ForkIcon,
   GitBranchIcon,
   HomeIcon,
+  GlobeIcon,
   LayersIcon,
   MoreHorizontalIcon,
   NewChatIcon,
@@ -209,6 +211,15 @@ function primaryQuotaPercent(quota) {
   const bucket = quota?.buckets?.[0]
   if (!bucket || typeof bucket.remainingPercent !== 'number') return null
   return Math.round(bucket.remainingPercent)
+}
+
+function isWebCompanionProvider(p) {
+  return Boolean(p && (p.id === 'chatgpt-web' || p.capabilities?.webCompanion || p.capabilities?.readOnly))
+}
+
+function isChatGptSession(s, providerMap) {
+  if (!s) return false
+  return s.providerId === 'chatgpt-web' || Boolean(providerMap?.get(s.providerId)?.capabilities?.webCompanion)
 }
 
 function countTreeSessions(node) {
@@ -1033,6 +1044,7 @@ export function UawSidebar({
   onPinSession,
   onRenameSession,
   onArchiveSession,
+  onDeleteChat,
   onForkSession,
   onCreateSubtopic,
   onCreateWorktree,
@@ -1050,9 +1062,14 @@ export function UawSidebar({
   onOpenTargets,
   onOpenInspector,
   onOpenSettings,
+  onOpenBridgeSettings,
   onRefreshAll,
 }) {
   const triggerHandoff = onHandoffSession || onOpenHandoff
+  const openBridgeSettings = useCallback(() => {
+    if (onOpenBridgeSettings) onOpenBridgeSettings()
+    else onOpenSettings?.('bridge')
+  }, [onOpenBridgeSettings, onOpenSettings])
 
   const [botsSectionOpen, setBotsSectionOpen] = useState(true)
   const [expandedBots, setExpandedBots] = useState({})
@@ -1193,6 +1210,15 @@ export function UawSidebar({
 
   const activeSessionsTotal = useMemo(() => effectiveSessions.filter((s) => !s.archived).length, [effectiveSessions])
 
+  const activeCountByProvider = useMemo(() => {
+    const map = new Map()
+    for (const s of effectiveSessions) {
+      if (s.archived) continue
+      map.set(s.providerId, (map.get(s.providerId) || 0) + 1)
+    }
+    return map
+  }, [effectiveSessions])
+
   const runningCount = useMemo(
     () =>
       effectiveSessions.filter(
@@ -1326,13 +1352,14 @@ export function UawSidebar({
         node.containsCurrentDescendant ||
         node.hasAttention ||
         node.hasPinned ||
-        node.hasPinnedDescendant
+        node.hasPinnedDescendant ||
+        (node.isWebCompanion && agentFilter === 'chatgpt-web')
       ) {
         return true
       }
       return defaultExpandedRootKeys.has(node.key)
     },
-    [expansionMap, defaultExpandedRootKeys],
+    [expansionMap, defaultExpandedRootKeys, agentFilter],
   )
 
   const toggleGroup = useCallback((node, currentlyExpanded) => {
@@ -1469,6 +1496,7 @@ export function UawSidebar({
       e.preventDefault()
       e.stopPropagation()
       const p = providerMap.get(s.providerId)
+      const isChatGpt = isChatGptSession(s, providerMap)
       const items = [
         {
           id: 'pin',
@@ -1564,6 +1592,25 @@ export function UawSidebar({
         }
       }
 
+      if (isChatGpt) items.push({
+        id: 'delete-chat', label: '删除会话…', danger: true, icon: <TrashMiniIcon size={14} />,
+        onSelect: () => void onDeleteChat?.(s),
+      })
+      if (isChatGpt && s.externalUrl) {
+        items.push({
+          id: 'open-external',
+          label: '在 ChatGPT 网页打开 ↗',
+          icon: <ExternalLinkIcon size={14} />,
+          onSelect: () => {
+            try {
+              window.open(s.externalUrl, '_blank', 'noopener,noreferrer')
+            } catch {
+              // ignore popup errors
+            }
+          },
+        })
+      }
+
       if (p?.capabilities?.sessionFork && onForkSession) {
         items.push({
           id: 'fork',
@@ -1590,7 +1637,20 @@ export function UawSidebar({
             if (ok) showToast('已复制会话标题')
           },
         },
-        {
+      )
+
+      if (isChatGpt && s.externalUrl) {
+        items.push({
+          id: 'copy-url',
+          label: '复制会话链接',
+          icon: <CopyIcon size={14} />,
+          onSelect: async () => {
+            const ok = await copyTextToClipboard(s.externalUrl)
+            if (ok) showToast('已复制 ChatGPT 会话链接')
+          },
+        })
+      } else {
+        items.push({
           id: 'copy-cwd',
           label: '复制工作目录',
           icon: <CopyIcon size={14} />,
@@ -1599,8 +1659,8 @@ export function UawSidebar({
             const ok = await copyTextToClipboard(s.cwd)
             if (ok) showToast('已复制工作目录')
           },
-        },
-      )
+        })
+      }
 
       setContextMenu({
         x: e.clientX,
@@ -1614,6 +1674,7 @@ export function UawSidebar({
       providerMap,
       handlePinSession,
       onArchiveSession,
+      onDeleteChat,
       onForkSession,
       onCreateSubtopic,
       onBindSessionWorktree,
@@ -1630,6 +1691,46 @@ export function UawSidebar({
       if (typeof eventOrCoords?.preventDefault === 'function') {
         eventOrCoords.preventDefault()
         eventOrCoords.stopPropagation()
+      }
+      if (node.isWebCompanion && groupBy !== 'agent') {
+        const companionOnline = Boolean(providerMap.get('chatgpt-web')?.status?.bridgeConnected)
+        const companionItems = []
+        if (companionOnline) {
+          companionItems.push({
+            id: 'new-chatgpt-session',
+            label: '新建 ChatGPT 网页对话',
+            icon: <NewChatIcon size={14} />,
+            onSelect: () => onStartNew?.('chatgpt-web'),
+          })
+        }
+        companionItems.push(
+          {
+            id: 'sync-chatgpt',
+            label: companionOnline ? '同步与 Chrome 扩展设置…' : '连接 Chrome v0.4.0 扩展 / 导入会话…',
+            icon: <PlusIcon size={14} />,
+            onSelect: () => openBridgeSettings(),
+          },
+          {
+            id: 'open-chatgpt',
+            label: '在浏览器中打开 ChatGPT ↗',
+            icon: <ExternalLinkIcon size={14} />,
+            onSelect: () => {
+              try {
+                window.open('https://chatgpt.com/', '_blank', 'noopener,noreferrer')
+              } catch {
+                // ignore popup errors
+              }
+            },
+          },
+        )
+        setContextMenu({
+          x: eventOrCoords.clientX,
+          y: eventOrCoords.clientY,
+          targetKey: node.key,
+          ariaLabel: `网页伴随操作：${node.label}`,
+          items: companionItems,
+        })
+        return
       }
       if (node.isUngrouped || groupBy === 'agent' || !node.cwd) return
 
@@ -1686,7 +1787,7 @@ export function UawSidebar({
         items,
       })
     },
-    [groupBy, toggleGroup, onStartNewInProject, showToast, handleRemoveWorkspace],
+    [groupBy, providerMap, toggleGroup, onStartNew, onStartNewInProject, showToast, handleRemoveWorkspace, openBridgeSettings],
   )
 
   const commitProjectDrop = useCallback((sourceKey, targetKey, half, siblings) => {
@@ -1735,7 +1836,8 @@ export function UawSidebar({
     const isRunning = s.status === 'running'
     const isPinned = Boolean(s.pinned) && !s.archived
     const isContextOpen = contextMenu?.targetKey === s.sessionKey
-    const badge = p?.badge || s.providerId.slice(0, 3).toUpperCase()
+    const isChatGpt = isChatGptSession(s, providerMap)
+    const badge = isChatGpt ? 'GPT' : p?.badge || s.providerId.slice(0, 3).toUpperCase()
     const abbrCwd = s.cwd ? abbreviateHomePath(s.cwd, homeDir) : ''
     const hasSubtopics = Boolean(subtopicNode && subtopicNode.children?.length > 0)
     const subtopicsOpen = hasSubtopics
@@ -1893,7 +1995,7 @@ export function UawSidebar({
                   <PinIcon size={11} className="uaw-pin-ic is-pinned" />
                 </span>
               )}
-              {agentFilter === 'all' && !isChildSubtopic && <span className="uaw-session-badge">{badge}</span>}
+              {agentFilter === 'all' && !isChildSubtopic && <span className={'uaw-session-badge' + (isChatGpt ? ' is-gpt' : '')}>{badge}</span>}
               <span className="uaw-session-time">{formatRelativeTime(s.updatedAt || s.createdAt)}</span>
             </span>
           </button>
@@ -2017,6 +2119,7 @@ export function UawSidebar({
           className={
             'uaw-project-row' +
             (expanded ? ' is-expanded' : '') +
+            (node.isWebCompanion ? ' is-web-companion' : '') +
             (isContextOpen ? ' is-context-open' : '')
           }
           role="treeitem"
@@ -2038,7 +2141,13 @@ export function UawSidebar({
             })
           }}
           onDragEnd={() => setDragProject(null)}
-          title={`${node.displayPath || node.label}${canDragProject ? '（右键管理工作区 · 可拖拽排序）' : ''}`}
+          title={
+            node.isWebCompanion
+              ? providerMap.get('chatgpt-web')?.status?.bridgeConnected
+                ? `${node.label}（双向桥接在线 · 可直接发消息与同步）`
+                : `${node.label}（Chrome 扩展未连接 · 右键配置或导入）`
+              : `${node.displayPath || node.label}${canDragProject ? '（右键管理工作区 · 可拖拽排序）' : ''}`
+          }
           onClick={() => toggleGroup(node, expanded)}
           onKeyDown={(e) => {
             if (e.target !== e.currentTarget) return
@@ -2048,9 +2157,18 @@ export function UawSidebar({
             }
           }}
         >
-          <span className={'uaw-project-slot uaw-project-folder' + (activeFolder ? ' is-active' : '')} aria-hidden="true">
+          <span
+            className={
+              'uaw-project-slot uaw-project-folder' +
+              (activeFolder ? ' is-active' : '') +
+              (node.isWebCompanion ? ' is-web-companion' : '')
+            }
+            aria-hidden="true"
+          >
             {isAgentGroup ? (
               <RuntimeMark providerId={node.key.replace(/^agent:/, '')} size={15} />
+            ) : node.isWebCompanion ? (
+              <GlobeIcon size={15} />
             ) : expanded ? (
               <FolderOpenIcon size={15} />
             ) : (
@@ -2072,7 +2190,38 @@ export function UawSidebar({
             <span className="uaw-project-count">{totalCount}</span>
           </span>
 
-          {!node.isUngrouped && !isAgentGroup && node.cwd && (
+          {node.isWebCompanion && !isAgentGroup ? (
+            <span className="uaw-project-actions" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                className="uaw-project-new-btn"
+                data-uaw-project-bridge=""
+                title={
+                  providerMap.get('chatgpt-web')?.status?.bridgeConnected
+                    ? '新建 ChatGPT 网页对话'
+                    : '连接 Chrome v0.4.0 伴随扩展或导入会话'
+                }
+                aria-label={
+                  providerMap.get('chatgpt-web')?.status?.bridgeConnected
+                    ? '新建 ChatGPT 网页对话'
+                    : '连接 Chrome 伴随扩展或导入会话'
+                }
+                onClick={() => {
+                  if (providerMap.get('chatgpt-web')?.status?.bridgeConnected) {
+                    onStartNew?.('chatgpt-web')
+                  } else {
+                    openBridgeSettings()
+                  }
+                }}
+              >
+                {providerMap.get('chatgpt-web')?.status?.bridgeConnected ? (
+                  <NewChatIcon size={14} />
+                ) : (
+                  <PlusIcon size={14} />
+                )}
+              </button>
+            </span>
+          ) : !node.isUngrouped && !isAgentGroup && node.cwd ? (
             <span className="uaw-project-actions" onClick={(e) => e.stopPropagation()}>
               <button
                 type="button"
@@ -2101,7 +2250,7 @@ export function UawSidebar({
                 <MoreHorizontalIcon size={14} />
               </button>
             </span>
-          )}
+          ) : null}
         </div>
 
         {/* Expanded Children: clearly indented beneath parent project with Worktrees & Sub-topics */}
@@ -2372,11 +2521,14 @@ export function UawSidebar({
         <button
           type="button"
           className="uaw-new-btn is-compact"
-          onClick={() =>
-            onStartNew?.(
-              agentFilter !== 'all' ? agentFilter : selectedNewProviderId || providers[0]?.id || 'codex',
-            )
-          }
+          onClick={() => {
+            const providerId = agentFilter === 'all' ? selectedNewProviderId || providers[0]?.id || 'codex' : agentFilter
+            if (providerId === 'chatgpt-web' && !providerMap.get(providerId)?.status?.bridgeConnected) {
+              openBridgeSettings()
+            } else {
+              onStartNew?.(providerId)
+            }
+          }}
         >
           <PlusCircleIcon size={15} />
           <span>新会话</span>
@@ -2400,14 +2552,21 @@ export function UawSidebar({
         <div className="uaw-rt-grid">
           {providers.map((p) => {
             const state = p.status?.state || 'unavailable'
-            const pct = primaryQuotaPercent(p.quota)
+            const isCompanion = isWebCompanionProvider(p)
+            const bridgeConnected = Boolean(p.status?.bridgeConnected)
+            const pct = isCompanion ? null : primaryQuotaPercent(p.quota)
+            const addLabel = isCompanion
+              ? (bridgeConnected ? '新建 ChatGPT 网页对话' : '配置或连接 Chrome 伴随扩展')
+              : `新建 ${p.name} 会话`
             const isFiltered = agentFilter === p.id
             return (
               <div
                 key={p.id}
                 data-runtime-id={p.id}
+                data-bridge-connected={isCompanion ? String(bridgeConnected) : undefined}
                 className={
                   'uaw-rt-chip uaw-rt-card' +
+                  (isCompanion ? ' is-web-companion' : '') +
                   (isFiltered ? ' is-active' : '') +
                   (state === 'unavailable' ? ' is-offline' : '')
                 }
@@ -2418,24 +2577,27 @@ export function UawSidebar({
                   title={`${p.name} · ${p.status?.account?.planType || (state === 'ready' ? '已就绪' : '未连接')}${pct !== null ? ` · 剩余配额 ${pct}%` : ''}（点击筛选）`}
                   onClick={() => {
                     setAgentFilter((cur) => (cur === p.id ? 'all' : p.id))
-                    if (!activeSessionKey) onStartNew?.(p.id)
+                    if (!activeSessionKey && (!isCompanion || bridgeConnected)) onStartNew?.(p.id)
                   }}
                 >
                   <RuntimeMark providerId={p.id} size={13} className="uaw-rt-chip-ic" />
                   <span className="uaw-rt-chip-name">{String(p.name || p.id).replace(/\s+CLI$/i, '')}</span>
                   <span className="uaw-rt-chip-meta">
                     <span className={'uaw-dot is-' + state} aria-hidden="true" />
-                    {pct !== null ? <span>{pct}%</span> : state !== 'ready' ? <span>离线</span> : null}
+                    {isCompanion ? <span>{bridgeConnected ? `${activeCountByProvider.get(p.id) || 0} 条` : '未连扩展'}</span> : pct !== null ? <span>{pct}%</span> : state !== 'ready' ? <span>离线</span> : null}
                   </span>
                 </button>
                 <button
                   type="button"
                   className="uaw-rt-chip-add"
-                  title={`新建 ${p.name} 会话`}
-                  aria-label={`新建 ${p.name} 会话`}
+                  data-uaw-new-chatgpt={isCompanion && bridgeConnected ? '' : undefined}
+                  data-uaw-open-bridge={isCompanion && !bridgeConnected ? '' : undefined}
+                  title={addLabel}
+                  aria-label={addLabel}
                   onClick={(e) => {
                     e.stopPropagation()
-                    onStartNew?.(p.id)
+                    if (isCompanion && !bridgeConnected) openBridgeSettings()
+                    else onStartNew?.(p.id)
                   }}
                 >
                   <PlusIcon size={12} />
@@ -2833,8 +2995,14 @@ export function UawSidebar({
             <div className="uaw-search-results">
               {filtered.slice(0, 40).map((s) => {
                 const p = providerMap.get(s.providerId)
+                const isChatGpt = isChatGptSession(s, providerMap)
                 const proj = canonicalProjectPath(s.cwd, homeDir)
-                const projLabel = proj ? proj.split('/').filter(Boolean).pop() : '未指定项目'
+                const projLabel = proj
+                  ? proj.split('/').filter(Boolean).pop()
+                  : isChatGpt
+                    ? p?.name || 'ChatGPT 网页'
+                    : '未指定项目'
+                const badge = isChatGpt ? 'GPT' : p?.badge || s.providerId
                 const isSelected = s.sessionKey === activeSessionKey
                 return (
                   <button
@@ -2857,7 +3025,7 @@ export function UawSidebar({
                     <span className="uaw-search-result-meta">
                       <span>{projLabel}</span>
                       <span>·</span>
-                      <span>{p?.badge || s.providerId}</span>
+                      <span className={isChatGpt ? 'uaw-session-badge is-gpt' : undefined}>{badge}</span>
                       <span>·</span>
                       <span>{formatRelativeTime(s.updatedAt || s.createdAt)}</span>
                     </span>
