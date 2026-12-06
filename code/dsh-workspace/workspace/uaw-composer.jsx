@@ -434,6 +434,7 @@ export function PermissionPicker({
 
 export function UawComposer({
   variant = 'docked', // 'hero' | 'docked'
+  compact = false,
   providerMeta,
   session,
   config = null,
@@ -460,6 +461,7 @@ export function UawComposer({
   onInterrupt,
   disabled = false,
   placeholder = '',
+  inputRef = null,
 }) {
   const [attachments, setAttachments] = useState([])
   const [references, setReferences] = useState([])
@@ -702,7 +704,7 @@ export function UawComposer({
 
   return (
     <div
-      className={'uaw-composer-card' + (variant === 'hero' ? ' is-hero' : '')}
+      className={'uaw-composer-card' + (variant === 'hero' ? ' is-hero' : '') + (compact ? ' is-compact' : '')}
       onDragOver={(e) => e.preventDefault()}
       onDrop={(e) => {
         e.preventDefault()
@@ -782,7 +784,12 @@ export function UawComposer({
       )}
 
       <textarea
-        ref={textareaRef}
+        ref={(el) => {
+          textareaRef.current = el
+          if (typeof inputRef === 'function') inputRef(el)
+          else if (inputRef && typeof inputRef === 'object') inputRef.current = el
+        }}
+        data-composer-input=""
         className="uaw-composer-input"
         rows={variant === 'hero' ? 2 : 1}
         disabled={disabled}

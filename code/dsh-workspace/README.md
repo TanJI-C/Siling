@@ -4,14 +4,16 @@
 
 在 macOS 上打开同目录的 `打开工作台.command`。也可以在此目录运行 `python3 launch.py`。启动器复用或启动本机 Library API（8787），从项目内已构建的 `code/deepseek-harness` 子模块启动专用 Web 实例（3081），并用 DSH 生成的入口打开默认浏览器。重开时使用同一启动器。DSH 源码在其他位置时，传入 `--dsh /path/to/deepseek-harness`。
 
-顶部导航栏左侧提供「普通对话 / Library / Agent 工作台 / 邮件」切换器，普通工作区、Library 工作区、Unified Agent Workspace 与邮件工作台可一键互切，并自动记住上次打开的工作区（跨刷新与新标签页生效，也支持 `?workspace=agents` / `?workspace=mail` 直达）。进入 Library、Agent 工作台或邮件工作台时自动隐藏 DSH 原生左侧栏以全宽展示内容，顶栏右侧提供「⚙ 设置」入口；切回「普通对话」即恢复完整 DSH 原生侧栏。点右下角的「研究助手」可打开论文库对话，窗口顶栏左侧内置「会话列表」抽屉按钮与「＋ 新建当前会话」快捷按钮，可在不离开 Library 的前提下浏览、搜索、置顶、重命名、归档和新建各模块（含单篇论文多讨论、论文库、日志、笔记、资讯、剪藏与自由对话）会话。可直接检索和勾选论文、阅读原文或进入比较。「研究动作」直接运行 DSH Agent，结果进入对应的主区视图。生成的阅读笔记和比较笔记均可先编辑、查看差异，再确认保存。Agent 使用 DSH 配置的提供商。
+顶部导航栏左侧以 **「Agent 工作台」为主底座**，后接 **「Library / 个人管家 / 邮件」** 等扩展工作区（唯一权威架构规范见 [AGENT_BASE_WORKSPACE_SPEC.md](../../docs/AGENT_BASE_WORKSPACE_SPEC.md)），支持一键互切并自动记住上次打开的工作区（跨刷新与新标签页生效，也支持 `?workspace=agents|library|personal|mail` 直达）。原「普通对话」已融入 `Agent 工作台` 的内置 `DSH` 运行时（`agent-plugins/dsh/index.mjs`，与 `Codex CLI`、`Antigravity CLI` 并列作为 `agent-hub` 标准插件）。所有扩展工作区（Library、个人管家、邮件）统一挂载可复用的 **`agent-chat-window/` 浮窗插件**：共享同一套窗口样式、最小化、右侧自动吸附停靠、自由拖动缩放与运行时/模型/推理强度/权限模式配置，各工作区仅声明专属快捷按钮与上下文；在任一扩展工作区调用 Agent Chat 产生的会话都会自动归入 `Agent 工作台` 的 Library 项目下并以来源徽章区分，并支持一键跳转到 `Agent 工作台` 查看完整 Inspector 或跨 Agent 交接（Handoff）。
 
 ## Unified Agent Workspace（统一多 Agent 工作台）
 
 「Agent 工作台」是独立的顶层工作区，将多个原生 Agent 产品作为独立的 Cordis 插件接入同一个前端入口（设计文档与 ADR 见 [UNIFIED_AGENT_WORKSPACE_DESIGN.md](../../docs/UNIFIED_AGENT_WORKSPACE_DESIGN.md)）：
 
 - **插件化架构（零侵入 `code/deepseek-harness` 子模块）**：
-  - `agent-hub/`（`unified-agent-hub` 插件）通过 Cordis `ctx.provide('agentHub', hub)` 提供统一服务与 `GET /api/uaw.events`（实时 SSE）、`POST /api/uaw.rpc`、`POST /api/uaw.upload`、`GET /api/uaw.asset` 路由。
+  - `agent-hub/`（`unified-agent-hub` 插件）通过 Cordis `ctx.provide('agentHub', hub)` 提供统一服务、`GET /api/uaw.events`（实时 SSE）、`POST /api/uaw.rpc`、`POST /api/uaw.upload`、`GET /api/uaw.asset` 路由以及跨运行时 `WorkspaceAdapter` + `workspace-bridge-cli.mjs` 桥接。
+  - `agent-plugins/dsh/`（`unified-agent-dsh` 插件）将 DeepSeek Harness 内置原生 Agent 封装为标准 Runtime 插件，直接复用全部 Library / 个人管家 / 邮件内置工具与上下文，并与 UAW 共用同一套模型/推理强度/沙箱/Plan 模式配置。
+  - `agent-chat-window/`（可复用 Agent Chat 浮窗插件）为 Library、个人管家、邮件及未来工作区提供统一的悬浮/吸附停靠/最小化/移动缩放窗口、工作区范围会话抽屉、声明式快捷按钮栏以及嵌入式 UAW 对话引擎。
   - `agent-plugins/codex/`（`unified-agent-codex` 插件）对接原生 `codex app-server` JSON-RPC 2.0（自动发现 `PATH` / VS Code 扩展 / ChatGPT.app 中的 `codex`），保留原生 `~/.codex` 认证、订阅配额与重置窗口、模型与 Reasoning Effort、审批/沙箱配置、全部历史线程及运行中 `turn/steer`。
   - `agent-plugins/antigravity/`（`unified-agent-antigravity` 插件）对接原生 `agy acp --stdio`（ACP JSON-RPC 2.0）与 `agy usage --json`，保留 Google 账号/订阅层级、多模型组实时配额、`model`/`thought_level`/`mode` 双向同步、原生 Slash 命令、图片附件及交互式权限审批。
   - 未来接入新的 Agent 运行时，只需新建一个 `export const inject = ['agentHub']` 的 Cordis 插件并实现 `agent-hub/contract.mjs` 契约，无需修改核心枢纽或前端。

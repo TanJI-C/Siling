@@ -1014,6 +1014,11 @@ export class CodexProvider {
       approvalPolicy: res?.approvalPolicy || mode || null,
       sandbox: res?.sandbox?.type || sandbox || null,
       activeTurnId: null,
+      cwd: thread.cwd || params.cwd || '',
+      title: thread.name || '新 Codex 会话',
+      createdAt: isoFromUnix(thread.createdAt) || new Date().toISOString(),
+      updatedAt: isoFromUnix(thread.updatedAt) || new Date().toISOString(),
+      gitInfo: thread.gitInfo || null,
     })
     const config = await this.getConfig(targetId, id)
     return {
@@ -1035,14 +1040,44 @@ export class CodexProvider {
 
   async loadSession(nativeSessionId, { targetId = 'local' } = {}) {
     const conn = await this._ensureConnection(targetId)
-    const res = await conn.rpc.request('thread/read', { threadId: nativeSessionId, includeTurns: true })
-    const thread = res?.thread || {}
     const tKey = this._threadKey(targetId, nativeSessionId)
+    let res = null
+    try {
+      res = await conn.rpc.request('thread/read', { threadId: nativeSessionId, includeTurns: true })
+    } catch (err) {
+      const msg = String(err?.message || '')
+      if (/list_turns|not materialized|before first user message|includeTurns|not supported/i.test(msg)) {
+        try {
+          res = await conn.rpc.request('thread/read', { threadId: nativeSessionId, includeTurns: false })
+        } catch {
+          const cached = this.threadState.get(tKey)
+          if (cached || conn.loadedThreads.has(nativeSessionId)) {
+            res = {
+              thread: {
+                id: nativeSessionId,
+                name: cached?.title || '新 Codex 会话',
+                cwd: cached?.cwd || '',
+                gitInfo: cached?.gitInfo || null,
+                turns: [],
+              },
+            }
+          } else {
+            throw err
+          }
+        }
+      } else {
+        throw err
+      }
+    }
+    const thread = res?.thread || {}
     const existing = this.threadState.get(tKey) || {}
     this.threadState.set(tKey, {
       ...existing,
       model: existing.model || thread.model || null,
       effort: existing.effort || thread.reasoningEffort || null,
+      cwd: thread.cwd || existing.cwd || '',
+      title: thread.name || existing.title || '',
+      gitInfo: thread.gitInfo || existing.gitInfo || null,
     })
 
     // Ensure thread is resumed in live app-server memory if not already loaded

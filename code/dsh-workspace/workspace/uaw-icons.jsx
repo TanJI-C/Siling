@@ -720,6 +720,14 @@ export function BellIcon(props) {
 }
 
 export function RuntimeMark({ providerId = '', size = 16, className = '' }) {
+  if (providerId === 'dsh') {
+    return (
+      <Svg size={size} className={className} strokeWidth={1.7}>
+        <circle cx="12" cy="12" r="8.5" />
+        <path d="M12 6.8 14 10l3.2 2-3.2 2-2 3.2-2-3.2-3.2-2 3.2-2 2-3.2Z" />
+      </Svg>
+    )
+  }
   if (providerId === 'codex') {
     return (
       <Svg size={size} className={className} strokeWidth={1.7}>

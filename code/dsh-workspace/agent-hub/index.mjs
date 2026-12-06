@@ -6,13 +6,38 @@
  * on DeepSeek Harness's native connection layer.
  */
 
-import { join } from 'node:path'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { CompanionServer } from './companion-server.mjs'
 import { AgentHub } from './hub.mjs'
 import { readUploadedAsset } from './workspace-fs.mjs'
 
 export const name = 'unified-agent-hub'
 export const inject = ['connection']
+
+function detectInitialOriginFromArgv() {
+  const idx = process.argv.indexOf('--port')
+  if (idx >= 0 && process.argv[idx + 1] && /^\d+$/.test(process.argv[idx + 1])) {
+    const hostIdx = process.argv.indexOf('--host')
+    const host = hostIdx >= 0 && process.argv[hostIdx + 1] ? process.argv[hostIdx + 1] : '127.0.0.1'
+    return `http://${host}:${process.argv[idx + 1]}`
+  }
+  return ''
+}
+
+async function writeBridgeDescriptor(hub, origin) {
+  if (!origin || !hub?.bridgeFile) return
+  if (hub.bridgeBaseUrl === origin) return
+  hub.bridgeBaseUrl = origin
+  try {
+    await mkdir(dirname(hub.bridgeFile), { recursive: true })
+    await writeFile(
+      hub.bridgeFile,
+      JSON.stringify({ baseUrl: origin, token: hub.bridgeToken, pid: process.pid, updatedAt: new Date().toISOString() }, null, 2),
+      { encoding: 'utf8', mode: 0o600 },
+    )
+  } catch {}
+}
 
 export async function apply(ctx, config = {}) {
   const defaultCwd = config.defaultCwd || config.root || process.cwd()
@@ -22,13 +47,14 @@ export async function apply(ctx, config = {}) {
 
   const hub = new AgentHub({ defaultCwd, dataDir, autoWarmup: true })
   await hub.init()
-
   const companion = new CompanionServer({ hub })
   hub.attachCompanionServer(companion)
   await companion.start().catch((err) => {
     hub.recordDiagnostic('companion', 'warn', `CompanionServer failed to start: ${err?.message || err}`)
   })
 
+  const initialOrigin = detectInitialOriginFromArgv()
+  if (initialOrigin) void writeBridgeDescriptor(hub, initialOrigin)
   ctx.provide('agentHub', hub)
 
   // Non-blocking background warmup on plugin startup so the first Agent Workspace
@@ -116,10 +142,46 @@ export async function apply(ctx, config = {}) {
     requestBody: 'buffered',
     async fetch(request) {
       try {
+        const origin = new URL(request.url).origin
+        if (origin && origin !== hub.bridgeBaseUrl) void writeBridgeDescriptor(hub, origin)
         const body = await request.json()
         const op = body?.op
         const result = await dispatchRpc(hub, op, body)
         return Response.json(result, { headers: { 'Cache-Control': 'no-store' } })
+      } catch (err) {
+        return Response.json(
+          { error: err?.message || String(err) },
+          { status: 400, headers: { 'Cache-Control': 'no-store' } },
+        )
+      }
+    },
+  })
+
+  // 2b. Loopback Workspace Bridge endpoint (`/api/uaw.workspace-bridge`)
+  // Allows external runtimes (Codex / Antigravity) to invoke registered workspace
+  // adapters via `workspace-bridge-cli.mjs` using the ephemeral per-process bearer token.
+  ctx.connection.fetch.register({
+    path: '/api/uaw.workspace-bridge',
+    methods: ['POST'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      try {
+        const auth = request.headers.get('authorization') || ''
+        if (auth && auth !== `Bearer ${hub.bridgeToken}`) {
+          return Response.json({ error: 'Invalid bridge token' }, { status: 403 })
+        }
+        const body = await request.json()
+        if (body?.op === 'context') {
+          const context = await hub.resolveWorkspaceContext(body)
+          return Response.json({ context }, { headers: { 'Cache-Control': 'no-store' } })
+        }
+        const result = await hub.executeWorkspaceAction({
+          workspace: body?.workspace,
+          action: body?.action,
+          args: body?.args || {},
+          sessionId: body?.sessionId || '',
+        })
+        return Response.json({ ok: true, result }, { headers: { 'Cache-Control': 'no-store' } })
       } catch (err) {
         return Response.json(
           { error: err?.message || String(err) },
@@ -191,13 +253,14 @@ async function dispatchRpc(hub, op, body = {}) {
       return hub.listAllSessions({
         providerId: body.providerId || null,
         targetId: body.targetId || 'local',
+        workspace: body.workspace || '',
         query: body.query || '',
         includeArchived: Boolean(body.includeArchived),
       })
     case 'sessions.create':
       return hub.createSession(body)
     case 'sessions.load':
-      return hub.loadSession(body.sessionKey, { cwd: body.cwd || '' })
+      return hub.loadSession(body.sessionKey, { cwd: body.cwd || '', optional: Boolean(body.optional) })
     case 'sessions.fork':
       return hub.forkSession(body.sessionKey, {
         turnId: body.turnId || null,
@@ -216,6 +279,8 @@ async function dispatchRpc(hub, op, body = {}) {
         pinned: body.pinned,
         title: body.title,
         archived: body.archived,
+        workspaceOrigin: body.workspaceOrigin,
+        tags: body.tags,
       })
     case 'sessions.bindWorktree':
       return hub.bindSessionWorktree({
@@ -224,6 +289,18 @@ async function dispatchRpc(hub, op, body = {}) {
         source: body.source || 'manual',
         dismissPath: body.dismissPath || '',
       })
+    case 'workspace.context':
+      return { context: await hub.resolveWorkspaceContext(body) }
+    case 'workspace.action':
+      return {
+        ok: true,
+        result: await hub.executeWorkspaceAction({
+          workspace: body.workspace,
+          action: body.action,
+          args: body.args || {},
+          sessionId: body.sessionId || '',
+        }),
+      }
     case 'workspaces.add':
       return hub.addWorkspace({ path: body.path })
     case 'workspaces.remove':

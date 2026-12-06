@@ -201,6 +201,7 @@ export function UawSettingsModal({
   onRefreshQuota,
   onLoadDiagnostics,
   onOpenTargets,
+  onOpenDshSettings,
   onRestoreWorkspace,
   onImportChatGpt,
   onRefreshCompanion,
@@ -538,6 +539,16 @@ export function UawSettingsModal({
           </nav>
 
           <div className="uaw-settings-nav-foot">
+            {onOpenDshSettings && (
+              <button
+                type="button"
+                className="uaw-btn-secondary"
+                style={{ width: '100%', marginBottom: 8, justifyContent: 'center', fontSize: 12 }}
+                onClick={onOpenDshSettings}
+              >
+                DSH 模型与外观设置 ↗
+              </button>
+            )}
             <div className="uaw-settings-sse-chip">
               <span
                 className={'uaw-dot ' + (sseStatus === 'connected' ? 'is-ready' : 'is-auth_required')}

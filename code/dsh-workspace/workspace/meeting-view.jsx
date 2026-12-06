@@ -1535,45 +1535,40 @@ export function MeetingView({
 
       {data && (
         <PrimaryConversation>
-          <div className="lw-context lw-context-compact">
-            <div className="lw-context-line">
-              <small className="lw-context-tag">会议语音</small>
-              <strong className="lw-context-title" title={meeting?.title || '会议语音助手'}>
-                {meeting
-                  ? `${meeting.title}${meeting.transcriptMeta ? ` · ${meeting.transcriptMeta.utteranceCount} 段` : ''}`
-                  : '会议语音助手'}
-              </strong>
-              <PromptPin id="meeting.minutes" label="会议纪要 Prompt" />
-            </div>
-          </div>
           <div ref={chatWrapRef} className="qc-primary-chat">
-            <div className="qc-quick-prompts" role="group" aria-label="快捷会议整理指令">
-              {QUICK_PROMPTS.map((qp) => (
-                <button
-                  key={qp.label}
-                  type="button"
-                  className="qc-prompt-chip"
-                  onClick={() => {
-                    if (!fillComposerInput(chatWrapRef.current, qp.text)) {
-                      navigator.clipboard?.writeText(qp.text).catch(() => {})
-                      setNotice('已复制提示词，请粘贴到下方输入框')
-                    }
-                  }}
-                >
-                  {qp.label}
-                </button>
-              ))}
-            </div>
             {chatSession ? (
               <AgentConversation
                 key={chatSession.id}
                 session={chatSession}
-                ctx={ctx}
-                SessionProvider={SessionProvider}
-                renderSlot={renderSlot}
+                workspaceOrigin={{
+                  workspace: 'library',
+                  module: 'meeting',
+                  label: 'Library · 会议',
+                  entityId: meeting?.id || '',
+                  entityTitle: meeting?.title || '会议语音',
+                }}
+                contextStrip={
+                  <div className="acw-ctx-row">
+                    <span className="acw-ctx-tag">会议语音</span>
+                    <span className="acw-ctx-text is-strong" title={meeting?.title || '会议语音助手'}>
+                      {meeting
+                        ? `${meeting.title}${meeting.transcriptMeta ? ` · ${meeting.transcriptMeta.utteranceCount} 段` : ''}`
+                        : '会议语音助手'}
+                    </span>
+                    <div className="acw-ctx-tools">
+                      <PromptPin id="meeting.minutes" label="会议纪要 Prompt" />
+                    </div>
+                  </div>
+                }
+                quickActions={QUICK_PROMPTS.map((qp, idx) => ({
+                  id: `meeting-qp-${idx}`,
+                  label: qp.label,
+                  mode: 'prefill',
+                  prompt: qp.text,
+                }))}
               />
             ) : (
-              <p className="lw-loading" role="status">
+              <p className="acw-loading" role="status">
                 {meeting ? '正在连接会议助手会话…' : '新建或选择一场会议后即可启用会议助手'}
               </p>
             )}

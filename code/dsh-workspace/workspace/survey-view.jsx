@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { PrimaryConversation } from './agent-workspace.jsx'
+import { AgentConversation, PrimaryConversation } from './agent-workspace.jsx'
 import { Markdown } from './markdown.jsx'
 import { PromptPin } from './prompt-inspector.jsx'
 import { SearchField } from './workbench.jsx'
@@ -1602,39 +1602,52 @@ export function SurveyView({
       </main>
 
       <PrimaryConversation>
-        <div className="lw-context lw-context-compact">
-          <div className="lw-context-line">
-            <small className="lw-context-tag">深度调研</small>
-            <strong
-              className="lw-context-title"
-              title={detail?.survey?.title || '新建或选择一份调研报告即可对话'}
-            >
-              {detail?.survey?.title || '新建或选择一份调研报告'}
-            </strong>
-            <PromptPin id="survey.chat" label="调研对话 Prompt" />
-          </div>
-          {selection && (
-            <div className="lw-context-quote" title={selection}>
-              <small>选区</small>
-              <span>
-                {selection.slice(0, 80)}
-                {selection.length > 80 ? '…' : ''}
-              </span>
-            </div>
-          )}
-        </div>
         <div className="lw-chat-body">
           {showCreator || !activeId ? (
-            <p className="lw-empty">先在左侧选择或创建一份调研主题，即可开启该调研专属的持续对话。</p>
-          ) : hold ? (
-            <SessionProvider session={hold}>{renderSlot('library.agent-chat', {})}</SessionProvider>
+            <p className="acw-loading">先在左侧选择或创建一份调研主题，即可开启该调研专属的持续对话。</p>
           ) : (
-            <p>
-              正在连接调研会话…{' '}
-              <button type="button" onClick={() => setSessionAttempt((n) => n + 1)}>
-                重试
-              </button>
-            </p>
+            <AgentConversation
+              key={'library-survey-' + activeId}
+              session={{ id: 'library-survey-' + activeId, root: folder || '' }}
+              workspaceOrigin={{
+                workspace: 'library',
+                module: 'survey',
+                label: 'Library · 调研',
+                entityId: activeId,
+                entityTitle: detail?.survey?.title || '',
+              }}
+              workspaceContext={{
+                workspace: 'library',
+                module: 'survey',
+                entityId: activeId,
+                entityTitle: detail?.survey?.title || '',
+              }}
+              contextStrip={
+                <>
+                  <div className="acw-ctx-row">
+                    <span className="acw-ctx-tag">深度调研</span>
+                    <span
+                      className="acw-ctx-text is-strong"
+                      title={detail?.survey?.title || '新建或选择一份调研报告即可对话'}
+                    >
+                      {detail?.survey?.title || '新建或选择一份调研报告'}
+                    </span>
+                    <div className="acw-ctx-tools">
+                      <PromptPin id="survey.chat" label="调研对话 Prompt" />
+                    </div>
+                  </div>
+                  {selection && (
+                    <div className="acw-ctx-subline" title={selection}>
+                      <span className="acw-ctx-tag">选区</span>
+                      <span>
+                        {selection.slice(0, 80)}
+                        {selection.length > 80 ? '…' : ''}
+                      </span>
+                    </div>
+                  )}
+                </>
+              }
+            />
           )}
         </div>
       </PrimaryConversation>

@@ -36,6 +36,7 @@ const cssEntry = [
   "@import './workspace/uaw-inspector-v2.css';",
   "@import './workspace/uaw-worktree-bots.css';",
   "@import './workspace/mail.css';",
+  "@import './agent-chat-window/agent-chat-window.css';",
 ].join('\n')
 
 const [cssResult, result] = await Promise.all([

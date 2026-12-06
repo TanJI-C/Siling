@@ -84,6 +84,8 @@ export async function uawRpc(op, payload = {}, signal = null) {
               ...(typeof data.pinned === 'boolean' ? { pinned: data.pinned } : {}),
               ...(typeof data.title === 'string' && data.title ? { title: data.title } : {}),
               ...(typeof data.archived === 'boolean' ? { archived: data.archived } : {}),
+              ...(data.workspaceOrigin !== undefined ? { workspaceOrigin: data.workspaceOrigin } : {}),
+              ...(Array.isArray(data.tags) ? { tags: data.tags } : {}),
             }
           : s,
       ),
@@ -92,6 +94,22 @@ export async function uawRpc(op, payload = {}, signal = null) {
     patchCachedBootstrap((prev) => ({
       ...prev,
       consultLog: [data.record, ...(prev.consultLog || []).filter((r) => r.id !== data.record.id)].slice(0, 20),
+    }))
+  } else if (op === 'sessions.create' && _bootstrapCache && data?.sessionKey) {
+    patchCachedBootstrap((prev) => {
+      const list = prev.sessions || []
+      const exists = list.some((s) => s.sessionKey === data.sessionKey)
+      return {
+        ...prev,
+        sessions: exists
+          ? list.map((s) => (s.sessionKey === data.sessionKey ? { ...s, ...data } : s))
+          : [data, ...list],
+      }
+    })
+  } else if (op === 'preferences.update' && _bootstrapCache && data?.preferences) {
+    patchCachedBootstrap((prev) => ({
+      ...prev,
+      preferences: { ...(prev.preferences || {}), ...data.preferences },
     }))
   }
 
@@ -191,6 +209,217 @@ export function connectUawStream({ sinceSeq = 0, onEvent, onStatus }) {
       es = null
     },
   }
+}
+
+// Shared single-connection SSE multiplexer so Agent Base + every mounted
+// AgentChatWindowPlugin share one EventSource and keep `_bootstrapCache` in sync.
+let _sharedStream = null
+let _sharedStreamStatus = 'connecting'
+const _sharedEventSubs = new Set()
+const _sharedStatusSubs = new Set()
+
+function _applyStreamEventToCache(ev) {
+  if (!_bootstrapCache || !ev) return
+  const { type, payload } = ev
+  if (type === 'provider.status' && payload?.providerId) {
+    patchCachedBootstrap((prev) => ({
+      ...prev,
+      providers: (prev.providers || []).map((p) =>
+        p.id === payload.providerId ? { ...p, status: payload.status } : p,
+      ),
+    }))
+  } else if (type === 'provider.quota' && payload?.providerId) {
+    patchCachedBootstrap((prev) => ({
+      ...prev,
+      providers: (prev.providers || []).map((p) =>
+        p.id === payload.providerId ? { ...p, quota: payload.quota } : p,
+      ),
+    }))
+  } else if (type === 'sessions.synced' && Array.isArray(payload?.sessions)) {
+    patchCachedBootstrap((prev) => ({ ...prev, sessions: payload.sessions }))
+  } else if (type === 'session.created' && payload?.session?.sessionKey) {
+    patchCachedBootstrap((prev) => {
+      const list = prev.sessions || []
+      const exists = list.some((s) => s.sessionKey === payload.session.sessionKey)
+      return {
+        ...prev,
+        sessions: exists
+          ? list.map((s) => (s.sessionKey === payload.session.sessionKey ? { ...s, ...payload.session } : s))
+          : [payload.session, ...list],
+      }
+    })
+  } else if (type === 'session.updated' && payload?.sessionKey && payload?.patch) {
+    patchCachedBootstrap((prev) => ({
+      ...prev,
+      sessions: (prev.sessions || []).map((s) =>
+        s.sessionKey === payload.sessionKey ? { ...s, ...payload.patch } : s,
+      ),
+    }))
+  } else if (type === 'interaction.requested' && payload?.request?.requestId) {
+    const req = payload.request
+    patchCachedBootstrap((prev) => ({
+      ...prev,
+      pendingRequests: [...(prev.pendingRequests || []).filter((r) => r.requestId !== req.requestId), req],
+    }))
+  } else if (type === 'interaction.resolved' && payload?.requestId) {
+    patchCachedBootstrap((prev) => ({
+      ...prev,
+      pendingRequests: (prev.pendingRequests || []).filter((r) => r.requestId !== payload.requestId),
+    }))
+  }
+}
+
+export function subscribeUawStream({ onEvent, onStatus } = {}) {
+  if (onEvent) _sharedEventSubs.add(onEvent)
+  if (onStatus) {
+    _sharedStatusSubs.add(onStatus)
+    onStatus(_sharedStreamStatus)
+  }
+  if (!_sharedStream) {
+    _sharedStream = connectUawStream({
+      sinceSeq: _bootstrapCache?.seq || 0,
+      onStatus(st) {
+        _sharedStreamStatus = st
+        for (const fn of _sharedStatusSubs) {
+          try { fn(st) } catch {}
+        }
+      },
+      onEvent(ev) {
+        _applyStreamEventToCache(ev)
+        for (const fn of _sharedEventSubs) {
+          try { fn(ev) } catch {}
+        }
+      },
+    })
+  }
+  return () => {
+    if (onEvent) _sharedEventSubs.delete(onEvent)
+    if (onStatus) _sharedStatusSubs.delete(onStatus)
+    if (_sharedEventSubs.size === 0 && _sharedStatusSubs.size === 0 && _sharedStream) {
+      _sharedStream.close()
+      _sharedStream = null
+      _sharedStreamStatus = 'connecting'
+    }
+  }
+}
+
+/**
+ * Shared live session event reducer used identically by both `UnifiedAgentWorkspace`
+ * and `AgentChatWindowPlugin`.
+ */
+export function applyLiveEventToSession(session, event) {
+  if (!session || !event) return session
+  const turns = Array.isArray(session.turns) ? [...session.turns] : []
+  const now = new Date().toISOString()
+
+  const ensureTurn = (turnId) => {
+    const id = turnId || `turn-${turns.length + 1}`
+    let idx = turns.findIndex((t) => t.id === id)
+    if (idx < 0) {
+      turns.push({ id, status: 'running', startedAt: now, items: [] })
+      idx = turns.length - 1
+    } else {
+      turns[idx] = { ...turns[idx], items: [...(turns[idx].items || [])] }
+    }
+    return idx
+  }
+
+  if (event.type === 'turn.started') {
+    const idx = ensureTurn(event.turnId)
+    if (Array.isArray(event.initialItems) && event.initialItems.length) {
+      for (const it of event.initialItems) {
+        if (!turns[idx].items.some((x) => x.id === it.id)) turns[idx].items.push(it)
+      }
+    }
+    return { ...session, status: 'running', turns }
+  }
+
+  if (event.type === 'item.upsert' || event.type === 'item.started' || event.type === 'item.completed') {
+    if (!event.item) return session
+    const idx = ensureTurn(event.turnId)
+    const items = turns[idx].items
+    const streamingOverride =
+      event.type === 'item.started'
+        ? { streaming: true }
+        : event.type === 'item.completed'
+          ? { streaming: false }
+          : {}
+    const nextItem = { ...event.item, ...streamingOverride }
+    const pos = items.findIndex((x) => x.id === nextItem.id)
+    if (pos >= 0) items[pos] = { ...items[pos], ...nextItem }
+    else items.push(nextItem)
+    return { ...session, turns }
+  }
+
+  if (event.type === 'item.delta') {
+    const idx = ensureTurn(event.turnId)
+    const items = turns[idx].items
+    const pos = items.findIndex((x) => x.id === event.itemId)
+    const field = event.field || 'text'
+    if (pos >= 0) {
+      items[pos] = {
+        ...items[pos],
+        [field]: (items[pos][field] || '') + String(event.delta || ''),
+        streaming: true,
+      }
+    } else {
+      items.push({
+        id: event.itemId,
+        type: event.itemType || 'assistant_message',
+        text: '',
+        output: '',
+        summary: '',
+        [field]: String(event.delta || ''),
+        streaming: true,
+        createdAt: now,
+      })
+    }
+    return { ...session, turns }
+  }
+
+  if (event.type === 'turn.completed') {
+    const idx = ensureTurn(event.turnId)
+    turns[idx] = {
+      ...turns[idx],
+      status: event.status || 'completed',
+      completedAt: now,
+      durationMs: typeof event.durationMs === 'number' ? event.durationMs : turns[idx].durationMs,
+      usage: event.usage || turns[idx].usage,
+      error: event.error || null,
+      items: turns[idx].items.map((it) => (it.streaming ? { ...it, streaming: false } : it)),
+    }
+    return {
+      ...session,
+      status: event.status === 'failed' ? 'error' : 'idle',
+      updatedAt: now,
+      turns,
+    }
+  }
+
+  if (event.type === 'session.usage') {
+    return { ...session, usage: { ...(session.usage || {}), ...(event.usage || {}) } }
+  }
+  if (event.type === 'session.config') {
+    return { ...session, config: event.config }
+  }
+  if (event.type === 'session.commands') {
+    return { ...session, commands: event.commands }
+  }
+  if (event.type === 'session.meta') {
+    return {
+      ...session,
+      ...(event.title ? { title: event.title } : {}),
+      ...(event.externalUrl ? { externalUrl: event.externalUrl } : {}),
+      ...(event.model ? { model: event.model } : {}),
+      ...(event.syncedAt ? { syncedAt: event.syncedAt } : {}),
+      ...(event.diff !== undefined ? { turnDiff: event.diff } : {}),
+      ...(event.plan !== undefined ? { plan: event.plan } : {}),
+    }
+  }
+  if (event.type === 'session.status') {
+    return { ...session, status: event.status }
+  }
+  return session
 }
 
 export function stripAnsi(text = '') {

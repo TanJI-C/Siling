@@ -34,7 +34,12 @@ export function apply(ctx) {
   const scope = (id) => {
     if (typeof id === 'string' && /^browse-[a-f0-9-]{36}$/.test(id)) return id
     if (typeof id === 'string' && belongs(ctx.sessions.get(id))) return id
-    throw new Error('请连接 Library 工作目录中的 DSH 会话')
+    if (typeof id === 'string' && /^library-[a-z0-9._-]+$/i.test(id)) return id
+    const hub = ctx.get?.('agentHub') || ctx.agentHub
+    if (typeof id === 'string' && hub && (hub.liveSessions?.has(id) || id.includes(':'))) {
+      return id
+    }
+    throw new Error('请连接 Library 工作目录中的会话')
   }
   const prompts = new PromptRegistry(papers.root)
   void prompts.loadOverrides().catch(() => {})
@@ -69,6 +74,41 @@ export function apply(ctx) {
     journals: { journal: embodiedSpace.journal, notes: notesSpace.journal },
   })
   registerQueue(ctx, papers, belongs, prompts)
+  ctx.inject?.(['agentHub'], (hubCtx) => {
+    const dispose = hubCtx.agentHub.registerWorkspaceAdapter('library', {
+      actions: ['catalog', 'paper_preview'],
+      async getContext({ module, entityId, entityTitle }) {
+        const promptMap = {
+          paper: 'paper.session',
+          journal: 'journal.chat',
+          notes: 'notes.chat',
+          clip: 'clip.chat',
+          meeting: 'meeting.minutes',
+          news: 'news.chat',
+          survey: 'survey.chat',
+          add: 'queue.add',
+          organize: 'queue.organize',
+        }
+        const promptId = promptMap[module]
+        const promptGuide = promptId ? prompts.getTextSyncFallback?.(promptId) || '' : ''
+        const summaryLines = [`Library 根目录：${papers.root}`]
+        if (module) summaryLines.push(`当前模块：${module}`)
+        if (entityTitle || entityId) summaryLines.push(`当前对象：${entityTitle || entityId}`)
+        return { promptGuide, summaryText: summaryLines.join('\n') }
+      },
+      async executeAction({ action, args = {} }) {
+        if (action === 'catalog') {
+          await papers.refresh()
+          return papers.catalog(args.query || '')
+        }
+        if (action === 'paper_preview' && args.paperId) {
+          return papers.preview(args.paperId)
+        }
+        throw new Error(`未知 Library 动作: ${String(action)}`)
+      },
+    })
+    hubCtx.effect?.(() => dispose)
+  })
   ctx.connection.fetch.register({
     path: '/api/library.workspace',
     methods: ['POST'],
@@ -124,6 +164,7 @@ export function apply(ctx) {
         !belongs(session) ||
         session.id.startsWith('library-general-') ||
         session.id.startsWith('library-mail-') ||
+        session.id.startsWith('library-personal-') ||
         !work.states.has(session.id)
       )
         return ''

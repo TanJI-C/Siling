@@ -11,19 +11,29 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { WorkspaceSwitcher, SettingsIcon } from './workbench.jsx'
+import { WorkspaceSwitcher, SettingsIcon, openDshSettings } from './workbench.jsx'
 import {
-  connectUawStream,
+  applyLiveEventToSession,
   formatTokens,
   getCachedBootstrap,
   patchCachedBootstrap,
   prefetchUawBootstrap,
   shortCwd,
+  subscribeUawStream,
   uawGetCompanionInfo,
   uawGetConsultLog,
   uawImportChatGpt,
   uawRpc,
 } from './uaw-api.mjs'
+import {
+  formatWorkspaceOriginBadge,
+  readSharedDetailMode,
+  readSharedRuntime,
+  subscribeSharedDetailMode,
+  subscribeSharedRuntime,
+  writeSharedDetailMode,
+  writeSharedRuntime,
+} from '../agent-chat-window/contract.mjs'
 import { UawSidebar } from './uaw-sidebar.jsx'
 import { UawTimeline } from './uaw-timeline.jsx'
 import { UawComposer } from './uaw-composer.jsx'
@@ -77,128 +87,7 @@ function readStoredNumber(key, fallback, min, max) {
 }
 
 function readStoredDetailMode() {
-  try {
-    const val = localStorage.getItem(DETAIL_MODE_KEY)
-    if (DETAIL_MODES.some((m) => m.id === val)) return val
-  } catch {
-    // ignore
-  }
-  return 'standard'
-}
-
-function applyLiveEventToSession(session, event) {
-  if (!session || !event) return session
-  const turns = Array.isArray(session.turns) ? [...session.turns] : []
-  const now = new Date().toISOString()
-
-  const ensureTurn = (turnId) => {
-    const id = turnId || `turn-${turns.length + 1}`
-    let idx = turns.findIndex((t) => t.id === id)
-    if (idx < 0) {
-      turns.push({ id, status: 'running', startedAt: now, items: [] })
-      idx = turns.length - 1
-    } else {
-      turns[idx] = { ...turns[idx], items: [...(turns[idx].items || [])] }
-    }
-    return idx
-  }
-
-  if (event.type === 'turn.started') {
-    const idx = ensureTurn(event.turnId)
-    if (Array.isArray(event.initialItems) && event.initialItems.length) {
-      for (const it of event.initialItems) {
-        if (!turns[idx].items.some((x) => x.id === it.id)) turns[idx].items.push(it)
-      }
-    }
-    return { ...session, status: 'running', turns }
-  }
-
-  if (event.type === 'item.upsert' || event.type === 'item.started' || event.type === 'item.completed') {
-    if (!event.item) return session
-    const idx = ensureTurn(event.turnId)
-    const items = turns[idx].items
-    const streamingOverride =
-      event.type === 'item.started'
-        ? { streaming: true }
-        : event.type === 'item.completed'
-          ? { streaming: false }
-          : {}
-    const nextItem = { ...event.item, ...streamingOverride }
-    const pos = items.findIndex((x) => x.id === nextItem.id)
-    if (pos >= 0) items[pos] = { ...items[pos], ...nextItem }
-    else items.push(nextItem)
-    return { ...session, turns }
-  }
-
-  if (event.type === 'item.delta') {
-    const idx = ensureTurn(event.turnId)
-    const items = turns[idx].items
-    const pos = items.findIndex((x) => x.id === event.itemId)
-    const field = event.field || 'text'
-    if (pos >= 0) {
-      items[pos] = {
-        ...items[pos],
-        [field]: (items[pos][field] || '') + String(event.delta || ''),
-        streaming: true,
-      }
-    } else {
-      items.push({
-        id: event.itemId,
-        type: event.itemType || 'assistant_message',
-        text: '',
-        output: '',
-        summary: '',
-        [field]: String(event.delta || ''),
-        streaming: true,
-        createdAt: now,
-      })
-    }
-    return { ...session, turns }
-  }
-
-  if (event.type === 'turn.completed') {
-    const idx = ensureTurn(event.turnId)
-    turns[idx] = {
-      ...turns[idx],
-      status: event.status || 'completed',
-      completedAt: now,
-      durationMs: typeof event.durationMs === 'number' ? event.durationMs : turns[idx].durationMs,
-      usage: event.usage || turns[idx].usage,
-      error: event.error || null,
-      items: turns[idx].items.map((it) => (it.streaming ? { ...it, streaming: false } : it)),
-    }
-    return {
-      ...session,
-      status: event.status === 'failed' ? 'error' : 'idle',
-      updatedAt: now,
-      turns,
-    }
-  }
-
-  if (event.type === 'session.usage') {
-    return { ...session, usage: { ...(session.usage || {}), ...(event.usage || {}) } }
-  }
-  if (event.type === 'session.config') {
-    return { ...session, config: event.config }
-  }
-  if (event.type === 'session.commands') {
-    return { ...session, commands: event.commands }
-  }
-  if (event.type === 'session.meta') {
-    return {
-      ...session,
-      ...(event.title ? { title: event.title } : {}),
-      ...(event.externalUrl ? { externalUrl: event.externalUrl } : {}),
-      ...(event.model ? { model: event.model } : {}),
-      ...(event.syncedAt ? { syncedAt: event.syncedAt } : {}),
-      ...(event.diff !== undefined ? { turnDiff: event.diff } : {}),
-      ...(event.plan !== undefined ? { plan: event.plan } : {}),
-    }
-  }
-  if (event.type === 'session.status') {
-    return { ...session, status: event.status }
-  }
-  return session
+  return readSharedDetailMode()
 }
 
 function primaryQuotaPct(provider) {
@@ -256,9 +145,10 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     const runnable = (initialBoot?.providers || []).filter(
       (p) => !p.capabilities?.readOnly && p.id !== 'chatgpt-web',
     )
-    const pref = initialBoot?.preferences?.defaultProviderId
-    if (pref && runnable.some((p) => p.id === pref)) return pref
-    return runnable[0]?.id || 'codex'
+    const fallback = initialBoot?.preferences?.defaultProviderId || runnable[0]?.id || 'dsh'
+    const shared = readSharedRuntime(fallback)
+    if (shared && (!runnable.length || runnable.some((p) => p.id === shared))) return shared
+    return runnable[0]?.id || 'dsh'
   })
   const [launchTargetId, setLaunchTargetId] = useState('local')
   const [launchCwd, setLaunchCwd] = useState(() => initialBoot?.defaultCwd || '')
@@ -351,13 +241,11 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   }, [])
 
   const updateDetailMode = useCallback((nextMode) => {
-    setDetailMode(nextMode)
-    try {
-      localStorage.setItem(DETAIL_MODE_KEY, nextMode)
-    } catch {
-      // ignore
-    }
+    const clean = writeSharedDetailMode(nextMode)
+    setDetailMode(clean)
   }, [])
+
+  useEffect(() => subscribeSharedDetailMode(setDetailMode), [])
 
   // Sidebar width pointer-drag handler
   const startSidebarResize = useCallback(
@@ -491,6 +379,12 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     [applyBootstrapData],
   )
 
+  useEffect(() => {
+    return subscribeSharedRuntime((nextRuntime) => {
+      setLaunchProviderId(nextRuntime)
+    })
+  }, [])
+
   const openSession = useCallback(async (sessionKey) => {
     setActiveBotStudioId('')
     if (!sessionKey) {
@@ -523,10 +417,9 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   useEffect(() => {
     let alive = true
 
-    const startStream = (sinceSeq = 0) => {
+    const startStream = () => {
       if (!alive || streamRef.current) return
-      streamRef.current = connectUawStream({
-        sinceSeq: sinceSeq || 0,
+      const unsub = subscribeUawStream({
         onStatus: (st) => alive && setSseStatus(st),
         onEvent: (ev) => {
           if (!alive || !ev) return
@@ -563,12 +456,6 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
             setProviders((prev) =>
               prev.map((p) => (p.id === payload.providerId ? { ...p, quota: payload.quota } : p)),
             )
-            patchCachedBootstrap((prev) => ({
-              ...prev,
-              providers: (prev.providers || []).map((p) =>
-                p.id === payload.providerId ? { ...p, quota: payload.quota } : p,
-              ),
-            }))
           } else if (type === 'targets.updated') {
             const nextTargets = payload.targets || []
             setTargets(nextTargets)
@@ -651,12 +538,6 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
             if (activeSessionKeyRef.current === payload.sessionKey) {
               setActiveSession((prev) => (prev ? { ...prev, ...payload.patch } : prev))
             }
-            patchCachedBootstrap((prev) => ({
-              ...prev,
-              sessions: (prev.sessions || []).map((s) =>
-                s.sessionKey === payload.sessionKey ? { ...s, ...payload.patch } : s,
-              ),
-            }))
           } else if (type === 'interaction.requested' && payload.request) {
             setPendingRequests((prev) => [
               ...prev.filter((r) => r.requestId !== payload.request.requestId),
@@ -706,6 +587,12 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
           }
         },
       })
+      streamRef.current = {
+        close: unsub,
+        reconnect: () => {
+          void loadBootstrap({ silent: true, refresh: true })
+        },
+      }
     }
 
     const restoreSavedSession = (data) => {
@@ -741,6 +628,23 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
       streamRef.current = null
     }
   }, [applyBootstrapData, loadBootstrap, openSession])
+
+  // Listen for cross-workspace jumps ("在 Agent 工作台打开 ↗") and unified settings triggers
+  useEffect(() => {
+    const onFocusSession = (e) => {
+      const key = e?.detail?.sessionKey
+      if (key) void openSession(key)
+    }
+    const onOpenSettings = (e) => {
+      openSettings(e?.detail?.tab || 'runtimes')
+    }
+    window.addEventListener('uaw:focus-session', onFocusSession)
+    window.addEventListener('uaw:open-settings', onOpenSettings)
+    return () => {
+      window.removeEventListener('uaw:focus-session', onFocusSession)
+      window.removeEventListener('uaw:open-settings', onOpenSettings)
+    }
+  }, [openSession, openSettings])
 
   // Load launchpad native config whenever launchProviderId / launchTargetId changes (or becomes ready)
   const launchProviderState = providerMap.get(launchProviderId)?.status?.state || ''
@@ -1304,6 +1208,14 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               <span className="uaw-topbar-title" title={activeSession.title}>
                 {activeSession.title}
               </span>
+              {activeSession.workspaceOrigin && (() => {
+                const ob = formatWorkspaceOriginBadge(activeSession.workspaceOrigin)
+                return ob ? (
+                  <span className={`uaw-origin-badge is-${ob.tone}`} title={`来自工作区：${ob.label}`}>
+                    {ob.label}
+                  </span>
+                ) : null
+              })()}
               {gitInfo?.branch && (
                 <button
                   type="button"
@@ -1657,8 +1569,10 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                               data-agent-option={p.id}
                               className={'uaw-menu-item uaw-agent-option' + (selected ? ' is-selected' : '')}
                               onClick={() => {
-                                setLaunchProviderId(p.id)
+                                const clean = writeSharedRuntime(p.id)
+                                setLaunchProviderId(clean)
                                 setHeroPicker('')
+                                uawRpc('preferences.update', { patch: { defaultProviderId: clean } }).catch(() => {})
                               }}
                             >
                               <RuntimeMark providerId={p.id} size={15} />
@@ -2171,6 +2085,10 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
         onOpenTargets={() => {
           setSettingsOpen(false)
           setTargetsModalOpen(true)
+        }}
+        onOpenDshSettings={() => {
+          setSettingsOpen(false)
+          openDshSettings(ctx)
         }}
         onRestoreWorkspace={handleRestoreWorkspace}
         onClose={() => setSettingsOpen(false)}

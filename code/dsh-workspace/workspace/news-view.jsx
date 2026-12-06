@@ -157,22 +157,37 @@ export function NewsView({ binding, chat, folder, ctx, SessionProvider, renderSl
         </div></>)}
     </main>
     <PrimaryConversation>
-      <div className="lw-context lw-context-compact">
-        <div className="lw-context-line">
-          <small className="lw-context-tag">每日资讯</small>
-          <strong className="lw-context-title" title={report ? '当前日报 · ' + date : '选择一期日报即可追问'}>
-            {report ? date : '选择一期日报即可追问'}
-          </strong>
-          <PromptPin id="news.chat" label="资讯对话 Prompt" />
-        </div>
-      </div>
-      {connected && (
+      {folder ? (
         <AgentConversation
           key={chat}
           session={{ id: chat, root: folder, existing: false }}
-          {...{ ctx, SessionProvider, renderSlot }}
           pendingContext={!report}
+          workspaceOrigin={{
+            workspace: 'library',
+            module: 'news',
+            label: 'Library · 资讯',
+            entityId: date || '',
+            entityTitle: date || '每日资讯',
+          }}
+          contextStrip={
+            <div className="acw-ctx-row">
+              <span className="acw-ctx-tag">每日资讯</span>
+              <span
+                className={'acw-ctx-text' + (report ? ' is-strong' : '')}
+                title={report ? '当前日报 · ' + date : '选择一期日报即可追问'}
+              >
+                {report ? `当前日报 · ${date}` : '选择一期日报即可追问'}
+              </span>
+              <div className="acw-ctx-tools">
+                <PromptPin id="news.chat" label="资讯对话 Prompt" />
+              </div>
+            </div>
+          }
         />
+      ) : (
+        <p className="acw-loading" role="status">
+          正在连接资讯助手…
+        </p>
       )}
     </PrimaryConversation>
   </>

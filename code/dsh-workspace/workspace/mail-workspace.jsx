@@ -10,6 +10,8 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { AgentChatWindow } from '../agent-chat-window/index.mjs'
+import { uawRpc } from './uaw-api.mjs'
 import { WorkspaceSwitcher, SettingsIcon, openDshSettings } from './workbench.jsx'
 import { AccountModal, ExportNoteModal } from './mail-modals.jsx'
 import { MailComposer, MailThreadReader } from './mail-reader.jsx'
@@ -25,8 +27,6 @@ import {
 
 const SIDEBAR_W_KEY = 'mail.sidebar.width.v1'
 const LIST_W_KEY = 'mail.list.width.v1'
-const CHAT_W_KEY = 'mail.chat.width.v1'
-const CHAT_OPEN_KEY = 'mail.chat.open.v1'
 
 function readNum(key, fallback, min, max) {
   try {
@@ -70,286 +70,63 @@ const TRIAGE_OP_LABELS = {
   add_label: '打标签',
 }
 
-function MailNativeChat({
-  ctx,
-  SessionProvider,
-  renderSlot,
-  libraryRoot,
-  chatMode,
-  onChangeMode,
-  activeThread,
-  viewContext,
-  excerpts,
-  onRemoveExcerpt,
-  onClearExcerpts,
-  pendingQuickPrompt,
-  onConsumedQuickPrompt,
-}) {
-  const [globalSessionId, setGlobalSessionId] = useState(() => `library-mail-global-${crypto.randomUUID()}`)
-  const [threadSessions, setThreadSessions] = useState({})
-  const [hold, setHold] = useState(null)
-  const [error, setError] = useState('')
-  const [sendingQuick, setSendingQuick] = useState(false)
-  const [attempt, setAttempt] = useState(0)
-  const contextSeqRef = useRef(0)
+const MAIL_THREAD_QUICK_ACTIONS = [
+  {
+    id: 'mail-summarize-thread',
+    label: '✦ 总结要点 & DDL',
+    mode: 'send',
+    prompt:
+      '请阅读当前打开的整串往来邮件，按「核心结论 / 待办与截止时间 (DDL) / 需要回复的问题」结构总结，明确区分邮件原文事实与你的推断。',
+  },
+  {
+    id: 'mail-draft-reply',
+    label: '✦ AI 拟礼貌回复',
+    mode: 'send',
+    prompt:
+      '请结合当前邮件对话上下文，调用 `library_mail` 的 `create_draft` 为我起草一封得体、清晰的回复草稿（中文或匹配原邮件语言），并在对话框简述你的回复思路。不要假设未确认的承诺。',
+  },
+  {
+    id: 'mail-extract-note',
+    label: '✦ 转存研究笔记',
+    mode: 'send',
+    prompt:
+      '请提炼这串邮件的关键信息，先给出结构化摘要；如果合适，可调用 `library_mail` 的 `extract_to_note` 归档到「普通笔记 / 外部资料」。',
+  },
+]
 
-  const sessionId = useMemo(() => {
-    if (chatMode === 'thread' && activeThread?.threadId) {
-      if (threadSessions[activeThread.threadId]) return threadSessions[activeThread.threadId]
-      const clean = activeThread.threadId.replace(/[^a-z0-9]/gi, '').slice(0, 16) || 't'
-      return `library-mail-thread-${clean}-${crypto.randomUUID()}`
-    }
-    return globalSessionId
-  }, [chatMode, activeThread?.threadId, threadSessions, globalSessionId])
-
-  // Remember generated thread session ID per thread so switching back preserves conversation
-  useEffect(() => {
-    if (chatMode === 'thread' && activeThread?.threadId && !threadSessions[activeThread.threadId]) {
-      setThreadSessions((prev) =>
-        prev[activeThread.threadId] ? prev : { ...prev, [activeThread.threadId]: sessionId },
-      )
-    }
-  }, [chatMode, activeThread?.threadId, sessionId, threadSessions])
-
-  // Retain / create the real DSH session
-  useEffect(() => {
-    if (!ctx?.sessions || !libraryRoot || !sessionId) return
-    let alive = true
-    let activeHold = null
-    setHold(null)
-    setError('')
-
-    async function connect() {
-      if (!ctx.sessions.list.getSnapshot().byId[sessionId]) {
-        const created = await ctx.sessions.create({ sessionId, cwd: libraryRoot })
-        if (created !== sessionId) throw new Error('DSH 未能创建邮件对话会话')
-      }
-      if (!alive) return
-      activeHold = ctx.sessions.retain(sessionId, { source: 'mailWorkspace', facets: { conversation: true } })
-      await activeHold.ready
-      if (alive) setHold(activeHold)
-    }
-
-    connect().catch((e) => {
-      if (alive) setError(e?.message || String(e))
-    })
-
-    return () => {
-      alive = false
-      activeHold?.release()
-    }
-  }, [ctx, libraryRoot, sessionId, attempt])
-
-  // Push live mail view + open thread + pinned excerpts to Host for `library:mail` system prompt
-  const syncChatContext = useCallback(async () => {
-    if (!sessionId) return
-    const version = ++contextSeqRef.current
-    try {
-      await mailRpc('chat.context', {
-        sessionId,
-        context: {
-          version,
-          accountId: viewContext.accountId || '',
-          folderRole: viewContext.folderRole || 'inbox',
-          folderId: viewContext.folderId || '',
-          threadId: activeThread?.threadId || '',
-          messageId: activeThread?.messages?.[activeThread.messages.length - 1]?.id || '',
-          query: viewContext.query || '',
-          excerpts,
-        },
-      })
-    } catch {
-      // ignore transient context sync failure
-    }
-  }, [sessionId, viewContext.accountId, viewContext.folderRole, viewContext.folderId, viewContext.query, activeThread?.threadId, activeThread?.messages, excerpts])
-
-  useEffect(() => {
-    void syncChatContext()
-  }, [syncChatContext])
-
-  const sendQuickPrompt = useCallback(
-    async (text) => {
-      if (!hold?.binding?.session?.prompt || !text || sendingQuick) return
-      setSendingQuick(true)
-      setError('')
-      try {
-        await syncChatContext()
-        const result = await hold.binding.session.prompt([{ type: 'text', text }], 'queue')
-        if (result?.ok === false) {
-          throw new Error(result.error?.message || '发送失败，请检查 DSH 模型设置')
-        }
-      } catch (err) {
-        setError(err?.message || String(err))
-      } finally {
-        setSendingQuick(false)
-      }
-    },
-    [hold, sendingQuick, syncChatContext],
-  )
-
-  // Consume external quick-prompt triggers from Reader buttons (AI 总结 / AI 拟回复)
-  useEffect(() => {
-    if (!pendingQuickPrompt || !hold) return
-    const text = pendingQuickPrompt.text
-    onConsumedQuickPrompt?.()
-    void sendQuickPrompt(text)
-  }, [pendingQuickPrompt, hold, onConsumedQuickPrompt, sendQuickPrompt])
-
-  function handleNewSession() {
-    if (chatMode === 'thread' && activeThread?.threadId) {
-      const clean = activeThread.threadId.replace(/[^a-z0-9]/gi, '').slice(0, 16) || 't'
-      const nextId = `library-mail-thread-${clean}-${crypto.randomUUID()}`
-      setThreadSessions((prev) => ({ ...prev, [activeThread.threadId]: nextId }))
-    } else {
-      setGlobalSessionId(`library-mail-global-${crypto.randomUUID()}`)
-    }
-  }
-
-  const quickButtons =
-    chatMode === 'thread' && activeThread
-      ? [
-          {
-            label: '总结要点 & DDL',
-            prompt:
-              '请阅读当前打开的整串往来邮件，按「核心结论 / 待办与截止时间 (DDL) / 需要回复的问题」结构总结，明确区分邮件原文事实与你的推断。',
-          },
-          {
-            label: 'AI 拟礼貌回复',
-            prompt:
-              '请结合当前邮件对话上下文，调用 `library_mail` 的 `create_draft` 为我起草一封得体、清晰的回复草稿（中文或匹配原邮件语言），并在对话框简述你的回复思路。不要假设未确认的承诺。',
-          },
-          {
-            label: '转存研究笔记',
-            prompt:
-              '请提炼这串邮件的关键信息，先给出结构化摘要；如果合适，可调用 `library_mail` 的 `extract_to_note` 归档到「普通笔记 / 外部资料」。',
-          },
-        ]
-      : [
-          {
-            label: '汇总全部未读重点',
-            prompt:
-              '请调用 `library_mail` (`summarize_inbox`) 检查我所有已接入邮箱（谷歌邮箱、学校邮箱、QQ 邮箱等）的近期未读邮件，按「紧急/含 DDL」「学术/工作重点」「通知/可归档」分类输出简报。',
-          },
-          {
-            label: '给出批量整理建议',
-            prompt:
-              '请先检索收件箱里的近期未读通知与低优先级邮件，然后调用 `library_mail` 的 `propose_triage` 提交一份批量标为已读/归档的审阅提案供我一键确认。',
-          },
-          {
-            label: '查找 DDL 与会议',
-            prompt:
-              '请在所有邮箱中搜索最近包含 deadline、DDL、截止、审稿、会议、面试或邀请的邮件，列出时间表与对应邮箱。',
-          },
-        ]
-
-  return (
-    <aside className="mail-chat-pane" data-mail-chat-pane>
-      <div className="mail-chat-head">
-        <div className="mail-chat-mode-tabs" role="group" aria-label="邮件 AI 对话模式">
-          <button
-            type="button"
-            className={chatMode === 'thread' ? 'is-active' : ''}
-            disabled={!activeThread}
-            onClick={() => onChangeMode('thread')}
-            title="绑定当前打开的邮件对话"
-          >
-            当前邮件
-          </button>
-          <button
-            type="button"
-            className={chatMode === 'global' ? 'is-active' : ''}
-            onClick={() => onChangeMode('global')}
-            title="跨所有已接入邮箱检索、总结与整理"
-          >
-            全邮箱助手
-          </button>
-        </div>
-        <button type="button" className="mail-mini-btn" title="新建对话" onClick={handleNewSession}>
-          ＋ 新会话
-        </button>
-      </div>
-
-      <div className="mail-chat-quickbar">
-        {quickButtons.map((qb) => (
-          <button
-            key={qb.label}
-            type="button"
-            className="mail-chip-btn"
-            disabled={!hold || sendingQuick}
-            onClick={() => sendQuickPrompt(qb.prompt)}
-          >
-            ✦ {qb.label}
-          </button>
-        ))}
-      </div>
-
-      {excerpts.length > 0 && (
-        <div className="mail-chat-excerpts">
-          <div className="mail-chat-excerpts-head">
-            <span>已引用 {excerpts.length} 段邮件内容</span>
-            <button type="button" className="mail-link-btn" onClick={onClearExcerpts}>
-              清空
-            </button>
-          </div>
-          {excerpts.map((ex) => (
-            <div key={ex.id} className="mail-excerpt-chip">
-              <span title={ex.text}>
-                「{ex.subject || '邮件片段'}」{ex.text.slice(0, 60)}
-              </span>
-              <button type="button" aria-label="移除引用" onClick={() => onRemoveExcerpt(ex.id)}>
-                ✕
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
-
-      <div className="mail-chat-stage">
-        {error ? (
-          <div className="mail-reader-empty">
-            <p className="mail-banner mail-banner-err" role="alert">
-              {error}
-            </p>
-            <button
-              type="button"
-              className="mail-btn mail-btn-secondary"
-              onClick={() => {
-                setError('')
-                setAttempt((v) => v + 1)
-              }}
-            >
-              重试连接 Agent
-            </button>
-          </div>
-        ) : !libraryRoot ? (
-          <div className="mail-reader-empty">
-            <span className="mail-spinner" />
-            <span>正在初始化邮件工作台…</span>
-          </div>
-        ) : hold && SessionProvider && renderSlot ? (
-          <div className="lw-chat-body">
-            <SessionProvider session={hold}>{renderSlot('mail.agent-chat', {})}</SessionProvider>
-          </div>
-        ) : (
-          <div className="mail-reader-empty">
-            <span className="mail-spinner" />
-            <span>正在连接原生 Agent 会话…</span>
-          </div>
-        )}
-      </div>
-    </aside>
-  )
-}
+const MAIL_GLOBAL_QUICK_ACTIONS = [
+  {
+    id: 'mail-summarize-unread',
+    label: '✦ 汇总全部未读重点',
+    mode: 'send',
+    prompt:
+      '请调用 `library_mail` (`summarize_inbox`) 检查我所有已接入邮箱（谷歌邮箱、学校邮箱、QQ 邮箱等）的近期未读邮件，按「紧急/含 DDL」「学术/工作重点」「通知/可归档」分类输出简报。',
+  },
+  {
+    id: 'mail-propose-triage',
+    label: '✦ 给出批量整理建议',
+    mode: 'send',
+    prompt:
+      '请先检索收件箱里的近期未读通知与低优先级邮件，然后调用 `library_mail` 的 `propose_triage` 提交一份批量标为已读/归档的审阅提案供我一键确认。',
+  },
+  {
+    id: 'mail-find-ddl',
+    label: '✦ 查找 DDL 与会议',
+    mode: 'send',
+    prompt:
+      '请在所有邮箱中搜索最近包含 deadline、DDL、截止、审稿、会议、面试或邀请的邮件，列出时间表与对应邮箱。',
+  },
+]
 
 export function MailWorkspace({
   ctx,
   isActive = true,
-  SessionProvider,
-  renderSlot,
   onOrdinary,
   onLibrary,
   onAgents,
   onPersonal,
+  onOpenInAgentBase,
+  onOpenSettings,
 }) {
   const cached = getCachedMailBootstrap()
   const [bootstrap, setBootstrap] = useState(cached)
@@ -377,26 +154,67 @@ export function MailWorkspace({
   const [accountModal, setAccountModal] = useState({ open: false, account: null, presetId: '' })
   const [exportModalOpen, setExportModalOpen] = useState(false)
 
-  // Agent Chat panel state
-  const [chatOpen, setChatOpen] = useState(() => {
-    try {
-      const saved = localStorage.getItem(CHAT_OPEN_KEY)
-      return saved === null ? true : saved === 'true'
-    } catch {
-      return true
-    }
-  })
+  // Unified Agent Chat Window state (managed by AgentChatWindowPlugin)
+  const hostRef = useRef(null)
+  const chatWinRef = useRef(null)
+  const contextSeqRef = useRef(0)
+  const [chatLayout, setChatLayout] = useState({ open: false, mode: 'floating', docked: false, dockWidth: 440 })
   const [chatMode, setChatMode] = useState('global')
+  const [globalSessionId, setGlobalSessionId] = useState(() => `library-mail-global-${crypto.randomUUID()}`)
+  const [threadSessions, setThreadSessions] = useState({})
   const [excerpts, setExcerpts] = useState([])
-  const [pendingQuickPrompt, setPendingQuickPrompt] = useState(null)
 
   // Pane widths & resizing
   const [sidebarW, setSidebarW] = useState(() => readNum(SIDEBAR_W_KEY, 224, 170, 340))
   const [listW, setListW] = useState(() => readNum(LIST_W_KEY, 336, 250, 520))
-  const [chatW, setChatW] = useState(() => readNum(CHAT_W_KEY, 390, 300, 620))
   const [resizing, setResizing] = useState(false)
   const [syncingAll, setSyncingAll] = useState(false)
   const [toast, setToast] = useState('')
+
+  const activeThreadSessionId = useMemo(() => {
+    if (!activeThread?.threadId) return ''
+    if (threadSessions[activeThread.threadId]) return threadSessions[activeThread.threadId]
+    const clean = activeThread.threadId.replace(/[^a-z0-9]/gi, '').slice(0, 16) || 't'
+    return `library-mail-thread-${clean}-${crypto.randomUUID()}`
+  }, [activeThread?.threadId, threadSessions])
+
+  useEffect(() => {
+    if (activeThread?.threadId && activeThreadSessionId && !threadSessions[activeThread.threadId]) {
+      setThreadSessions((prev) =>
+        prev[activeThread.threadId] ? prev : { ...prev, [activeThread.threadId]: activeThreadSessionId },
+      )
+    }
+  }, [activeThread?.threadId, activeThreadSessionId, threadSessions])
+
+  const syncMailChatContext = useCallback(
+    async (explicitSessionId = '') => {
+      const sid =
+        explicitSessionId ||
+        (chatMode === 'thread' && activeThreadSessionId ? activeThreadSessionId : globalSessionId)
+      if (!sid) return
+      const version = ++contextSeqRef.current
+      try {
+        await mailRpc('chat.context', {
+          sessionId: sid,
+          context: {
+            version,
+            accountId: nav.accountId || '',
+            folderRole: nav.folderRole || 'inbox',
+            folderId: nav.folderId || '',
+            threadId: activeThread?.threadId || '',
+            messageId: activeThread?.messages?.[activeThread.messages.length - 1]?.id || '',
+            query: query || '',
+            excerpts,
+          },
+        })
+      } catch {}
+    },
+    [chatMode, activeThreadSessionId, globalSessionId, nav.accountId, nav.folderRole, nav.folderId, activeThread?.threadId, activeThread?.messages, query, excerpts],
+  )
+
+  useEffect(() => {
+    void syncMailChatContext()
+  }, [syncMailChatContext])
 
   const searchRef = useRef(null)
   const toastTimer = useRef(null)
@@ -471,7 +289,7 @@ export function MailWorkspace({
       try {
         const res = await mailRpc('thread.get', { threadId, allowRemoteImages: allowImages, markRead })
         setActiveThread(res.thread || null)
-        if (res.thread && chatOpen && chatMode === 'global') {
+        if (res.thread && chatLayout.open && chatMode === 'global') {
           setChatMode('thread')
         }
       } catch (err) {
@@ -480,7 +298,7 @@ export function MailWorkspace({
         setLoadingThread(false)
       }
     },
-    [chatOpen, chatMode, showToast],
+    [chatLayout.open, chatMode, showToast],
   )
 
   // Initial bootstrap + SSE real-time subscription
@@ -548,7 +366,7 @@ export function MailWorkspace({
     const onKeyDown = (e) => {
       if (e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return
       const target = e.target
-      if (target?.closest?.('input, textarea, select, [contenteditable], dialog, .mail-modal, .mail-chat-stage')) return
+      if (target?.closest?.('input, textarea, select, [contenteditable], dialog, .mail-modal, .acw-window')) return
 
       if (e.key === '/') {
         e.preventDefault()
@@ -587,21 +405,17 @@ export function MailWorkspace({
   // Pane drag resize
   function startResize(kind, startX) {
     setResizing(true)
-    const startVal = kind === 'sidebar' ? sidebarW : kind === 'list' ? listW : chatW
+    const startVal = kind === 'sidebar' ? sidebarW : listW
     const onMove = (e) => {
       const dx = e.clientX - startX
       if (kind === 'sidebar') {
         const next = Math.max(170, Math.min(340, startVal + dx))
         setSidebarW(next)
         try { localStorage.setItem(SIDEBAR_W_KEY, String(next)) } catch {}
-      } else if (kind === 'list') {
+      } else {
         const next = Math.max(250, Math.min(520, startVal + dx))
         setListW(next)
         try { localStorage.setItem(LIST_W_KEY, String(next)) } catch {}
-      } else {
-        const next = Math.max(300, Math.min(620, startVal - dx))
-        setChatW(next)
-        try { localStorage.setItem(CHAT_W_KEY, String(next)) } catch {}
       }
     }
     const onUp = () => {
@@ -614,11 +428,8 @@ export function MailWorkspace({
   }
 
   function toggleChat() {
-    setChatOpen((v) => {
-      const next = !v
-      try { localStorage.setItem(CHAT_OPEN_KEY, String(next)) } catch {}
-      return next
-    })
+    if (chatLayout.open) chatWinRef.current?.close()
+    else chatWinRef.current?.open()
   }
 
   async function handleSyncAll() {
@@ -710,25 +521,25 @@ export function MailWorkspace({
   }
 
   function handleAskAi(message, intent = 'chat') {
-    if (!chatOpen) toggleChat()
     setChatMode('thread')
+    chatWinRef.current?.open()
     if (intent === 'summarize') {
-      setPendingQuickPrompt({
-        id: Date.now(),
-        text: `请帮我总结「${message.subject}」这串邮件的核心事实、需要采取的行动和截止时间（DDL）。`,
-      })
+      void chatWinRef.current?.sendPrompt(
+        `请帮我总结「${message.subject}」这串邮件的核心事实、需要采取的行动和截止时间（DDL）。`,
+        { tabId: 'thread' },
+      )
     } else if (intent === 'draft_reply') {
-      setPendingQuickPrompt({
-        id: Date.now(),
-        text: `请基于「${message.subject}」的上下文，调用 \`library_mail\` 的 \`create_draft\`（mode="reply", replyToMessageId="${message.id}"）为我起草一封清晰礼貌的回复草稿，供我审阅后手动发送。`,
-      })
+      void chatWinRef.current?.sendPrompt(
+        `请基于「${message.subject}」的上下文，调用 \`library_mail\` 的 \`create_draft\`（mode="reply", replyToMessageId="${message.id}"）为我起草一封清晰礼貌的回复草稿，供我审阅后手动发送。`,
+        { tabId: 'thread' },
+      )
     }
   }
 
   function handlePinExcerpt(ex) {
     if (!ex?.text) return
-    setExcerpts((prev) => [...prev.slice(-23), { ...ex, id: crypto.randomUUID().slice(0, 8) }])
-    if (!chatOpen) toggleChat()
+    setExcerpts((prev) => [...prev.slice(-23), { ...ex, id: crypto.randomUUID().slice(0, 8), label: ex.subject || ex.from || '邮件片段' }])
+    chatWinRef.current?.open()
     showToast('已固定邮件片段到 AI 对话上下文')
   }
 
@@ -754,8 +565,68 @@ export function MailWorkspace({
   const pendingTriage = bootstrap?.pendingTriage || []
   const isDraftsView = nav.folderRole === 'drafts' && !nav.folderId
 
+  const mailChatTabs = useMemo(
+    () => [
+      {
+        id: 'thread',
+        label: '当前邮件',
+        disabled: !activeThread,
+        title: activeThread ? `当前邮件：${activeThread.subject}` : '请先打开一封邮件',
+        nativeSessionId: activeThreadSessionId,
+        workspaceOrigin: {
+          workspace: 'mail',
+          module: 'mail-thread',
+          label: '邮件 · 线程',
+          entityId: activeThread?.threadId || '',
+          entityTitle: activeThread?.subject || '',
+        },
+        quickActions: MAIL_THREAD_QUICK_ACTIONS,
+        contextStrip: (
+          <div className="acw-ctx-row" title={activeThread?.subject || '选择一封邮件即可围绕当前对话线程追问'}>
+            <span className="acw-ctx-tag">当前邮件</span>
+            <span className={'acw-ctx-text' + (activeThread ? ' is-strong' : '')}>
+              {activeThread?.subject || '选择一封邮件即可围绕当前对话线程追问'}
+            </span>
+            {activeThread && (
+              <span className="acw-ctx-meta">{activeThread.messages?.length || 1} 封</span>
+            )}
+          </div>
+        ),
+      },
+      {
+        id: 'global',
+        label: '全邮箱助手',
+        nativeSessionId: globalSessionId,
+        workspaceOrigin: {
+          workspace: 'mail',
+          module: 'mail-global',
+          label: '邮件',
+        },
+        quickActions: MAIL_GLOBAL_QUICK_ACTIONS,
+        contextStrip: (
+          <div className="acw-ctx-row">
+            <span className="acw-ctx-tag">全邮箱</span>
+            <span
+              className="acw-ctx-text"
+              title="跨所有已接入邮箱检索 · 总结 · 批量整理提案 · 起草回复"
+            >
+              跨所有已接入邮箱检索 · 总结 · 批量整理提案 · 起草回复
+            </span>
+          </div>
+        ),
+      },
+    ],
+    [activeThread, activeThreadSessionId, globalSessionId],
+  )
+
   return (
-    <div className={'mail-root' + (resizing ? ' is-resizing' : '')} data-mail-workspace>
+    <div
+      ref={hostRef}
+      className={'mail-root' + (resizing ? ' is-resizing' : '')}
+      data-mail-workspace
+      data-acw-docked={chatLayout.docked ? 'true' : undefined}
+      style={chatLayout.docked ? { '--acw-dock-width': `${chatLayout.dockWidth}px` } : undefined}
+    >
       {/* ── Fixed 44px Top Bar ── */}
       <header className="mail-topbar">
         <div className="mail-topbar-left">
@@ -839,19 +710,19 @@ export function MailWorkspace({
           </button>
           <button
             type="button"
-            className={'mail-btn ' + (chatOpen ? 'mail-btn-secondary' : 'mail-btn-ghost')}
-            aria-pressed={chatOpen}
+            className={'mail-btn ' + (chatLayout.open ? 'mail-btn-secondary' : 'mail-btn-ghost')}
+            aria-pressed={chatLayout.open}
             onClick={toggleChat}
-            title="展开或收起右侧原生 Agent Chat 邮件助手"
+            title="展开或收起邮件 Agent Chat 悬浮/吸附窗口"
           >
             ✦ AI 助手
           </button>
           <button
             type="button"
             className="uaw-ghost-icon"
-            aria-label="打开 DSH 设置"
-            title="DSH 模型与外观设置"
-            onClick={() => openDshSettings(ctx)}
+            aria-label="打开统一 Agent 与模型设置"
+            title="Agent 运行时与 DSH 设置"
+            onClick={() => (onOpenSettings ? onOpenSettings() : openDshSettings(ctx))}
           >
             <SettingsIcon size={15} />
           </button>
@@ -1290,31 +1161,70 @@ export function MailWorkspace({
             />
           )}
         </main>
-
-        {/* Pane 4: Native DSH Agent Chat Sidebar */}
-        {chatOpen && (
-          <>
-            <div className="mail-resize-handle" onPointerDown={(e) => startResize('chat', e.clientX)} />
-            <div style={{ width: chatW, display: 'flex', flex: 'none', minHeight: 0 }}>
-              <MailNativeChat
-                ctx={ctx}
-                SessionProvider={SessionProvider}
-                renderSlot={renderSlot}
-                libraryRoot={bootstrap?.libraryRoot || ''}
-                chatMode={chatMode}
-                onChangeMode={setChatMode}
-                activeThread={activeThread}
-                viewContext={{ ...nav, query }}
-                excerpts={excerpts}
-                onRemoveExcerpt={(id) => setExcerpts((prev) => prev.filter((x) => x.id !== id))}
-                onClearExcerpts={() => setExcerpts([])}
-                pendingQuickPrompt={pendingQuickPrompt}
-                onConsumedQuickPrompt={() => setPendingQuickPrompt(null)}
-              />
-            </div>
-          </>
-        )}
       </div>
+
+      {/* Unified Reusable Agent Chat Window Plugin (floating / snap-to-dock / minimize / shared config) */}
+      <AgentChatWindow
+        ref={chatWinRef}
+        hostRef={hostRef}
+        workspaceId="mail"
+        titleLabel="邮件助手"
+        cwd={bootstrap?.libraryRoot || ''}
+        defaultOpen={false}
+        defaultMode="floating"
+        tabs={mailChatTabs}
+        activeTabId={chatMode}
+        onTabChange={setChatMode}
+        excerpts={excerpts}
+        onRemoveExcerpt={(id) => setExcerpts((prev) => prev.filter((x) => x.id !== id))}
+        onClearExcerpts={() => setExcerpts([])}
+        workspaceContext={{
+          workspace: 'mail',
+          module: chatMode === 'thread' ? 'mail-thread' : 'mail-global',
+          entityId: activeThread?.threadId || '',
+          entityTitle: activeThread?.subject || '',
+        }}
+        onBeforeSend={async (activeSession) => {
+          await syncMailChatContext(activeSession?.nativeSessionId || '')
+        }}
+        onNewSession={async ({ tabId, providerId }) => {
+          if (providerId === 'dsh') {
+            if (tabId === 'thread' && activeThread?.threadId) {
+              const clean = activeThread.threadId.replace(/[^a-z0-9]/gi, '').slice(0, 16) || 't'
+              const nextId = `library-mail-thread-${clean}-${crypto.randomUUID()}`
+              setThreadSessions((prev) => ({ ...prev, [activeThread.threadId]: nextId }))
+              const created = await uawRpc('sessions.create', {
+                providerId: 'dsh',
+                targetId: 'local',
+                sessionId: nextId,
+                cwd: bootstrap?.libraryRoot || '',
+                workspaceOrigin: {
+                  workspace: 'mail',
+                  module: 'mail-thread',
+                  label: '邮件 · 线程',
+                  entityId: activeThread.threadId,
+                  entityTitle: activeThread.subject || '',
+                },
+              })
+              return { sessionKey: created.sessionKey }
+            }
+            const nextGlobal = `library-mail-global-${crypto.randomUUID()}`
+            setGlobalSessionId(nextGlobal)
+            const created = await uawRpc('sessions.create', {
+              providerId: 'dsh',
+              targetId: 'local',
+              sessionId: nextGlobal,
+              cwd: bootstrap?.libraryRoot || '',
+              workspaceOrigin: { workspace: 'mail', module: 'mail-global', label: '邮件' },
+            })
+            return { sessionKey: created.sessionKey }
+          }
+          return null
+        }}
+        onOpenInAgentBase={(sessionKey) => onOpenInAgentBase?.(sessionKey)}
+        onOpenSettings={() => (onOpenSettings ? onOpenSettings() : openDshSettings(ctx))}
+        onLayoutChange={setChatLayout}
+      />
 
       {/* Modals */}
       {accountModal.open && (

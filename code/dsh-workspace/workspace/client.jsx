@@ -754,8 +754,14 @@ export function apply(ctx) {
   // A blank Session can be reused by DSH's New Session command. Only restore
   // its desk on a page reload, never just because its id was seen before.
   let resume = sessionStorage.getItem(resumeKey)
-  const initialMode =
-    isClipPopup() || isClipSectionRequest() || isMeetingSectionRequest() || isLibraryWorkspaceRequest()
+  const isOrdinaryWorkspaceRequest = () => {
+    const params = new URLSearchParams(window.location.search)
+    return params.get('workspace') === 'ordinary' || window.location.hash === '#workspace=ordinary'
+  }
+  const storedLastMode = readLastMode()
+  const initialMode = isOrdinaryWorkspaceRequest()
+    ? 'ordinary'
+    : isClipPopup() || isClipSectionRequest() || isMeetingSectionRequest() || isLibraryWorkspaceRequest()
       ? 'library'
       : isPersonalWorkspaceRequest()
         ? 'personal'
@@ -763,7 +769,9 @@ export function apply(ctx) {
           ? 'agents'
           : isMailWorkspaceRequest()
             ? 'mail'
-            : readLastMode()
+            : storedLastMode && storedLastMode !== 'ordinary'
+              ? storedLastMode
+              : 'agents'
   const wantsInitialCustom =
     initialMode === 'library' || initialMode === 'personal' || initialMode === 'agents' || initialMode === 'mail'
   let autoRestored = !wantsInitialCustom
@@ -812,16 +820,33 @@ export function apply(ctx) {
     syncWorkspaceHash('personal')
     ctx.layout.selectPanel(panel)
   }
-  const openAgents = ({ remember = true } = {}) => {
+  const openAgents = ({ remember = true, sessionKey = '' } = {}) => {
     resume = null
     autoRestored = true
     ordinaryClickedAt = 0
     pendingPanelWorkspace = null
+    if (sessionKey) {
+      try {
+        sessionStorage.setItem('uaw.activeSession', sessionKey)
+      } catch {}
+      try {
+        window.dispatchEvent(new CustomEvent('uaw:focus-session', { detail: { sessionKey } }))
+      } catch {}
+    }
     if (remember) saveLastMode('agents')
     syncShellChrome(true)
     syncWorkspaceHash('agents')
     ctx.layout.selectPanel(agentsPanel)
   }
+  const openUnifiedSettings = (tab = 'runtimes') => {
+    openAgents({ remember: false })
+    setTimeout(() => {
+      try {
+        window.dispatchEvent(new CustomEvent('uaw:open-settings', { detail: { tab } }))
+      } catch {}
+    }, 40)
+  }
+
   const openMail = ({ remember = true } = {}) => {
     resume = null
     autoRestored = true
@@ -1206,6 +1231,8 @@ export function apply(ctx) {
               SessionProvider={props.SessionProvider}
               renderSlot={props.renderSlot}
               historyChat={wsKind === 'library' && libraryChatKind(sessionId) ? sessionId : ''}
+              onOpenInAgentBase={(sessionKey) => openAgents({ sessionKey })}
+              onOpenSettings={() => openUnifiedSettings('runtimes')}
             >
               {wsKind === 'personal' ? (
                 <PersonalDesk
@@ -1321,9 +1348,6 @@ export function apply(ctx) {
         name: 'shell.overlay',
         id: 'mail-workspace-keepalive',
         order: -99,
-        children: {
-          'mail.agent-chat': { kind: 'single', scope: 'session' },
-        },
       },
       function MailKeepAliveHost(props) {
         const activePanelId = props.usePanelInfo((s) => s.activePanelId)
@@ -1355,19 +1379,19 @@ export function apply(ctx) {
             <MailWorkspace
               ctx={ctx}
               isActive={isActive}
-              SessionProvider={props.SessionProvider}
-              renderSlot={props.renderSlot}
               onOrdinary={() => ordinary(sessionId)}
               onLibrary={() => openDesk(sessionId, { restore: true })}
               onAgents={() => openAgents()}
               onPersonal={() => openPersonal(sessionId)}
+              onOpenInAgentBase={(sessionKey) => openAgents({ sessionKey })}
+              onOpenSettings={() => openUnifiedSettings('runtimes')}
             />
           </div>
         )
       },
     ),
   )
-  for (const name of ['library.agent-chat', 'library.legacy-chat', 'mail.agent-chat']) {
+  for (const name of ['library.agent-chat', 'library.legacy-chat']) {
     ctx.slots.inject(name, () =>
       ctx.slots.register({ name }, (props) =>
         props.renderFactorySlot('conversation.content', {

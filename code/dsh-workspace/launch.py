@@ -139,10 +139,11 @@ def main():
         overlay = runtime / "library.patch.yml"
         plugins = [
             {"id":"library-paper-index","name":str(PLUGIN/"paper-index/index.mjs"),"config":{"root":str(library),"api":api}},
-            {"id":"library-research-workspace","name":str(PLUGIN/"workspace/index.mjs")},
-            {"id":"unified-agent-hub","name":str(PLUGIN/"agent-hub/index.mjs"),"config":{"defaultCwd":str(CHECKOUT)}},
+            {"id":"unified-agent-hub","name":str(PLUGIN/"agent-hub/index.mjs"),"config":{"defaultCwd":str(library)}},
+            {"id":"unified-agent-dsh","name":str(PLUGIN/"agent-plugins/dsh/index.mjs")},
             {"id":"unified-agent-codex","name":str(PLUGIN/"agent-plugins/codex/index.mjs")},
             {"id":"unified-agent-antigravity","name":str(PLUGIN/"agent-plugins/antigravity/index.mjs")},
+            {"id":"library-research-workspace","name":str(PLUGIN/"workspace/index.mjs")},
             {"id":"library-mail-hub","name":str(PLUGIN/"mail-hub/index.mjs"),"config":{"libraryRoot":str(library)}},
         ]
         chatgpt_web_plugin = PLUGIN / "agent-plugins/chatgpt-web/index.mjs"

@@ -318,6 +318,37 @@ export async function apply(ctx, config = {}) {
       return JSON.stringify(result)
     },
   })
+
+  // Register cross-runtime WorkspaceAdapter with AgentHub when available
+  // so Codex / Antigravity sessions opened inside Mail Workspace receive
+  // fenced mail context and can create drafts / triage proposals via bridge CLI.
+  ctx.inject?.(['agentHub'], (hubCtx) => {
+    const dispose = hubCtx.agentHub.registerWorkspaceAdapter('mail', {
+      actions: [
+        'context',
+        'accounts',
+        'search',
+        'summarize_inbox',
+        'read_thread',
+        'read_message',
+        'create_draft',
+        'propose_triage',
+        'extract_to_note',
+      ],
+      async getContext({ sessionId }) {
+        const ctxText = await hub.buildPromptContext(sessionId || 'library-mail-global-shared')
+        return {
+          promptGuide:
+            '你是用户的邮件工作台 AI 助手。严格遵守安全边界：绝不可直接发送或永久删除邮件；起草回复必须调用 create_draft，批量整理必须调用 propose_triage 交由用户界面确认。',
+          summaryText: ctxText || '',
+        }
+      },
+      async executeAction({ action, args = {}, sessionId }) {
+        return hub.executeAgentTool({ ...args, action }, { sessionId: sessionId || '' })
+      },
+    })
+    hubCtx.effect?.(() => dispose)
+  })
 }
 
 async function dispatchMailRpc(hub, op, body, origin) {
