@@ -7,6 +7,7 @@
  */
 
 import { join } from 'node:path'
+import { CompanionServer } from './companion-server.mjs'
 import { AgentHub } from './hub.mjs'
 import { readUploadedAsset } from './workspace-fs.mjs'
 
@@ -21,6 +22,13 @@ export async function apply(ctx, config = {}) {
 
   const hub = new AgentHub({ defaultCwd, dataDir, autoWarmup: true })
   await hub.init()
+
+  const companion = new CompanionServer({ hub })
+  hub.attachCompanionServer(companion)
+  await companion.start().catch((err) => {
+    hub.recordDiagnostic('companion', 'warn', `CompanionServer failed to start: ${err?.message || err}`)
+  })
+
   ctx.provide('agentHub', hub)
 
   // Non-blocking background warmup on plugin startup so the first Agent Workspace
@@ -32,6 +40,7 @@ export async function apply(ctx, config = {}) {
 
   ctx.effect(() => () => {
     clearTimeout(warmupTimer)
+    void companion.stop()
     void hub.dispose()
   })
 
@@ -172,6 +181,8 @@ async function dispatchRpc(hub, op, body = {}) {
       return hub.getProviderStatus(body.providerId, body.targetId || 'local')
     case 'providers.quota':
       return hub.refreshQuota(body.providerId, body.targetId || 'local')
+    case 'chatgpt.config':
+      return hub.readChatGptConfig(body.sessionKey || '')
     case 'config.get':
       return hub.getConfig(body.providerId, body.targetId || 'local', body.sessionKey || null)
     case 'config.update':
@@ -325,6 +336,16 @@ async function dispatchRpc(hub, op, body = {}) {
       return hub.testTarget(body.target)
     case 'preferences.update':
       return { preferences: await hub.store.updatePreferences(body.patch || {}) }
+    case 'agents.consult':
+      return hub.consultAgent(body)
+    case 'agents.consultLog':
+      return { items: hub.getConsultLog(body.limit) }
+    case 'companion.info':
+      return hub.getCompanionInfo()
+    case 'chatgpt.import':
+      return hub.importChatGptConversation(body)
+    case 'chatgpt.delete':
+      return hub.deleteChatGptConversation(body.sessionKey || body.conversationId || body.id || '')
     case 'diagnostics.get':
       return hub.getDiagnostics()
     default:

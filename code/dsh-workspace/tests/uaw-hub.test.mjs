@@ -1,10 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { AgentHub, buildHandoffPrompt } from '../agent-hub/hub.mjs'
+import { AgentHub, buildHandoffPrompt, parseConsultResponse } from '../agent-hub/hub.mjs'
+import { CompanionServer } from '../agent-hub/companion-server.mjs'
 import { makeSessionKey, parseSessionKey, validateProvider } from '../agent-hub/contract.mjs'
+import { ChatGptWebProvider } from '../agent-plugins/chatgpt-web/index.mjs'
 import { CodexProvider, normalizeCodexItem } from '../agent-plugins/codex/index.mjs'
 import { AntigravityProvider } from '../agent-plugins/antigravity/index.mjs'
 
@@ -483,6 +485,601 @@ test('AgentHub getBootstrap returns quickly when cold, streams SSE on background
   } finally {
     unsub()
     dispose()
+    await hub.dispose()
+    await rm(temp, { recursive: true, force: true })
+  }
+})
+
+test('ChatGptWebProvider sync, manual import (Markdown + JSON), search, read, reload persistence, and disconnected guard', async () => {
+  const temp = await mkdtemp(join(tmpdir(), 'uaw-cgpt-test-'))
+  const dataDir = join(temp, 'uaw')
+  const hub = new AgentHub({ defaultCwd: temp, dataDir })
+  await hub.init()
+  const cgpt = new ChatGptWebProvider({ dataDir })
+  const dispose = hub.registerProvider(cgpt)
+
+  try {
+    await cgpt.init(hub._createProviderHostApi('chatgpt-web'))
+    const st0 = await cgpt.getStatus()
+    assert.equal(st0.state, 'degraded')
+    assert.equal(st0.readOnly, false)
+    assert.equal(st0.bridgeConnected, false)
+    assert.equal(st0.syncedCount, 0)
+
+    // Sending when extension bridge is disconnected rejects with actionable error
+    const draft = await hub.createSession({ providerId: 'chatgpt-web', title: 'Offline Draft' })
+    assert.equal(draft.providerId, 'chatgpt-web')
+    await assert.rejects(() => cgpt.sendPrompt(draft.nativeSessionId, { text: 'hi' }), /伴随扩展未连接/)
+    await hub.deleteChatGptConversation(draft.nativeSessionId)
+
+    // Sync conversation (and sanitize unsafe URL scheme)
+    const synced = await hub.syncChatGptConversations({
+      conversationId: 'conv-abc-123',
+      title: 'Attention Mechanism Design | ChatGPT',
+      url: 'https://chatgpt.com/c/conv-abc-123',
+      model: 'GPT-5',
+      messages: [
+        { role: 'user', text: 'Help me design a fast KV cache eviction policy.' },
+        { role: 'assistant', text: 'Here is a two-tier LRU + attention-sink strategy:\n```py\ndef evict(): pass\n```' },
+      ],
+    })
+    assert.equal(synced.count, 1)
+    assert.equal(synced.synced[0].title, 'Attention Mechanism Design')
+    assert.equal(synced.synced[0].externalUrl, 'https://chatgpt.com/c/conv-abc-123')
+    assert.equal(synced.synced[0].readOnly, false)
+    assert.equal(synced.synced[0].messageCount, 2)
+
+    // Manual Markdown import via hub.importChatGptConversation
+    const imported = await hub.importChatGptConversation({
+      title: 'Prompt Brainstorm',
+      url: 'javascript:alert(1)', // must be sanitized away!
+      text: 'User: Refactor auth middleware\nAssistant: Break it into token verification and role guard.',
+    })
+    assert.equal(imported.ok, true)
+    assert.equal(imported.session.externalUrl, '')
+    assert.equal(imported.session.readOnly, false)
+
+    // Manual ChatGPT mapping JSON export import
+    const mappingExport = JSON.stringify({
+      conversation_id: 'export-999',
+      title: 'Exported Thread',
+      default_model_slug: 'gpt-4o',
+      current_node: 'n2',
+      mapping: {
+        n1: { id: 'n1', parent: null, message: { id: 'm1', author: { role: 'user' }, content: { parts: ['Explain RoPE'] } } },
+        n2: { id: 'n2', parent: 'n1', message: { id: 'm2', author: { role: 'assistant' }, content: { parts: ['Rotary Position Embedding rotates Q/K.'] } } },
+      },
+    })
+    const fromJson = await cgpt.importText({ text: mappingExport })
+    assert.equal(fromJson.synced[0].nativeSessionId, 'export-999')
+
+    // Load full session -> builds UAW normalized turns cleanly
+    const loaded = await hub.loadSession('chatgpt-web:local:conv-abc-123')
+    assert.equal(loaded.readOnly, false)
+    assert.equal(loaded.externalUrl, 'https://chatgpt.com/c/conv-abc-123')
+    assert.equal(loaded.turns.length, 1)
+    assert.equal(loaded.turns[0].items[0].type, 'user_message')
+    assert.equal(loaded.turns[0].items[1].type, 'assistant_message')
+
+    // Search & Read Markdown
+    const hits = await hub.searchChatGptSessions('KV cache', 10)
+    assert.equal(hits.length, 1)
+    assert.equal(hits[0].nativeSessionId, 'conv-abc-123')
+
+    const readDoc = await hub.readChatGptSession('chatgpt-web:local:conv-abc-123', 10000)
+    assert.match(readDoc.markdown, /Attention Mechanism Design/)
+    assert.match(readDoc.markdown, /attention-sink/)
+
+    // A linked export requires native acknowledgement. An unlinked import is local.
+    await assert.rejects(hub.deleteChatGptConversation('export-999'), /未连接/)
+    const del = await hub.deleteChatGptConversation(imported.session.nativeSessionId)
+    assert.equal(del.deleted, true)
+
+    // Reload from disk verifies persistence
+    const cgpt2 = new ChatGptWebProvider({ dataDir })
+    const rows2 = await cgpt2.listSessions()
+    assert.equal(rows2.length, 2)
+    assert.ok(rows2.some((r) => r.nativeSessionId === 'conv-abc-123'))
+  } finally {
+    dispose()
+    await hub.dispose()
+    await rm(temp, { recursive: true, force: true })
+  }
+})
+
+test('CompanionServer enforces Bearer auth, CORS preflight, ChatGPT sync/search/read, and consult routes', async () => {
+  const temp = await mkdtemp(join(tmpdir(), 'uaw-companion-test-'))
+  const dataDir = join(temp, 'uaw')
+  const hub = new AgentHub({ defaultCwd: temp, dataDir })
+  await hub.init()
+
+  const events = []
+  const unsub = hub.subscribe((ev) => events.push(ev))
+  const disposeCgpt = hub.registerProvider(new ChatGptWebProvider({ dataDir }))
+  const mockConsultant = {
+    ...createMockProvider('alpha'),
+    async sendPrompt(nativeSessionId, input) {
+      const s = await this.loadSession(nativeSessionId)
+      const turnId = `t-${Date.now()}`
+      const reply = '<optimized_prompt>Refined prompt for testing</optimized_prompt>\n<rationale>- Clearer scope</rationale>'
+      s.turns.push({
+        id: turnId,
+        status: 'completed',
+        items: [
+          { id: `${turnId}-u`, type: 'user_message', text: input.text },
+          { id: `${turnId}-a`, type: 'assistant_message', text: reply },
+        ],
+      })
+      const api = this._hostApi
+      api?.emitSessionEvent('local', nativeSessionId, {
+        type: 'item.delta',
+        turnId,
+        itemId: `${turnId}-a`,
+        itemType: 'assistant_message',
+        field: 'text',
+        delta: reply,
+      })
+      api?.emitSessionEvent('local', nativeSessionId, { type: 'turn.completed', turnId, status: 'completed' })
+      return { turnId }
+    },
+    init(api) {
+      this._hostApi = api
+    },
+  }
+  const disposeAlpha = hub.registerProvider(mockConsultant)
+
+  const companion = new CompanionServer({ hub, port: 0 })
+  hub.attachCompanionServer(companion)
+  const info = await companion.start()
+
+  try {
+    assert.ok(info.running)
+    assert.ok(info.url.startsWith('http://127.0.0.1:'))
+    assert.equal(info.token.length, 64)
+
+    // Verify companion-runtime.json exists with 0600 permissions
+    const rtStat = await stat(info.runtimeFile)
+    assert.equal(rtStat.mode & 0o777, 0o600)
+    const rtJson = JSON.parse(await readFile(info.runtimeFile, 'utf8'))
+    assert.equal(rtJson.token, info.token)
+    assert.equal(rtJson.port, info.port)
+
+    // 1. Rejects missing or wrong Bearer token with 401
+    const unauth = await fetch(`${info.url}/companion/health`)
+    assert.equal(unauth.status, 401)
+    const wrongAuth = await fetch(`${info.url}/companion/health`, {
+      headers: { Authorization: 'Bearer wrong-token' },
+    })
+    assert.equal(wrongAuth.status, 401)
+
+    // 2. CORS preflight for chrome-extension:// returns 204
+    const preflight = await fetch(`${info.url}/companion/chatgpt/sync`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'chrome-extension://abcdefghijklmnop' },
+    })
+    assert.equal(preflight.status, 204)
+    assert.equal(preflight.headers.get('access-control-allow-origin'), 'chrome-extension://abcdefghijklmnop')
+
+    const authHeaders = {
+      Authorization: `Bearer ${info.token}`,
+      'Content-Type': 'application/json',
+    }
+
+    // 3. Health & Agents endpoints
+    const healthRes = await fetch(`${info.url}/companion/health`, { headers: authHeaders })
+    assert.equal(healthRes.status, 200)
+    const health = await healthRes.json()
+    assert.equal(health.ok, true)
+    assert.equal(health.chatgptSyncedCount, 0)
+
+    const agentsRes = await fetch(`${info.url}/companion/agents`, { headers: authHeaders })
+    assert.equal(agentsRes.status, 200)
+    const agents = await agentsRes.json()
+    assert.ok(agents.providers.some((p) => p.id === 'alpha'))
+    assert.ok(agents.providers.some((p) => p.id === 'chatgpt-web' && p.capabilities?.bidirectionalWebBridge === true))
+
+    // 4. POST /companion/chatgpt/sync -> updates hub & emits SSE
+    const syncRes = await fetch(`${info.url}/companion/chatgpt/sync`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        conversationId: 'c-bridge-1',
+        title: 'Bridge Architecture Discussion',
+        url: 'https://chatgpt.com/c/c-bridge-1',
+        messages: [
+          { role: 'user', text: 'How should we isolate MCP stdio frames?' },
+          { role: 'assistant', text: 'Write only JSON-RPC to stdout and diagnostics to stderr.' },
+        ],
+      }),
+    })
+    assert.equal(syncRes.status, 200)
+    const syncData = await syncRes.json()
+    assert.equal(syncData.ok, true)
+    assert.equal(syncData.count, 1)
+    assert.ok(events.some((e) => e.type === 'sessions.synced' && e.payload.providerId === 'chatgpt-web'))
+
+    // 5. GET /companion/chatgpt/list, /search, /session
+    const listData = await (await fetch(`${info.url}/companion/chatgpt/list`, { headers: authHeaders })).json()
+    assert.equal(listData.sessions.length, 1)
+
+    const searchData = await (
+      await fetch(`${info.url}/companion/chatgpt/search?q=stdio&limit=5`, { headers: authHeaders })
+    ).json()
+    assert.equal(searchData.sessions.length, 1)
+
+    const sessData = await (
+      await fetch(`${info.url}/companion/chatgpt/session?id=c-bridge-1`, { headers: authHeaders })
+    ).json()
+    assert.match(sessData.session.markdown, /Bridge Architecture Discussion/)
+
+    // 6. POST /companion/consult: 1-hop depth=1 succeeds; depth=2 rejected with HTTP 400!
+    const consultRes = await fetch(`${info.url}/companion/consult`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        target_provider: 'alpha',
+        prompt: 'optimize my architecture prompt',
+        purpose: 'optimize_prompt',
+        reference_chatgpt_ids: ['c-bridge-1'],
+        depth: 1,
+      }),
+    })
+    assert.equal(consultRes.status, 200)
+    const consultData = await consultRes.json()
+    assert.equal(consultData.ok, true)
+    assert.equal(consultData.record.optimizedPrompt, 'Refined prompt for testing')
+    assert.equal(consultData.record.rationale, '- Clearer scope')
+
+    const deepRes = await fetch(`${info.url}/companion/consult`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        target_provider: 'alpha',
+        prompt: 'nested recursive call',
+        depth: 2,
+      }),
+    })
+    assert.equal(deepRes.status, 400)
+    const deepData = await deepRes.json()
+    assert.match(deepData.error, /max recursion depth/i)
+
+    // 7. hub.getCompanionInfo() exposes copyable Codex/Antigravity MCP snippets
+    const compInfo = await hub.getCompanionInfo()
+    assert.equal(compInfo.url, info.url)
+    assert.equal(compInfo.chatgptSyncedCount, 1)
+    assert.match(compInfo.codexMcpCommand, /codex mcp add uaw-bridge/)
+    assert.match(compInfo.antigravityMcpSnippet, /uaw-bridge/)
+  } finally {
+    unsub()
+    await companion.stop()
+    disposeCgpt()
+    disposeAlpha()
+    await hub.dispose()
+    // Verify runtime file was cleaned up on stop()
+    await assert.rejects(() => stat(info.runtimeFile))
+    await rm(temp, { recursive: true, force: true })
+  }
+})
+
+test('AgentHub consultAgent parses XML, injects ChatGPT reference context, archives ephemeral sessions, and persists audit log', async () => {
+  const temp = await mkdtemp(join(tmpdir(), 'uaw-consult-test-'))
+  const dataDir = join(temp, 'uaw')
+  const hub = new AgentHub({ defaultCwd: temp, dataDir })
+  await hub.init()
+
+  const events = []
+  const unsub = hub.subscribe((ev) => events.push(ev))
+  const disposeCgpt = hub.registerProvider(new ChatGptWebProvider({ dataDir }))
+
+  let capturedPrompt = ''
+  let capturedSandbox = ''
+  let hostApi = null
+  const mockConsultant = {
+    ...createMockProvider('beta', {
+      capabilities: { sandboxSelection: true, sessionArchive: 'overlay' },
+    }),
+    init(api) {
+      hostApi = api
+    },
+    async createSession(opts) {
+      capturedSandbox = opts.sandbox || ''
+      return {
+        nativeSessionId: `consult-native-${Date.now()}`,
+        title: opts.title || 'Consult',
+        cwd: opts.cwd,
+        model: opts.model || 'beta-model-1',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        status: 'idle',
+        turns: [],
+      }
+    },
+    async sendPrompt(nativeSessionId, input) {
+      capturedPrompt = input.text
+      const turnId = 't-consult-1'
+      const text =
+        '<optimized_prompt>Implement feature X with strict unit tests and zero regressions.</optimized_prompt>\n<rationale>- Added explicit acceptance criteria</rationale>'
+      hostApi?.emitSessionEvent('local', nativeSessionId, {
+        type: 'item.delta',
+        turnId,
+        itemId: 'a-1',
+        itemType: 'assistant_message',
+        field: 'text',
+        delta: text,
+      })
+      hostApi?.emitSessionEvent('local', nativeSessionId, { type: 'turn.completed', turnId, status: 'completed' })
+      return { turnId }
+    },
+  }
+  const disposeBeta = hub.registerProvider(mockConsultant)
+
+  try {
+    await hub.syncChatGptConversations({
+      conversationId: 'cg-ref-1',
+      title: 'Ref Context Chat',
+      url: 'https://chatgpt.com/c/cg-ref-1',
+      messages: [
+        { role: 'user', text: 'Keep strict 127.0.0.1 binding.' },
+        { role: 'assistant', text: 'Agreed, use timingSafeEqual on Bearer tokens.' },
+      ],
+    })
+
+    const res = await hub.consultAgent({
+      targetProviderId: 'beta',
+      sourceProviderId: 'codex',
+      prompt: 'make feature x better',
+      purpose: 'optimize_prompt',
+      referenceSessionKeys: ['chatgpt-web:local:cg-ref-1'],
+      depth: 0,
+    })
+
+    assert.equal(res.ok, true)
+    assert.equal(capturedSandbox, 'read-only')
+    assert.match(capturedPrompt, /<reference_context>/)
+    assert.match(capturedPrompt, /timingSafeEqual/)
+    assert.match(capturedPrompt, /make feature x better/)
+    assert.equal(res.record.optimizedPrompt, 'Implement feature X with strict unit tests and zero regressions.')
+    assert.equal(res.record.rationale, '- Added explicit acceptance criteria')
+    assert.equal(res.record.sourceProviderId, 'codex')
+    assert.equal(res.record.targetProviderId, 'beta')
+
+    // SSE lifecycle events fired
+    assert.ok(events.some((e) => e.type === 'consult.started' && e.payload.targetProviderId === 'beta'))
+    assert.ok(events.some((e) => e.type === 'consult.completed' && e.payload.record.id === res.record.id))
+
+    // Ephemeral consult session does NOT pollute active sessions
+    const active = await hub.listAllSessions({ includeArchived: false })
+    assert.ok(active.sessions.every((s) => s.providerId !== 'beta'))
+
+    // Consulting disconnected chatgpt-web fails cleanly with bridge error
+    await assert.rejects(() => hub.consultAgent({ targetProviderId: 'chatgpt-web', prompt: 'test' }), /伴随扩展未连接/)
+    // Exceeding max recursion depth is rejected cleanly
+    await assert.rejects(() => hub.consultAgent({ targetProviderId: 'beta', prompt: 'test', depth: 2 }))
+
+    // Pure response parser handles plain text fallback cleanly
+    const plain = parseConsultResponse('```\nPlain refined prompt\n```', 'optimize_prompt')
+    assert.equal(plain.optimizedPrompt, 'Plain refined prompt')
+
+    // Verify consult audit log persists across reload
+    const hub2 = new AgentHub({ defaultCwd: temp, dataDir })
+    await hub2.init()
+    try {
+      const log = hub2.getConsultLog(10)
+      assert.equal(log.length, 1)
+      assert.equal(log[0].id, res.record.id)
+      const boot2 = await hub2.getBootstrap()
+      assert.equal(boot2.consultLog.length, 1)
+    } finally {
+      await hub2.dispose()
+    }
+  } finally {
+    unsub()
+    disposeCgpt()
+    disposeBeta()
+    await hub.dispose()
+    await rm(temp, { recursive: true, force: true })
+  }
+})
+
+test('CompanionServer bidirectional /poll instant wake + ChatGptWebProvider streaming, interrupt, human_required, and consultAgent', async () => {
+  const temp = await mkdtemp(join(tmpdir(), 'uaw-phase3-bridge-'))
+  const dataDir = join(temp, 'uaw')
+  const hub = new AgentHub({ defaultCwd: temp, dataDir })
+  await hub.init()
+
+  const events = []
+  const unsub = hub.subscribe((ev) => events.push(ev))
+  const cgpt = new ChatGptWebProvider({ dataDir })
+  const disposeCgpt = hub.registerProvider(cgpt)
+  const companion = new CompanionServer({ hub, port: 0 })
+  hub.attachCompanionServer(companion)
+  const info = await companion.start()
+
+  const authHeaders = {
+    Authorization: `Bearer ${info.token}`,
+    'Content-Type': 'application/json',
+  }
+
+  const pollOnce = async (waitMs = 5000, tabs = [{ tabId: 101, url: 'https://chatgpt.com/', conversationId: '', title: 'ChatGPT', hasComposer: true, busy: false }]) => {
+    const res = await fetch(`${info.url}/companion/chatgpt/poll`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ waitMs, tabs, extensionVersion: '0.3.0' }),
+    })
+    assert.equal(res.status, 200)
+    return res.json()
+  }
+
+  const pushEvent = async (payload) => {
+    const res = await fetch(`${info.url}/companion/chatgpt/event`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify(payload),
+    })
+    assert.equal(res.status, 200)
+    return res.json()
+  }
+
+  try {
+    // 1. Extension connects via /poll -> bridgeConnected flips true, health & companion.info reflect it, and provider.status SSE emits
+    const initPoll = await pollOnce(0)
+    assert.equal(initPoll.ok, true)
+    assert.equal(initPoll.command, null)
+
+    const health = await (await fetch(`${info.url}/companion/health`, { headers: authHeaders })).json()
+    assert.equal(health.bridgeConnected, true)
+    assert.equal(health.openTabCount, 1)
+    assert.equal(health.extensionVersion, '0.3.0')
+
+    const compInfo = await hub.getCompanionInfo()
+    assert.equal(compInfo.bridgeConnected, true)
+    assert.equal(compInfo.openTabCount, 1)
+    assert.equal(compInfo.extensionVersion, '0.3.0')
+
+    const liveStatus = await cgpt.getStatus()
+    assert.equal(liveStatus.state, 'ready')
+    assert.equal(liveStatus.bridgeConnected, true)
+    assert.equal(liveStatus.openTabCount, 1)
+
+    // 2. Long-poll wakes IMMEDIATELY (<150ms) when a command is enqueued
+    const pollWaiting = pollOnce(8000)
+    await new Promise((r) => setTimeout(r, 25))
+    const tWake0 = Date.now()
+    const created = await hub.createSession({ providerId: 'chatgpt-web' })
+    assert.equal(created.providerId, 'chatgpt-web')
+    assert.equal(created.cwd, '')
+
+    const turnEvents = []
+    const turnPromise = cgpt.sendTurn(created.nativeSessionId, { text: 'Say hello in Chinese' }, (ev) => turnEvents.push(ev))
+    const polled = await pollWaiting
+    const wakeMs = Date.now() - tWake0
+    assert.ok(wakeMs < 500, `Expected instant poll wake, took ${wakeMs}ms`)
+    assert.equal(polled.command.type, 'send_prompt')
+    assert.equal(polled.command.newChat, true)
+    assert.equal(polled.command.prompt, 'Say hello in Chinese')
+
+    // Stream started -> delta (cumulative text) -> delta -> completed with new /c/<realId> URL
+    await pushEvent({
+      commandId: polled.command.commandId,
+      sessionId: created.nativeSessionId,
+      event: 'started',
+      url: 'https://chatgpt.com/c/real-conv-888',
+      conversationId: 'real-conv-888',
+    })
+    await pushEvent({
+      commandId: polled.command.commandId,
+      sessionId: created.nativeSessionId,
+      event: 'delta',
+      text: '你好，',
+    })
+    await pushEvent({
+      commandId: polled.command.commandId,
+      sessionId: created.nativeSessionId,
+      event: 'delta',
+      text: '你好，世界！',
+    })
+    await pushEvent({
+      commandId: polled.command.commandId,
+      sessionId: created.nativeSessionId,
+      event: 'completed',
+      text: '你好，世界！',
+      url: 'https://chatgpt.com/c/real-conv-888',
+      conversationId: 'real-conv-888',
+      title: 'Greeting in Chinese | ChatGPT',
+      model: 'GPT-5',
+    })
+
+    const turnResult = await turnPromise
+    assert.equal(turnResult.status, 'completed')
+    assert.equal(turnResult.text, '你好，世界！')
+    const deltaEvents = turnEvents.filter((e) => e.type === 'item.delta')
+    assert.deepEqual(
+      deltaEvents.map((e) => e.delta),
+      ['你好，', '世界！'],
+    )
+
+    // Session kept stable nativeSessionId while updating externalUrl & model
+    const reloaded = await hub.loadSession(created.sessionKey)
+    assert.equal(reloaded.externalUrl, 'https://chatgpt.com/c/real-conv-888')
+    assert.equal(reloaded.title, 'Greeting in Chinese')
+    assert.equal(reloaded.model, 'GPT-5')
+    assert.equal(reloaded.turns.length, 1)
+
+    // 3. interruptTurn enqueues stop_generation and aborted event completes cleanly
+    const abortTurnPromise = cgpt.sendTurn(created.nativeSessionId, { text: 'Long answer please' })
+    const cmd2 = (await pollOnce(2000)).command
+    assert.equal(cmd2.type, 'send_prompt')
+    assert.equal(cmd2.newChat, false)
+    assert.equal(cmd2.conversationId, 'real-conv-888')
+
+    await pushEvent({ commandId: cmd2.commandId, sessionId: created.nativeSessionId, event: 'delta', delta: 'Partial...' })
+    const intRes = await cgpt.interruptTurn(created.nativeSessionId)
+    assert.equal(intRes.ok, true)
+    const stopCmd = (await pollOnce(2000)).command
+    assert.equal(stopCmd.type, 'stop_generation')
+    assert.equal(stopCmd.targetCommandId, cmd2.commandId)
+
+    await pushEvent({ commandId: cmd2.commandId, sessionId: created.nativeSessionId, event: 'aborted', text: 'Partial...' })
+    const abortedResult = await abortTurnPromise
+    assert.equal(abortedResult.status, 'interrupted')
+
+    // 4. human_required emits system_notice warning + HUMAN_INTERVENTION_REQUIRED failure
+    const humanEvents = []
+    const humanTurnPromise = cgpt.sendTurn(created.nativeSessionId, { text: 'Trigger captcha' }, (ev) => humanEvents.push(ev))
+    const cmd3 = (await pollOnce(2000)).command
+    await pushEvent({
+      commandId: cmd3.commandId,
+      sessionId: created.nativeSessionId,
+      event: 'human_required',
+      code: 'HUMAN_INTERVENTION_REQUIRED',
+      error: '检测到 Cloudflare 人机验证，请切回 Chrome 标签页完成验证。',
+    })
+    const humanRes = await humanTurnPromise
+    assert.equal(humanRes.status, 'failed')
+    assert.equal(humanRes.code, 'HUMAN_INTERVENTION_REQUIRED')
+    assert.ok(humanEvents.some((e) => e.type === 'item.upsert' && e.item?.type === 'system_notice' && e.item?.level === 'warning'))
+
+    // 5. hub.consultAgent({ targetProviderId: 'chatgpt-web', purpose: 'optimize_prompt' }) end-to-end!
+    const consultPoll = pollOnce(5000)
+    const consultPromise = hub.consultAgent({
+      targetProviderId: 'chatgpt-web',
+      sourceProviderId: 'codex',
+      prompt: 'write better unit tests for cache',
+      purpose: 'optimize_prompt',
+      depth: 1,
+    })
+    const consultCmd = (await consultPoll).command
+    assert.equal(consultCmd.type, 'send_prompt')
+    assert.equal(consultCmd.newChat, true)
+    assert.match(consultCmd.prompt, /write better unit tests for cache/)
+
+    await pushEvent({
+      commandId: consultCmd.commandId,
+      sessionId: consultCmd.sessionId,
+      event: 'delta',
+      delta: '<optimized_prompt>Add deterministic cache TTL, cold-start cap, and SWR SSE tests.</optimized_prompt>',
+    })
+    await pushEvent({
+      commandId: consultCmd.commandId,
+      sessionId: consultCmd.sessionId,
+      event: 'completed',
+      text: '<optimized_prompt>Add deterministic cache TTL, cold-start cap, and SWR SSE tests.</optimized_prompt>\n<rationale>- Specific invariants</rationale>',
+    })
+
+    const consultOut = await consultPromise
+    assert.equal(consultOut.ok, true)
+    assert.equal(consultOut.record.targetProviderId, 'chatgpt-web')
+    assert.equal(consultOut.record.optimizedPrompt, 'Add deterministic cache TTL, cold-start cap, and SWR SSE tests.')
+    assert.equal(consultOut.record.rationale, '- Specific invariants')
+
+    // Ephemeral consultation session was deleted cleanly from chatgpt-web storage (only user's created session remains)
+    const remaining = await cgpt.listSessions()
+    assert.equal(remaining.length, 1)
+    assert.equal(remaining[0].nativeSessionId, created.nativeSessionId)
+  } finally {
+    unsub()
+    await companion.stop()
+    disposeCgpt()
     await hub.dispose()
     await rm(temp, { recursive: true, force: true })
   }

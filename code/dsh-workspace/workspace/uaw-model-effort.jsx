@@ -13,6 +13,7 @@
  */
 
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { uawRpc } from './uaw-api.mjs'
 import { CheckIcon, ChevronDownIcon, SparkleIcon } from './uaw-icons.jsx'
 
 const EFFORT_META = {
@@ -128,6 +129,66 @@ function compactModelDisplay(modelObj, fallbackId = '') {
   return String(raw).trim()
 }
 
+export function WebModelEffortPicker({ sessionKey = '', initialConfig, onApplied, onBusyChange, disabled, placement = 'top' }) {
+  const [config, setConfig] = useState(initialConfig)
+  const [open, setOpen] = useState(false)
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState('')
+  const wrap = useRef(null)
+  useEffect(() => {
+    if (!open) return
+    const close = event => {
+      if (event.key === 'Escape' || (event.type === 'pointerdown' && !wrap.current?.contains(event.target))) setOpen(false)
+    }
+    document.addEventListener('pointerdown', close)
+    document.addEventListener('keydown', close)
+    return () => {
+      document.removeEventListener('pointerdown', close)
+      document.removeEventListener('keydown', close)
+    }
+  }, [open])
+  const request = async patch => {
+    setPending(true)
+    onBusyChange?.(true)
+    setError('')
+    try {
+      const updated = patch
+        ? await uawRpc('config.update', { providerId: 'chatgpt-web', sessionKey, patch })
+        : await uawRpc('chatgpt.config', { sessionKey })
+      setConfig(updated)
+      if (patch) onApplied?.(updated)
+    } catch (err) { setError(err.message) }
+    finally { setPending(false); onBusyChange?.(false) }
+  }
+  const current = config?.current || {}
+  const effortName = config?.efforts?.find(e => e.id === current.effort)?.label
+  return <div className="uaw-select-wrap uaw-me-wrap" ref={wrap}>
+    <button type="button" className="uaw-ghost-select uaw-me-trigger" aria-label="模型与推理深度"
+      aria-haspopup="dialog" aria-expanded={open} disabled={disabled} data-uaw-select="model-effort"
+      onClick={() => { if (!open && !pending) void request(); setOpen(!open) }}>
+      <span className="uaw-me-model-name">{current.model || '模型与推理深度'}</span>
+      {effortName && <span className="uaw-me-effort-pill">{effortName}</span>}
+      <ChevronDownIcon size={12} />
+    </button>
+    {open && <div role="dialog" aria-label="选择网页模型与推理深度" aria-busy={pending}
+      className={'uaw-menu-pop uaw-select-pop uaw-model-effort-pop uaw-web-model-pop is-end is-' + placement}>
+      {pending && <div role="status">正在与 ChatGPT 网页同步…</div>}
+      {error && <div role="alert">{error} <button type="button" onClick={() => void request()}>重新读取</button></div>}
+      {['model', 'effort'].map(field => {
+        const options = config?.[field === 'model' ? 'models' : 'efforts']
+        if (!options?.length) return null
+        return <label key={field}>{field === 'model' ? '模型' : '推理深度'}
+          <select value={current[field] || ''} disabled={pending || disabled}
+            onChange={ev => void request({ [field]: ev.target.value })}>
+            {!current[field] && <option value="">选择</option>}
+            {options.map(o => <option value={o.id} key={o.id} disabled={o.disabled}>{o.label}</option>)}
+          </select>
+        </label>
+      })}
+    </div>}
+  </div>
+}
+
 export function ModelEffortPicker({
   models = [],
   model = '',
@@ -217,15 +278,16 @@ export function ModelEffortPicker({
     const onKey = (e) => {
       if (e.key === 'Escape') {
         e.preventDefault()
+        e.stopPropagation()
         setOpen(false)
         triggerRef.current?.focus()
       }
     }
     document.addEventListener('mousedown', onDown)
-    document.addEventListener('keydown', onKey)
+    document.addEventListener('keydown', onKey, true)
     return () => {
       document.removeEventListener('mousedown', onDown)
-      document.removeEventListener('keydown', onKey)
+      document.removeEventListener('keydown', onKey, true)
     }
   }, [open])
 

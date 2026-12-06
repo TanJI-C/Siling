@@ -8,17 +8,30 @@
  */
 
 import React, { useEffect, useMemo, useState } from 'react'
-import { formatResetCountdown, formatTokens, shortCwd } from './uaw-api.mjs'
+import {
+  formatDuration,
+  formatRelativeTime,
+  formatResetCountdown,
+  formatTokens,
+  shortCwd,
+} from './uaw-api.mjs'
 import {
   CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
   CloseIcon,
+  CopyIcon,
   CpuIcon,
   FolderIcon,
+  GlobeIcon,
   LayersIcon,
   RefreshIcon,
   RestoreIcon,
   ServerIcon,
+  ShieldIcon,
   SlidersIcon,
+  SparkleIcon,
+  SwapIcon,
   TerminalIcon,
   RuntimeMark,
 } from './uaw-icons.jsx'
@@ -52,6 +65,70 @@ const CAPABILITY_LABELS = [
   ['remoteWs', '远程 WebSocket'],
 ]
 
+function BridgePuzzleIcon({ size = 15, className = '' }) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.65"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className || undefined}
+    >
+      <path d="M19.4 13.5a2 2 0 0 1 0 3l-2.9 2.9a2 2 0 0 1-3 0l-1.1-1.1a1.5 1.5 0 0 0-2.1 0 1.5 1.5 0 0 1-2.1-2.1 1.5 1.5 0 0 0 0-2.1l-1.1-1.1a2 2 0 0 1 0-3l2.9-2.9a2 2 0 0 1 3 0l1.1 1.1a1.5 1.5 0 0 0 2.1 0 1.5 1.5 0 0 1 2.1 2.1 1.5 1.5 0 0 0 0 2.1l1.1 1.1Z" />
+      <path d="M4.5 19.5 8 16M16 8l3.5-3.5" />
+    </svg>
+  )
+}
+
+function EyeToggleIcon({ visible = false, size = 13 }) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.65"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      {visible ? (
+        <>
+          <path d="M3 3l18 18" />
+          <path d="M10.6 10.6a2 2 0 0 0 2.8 2.8" />
+          <path d="M9.4 5.3A10.7 10.7 0 0 1 12 5c5.5 0 9.3 4.5 10 7-.4 1.3-1.4 3.1-3.1 4.6" />
+          <path d="M6.2 6.2C3.8 7.8 2.4 10.2 2 12c.7 2.5 4.5 7 10 7 1.7 0 3.2-.4 4.5-1" />
+        </>
+      ) : (
+        <>
+          <path d="M2 12s3.8-7 10-7 10 7 10 7-3.8 7-10 7-10-7-10-7Z" />
+          <circle cx="12" cy="12" r="3" />
+        </>
+      )}
+    </svg>
+  )
+}
+
+const PURPOSE_LABELS = {
+  optimize_prompt: '优化 Prompt',
+  second_opinion: '第二意见',
+  code_review: '代码审查',
+  architecture: '架构评审',
+}
+
+const MCP_TOOL_NAMES = [
+  'uaw_list_agents',
+  'uaw_consult_agent',
+  'uaw_search_chatgpt_sessions',
+  'uaw_read_chatgpt_session',
+]
+
 const NAV_TABS = [
   {
     id: 'runtimes',
@@ -77,6 +154,12 @@ const NAV_TABS = [
     subtitle: '检查 SSE 事件流、已解析 CLI 进程与协议日志',
     Icon: TerminalIcon,
   },
+  {
+    id: 'bridge',
+    label: '协作与扩展',
+    subtitle: '配置 ChatGPT 网页双向扩展桥接 (v0.4.0)、跨供应商 MCP 桥接与调用审计',
+    Icon: BridgePuzzleIcon,
+  },
 ]
 
 function folderBaseName(p = '') {
@@ -86,6 +169,7 @@ function folderBaseName(p = '') {
 
 function runtimeStateText(state) {
   if (state === 'ready') return '已就绪'
+  if (state === 'degraded') return '等待扩展'
   if (state === 'auth_required') return '需要认证'
   if (state === 'connecting') return '连接中'
   return '不可用'
@@ -108,12 +192,17 @@ export function UawSettingsModal({
   sseStatus = 'connected',
   detailMode = 'standard',
   hiddenWorkspaces = [],
+  companionInfo = null,
+  consultLog = [],
   onDetailModeChange,
   onRefreshStatus,
   onRefreshQuota,
   onLoadDiagnostics,
   onOpenTargets,
   onRestoreWorkspace,
+  onImportChatGpt,
+  onRefreshCompanion,
+  onOpenConsult,
   onClose,
 }) {
   const validInitialTab = NAV_TABS.some((t) => t.id === initialTab) ? initialTab : 'runtimes'
@@ -123,6 +212,17 @@ export function UawSettingsModal({
   const [busyQuotaById, setBusyQuotaById] = useState({})
   const [diagLoading, setDiagLoading] = useState(false)
   const [restoringPath, setRestoringPath] = useState('')
+  const [bridgeLoading, setBridgeLoading] = useState(false)
+  const [tokenVisible, setTokenVisible] = useState(false)
+  const [copiedKey, setCopiedKey] = useState('')
+  const [importOpen, setImportOpen] = useState(false)
+  const [importTitle, setImportTitle] = useState('')
+  const [importUrl, setImportUrl] = useState('')
+  const [importText, setImportText] = useState('')
+  const [importBusy, setImportBusy] = useState(false)
+  const [importError, setImportError] = useState('')
+  const [importSuccess, setImportSuccess] = useState('')
+  const [expandedConsultId, setExpandedConsultId] = useState('')
 
   useEffect(() => {
     if (open) {
@@ -153,6 +253,20 @@ export function UawSettingsModal({
     }
   }, [open, activeTab, onLoadDiagnostics])
 
+  useEffect(() => {
+    if (!open || activeTab !== 'bridge') return
+    let alive = true
+    setBridgeLoading(true)
+    Promise.resolve(onRefreshCompanion?.())
+      .catch(() => {})
+      .finally(() => {
+        if (alive) setBridgeLoading(false)
+      })
+    return () => {
+      alive = false
+    }
+  }, [open, activeTab, onRefreshCompanion])
+
   const effectiveCapProvider = useMemo(() => {
     if (!providers.length) return null
     if (capProviderId && providers.some((p) => p.id === capProviderId)) {
@@ -175,9 +289,146 @@ export function UawSettingsModal({
       .filter((item) => item && item.path)
   }, [hiddenWorkspaces])
 
+  const providerNameMap = useMemo(() => {
+    const map = new Map([
+      ['codex', 'Codex CLI'],
+      ['antigravity', 'Antigravity'],
+      ['chatgpt-web', 'ChatGPT 网页'],
+      ['mcp', 'MCP'],
+      ['user', '工作台'],
+    ])
+    for (const p of providers) {
+      if (p?.id && p?.name) map.set(p.id, p.name)
+    }
+    return map
+  }, [providers])
+
+  const webProviderStatus = useMemo(
+    () => providers.find((p) => p.id === 'chatgpt-web')?.status || null,
+    [providers],
+  )
+
+  const chatgptSyncedCount = useMemo(() => {
+    if (typeof companionInfo?.chatgptSyncedCount === 'number') return companionInfo.chatgptSyncedCount
+    return typeof webProviderStatus?.syncedCount === 'number' ? webProviderStatus.syncedCount : 0
+  }, [companionInfo?.chatgptSyncedCount, webProviderStatus?.syncedCount])
+
+  const bridgeConnected =
+    typeof companionInfo?.bridgeConnected === 'boolean'
+      ? companionInfo.bridgeConnected
+      : Boolean(webProviderStatus?.bridgeConnected)
+  const openTabCount =
+    typeof companionInfo?.openTabCount === 'number'
+      ? companionInfo.openTabCount
+      : typeof webProviderStatus?.openTabCount === 'number'
+        ? webProviderStatus.openTabCount
+        : 0
+  const extensionVersion = companionInfo?.extensionVersion || webProviderStatus?.extensionVersion || ''
+
+  const normalizedConsultLog = useMemo(() => {
+    const list = Array.isArray(consultLog) ? consultLog : []
+    return list
+      .slice()
+      .sort(
+        (a, b) =>
+          Date.parse(b?.createdAt || b?.completedAt || b?.startedAt || 0) -
+          Date.parse(a?.createdAt || a?.completedAt || a?.startedAt || 0),
+      )
+  }, [consultLog])
+
   if (!open) return null
 
   const activeNavMeta = NAV_TABS.find((t) => t.id === activeTab) || NAV_TABS[0]
+
+  const copyWithFeedback = (text, key) => {
+    if (!text) return
+    navigator.clipboard
+      ?.writeText(String(text))
+      .then(() => {
+        setCopiedKey(key)
+        setTimeout(() => {
+          setCopiedKey((curr) => (curr === key ? '' : curr))
+        }, 1600)
+      })
+      .catch(() => {})
+  }
+
+  const triggerRefreshCompanion = async () => {
+    setBridgeLoading(true)
+    try {
+      await onRefreshCompanion?.()
+    } catch {
+      // ignore transient errors
+    } finally {
+      setBridgeLoading(false)
+    }
+  }
+
+  const handleImportSubmit = async (e) => {
+    e.preventDefault()
+    if (!importText.trim() || importBusy) return
+    setImportBusy(true)
+    setImportError('')
+    setImportSuccess('')
+    try {
+      const res = await onImportChatGpt?.({
+        title: importTitle.trim(),
+        url: importUrl.trim(),
+        text: importText.trim(),
+      })
+      const importedTitle = res?.session?.title || res?.title || importTitle.trim() || 'ChatGPT 网页会话'
+      setImportTitle('')
+      setImportUrl('')
+      setImportText('')
+      setImportSuccess(`已同步「${importedTitle}」，可在左侧「ChatGPT 网页」分组查看。`)
+      void triggerRefreshCompanion()
+    } catch (err) {
+      setImportError(err?.message || '导入失败，请检查内容格式后重试')
+    } finally {
+      setImportBusy(false)
+    }
+  }
+
+  const bridgeUrl =
+    companionInfo?.url || (companionInfo?.port ? `http://127.0.0.1:${companionInfo.port}` : 'http://127.0.0.1:3084')
+  const bridgeToken = companionInfo?.token || ''
+  const workspaceUrl =
+    typeof window !== 'undefined' && window.location?.origin
+      ? `${window.location.origin}/#workspace=agents`
+      : 'http://127.0.0.1:3083/#workspace=agents'
+  const bridgeConfigJson = JSON.stringify(
+    {
+      bridgeUrl,
+      token: bridgeToken,
+      workspaceUrl,
+    },
+    null,
+    2,
+  )
+  const extensionDirPath = companionInfo?.extensionDirPath || 'code/dsh-workspace/chatgpt-companion-ext'
+  const mcpScriptPath = companionInfo?.mcpScriptPath || 'code/dsh-workspace/agent-hub/cross-agent-mcp.mjs'
+  const codexMcpCommand =
+    companionInfo?.codexMcpCommand || `codex mcp add uaw-bridge -- node ${mcpScriptPath}`
+  const antigravityMcpSnippet =
+    typeof companionInfo?.antigravityMcpSnippet === 'string' && companionInfo.antigravityMcpSnippet.trim()
+      ? companionInfo.antigravityMcpSnippet
+      : companionInfo?.antigravityMcpSnippet && typeof companionInfo.antigravityMcpSnippet === 'object'
+        ? JSON.stringify(companionInfo.antigravityMcpSnippet, null, 2)
+        : JSON.stringify(
+            {
+              mcpServers: {
+                'uaw-bridge': {
+                  command: 'node',
+                  args: [mcpScriptPath],
+                },
+              },
+            },
+            null,
+            2,
+          )
+  const maskedToken = bridgeToken
+    ? `${bridgeToken.slice(0, 6)}${'•'.repeat(Math.min(20, Math.max(8, bridgeToken.length - 10)))}${bridgeToken.slice(-4)}`
+    : '等待 Companion 服务启动…'
 
   const triggerRefreshStatus = async (pid) => {
     setBusyStatusById((prev) => ({ ...prev, [pid]: true }))
@@ -270,6 +521,14 @@ export function UawSettingsModal({
                   )}
                   {id === 'diag' && sseStatus !== 'connected' && (
                     <span className="uaw-dot is-auth_required" aria-hidden="true" />
+                  )}
+                  {id === 'bridge' && (
+                    <span className="uaw-settings-nav-trailing">
+                      {bridgeConnected && <span className="uaw-dot is-ready" aria-hidden="true" />}
+                      {chatgptSyncedCount > 0 && (
+                        <span className="uaw-settings-nav-badge">{chatgptSyncedCount}</span>
+                      )}
+                    </span>
                   )}
                 </button>
               )
@@ -379,7 +638,21 @@ export function UawSettingsModal({
 
                         {status.error && <div className="uaw-notice is-error">{status.error}</div>}
 
-                        {/* Quota Subsection */}
+                        {/* Quota / Companion Subsection */}
+                        {caps.webCompanion || p.id === 'chatgpt-web' ? (
+                          <div className="uaw-settings-usage-strip">
+                            <span>
+                              {status.detail || '通过 Chrome v0.4.0 双向扩展桥接直接发消息与同步会话（零 Cookie）'}
+                            </span>
+                            <button
+                              type="button"
+                              className="uaw-mini-btn uaw-wt-action"
+                              onClick={() => setActiveTab('bridge')}
+                            >
+                              配置扩展 / 导入
+                            </button>
+                          </div>
+                        ) : (
                         <div className="uaw-settings-quota-box">
                           <div className="uaw-settings-quota-head">
                             <span>原生订阅额度与重置周期</span>
@@ -433,6 +706,7 @@ export function UawSettingsModal({
                             </div>
                           )}
                         </div>
+                        )}
                       </section>
                     )
                   })
@@ -748,6 +1022,422 @@ export function UawSettingsModal({
                         ))
                     )}
                   </div>
+                </section>
+              </div>
+            )}
+
+            {/* TAB 5: Collaboration & Extensions (ChatGPT Web Companion + Cross-Agent MCP + Consult Audit) */}
+            {activeTab === 'bridge' && (
+              <div className="uaw-settings-stack" data-uaw-bridge-tab>
+                {/* SECTION 1: ChatGPT Web Bidirectional Extension Bridge (v0.4.0) */}
+                <section className="uaw-settings-card">
+                  <div className="uaw-settings-card-head">
+                    <div className="uaw-settings-card-title-group">
+                      <GlobeIcon size={16} className="uaw-settings-sec-ic" />
+                      <div>
+                        <div className="uaw-settings-sec-row">
+                          <strong>ChatGPT 网页双向桥接</strong>
+                          <span className="uaw-settings-pill is-safe">方式 B · 双向扩展桥接 (v0.4.0)</span>
+                        </div>
+                        <p>
+                          通过 Chrome v0.4.0 扩展与已登录的 ChatGPT 网页建立本机双向桥接：支持在工作台直接发消息、实时流式回传、一键同步历史，以及跨 Agent Prompt 优化。
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="uaw-mini-btn uaw-wt-action"
+                      disabled={bridgeLoading}
+                      onClick={() => void triggerRefreshCompanion()}
+                    >
+                      <RefreshIcon size={12} className={bridgeLoading ? 'uaw-spin-svg' : ''} />
+                      <span>{bridgeLoading ? '刷新中' : '刷新'}</span>
+                    </button>
+                  </div>
+
+                  {/* Live Bidirectional Bridge Presence & Safety Banner */}
+                  <div className="uaw-bridge-status-bar">
+                    <div className="uaw-bridge-live-row">
+                      <span
+                        className={'uaw-bridge-live-pill ' + (bridgeConnected ? 'is-online' : 'is-offline')}
+                        data-uaw-bridge-live-state={bridgeConnected ? 'connected' : 'disconnected'}
+                      >
+                        <span className={'uaw-dot ' + (bridgeConnected ? 'is-ready' : 'is-degraded')} />
+                        <span>
+                          {bridgeConnected
+                            ? openTabCount > 0
+                              ? `Chrome 扩展已在线 · ${openTabCount} 个 chatgpt.com 标签页`
+                              : 'Chrome 扩展已在线 · 发送时自动打开 chatgpt.com'
+                            : '等待 Chrome 扩展连接（请升级并刷新至 v0.4.0）'}
+                        </span>
+                        {bridgeConnected && extensionVersion && (
+                          <code className="uaw-bridge-ext-ver">v{extensionVersion}</code>
+                        )}
+                      </span>
+                      <div className="uaw-bridge-status-pills">
+                        <span className="uaw-bridge-endpoint-chip" title="本机回环桥接服务地址">
+                          <span className={'uaw-dot ' + (companionInfo?.url ? 'is-ready' : 'is-auth_required')} />
+                          <code>{bridgeUrl}</code>
+                        </span>
+                        <span className="uaw-settings-pill is-accent uaw-tabular">
+                          已同步 {chatgptSyncedCount} 条会话
+                        </span>
+                      </div>
+                    </div>
+                    <span className="uaw-bridge-safety-badge">
+                      <ShieldIcon size={12} />
+                      <span>零 Cookie 抓取 · 不调私有接口 · 遇登录或人机验证交回原标签页手动处理</span>
+                    </span>
+                  </div>
+
+                  {/* 1-Click Copy Config JSON + Masked Token */}
+                  <div className="uaw-bridge-config-box">
+                    <div className="uaw-bridge-config-head">
+                      <div>
+                        <strong>扩展连接凭据</strong>
+                        <small>复制下方配置 JSON，粘贴到 Chrome 插件弹窗中即可完成配对。</small>
+                      </div>
+                      <button
+                        type="button"
+                        className="uaw-btn uaw-btn-primary uaw-settings-sm-btn"
+                        data-uaw-copy-bridge-config
+                        disabled={!bridgeToken}
+                        onClick={() => copyWithFeedback(bridgeConfigJson, 'bridge-config')}
+                      >
+                        {copiedKey === 'bridge-config' ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+                        <span>{copiedKey === 'bridge-config' ? '已复制配置 JSON' : '一键复制连接配置'}</span>
+                      </button>
+                    </div>
+
+                    <div className="uaw-bridge-secret-row">
+                      <span className="uaw-bridge-secret-label">Bearer Token</span>
+                      <code className="uaw-bridge-secret-val" title={tokenVisible ? bridgeToken : '点击右侧眼睛显示完整 Token'}>
+                        {tokenVisible ? bridgeToken || '—' : maskedToken}
+                      </code>
+                      <div className="uaw-bridge-secret-acts">
+                        <button
+                          type="button"
+                          className="uaw-ghost-icon is-sm"
+                          aria-label={tokenVisible ? '隐藏 Token' : '显示 Token'}
+                          title={tokenVisible ? '隐藏 Token' : '显示 Token'}
+                          disabled={!bridgeToken}
+                          onClick={() => setTokenVisible((v) => !v)}
+                        >
+                          <EyeToggleIcon visible={tokenVisible} size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          className="uaw-tiny-btn"
+                          disabled={!bridgeToken}
+                          onClick={() => copyWithFeedback(bridgeToken, 'bridge-token')}
+                        >
+                          {copiedKey === 'bridge-token' ? <CheckIcon size={11} /> : <CopyIcon size={11} />}
+                          <span>{copiedKey === 'bridge-token' ? '已复制' : '复制'}</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="uaw-bridge-secret-row">
+                      <span className="uaw-bridge-secret-label">扩展目录</span>
+                      <code className="uaw-bridge-secret-val" title={extensionDirPath}>
+                        {extensionDirPath}
+                      </code>
+                      <div className="uaw-bridge-secret-acts">
+                        <button
+                          type="button"
+                          className="uaw-tiny-btn"
+                          data-uaw-copy-ext-path
+                          onClick={() => copyWithFeedback(extensionDirPath, 'ext-path')}
+                        >
+                          {copiedKey === 'ext-path' ? <CheckIcon size={11} /> : <CopyIcon size={11} />}
+                          <span>{copiedKey === 'ext-path' ? '已复制' : '复制路径'}</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <ol className="uaw-bridge-steps">
+                      <li>
+                        <span>1</span>
+                        <div>
+                          在 Chrome 打开 <code>chrome://extensions</code>，开启 <strong>开发者模式</strong>，加载或点击刷新升级至 <strong>v0.4.0</strong>。
+                        </div>
+                      </li>
+                      <li>
+                        <span>2</span>
+                        <div>
+                          打开插件弹窗，粘贴 <strong>连接配置 JSON</strong> 并测试连接，待上方显示 <strong>Chrome 扩展已在线</strong>。
+                        </div>
+                      </li>
+                      <li>
+                        <span>3</span>
+                        <div>
+                          保持 <code>chatgpt.com</code> 已登录，即可在工作台直接发送与流式接收回复，或一键同步网页历史对话。
+                        </div>
+                      </li>
+                    </ol>
+                  </div>
+
+                  {/* Collapsible Manual ChatGPT Import Form */}
+                  <div className="uaw-bridge-import-wrap">
+                    <button
+                      type="button"
+                      className="uaw-bridge-import-toggle"
+                      data-uaw-chatgpt-import-toggle
+                      aria-expanded={importOpen}
+                      onClick={() => {
+                        setImportOpen((v) => !v)
+                        setImportError('')
+                        setImportSuccess('')
+                      }}
+                    >
+                      <span className="uaw-bridge-import-chev">
+                        {importOpen ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
+                      </span>
+                      <strong>手动粘贴导入 ChatGPT 对话</strong>
+                      <span className="uaw-bridge-import-hint">无需安装扩展也可立即同步</span>
+                    </button>
+
+                    {importOpen && (
+                      <form
+                        className="uaw-bridge-import-form"
+                        data-uaw-chatgpt-import-form
+                        onSubmit={handleImportSubmit}
+                      >
+                        <div className="uaw-form-grid">
+                          <label className="uaw-field">
+                            <span>对话标题（可选）</span>
+                            <input
+                              type="text"
+                              className="uaw-input"
+                              placeholder="留空则从对话首句自动提取"
+                              value={importTitle}
+                              onChange={(e) => setImportTitle(e.target.value)}
+                            />
+                          </label>
+                          <label className="uaw-field">
+                            <span>原网页链接（可选）</span>
+                            <input
+                              type="url"
+                              className="uaw-input"
+                              placeholder="https://chatgpt.com/c/..."
+                              value={importUrl}
+                              onChange={(e) => setImportUrl(e.target.value)}
+                            />
+                          </label>
+                        </div>
+
+                        <label className="uaw-field">
+                          <span>粘贴对话内容（Markdown / 纯文本 / ChatGPT 导出 JSON）</span>
+                          <textarea
+                            className="uaw-input uaw-bridge-import-textarea"
+                            rows={5}
+                            required
+                            placeholder={'User: 帮我梳理多 Agent 架构方案\n\nAssistant: 建议采用本地回环 Bridge + MCP 桥接…'}
+                            value={importText}
+                            onChange={(e) => setImportText(e.target.value)}
+                          />
+                        </label>
+
+                        {importError && <div className="uaw-notice is-error">{importError}</div>}
+                        {importSuccess && <div className="uaw-notice is-info">{importSuccess}</div>}
+
+                        <div className="uaw-bridge-import-foot">
+                          <button
+                            type="button"
+                            className="uaw-btn uaw-btn-secondary uaw-settings-sm-btn"
+                            onClick={() => {
+                              setImportTitle('')
+                              setImportUrl('')
+                              setImportText('')
+                              setImportError('')
+                              setImportSuccess('')
+                            }}
+                          >
+                            清空
+                          </button>
+                          <button
+                            type="submit"
+                            className="uaw-btn uaw-btn-primary uaw-settings-sm-btn"
+                            disabled={importBusy || !importText.trim() || !onImportChatGpt}
+                          >
+                            {importBusy ? '正在导入…' : '导入并同步到工作台'}
+                          </button>
+                        </div>
+                      </form>
+                    )}
+                  </div>
+                </section>
+
+                {/* SECTION 2: Cross-Provider Agent MCP Bridge */}
+                <section className="uaw-settings-card">
+                  <div className="uaw-settings-card-head">
+                    <div className="uaw-settings-card-title-group">
+                      <SwapIcon size={16} className="uaw-settings-sec-ic" />
+                      <div>
+                        <div className="uaw-settings-sec-row">
+                          <strong>跨供应商 Agent 互相调用（MCP 桥接）</strong>
+                          <span className="uaw-settings-pill">最大深度 = 1</span>
+                        </div>
+                        <p>
+                          允许 Codex CLI 在推进任务前通过 <code>uaw_consult_agent(target_provider: &quot;chatgpt-web&quot; | &quot;antigravity&quot;)</code> 同时调用 <strong>ChatGPT 网页</strong> 与 <strong>Antigravity</strong> 优化 Prompt 或获取第二意见，并检索读取已同步的 ChatGPT 网页讨论；内置 <code>depth=1</code> 防循环保护与安全边界。
+                        </p>
+                      </div>
+                    </div>
+                    {onOpenConsult && (
+                      <button
+                        type="button"
+                        className="uaw-btn uaw-btn-secondary uaw-settings-sm-btn uaw-wt-action"
+                        data-uaw-bridge-test-consult
+                        onClick={() => {
+                          onClose?.()
+                          onOpenConsult()
+                        }}
+                      >
+                        <SparkleIcon size={12} />
+                        <span>测试跨 Agent 咨询</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Exposed MCP Tools Strip */}
+                  <div className="uaw-bridge-tool-chips" aria-label="暴露的 MCP 工具">
+                    {MCP_TOOL_NAMES.map((toolName) => (
+                      <code key={toolName} className="uaw-bridge-tool-chip">
+                        {toolName}
+                      </code>
+                    ))}
+                  </div>
+
+                  {/* Codex CLI 1-line command */}
+                  <div className="uaw-bridge-code-box">
+                    <div className="uaw-bridge-code-head">
+                      <span>Codex CLI · 一行命令注册 MCP</span>
+                      <button
+                        type="button"
+                        className="uaw-tiny-btn"
+                        data-uaw-copy-codex-mcp
+                        onClick={() => copyWithFeedback(codexMcpCommand, 'codex-mcp')}
+                      >
+                        {copiedKey === 'codex-mcp' ? <CheckIcon size={11} /> : <CopyIcon size={11} />}
+                        <span>{copiedKey === 'codex-mcp' ? '已复制命令' : '复制命令'}</span>
+                      </button>
+                    </div>
+                    <pre className="uaw-bridge-code-pre">
+                      <code>{codexMcpCommand}</code>
+                    </pre>
+                  </div>
+
+                  {/* Antigravity mcp_config.json snippet */}
+                  <div className="uaw-bridge-code-box">
+                    <div className="uaw-bridge-code-head">
+                      <span>Antigravity · mcp_config.json 配置片段</span>
+                      <button
+                        type="button"
+                        className="uaw-tiny-btn"
+                        data-uaw-copy-agy-mcp
+                        onClick={() => copyWithFeedback(antigravityMcpSnippet, 'agy-mcp')}
+                      >
+                        {copiedKey === 'agy-mcp' ? <CheckIcon size={11} /> : <CopyIcon size={11} />}
+                        <span>{copiedKey === 'agy-mcp' ? '已复制片段' : '复制片段'}</span>
+                      </button>
+                    </div>
+                    <pre className="uaw-bridge-code-pre">
+                      <code>{antigravityMcpSnippet}</code>
+                    </pre>
+                  </div>
+                </section>
+
+                {/* SECTION 3: Cross-Agent Consultation Audit Log */}
+                <section className="uaw-settings-card" data-uaw-consult-log>
+                  <div className="uaw-settings-sec-header">
+                    <div className="uaw-settings-sec-row">
+                      <strong>跨 Agent 调用审计记录</strong>
+                      <span className="uaw-settings-pill uaw-tabular">{normalizedConsultLog.length} 条</span>
+                    </div>
+                    <p>记录每次通过工作台「优化 Prompt」或 MCP 工具发起的跨供应商咨询、耗时与输出快照。</p>
+                  </div>
+
+                  {normalizedConsultLog.length === 0 ? (
+                    <div className="uaw-settings-empty is-compact">
+                      尚无跨 Agent 调用记录。在输入框点击「优化 Prompt」或点击上方「测试跨 Agent 咨询」即可体验。
+                    </div>
+                  ) : (
+                    <div className="uaw-bridge-audit-list">
+                      {normalizedConsultLog.slice(0, 20).map((rec, idx) => {
+                        const recId = rec.id || `consult-${idx}`
+                        const isOpen = expandedConsultId === recId
+                        const srcName = providerNameMap.get(rec.sourceProviderId) || rec.sourceProviderId || '工作台'
+                        const dstName = providerNameMap.get(rec.targetProviderId) || rec.targetProviderId || 'Agent'
+                        const purposeLabel = PURPOSE_LABELS[rec.purpose] || rec.purpose || '咨询'
+                        const statusKind = rec.error || rec.status === 'failed'
+                          ? 'error'
+                          : rec.status === 'running'
+                            ? 'running'
+                            : 'ok'
+                        const resultText = rec.optimizedPrompt || rec.response || ''
+
+                        return (
+                          <div
+                            key={recId}
+                            className={'uaw-bridge-audit-item' + (isOpen ? ' is-open' : '')}
+                          >
+                            <button
+                              type="button"
+                              className="uaw-bridge-audit-row"
+                              aria-expanded={isOpen}
+                              onClick={() => setExpandedConsultId(isOpen ? '' : recId)}
+                            >
+                              <span className="uaw-bridge-audit-chev">
+                                {isOpen ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
+                              </span>
+                              <span className={'uaw-dot ' + (statusKind === 'ok' ? 'is-ready' : statusKind === 'running' ? 'is-auth_required' : 'is-error')} />
+                              <span className="uaw-bridge-audit-route">
+                                <strong>{srcName}</strong>
+                                <span className="uaw-bridge-audit-arrow">→</span>
+                                <strong>{dstName}</strong>
+                              </span>
+                              <span className="uaw-settings-pill">{purposeLabel}</span>
+                              {(rec.targetModel || rec.model) && (
+                                <code className="uaw-bridge-audit-model">{rec.targetModel || rec.model}</code>
+                              )}
+                              <span className="uaw-bridge-audit-meta uaw-tabular">
+                                {typeof rec.durationMs === 'number' && rec.durationMs > 0 ? formatDuration(rec.durationMs) : ''}
+                                {rec.createdAt || rec.completedAt || rec.startedAt
+                                  ? ` · ${formatRelativeTime(rec.createdAt || rec.completedAt || rec.startedAt)}`
+                                  : ''}
+                              </span>
+                            </button>
+
+                            {isOpen && (
+                              <div className="uaw-bridge-audit-body">
+                                {rec.prompt && (
+                                  <div className="uaw-bridge-audit-sec">
+                                    <span className="uaw-bridge-audit-label">原始 Prompt</span>
+                                    <pre>{rec.prompt}</pre>
+                                  </div>
+                                )}
+                                {resultText && (
+                                  <div className="uaw-bridge-audit-sec">
+                                    <span className="uaw-bridge-audit-label">
+                                      {rec.optimizedPrompt ? '优化后 Prompt' : '咨询回复'}
+                                    </span>
+                                    <pre>{resultText}</pre>
+                                  </div>
+                                )}
+                                {rec.rationale && (
+                                  <div className="uaw-bridge-audit-sec">
+                                    <span className="uaw-bridge-audit-label">说明 (Rationale)</span>
+                                    <pre>{rec.rationale}</pre>
+                                  </div>
+                                )}
+                                {rec.error && <div className="uaw-notice is-error">{rec.error}</div>}
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
                 </section>
               </div>
             )}

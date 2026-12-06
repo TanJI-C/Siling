@@ -621,49 +621,60 @@ export function UawTimeline({
     <div className="uaw-timeline-wrap">
       <div className="uaw-timeline" ref={containerRef} onScroll={handleScroll}>
         <div className="uaw-timeline-inner">
-          {(session?.providerId === 'chatgpt-web' || session?.readOnly) && (
+          {(session?.providerId === 'chatgpt-web' || session?.webCompanion || session?.readOnly) && (
             <div className="uaw-web-companion-banner" data-uaw-web-companion-banner>
               <div className="uaw-web-companion-info">
                 <span className="uaw-web-companion-ic" aria-hidden="true">
-                  <RuntimeMark providerId={session.providerId || 'chatgpt-web'} size={16} />
+                  <RuntimeMark providerId={session.providerId || 'chatgpt-web'} size={15} />
                 </span>
                 <div className="uaw-web-companion-copy">
                   <div className="uaw-web-companion-head">
-                    <strong>ChatGPT 网页只读同步会话</strong>
+                    <strong>ChatGPT 网页双向桥接会话</strong>
                     {session.model && <span className="uaw-pill-muted">{session.model}</span>}
                     {(session.syncedAt || session.updatedAt) && (
                       <span className="uaw-web-companion-time">
-                        同步于 {formatRelativeTime(session.syncedAt || session.updatedAt)}
+                        更新于 {formatRelativeTime(session.syncedAt || session.updatedAt)}
                       </span>
                     )}
                   </div>
                   <span className="uaw-web-companion-sub">
-                    此会话由伴随扩展/导入只读同步，可直接提取上下文交给 Codex 或 Antigravity 继续执行。
+                    可直接在下方输入发消息，或一键转交 Codex / Antigravity 继续执行
                   </span>
                 </div>
               </div>
               <div className="uaw-web-companion-acts">
                 {session.externalUrl && (
                   <a
-                    className="uaw-btn uaw-btn-secondary uaw-web-companion-link"
+                    className="uaw-mini-btn uaw-web-companion-link"
                     href={session.externalUrl}
                     target="_blank"
                     rel="noreferrer"
                   >
                     <span>在 ChatGPT 网页打开</span>
-                    <ExternalLinkIcon size={12} />
+                    <ExternalLinkIcon size={11} />
                   </a>
                 )}
                 {onOpenHandoff && (
-                  <button
-                    type="button"
-                    className="uaw-btn uaw-btn-primary uaw-web-companion-cta"
-                    data-uaw-web-handoff
-                    onClick={() => onOpenHandoff(session)}
-                  >
-                    <SwapIcon size={13} />
-                    <span>交给 Codex / Antigravity 继续执行</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="uaw-mini-btn uaw-web-companion-handoff"
+                      data-uaw-handoff-codex
+                      onClick={() => onOpenHandoff(session, 'codex')}
+                    >
+                      <SwapIcon size={12} />
+                      <span>交给 Codex 执行</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="uaw-mini-btn uaw-web-companion-handoff"
+                      data-uaw-handoff-antigravity
+                      onClick={() => onOpenHandoff(session, 'antigravity')}
+                    >
+                      <SwapIcon size={12} />
+                      <span>交给 Antigravity 执行</span>
+                    </button>
+                  </>
                 )}
               </div>
             </div>

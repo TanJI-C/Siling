@@ -9,7 +9,7 @@
  * - Implements transparent cross-agent Session Handoff (strictly distinct from switching agent).
  */
 
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -21,6 +21,7 @@ import {
   parseSessionKey,
   validateProvider,
 } from './contract.mjs'
+import { shellQuote } from './jsonrpc.mjs'
 import { normalizeWorkspacePath, UawStore } from './store.mjs'
 import {
   getGitCommitDetail,
@@ -71,6 +72,93 @@ const MAX_EVENT_HISTORY = 600
 const MAX_DIAGNOSTIC_LOG = 200
 const DEFAULT_BOOTSTRAP_WAIT_MS = 150
 const DEFAULT_CACHE_STALE_MS = 15_000
+const MAX_CONSULT_DEPTH = 1
+const DEFAULT_MCP_SCRIPT_PATH = fileURLToPath(new URL('./cross-agent-mcp.mjs', import.meta.url))
+const DEFAULT_EXTENSION_DIR_PATH = fileURLToPath(new URL('../chatgpt-companion-ext', import.meta.url))
+
+function normalizeProviderSession(providerId, targetId, raw = {}) {
+  const base = normalizeSessionSummary(providerId, targetId, raw)
+  if (!base) return null
+  if (raw.externalUrl !== undefined) base.externalUrl = String(raw.externalUrl || '')
+  if (raw.readOnly !== undefined) base.readOnly = Boolean(raw.readOnly)
+  if (typeof raw.messageCount === 'number') base.messageCount = raw.messageCount
+  if (raw.syncedAt !== undefined) base.syncedAt = raw.syncedAt || null
+  if (raw.projectHint !== undefined) base.projectHint = String(raw.projectHint || '')
+  return base
+}
+
+export function parseConsultResponse(rawText = '', purpose = 'optimize_prompt') {
+  const raw = String(rawText || '').trim()
+  const optMatch = /<optimized_prompt>([\s\S]*?)<\/optimized_prompt>/i.exec(raw)
+  const ratMatch = /<rationale>([\s\S]*?)<\/rationale>/i.exec(raw)
+  let optimizedPrompt = optMatch ? optMatch[1].trim() : ''
+  const rationale = ratMatch ? ratMatch[1].trim() : ''
+
+  if (!optimizedPrompt) {
+    const stripped = raw
+      .replace(/<rationale>[\s\S]*?<\/rationale>/gi, '')
+      .trim()
+      .replace(/^```[a-zA-Z0-9_-]*\r?\n([\s\S]*?)\r?\n```$/, '$1')
+      .trim()
+    optimizedPrompt = stripped || raw
+  }
+
+  return {
+    response: raw,
+    optimizedPrompt: purpose === 'optimize_prompt' ? optimizedPrompt : optMatch ? optimizedPrompt : raw,
+    rationale,
+  }
+}
+
+function buildConsultWrapperPrompt({ prompt, purpose = 'optimize_prompt', referenceBlocks = [], sourceProviderId = '' }) {
+  const sections = []
+  if (purpose === 'optimize_prompt') {
+    sections.push(
+      'You are acting as a cross-agent Prompt Engineering Consultant inside Unified Agent Workspace.',
+      'STRICT RULE: Do NOT run shell commands, do NOT edit or create any files, and do NOT invoke external tools. Respond with text only.',
+      'Task: Rewrite and optimize the user draft prompt below so an autonomous coding/research agent can execute it accurately, cleanly, and with minimal ambiguity.',
+      'Keep the user’s original language (Chinese or English) unless they asked to translate.',
+      'Return your answer strictly using these two XML tags:',
+      '<optimized_prompt>',
+      '(the ready-to-send refined prompt)',
+      '</optimized_prompt>',
+      '<rationale>',
+      '(2-4 concise bullet points explaining what was clarified or strengthened)',
+      '</rationale>',
+    )
+  } else if (purpose === 'code_review') {
+    sections.push(
+      'You are acting as a cross-agent Code & Plan Reviewer inside Unified Agent Workspace.',
+      'STRICT RULE: Do NOT edit files or execute destructive commands. Provide a concise, actionable technical review (bugs, edge cases, concrete fixes).',
+    )
+  } else if (purpose === 'architecture') {
+    sections.push(
+      'You are acting as a cross-agent Architecture Advisor inside Unified Agent Workspace.',
+      'STRICT RULE: Do NOT edit files or run commands. Provide a crisp architecture critique, key tradeoffs, and a concrete recommended design.',
+    )
+  } else {
+    sections.push(
+      'You are acting as a cross-agent Second-Opinion Consultant inside Unified Agent Workspace.',
+      'STRICT RULE: Do NOT edit files or run commands. Provide a concise, candid second opinion highlighting blind spots, risks, and clear next steps.',
+    )
+  }
+
+  if (sourceProviderId && sourceProviderId !== 'user') {
+    sections.push(`\nRequesting runtime: ${sourceProviderId}`)
+  }
+
+  if (referenceBlocks.length > 0) {
+    sections.push('\n<reference_context>', referenceBlocks.join('\n\n---\n\n'), '</reference_context>')
+  }
+
+  sections.push(
+    purpose === 'optimize_prompt' ? '\n<draft_prompt>' : '\n<request>',
+    prompt,
+    purpose === 'optimize_prompt' ? '</draft_prompt>' : '</request>',
+  )
+
+  return sections.join('\n')
+}
 
 function isCwdWithinWorkspace(cwd, workspacePath) {
   if (!cwd || !workspacePath) return false
@@ -125,6 +213,10 @@ export class AgentHub {
       typeof options.cacheStaleMs === 'number' ? Math.max(0, options.cacheStaleMs) : DEFAULT_CACHE_STALE_MS
     this.autoWarmup = Boolean(options.autoWarmup)
     this._pendingDisposals = new Set()
+    this._activeConsultSessionKeys = new Set()
+    this._consultListeners = new Map()
+    this.companionServer = null
+    this._bridgeStateUnsub = null
 
     this.seq = 0
     this.eventHistory = []
@@ -171,6 +263,10 @@ export class AgentHub {
     this._timers.clear()
     this._providerWarmPromises.clear()
     this._targetWarmPromises.clear()
+    if (this._bridgeStateUnsub) {
+      try { this._bridgeStateUnsub() } catch {}
+      this._bridgeStateUnsub = null
+    }
     const disposals = [...this._pendingDisposals]
     for (const { provider } of this.providers.values()) {
       if (typeof provider.dispose === 'function') {
@@ -248,7 +344,11 @@ export class AgentHub {
 
   _createProviderHostApi(providerId) {
     return {
+      getDataDir: () => this.dataDir,
       getTarget: (targetId = 'local') => this.store.getTarget(targetId),
+      getCompanionBridgeState: () => this.getCompanionBridgeState(),
+      enqueueChatGptCommand: (cmd) => this.enqueueChatGptCommand(cmd),
+      subscribeChatGptEvents: (handler) => this.subscribeChatGptEvents(handler),
       emitSessionEvent: (targetId, nativeSessionId, event) => {
         const sessionKey = makeSessionKey(providerId, targetId || 'local', nativeSessionId)
         this._handleProviderSessionEvent(providerId, targetId || 'local', sessionKey, event)
@@ -357,6 +457,18 @@ export class AgentHub {
   }
 
   _handleProviderSessionEvent(providerId, targetId, sessionKey, event) {
+    if (this._activeConsultSessionKeys.has(sessionKey)) {
+      const listener = this._consultListeners.get(sessionKey)
+      if (listener) {
+        try {
+          listener(event)
+        } catch {
+          // Isolate consultation listener errors
+        }
+      }
+      return
+    }
+
     const live = this.liveSessions.get(sessionKey)
     const now = new Date().toISOString()
 
@@ -442,8 +554,18 @@ export class AgentHub {
     } else if (event.type === 'session.meta') {
       if (live) {
         if (event.title) live.title = event.title
+        if (event.externalUrl !== undefined) live.externalUrl = event.externalUrl
+        if (event.model !== undefined) live.model = event.model
         if (event.diff !== undefined) live.turnDiff = event.diff
         if (event.plan !== undefined) live.plan = event.plan
+      }
+      if (event.title || event.externalUrl !== undefined || event.model !== undefined) {
+        this._patchCachedSession(sessionKey, (row) => ({
+          ...row,
+          ...(event.title ? { title: event.title } : {}),
+          ...(event.externalUrl !== undefined ? { externalUrl: event.externalUrl } : {}),
+          ...(event.model !== undefined ? { model: event.model } : {}),
+        }))
       }
     } else if (event.type === 'session.status') {
       if (event.status === 'idle' || event.status === 'error') {
@@ -814,7 +936,7 @@ export class AgentHub {
             .then((rows) => {
               if (rows === null || this.disposed || this.providers.get(providerId)?.provider !== provider) return
               const normalized = (Array.isArray(rows) ? rows : [])
-                .map((r) => normalizeSessionSummary(meta.id, r.targetId || targetId, r))
+                .map((r) => normalizeProviderSession(meta.id, r.targetId || targetId, r))
                 .filter(Boolean)
               this.providerSessionsCache.set(cacheKey, {
                 rows: normalized,
@@ -909,9 +1031,10 @@ export class AgentHub {
 
     // Also include active in-memory sessions not yet indexed by native list
     for (const [key, live] of this.liveSessions.entries()) {
+      if (this._activeConsultSessionKeys.has(key)) continue
       if (providerId && live.providerId !== providerId) continue
       if (!byKey.has(key)) {
-        const sum = normalizeSessionSummary(live.providerId, live.targetId, live)
+        const sum = normalizeProviderSession(live.providerId, live.targetId, live)
         if (sum) byKey.set(key, this._mergeOverlay(sum))
       }
     }
@@ -1018,6 +1141,8 @@ export class AgentHub {
     const visibleRecentCwds = this._getVisibleRecentCwds(hiddenWorkspaces)
     const bots = await this.listBots()
     const items = this.store.listItems({ includeClosed: true })
+    const compInfo = this.companionServer?.getInfo?.() || null
+    const chatgptSyncedCount = await this.getChatGptSyncedCount()
 
     return {
       seq: this.seq,
@@ -1038,6 +1163,18 @@ export class AgentHub {
       sessionWarnings: sessionsResult.warnings,
       activeRuns: [...this.activeRuns.values()],
       pendingRequests: [...this.pendingRequests.values()],
+      companion: {
+        running: Boolean(compInfo?.running),
+        url: compInfo?.url || '',
+        port: compInfo?.port || null,
+        bridgeConnected: Boolean(compInfo?.bridgeConnected),
+        openTabCount: Number(compInfo?.openTabCount) || 0,
+        openTabs: Array.isArray(compInfo?.openTabs) ? compInfo.openTabs : [],
+        lastPollAt: compInfo?.lastPollAt || null,
+        extensionVersion: compInfo?.extensionVersion || '',
+        chatgptSyncedCount,
+      },
+      consultLog: this.getConsultLog(20),
       warming,
       cachedAt: this._lastWarmAt.get(targetId) || null,
     }
@@ -1110,7 +1247,7 @@ export class AgentHub {
         try {
           const rows = await provider.listSessions({ targetId, includeArchived })
           const normalized = (Array.isArray(rows) ? rows : [])
-            .map((r) => normalizeSessionSummary(meta.id, r.targetId || targetId, r))
+            .map((r) => normalizeProviderSession(meta.id, r.targetId || targetId, r))
             .filter(Boolean)
           if (includeArchived || !this.providerSessionsCache.has(`${meta.id}:${targetId}`)) {
             this.providerSessionsCache.set(`${meta.id}:${targetId}`, {
@@ -1141,16 +1278,19 @@ export class AgentHub {
     title = undefined,
   }) {
     await this.store.load()
-    const { provider } = this._getProvider(providerId)
+    const { provider, meta } = this._getProvider(providerId)
     const target = this.store.getTarget(targetId)
     if (!target) throw new Error(`未找到目标主机: ${targetId}`)
-    const explicitWorkspaceLess = cwd === ''
-    const effectiveCwd = explicitWorkspaceLess
-      ? target.kind === 'local'
-        ? homedir()
-        : target.remoteCwd || ''
-      : cwd || target.remoteCwd || this.store.data.preferences.defaultCwd || this.defaultCwd
-    if (effectiveCwd && !explicitWorkspaceLess && target.kind === 'local') {
+    const isWebCompanion = Boolean(meta.capabilities.webCompanion)
+    const explicitWorkspaceLess = cwd === '' || (isWebCompanion && !cwd)
+    const effectiveCwd = isWebCompanion
+      ? String(cwd || '').trim()
+      : explicitWorkspaceLess
+        ? target.kind === 'local'
+          ? homedir()
+          : target.remoteCwd || ''
+        : cwd || target.remoteCwd || this.store.data.preferences.defaultCwd || this.defaultCwd
+    if (effectiveCwd && !explicitWorkspaceLess && !isWebCompanion && target.kind === 'local') {
       await this.store.addRecentCwd(effectiveCwd)
     }
 
@@ -1206,7 +1346,7 @@ export class AgentHub {
 
   _decorateDetail(detail) {
     const overlay = this._mergeOverlay(
-      normalizeSessionSummary(detail.providerId, detail.targetId, detail) || {
+      normalizeProviderSession(detail.providerId, detail.targetId, detail) || {
         sessionKey: detail.sessionKey,
         providerId: detail.providerId,
         targetId: detail.targetId,
@@ -1467,7 +1607,8 @@ export class AgentHub {
         try {
           await this.archiveSession(s.sessionKey, true)
           archivedCount += 1
-        } catch {
+        } catch (err) {
+          if (s.providerId === 'chatgpt-web') throw err
           await this.store.patchSessionMeta(s.sessionKey, { archived: true })
           this.emitEvent('session.updated', {
             sessionKey: s.sessionKey,
@@ -1521,7 +1662,8 @@ export class AgentHub {
         try {
           await this.archiveSession(s.sessionKey, false)
           unarchivedCount += 1
-        } catch {
+        } catch (err) {
+          if (s.providerId === 'chatgpt-web') throw err
           await this.store.patchSessionMeta(s.sessionKey, { archived: false })
           this.emitEvent('session.updated', {
             sessionKey: s.sessionKey,
@@ -2607,6 +2749,549 @@ export class AgentHub {
 
   async testTarget(target) {
     return probeRemoteTarget(target)
+  }
+
+  attachCompanionServer(server) {
+    if (this._bridgeStateUnsub) {
+      try { this._bridgeStateUnsub() } catch {}
+      this._bridgeStateUnsub = null
+    }
+    this.companionServer = server || null
+    if (this.companionServer && typeof this.companionServer.subscribeBridgeState === 'function') {
+      this._bridgeStateUnsub = this.companionServer.subscribeBridgeState(() => {
+        void this._broadcastChatGptBridgeStatus()
+      })
+    }
+  }
+
+  getCompanionBridgeState() {
+    if (this.companionServer && typeof this.companionServer.getBridgeState === 'function') {
+      return this.companionServer.getBridgeState()
+    }
+    return {
+      bridgeConnected: false,
+      openTabs: [],
+      openTabCount: 0,
+      lastPollAt: null,
+      extensionVersion: '',
+    }
+  }
+
+  enqueueChatGptCommand(cmd) {
+    if (!this.companionServer || typeof this.companionServer.enqueueChatGptCommand !== 'function') {
+      throw new Error('Companion Bridge 服务未运行')
+    }
+    return this.companionServer.enqueueChatGptCommand(cmd)
+  }
+
+  subscribeChatGptEvents(handler) {
+    if (!this.companionServer || typeof this.companionServer.subscribeChatGptEvents !== 'function') {
+      return () => {}
+    }
+    return this.companionServer.subscribeChatGptEvents(handler)
+  }
+
+  async _broadcastChatGptBridgeStatus() {
+    if (this.disposed) return
+    const entry = this.providers.get('chatgpt-web')
+    if (!entry) return
+    try {
+      const status = await entry.provider.getRuntimeStatus('local')
+      if (this.disposed || this.providers.get('chatgpt-web')?.provider !== entry.provider) return
+      const stamped = { ...status, updatedAt: new Date().toISOString() }
+      this.statusCache.set('chatgpt-web:local', stamped)
+      this.emitEvent('provider.status', { providerId: 'chatgpt-web', targetId: 'local', status: stamped })
+    } catch {
+      // Ignore transient status probe error
+    }
+  }
+
+  _getChatGptProvider() {
+    const entry = this.providers.get('chatgpt-web')
+    if (!entry) {
+      const err = new Error('ChatGPT 网页伴随插件 (`chatgpt-web`) 未启用')
+      err.statusCode = 404
+      throw err
+    }
+    return entry.provider
+  }
+
+  async getChatGptSyncedCount() {
+    const entry = this.providers.get('chatgpt-web')
+    if (!entry) return 0
+    try {
+      const st = this.statusCache.get('chatgpt-web:local')
+      if (typeof st?.syncedCount === 'number') return st.syncedCount
+      const rows = await entry.provider.listSessions()
+      return Array.isArray(rows) ? rows.length : 0
+    } catch {
+      return 0
+    }
+  }
+
+  async listChatGptSessions() {
+    const provider = this._getChatGptProvider()
+    return provider.listSessions()
+  }
+
+  async searchChatGptSessions(query = '', limit = 20) {
+    const provider = this._getChatGptProvider()
+    return provider.searchConversations(query, limit)
+  }
+
+  async readChatGptSession(id, maxChars = 40_000) {
+    const provider = this._getChatGptProvider()
+    return provider.readConversation(id, maxChars)
+  }
+
+  async _refreshChatGptCacheAndBroadcast() {
+    const entry = this.providers.get('chatgpt-web')
+    if (!entry) return
+    const { meta, provider } = entry
+    const [status, rows] = await Promise.all([
+      provider.getRuntimeStatus('local').catch(() => null),
+      provider.listSessions({ targetId: 'local', includeArchived: true }).catch(() => []),
+    ])
+    if (status) {
+      const stamped = { ...status, updatedAt: new Date().toISOString() }
+      this.statusCache.set('chatgpt-web:local', stamped)
+      this.emitEvent('provider.status', { providerId: 'chatgpt-web', targetId: 'local', status: stamped })
+    }
+    const normalized = (Array.isArray(rows) ? rows : [])
+      .map((r) => normalizeProviderSession(meta.id, 'local', r))
+      .filter(Boolean)
+    this.providerSessionsCache.set('chatgpt-web:local', {
+      rows: normalized,
+      warning: null,
+      updatedAt: Date.now(),
+    })
+    const merged = this._buildMergedSessions({ targetId: 'local', includeArchived: true })
+    this.emitEvent('sessions.synced', {
+      targetId: 'local',
+      providerId: 'chatgpt-web',
+      sessions: merged.sessions,
+      warnings: merged.warnings,
+    })
+  }
+
+  async syncChatGptConversations(payload) {
+    const provider = this._getChatGptProvider()
+    const result = await provider.syncConversations(payload)
+    await this._refreshChatGptCacheAndBroadcast()
+    return result
+  }
+
+  async importChatGptConversation(payload = {}) {
+    const provider = this._getChatGptProvider()
+    const result = await provider.importText(payload)
+    await this._refreshChatGptCacheAndBroadcast()
+    const primary = result.synced?.[0] || null
+    return {
+      ok: true,
+      count: result.count,
+      synced: result.synced,
+      session: primary ? this._mergeOverlay(normalizeProviderSession('chatgpt-web', 'local', primary)) : null,
+    }
+  }
+
+  async readChatGptConfig(sessionKey) {
+    return this._getChatGptProvider().webControl(sessionKey, 'read')
+  }
+
+  async deleteChatGptConversation(id) {
+    const provider = this._getChatGptProvider()
+    const res = await provider.deleteSession(id)
+    if (res.conversationId) {
+      this.liveSessions.delete(makeSessionKey('chatgpt-web', 'local', res.conversationId))
+    }
+    await this._refreshChatGptCacheAndBroadcast()
+    return res
+  }
+
+  async listCompanionAgents({ includeModels = true } = {}) {
+    const out = []
+    for (const { meta, provider } of this.providers.values()) {
+      const cacheKey = `${meta.id}:local`
+      let status = this.statusCache.get(cacheKey) || null
+      if (!status) {
+        try {
+          status = await Promise.race([
+            provider.getRuntimeStatus('local'),
+            this._sleep(1500).then(() => null),
+          ])
+          if (status) {
+            this.statusCache.set(cacheKey, { ...status, updatedAt: new Date().toISOString() })
+          }
+        } catch {
+          status = null
+        }
+      }
+      let models = []
+      if (includeModels && !meta.capabilities.readOnly && status?.available && typeof provider.getConfig === 'function') {
+        try {
+          const cfg = await Promise.race([
+            provider.getConfig('local', null),
+            this._sleep(2000).then(() => null),
+          ])
+          if (Array.isArray(cfg?.models)) {
+            models = cfg.models.map((m) => ({
+              id: m.id,
+              name: m.name || m.id,
+              defaultEffort: m.defaultEffort || null,
+            }))
+          }
+        } catch {
+          models = []
+        }
+      }
+      out.push({
+        id: meta.id,
+        name: meta.name,
+        shortName: meta.shortName,
+        state: status?.state || 'connecting',
+        available: Boolean(status?.available),
+        readOnly: Boolean(meta.capabilities.readOnly),
+        models,
+        capabilities: meta.capabilities,
+      })
+    }
+    return out
+  }
+
+  async getCompanionInfo() {
+    await this.store.load()
+    const info = this.companionServer?.getInfo?.() || null
+    const token = info?.token || (await this.store.ensureCompanionToken())
+    const mcpScriptPath = info?.mcpScriptPath || DEFAULT_MCP_SCRIPT_PATH
+    const extensionDirPath = info?.extensionDirPath || DEFAULT_EXTENSION_DIR_PATH
+    const runtimeFile = info?.runtimeFile || join(this.dataDir, 'companion-runtime.json')
+    const chatgptSyncedCount = await this.getChatGptSyncedCount()
+
+    const codexMcpCommand = `codex mcp add uaw-bridge -- node ${shellQuote(mcpScriptPath)}`
+    const antigravityMcpSnippet = JSON.stringify(
+      {
+        mcpServers: {
+          'uaw-bridge': {
+            command: 'node',
+            args: [mcpScriptPath],
+            env: {
+              UAW_RUNTIME_FILE: runtimeFile,
+            },
+          },
+        },
+      },
+      null,
+      2,
+    )
+
+    const bridge = this.getCompanionBridgeState()
+    return {
+      running: Boolean(info?.running),
+      url: info?.url || '',
+      port: info?.port || null,
+      token,
+      runtimeFile,
+      mcpScriptPath,
+      extensionDirPath,
+      codexMcpCommand,
+      antigravityMcpSnippet,
+      chatgptSyncedCount,
+      bridgeConnected: Boolean(bridge.bridgeConnected),
+      openTabCount: Number(bridge.openTabCount) || 0,
+      openTabs: Array.isArray(bridge.openTabs) ? bridge.openTabs : [],
+      lastPollAt: bridge.lastPollAt || null,
+      extensionVersion: bridge.extensionVersion || '',
+    }
+  }
+
+  getConsultLog(limit = 50) {
+    return this.store.listConsultHistory(limit)
+  }
+
+  /**
+   * Cross-Agent Consultation Engine.
+   *
+   * Allows a user (depth 0) or an agent via MCP (depth 1) to invoke another provider
+   * (e.g. Antigravity or Codex) in a safe read-only ephemeral session to optimize a
+   * prompt, give a second opinion, or review code/architecture — optionally enriched
+   * with synced ChatGPT Web or local session transcripts.
+   */
+  async consultAgent(input = {}) {
+    await this.store.load()
+    const targetProviderId = String(input.targetProviderId || input.target_provider || '').trim()
+    const prompt = String(input.prompt || '').trim()
+    const purpose = String(input.purpose || 'optimize_prompt').trim() || 'optimize_prompt'
+    const model = input.model ? String(input.model).trim() : undefined
+    const effort = input.effort ? String(input.effort).trim() : undefined
+    const cwd = input.cwd ? String(input.cwd).trim() : ''
+    const sourceProviderId = String(input.sourceProviderId || input.source_provider || 'user').trim() || 'user'
+    const sourceSessionKey = String(input.sourceSessionKey || input.source_session_key || '').trim()
+    const depth = Number(input.depth ?? 0) || 0
+    const timeoutMs = Math.max(5_000, Math.min(300_000, Number(input.timeoutMs) || 120_000))
+
+    // Strict recursion depth guard: direct UI = 0, 1-hop MCP = 1, reject > 1 or nested consult session
+    if (depth > MAX_CONSULT_DEPTH || (sourceSessionKey && this._activeConsultSessionKeys.has(sourceSessionKey))) {
+      const err = new Error(`Cross-agent consultation max recursion depth (${MAX_CONSULT_DEPTH}) exceeded`)
+      err.statusCode = 400
+      throw err
+    }
+    if (!targetProviderId) {
+      const err = new Error('缺少目标咨询 Agent (targetProviderId)')
+      err.statusCode = 400
+      throw err
+    }
+    if (!prompt) {
+      const err = new Error('咨询内容 (prompt) 不能为空')
+      err.statusCode = 400
+      throw err
+    }
+
+    const { provider, meta } = this._getProvider(targetProviderId)
+    if (meta.capabilities.readOnly && !meta.capabilities.bidirectionalWebBridge) {
+      const err = new Error(`"${meta.name}" 为只读伴随插件，无法作为主动咨询执行引擎`)
+      err.statusCode = 400
+      throw err
+    }
+    const isWebBridgeTarget = Boolean(meta.capabilities.bidirectionalWebBridge) || targetProviderId === 'chatgpt-web'
+    if (isWebBridgeTarget && !this.getCompanionBridgeState().bridgeConnected) {
+      const err = new Error(
+        'Chrome ChatGPT 伴随扩展未连接：请确保 Chrome 已加载 v0.4.0 伴随扩展、已测试连接成功，并保持打开 chatgpt.com 标签页。',
+      )
+      err.code = 'BRIDGE_DISCONNECTED'
+      err.statusCode = 400
+      throw err
+    }
+
+    // Collect optional reference context (ChatGPT Web IDs or full UAW session keys)
+    const rawRefs = [
+      ...(Array.isArray(input.referenceSessionKeys) ? input.referenceSessionKeys : []),
+      ...(Array.isArray(input.reference_chatgpt_ids) ? input.reference_chatgpt_ids : []),
+    ]
+    const normalizedRefs = [...new Set(rawRefs.map((x) => String(x || '').trim()).filter(Boolean))].slice(0, 6)
+    const referenceBlocks = []
+
+    for (const ref of normalizedRefs) {
+      try {
+        if (ref.startsWith('chatgpt-web:') || !ref.includes(':')) {
+          const cgEntry = this.providers.get('chatgpt-web')
+          if (cgEntry) {
+            const doc = await cgEntry.provider.readConversation(ref, 12_000)
+            if (doc?.markdown) {
+              referenceBlocks.push(doc.markdown)
+              continue
+            }
+          }
+        }
+        if (ref.includes(':')) {
+          const loaded = await this.loadSession(ref)
+          const snippet = buildHandoffPrompt({
+            source: loaded,
+            sourceProviderName: this.providers.get(loaded.providerId)?.meta?.name || loaded.providerId,
+            targetProviderName: meta.name,
+            git: null,
+            mode: 'summary_brief',
+            recentTurns: 6,
+          })
+          referenceBlocks.push(snippet.slice(0, 10_000))
+        }
+      } catch {
+        // Ignore unavailable reference session without failing the consult
+      }
+    }
+
+    const wrappedPrompt = buildConsultWrapperPrompt({
+      prompt,
+      purpose,
+      referenceBlocks,
+      sourceProviderId,
+    })
+
+    const consultId = `consult-${Date.now()}-${randomBytes(3).toString('hex')}`
+    const startedAt = new Date().toISOString()
+    const startMs = Date.now()
+
+    this.emitEvent('consult.started', {
+      id: consultId,
+      sourceProviderId,
+      sourceSessionKey,
+      targetProviderId,
+      targetProviderName: meta.name,
+      purpose,
+      model: model || null,
+      effort: effort || null,
+      promptPreview: prompt.slice(0, 200),
+      referenceCount: referenceBlocks.length,
+      startedAt,
+    })
+
+    const effectiveCwd = isWebBridgeTarget
+      ? ''
+      : cwd || this.store.data.preferences.defaultCwd || this.defaultCwd || homedir()
+    const createOpts = isWebBridgeTarget
+      ? {
+          targetId: 'local',
+          cwd: '',
+          model, effort,
+          title: `[Consult · ${purpose}] ${prompt.slice(0, 48)}`,
+        }
+      : {
+          targetId: 'local',
+          cwd: effectiveCwd,
+          model,
+          effort,
+          title: `[Consult · ${purpose}] ${prompt.slice(0, 48)}`,
+        }
+    if (!isWebBridgeTarget && meta.capabilities.sandboxSelection) {
+      createOpts.sandbox = 'read-only'
+      createOpts.mode = 'never'
+    }
+
+    let consultSessionKey = ''
+    let nativeSessionId = ''
+    let resolvedModel = model || ''
+
+    try {
+      const detail = await provider.createSession(createOpts)
+      nativeSessionId = detail.nativeSessionId
+      consultSessionKey = makeSessionKey(targetProviderId, 'local', nativeSessionId)
+      resolvedModel = detail.model || detail.config?.current?.model || model || ''
+
+      // Track as hidden ephemeral consultation session before sending prompt
+      this._activeConsultSessionKeys.add(consultSessionKey)
+
+      let streamedText = ''
+      const upsertTexts = new Map()
+      let settled = false
+      let resolveTurn
+      let rejectTurn
+      const turnDone = new Promise((resolve, reject) => {
+        resolveTurn = resolve
+        rejectTurn = reject
+      })
+
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        this._timers.delete(timer)
+        rejectTurn(new Error(`跨 Agent 咨询超时 (${Math.round(timeoutMs / 1000)}s)`))
+      }, timeoutMs)
+      timer.unref?.()
+      this._timers.add(timer)
+
+      this._consultListeners.set(consultSessionKey, (event) => {
+        if (!event || settled) return
+        if (event.type === 'item.delta' && event.itemType === 'assistant_message' && (event.field || 'text') === 'text') {
+          streamedText += String(event.delta || '')
+        } else if (event.type === 'item.upsert' && event.item?.type === 'assistant_message') {
+          upsertTexts.set(event.item.id || 'msg', String(event.item.text || ''))
+        } else if (event.type === 'turn.completed') {
+          settled = true
+          clearTimeout(timer)
+          this._timers.delete(timer)
+          if (event.status === 'failed') {
+            rejectTurn(new Error(event.error || '咨询目标 Agent 执行失败'))
+          } else {
+            resolveTurn(event)
+          }
+        }
+      })
+
+      await provider.sendPrompt(
+        nativeSessionId,
+        { text: wrappedPrompt, attachments: [], references: [] },
+        isWebBridgeTarget
+          ? { targetId: 'local', timeoutMs }
+          : {
+              targetId: 'local',
+              model,
+              effort,
+              ...(meta.capabilities.sandboxSelection ? { mode: 'never', sandbox: 'read-only' } : {}),
+            },
+      )
+
+      await turnDone
+
+      const finalUpsert = [...upsertTexts.values()].filter(Boolean).join('\n\n').trim()
+      let rawResponse = finalUpsert || streamedText.trim()
+      if (!rawResponse && typeof provider.loadSession === 'function') {
+        try {
+          const reloaded = await provider.loadSession(nativeSessionId, { targetId: 'local', cwd: effectiveCwd })
+          rawResponse = (reloaded.turns || [])
+            .flatMap((t) => t.items || [])
+            .filter((it) => it.type === 'assistant_message' && it.text)
+            .map((it) => it.text)
+            .join('\n\n')
+            .trim()
+        } catch {
+          // Keep whatever was collected
+        }
+      }
+
+      const parsed = parseConsultResponse(rawResponse, purpose)
+      const record = {
+        id: consultId,
+        status: 'completed',
+        sourceProviderId,
+        sourceSessionKey,
+        targetProviderId,
+        targetProviderName: meta.name,
+        targetModel: resolvedModel,
+        effort: effort || '',
+        purpose,
+        prompt,
+        referenceSessionKeys: normalizedRefs,
+        response: parsed.response,
+        optimizedPrompt: parsed.optimizedPrompt,
+        rationale: parsed.rationale,
+        error: null,
+        durationMs: Date.now() - startMs,
+        startedAt,
+        completedAt: new Date().toISOString(),
+      }
+
+      await this.store.appendConsultRecord(record)
+      this.emitEvent('consult.completed', { record })
+      return { ok: true, record }
+    } catch (err) {
+      const record = {
+        id: consultId,
+        status: 'failed',
+        sourceProviderId,
+        sourceSessionKey,
+        targetProviderId,
+        targetProviderName: meta.name,
+        targetModel: resolvedModel,
+        effort: effort || '',
+        purpose,
+        prompt,
+        referenceSessionKeys: normalizedRefs,
+        response: '',
+        optimizedPrompt: '',
+        rationale: '',
+        error: err?.message || String(err),
+        durationMs: Date.now() - startMs,
+        startedAt,
+        completedAt: new Date().toISOString(),
+      }
+      await this.store.appendConsultRecord(record).catch(() => {})
+      this.emitEvent('consult.completed', { record })
+      throw err
+    } finally {
+      if (consultSessionKey) {
+        this._consultListeners.delete(consultSessionKey)
+        this._activeConsultSessionKeys.delete(consultSessionKey)
+        this.liveSessions.delete(consultSessionKey)
+        this.activeRuns.delete(consultSessionKey)
+        // Archive ephemeral consultation thread so it never clutters the user's sidebar
+        if (isWebBridgeTarget && nativeSessionId && typeof provider.deleteConversation === 'function') {
+          await provider.deleteConversation(nativeSessionId).catch(() => {})
+        }
+        await this.store.patchSessionMeta(consultSessionKey, { archived: true }).catch(() => {})
+        if (!isWebBridgeTarget && nativeSessionId && meta.capabilities.sessionArchive === 'native' && typeof provider.archiveSession === 'function') {
+          await provider.archiveSession(nativeSessionId, true, { targetId: 'local' }).catch(() => {})
+        }
+      }
+    }
   }
 
   getDiagnostics() {

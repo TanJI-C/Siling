@@ -77,6 +77,10 @@ await writeFile(
           name: join(pluginDir, 'agent-plugins/antigravity/index.mjs'),
           config: { appDataDir: testAppDir },
         },
+        {
+          id: 'unified-agent-chatgpt-web',
+          name: join(pluginDir, 'agent-plugins/chatgpt-web/index.mjs'),
+        },
       ],
     },
   ]),
@@ -275,14 +279,15 @@ try {
   console.log('File preview opened and highlighted target line!')
   if (shotsDir) await page.screenshot({ path: join(shotsDir, '03-antigravity-live-and-preview.png') })
 
-  // 6. Test Dedicated Settings Modal (Runtimes / Quotas / Display / Capabilities / Diagnostics)
+  // 6. Test Dedicated Settings Modal (Runtimes / Quotas / Display / Capabilities / Diagnostics / Bridge)
   await page.locator('[data-uaw-settings-trigger]').click()
   await page.locator('[data-uaw-settings-modal]').waitFor({ timeout: 5_000 })
-  assert.equal(await page.locator('[data-uaw-settings-tab]').count(), 4, 'Settings modal should have 4 tabs')
+  assert.equal(await page.locator('[data-uaw-settings-tab]').count(), 5, 'Settings modal should have 5 tabs')
+  await page.locator('[data-uaw-settings-tab="bridge"]').click()
   await page.locator('[data-uaw-settings-tab="diag"]').click()
   await page.keyboard.press('Escape')
   await page.locator('[data-uaw-settings-modal]').waitFor({ state: 'hidden', timeout: 5_000 })
-  console.log('Dedicated Settings Modal verified cleanly!')
+  console.log('Dedicated Settings Modal (including Bridge tab) verified cleanly!')
 
   // 7. Test Cross-Agent Handoff Modal (Antigravity -> Codex, review-before-send)
   await page.locator('button', { hasText: '迁移 Agent' }).click()
