@@ -39,6 +39,8 @@ export const DEFAULT_CAPABILITIES = Object.freeze({
   sessionList: false,
   sessionResume: false,
   sessionFork: false,
+  sessionForkAtTurn: false,
+  turnRevert: false,
   sessionRename: 'overlay', // 'native' | 'overlay'
   sessionArchive: 'overlay', // 'native' | 'overlay'
   sessionCompact: false,
