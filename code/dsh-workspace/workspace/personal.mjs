@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, extname, join } from 'node:path'
+import { getDefaultPromptText } from './prompts.mjs'
 import {
   addDays,
   advanceCycleDate,
@@ -1256,15 +1257,7 @@ export function registerPersonal(ctx, papers, belongs, scope, options = {}) {
       const session = agent?.session
       if (!belongs(session) || !PERSONAL_SESSION_RE.test(session.id)) return ''
       const snap = store.snapshotSync()
-      const fallbackGuide = [
-        '你是当前「个人管理（Personal Manager）」工作区的 AI 管家，与 Library 共用同一套 DSH 底座。',
-        '你的核心价值是帮用户省去重复录入、手工分类、日期维护和遗漏焦虑：',
-        '1. 收到零散对话、微信记录、会议纪要、账单或扣费通知时，主动拆解成结构化事项（todo / event / commitment / waiting / life）或订阅（subscription），并对照已有记录防重复。',
-        '2. 任何写入/修改/顺延/补录建议，必须调用 personal_manager(action: "propose") 提交勾选式提案卡片到主界面由用户一键确认，切勿声称已静默修改数据。',
-        '3. 晨间规划保持克制：优先保护每日聚焦 ≤3 件主线事项，提醒今日日程、逾期/到期承诺与即将续费。',
-        '4. 做目标防偏航体检时，严格区分「客观记录（Source facts：完成数、停滞天数、杂事占比、精力记录、Library 近期日志活跃度）」与「建议推断（Model inferences）」，给出的纠偏方案尽量细化为 15 分钟可启动的下一步微行动。',
-      ].join('\n')
-      const guide = prompts ? prompts.getTextSyncFallback('personal.chat') : fallbackGuide
+      const guide = prompts ? prompts.getTextSyncFallback('personal.chat') : getDefaultPromptText('personal.chat')
       return guide + '\n' + JSON.stringify(compactContextForAgent(snap))
     },
   })
@@ -1272,7 +1265,7 @@ export function registerPersonal(ctx, papers, belongs, scope, options = {}) {
   ctx.tools.register({
     name: 'personal_manager',
     description:
-      'Inspect the Personal Manager workspace (today schedule, todos, commitments, waiting-for items, recurring life admin, subscriptions, goals, 7-day energy & drift metrics, and linked Library activity), search existing records to avoid duplicates, quick-capture a single explicit note/task/subscription when the user directly asks to record one, and submit structured Proposal Cards for 1-click user confirmation in the GUI.',
+      'Read personal records via snapshot/search; capture appends one explicitly requested item. propose submits structured changes for GUI confirmation.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1364,11 +1357,16 @@ export function registerPersonal(ctx, papers, belongs, scope, options = {}) {
   ctx.inject?.(['agentHub'], (hubCtx) => {
     const dispose = hubCtx.agentHub.registerWorkspaceAdapter('personal', {
       actions: ['snapshot', 'search', 'capture', 'propose'],
-      async getContext({ module }) {
+      async getContext({ module, extra }) {
         if (module === 'personal-general') return null
         const snap = await store.snapshot()
+        const baseGuide = prompts?.getTextSyncFallback?.('personal.chat') || getDefaultPromptText('personal.chat')
+        let skillBody = ''
+        if (extra?.noLocalFiles) {
+          skillBody = await readFile(join(papers.root, 'skills/personal-manager/SKILL.md'), 'utf8').catch(() => '')
+        }
         return {
-          promptGuide: prompts?.getTextSyncFallback?.('personal.chat') || '',
+          promptGuide: skillBody ? `${baseGuide}\n\n${skillBody.trim()}` : baseGuide,
           summaryText: JSON.stringify(compactContextForAgent(snap)),
         }
       },

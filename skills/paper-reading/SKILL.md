@@ -1,24 +1,13 @@
 ---
 name: paper-reading
-description: "从科研人员视角深入导读与剖析论文（首次精读、按问题或选区深度解读、追问方法机制与实验洞察）。用于用户发来论文 PDF、arXiv/DOI 链接或要求讲透某篇论文；若需生成长期归档的分层研究笔记，改用 paper-reading-note；若需检索或管理本地文献库，改用 research-library。"
+description: "深入理解论文、解释选区、生成或更新可检索的单篇精读笔记及跨论文比较笔记。涵盖 PDF、arXiv/DOI、方法实验分析、研究洞察与增量比较；文献库检索与管理用 research-library，普通笔记 CRUD 用 research-notes。"
 ---
 
-# Paper Reading（论文深度导读）
+# Paper Reading
 
-本 Skill 专注做好一件事：**从科研人员视角帮用户真正读懂一篇论文**。
+先核实论文身份、版本及实际可读范围；遵循仓库 AGENTS.md 的证据与解释原则。若技能目录为符号链接，解析真实路径后读取同仓库规范。
 
-## 权威依据（必读）
-
-执行前先读取 [论文深度导读指南](../../docs/PAPER_READING_GUIDE.md)（若通过符号链接安装，先解析本 Skill 的真实目录，读取同仓库下的 `docs/PAPER_READING_GUIDE.md`），严格遵循其中的五段式框架、总体要求与证据边界，不在本文件重复展开细则。
-
-## 执行流程
-
-1. **确认材料与范围**：核实目标论文标题、版本与可读材料（PDF、本地 Markdown 或官方链接）。针对图、表、公式优先核对原页；若只能看到摘要或部分章节，明确说明覆盖范围与缺口，不把摘要解读当成全文解读。
-2. **按指南深度导读**：严格按 [论文深度导读指南](../../docs/PAPER_READING_GUIDE.md) 展开讲解；若用户只针对特定选区、模块或实验追问，聚焦该问题展开，仍保持“先直觉后细节、区分事实与推断”的原则。
-3. **可选入库与归档**：若用户在 Library 仓库内发来新论文并要求入库、解析或保存阅读产物，按 [单篇阅读工作流](../../docs/SINGLE_PAPER_WORKFLOW.md) 执行；若明确要求仅临时阅读，则不入库、不改状态。
-
-## 职责边界与转交
-
-- **沉淀分层精读笔记 / 跨论文比较笔记** → 使用 `paper-reading-note`（依据 [论文精读笔记写作规范](../../docs/PAPER_NOTE_GUIDE.md)）。
-- **文献库检索、反馈、记忆审阅与安全清理** → 使用 `research-library`。
-- **随手记想法 / 零散知识点** → 使用 `research-notes`。
+- **导读/追问**：读取 [PAPER_READING_GUIDE.md](../../docs/PAPER_READING_GUIDE.md)；局部问题聚焦相关章节。
+- **First Impression / 完整笔记 / 洞察 / 跨论文比较**：按 [PAPER_NOTE_GUIDE.md](../../docs/PAPER_NOTE_GUIDE.md) 读取相应导读指南、元信息规范及模板；完整笔记结合原文、相关讨论、已有版本和相关工作。
+- **新论文入库或本地阅读归档**：按 [SINGLE_PAPER_WORKFLOW.md](../../docs/SINGLE_PAPER_WORKFLOW.md) 执行；仅临时阅读不改库。
+- **写入研究笔记库**：工作台走草稿审阅；CLI 走 research-notes。只按用户任务选择交付，不自动创建多份笔记。

@@ -2,7 +2,7 @@
 
 设计日期：2026-11-01。状态：完整产品设计；聊天入口与核心维护已实现。
 
-用户随后明确：输入基本只来自 Codex 聊天。已据此实现 `research-notes` skill、笔记 CLI、带版本存储、检索、关联、Markdown 阅读、回收站和导入导出。实际能力见 [聊天笔记流程](NOTES_CHAT_WORKFLOW.md) 与 `INTERFACES.md` 的已实现笔记 CLI；下文其余 HTTP、网页编辑、AI 推荐、材料保留及同步等仍是设计目标，不能当作已有接口。
+用户随后明确：输入基本只来自聊天入口。已据此实现 `research-notes` skill、笔记 CLI、带版本存储、检索、关联、Markdown 阅读、回收站和导入导出。实际能力见 [research-notes Skill](../skills/research-notes/SKILL.md)、[operations.md](../skills/research-notes/references/operations.md) 与 `INTERFACES.md` 的已实现笔记 CLI；下文其余 HTTP、网页编辑、AI 推荐、材料保留及同步等仍是设计目标，不能当作已有接口。
 
 ## 1. 核心定位
 

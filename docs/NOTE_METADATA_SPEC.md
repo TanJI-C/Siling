@@ -1,21 +1,16 @@
 # 统一 Markdown 笔记格式与元信息规范
 
-本规范适用于仓库内**所有由 Agent 总结、整理或生成的 Markdown 文档**（包括论文精读笔记、单篇阅读记录、具身学习日志中的专题/会议/外部资料/每日日志、跨论文综述、研究想法、讨论与知识点笔记）。
+本规范适用于仓库内**所有由 Agent 总结、整理或生成的研究与学习 Markdown 笔记**（包括论文精读笔记、单篇阅读记录、具身学习日志中的专题/会议/外部资料/每日日志、跨论文综述、研究想法、讨论与知识点笔记）。
+
+不适用于代码文档、Prompt、规范本身或纯聊天回复。
 
 目标：让不同类型、不同主题的 `.md` 文档在保持各自内容结构的同时，拥有**统一的 Layer 0 检索元信息**和**一致的分层阅读与证据原则**，便于工作台索引、跨目录检索、比较和长期复用。
 
 ---
 
-## 1. 通用核心原则（所有 Agent 总结文档共同遵循）
+## 1. 通用写作与检索
 
-- **Intuition First**：先给结论和整体直觉，再展开技术细节与过程。
-- **Insight First**：提炼非显然的发现、背后机制、证据与启发，不只复述原文或聊天流水账。
-- **Mechanism over Description**：说明为什么这样设计、解决什么瓶颈及 Trade-off。
-- **Comparative Thinking**：放在已有脉络或备选方案中比较，区分继承、新增与实质变化。
-- **Evidence over Narrative**：明确区分事实/原文/实测、作者或发言者主张、用户观点、模型推断与待验证问题；未公开或缺少依据的内容标明“未说明”或缺口，禁止编造。
-- **Progressive Retrieval**：文件头部结构化元数据 + 开头轻量概览，支持先读头部判断相关性，再按需深入全文。
-
----
+遵循 [AGENTS.md](../AGENTS.md) 的 Evidence and trust。正文先给可独立理解的核心结论，再展开机制、证据与比较；以非显然发现和可复用知识为主，按类型组织，不凑模板。保留表格、公式、代码、出处及重要条件。元信息与开头概览应支持先判断相关性、再按需深入全文。
 
 ## 2. Layer 0 — 统一 YAML Frontmatter 规范
 
@@ -52,7 +47,7 @@ retrieval_questions: []   # 2–6 个该文档能直接回答的自然语言检�
 | `type` | 适用场景 | 扩展字段 | 轻量豁免 / 必填重点 |
 | --- | --- | --- | --- |
 | `paper` | 论文精读笔记、单篇阅读记录 | `paper_id`、`authors`、`paper_url`、`code_url`、`first_public_date`、`venue`、`year`、`methods`、`tasks`、`benchmarks`、`method_families`、`comparison_axes`、`contribution_types` | 必填 `title`、`retrieval_summary`、`research_problems`、`retrieval_keywords`、`retrieval_questions` 及已核实的论文身份字段；详见 [论文精读笔记写作规范](PAPER_NOTE_GUIDE.md) |
-| `synthesis` | 跨论文 / 跨笔记主题综述、比较笔记 | `date`、`entities`、`related_notes`、`sources`、`method_families`、`comparison_axes`、`evidence_status` | 必填 `type`、`title`、`topics`、`research_problems`、`retrieval_summary`、`retrieval_keywords`、`retrieval_questions` |
+| `synthesis` | 跨论文 / 跨笔记主题综述、比较笔记 | `date`、`entities`、`related_notes`、`sources`、`method_families`、`comparison_axes`、`evidence_status`、调研专用 `cutoff_date`、`survey_scope` | 必填 `type`、`title`、`topics`、`research_problems`、`retrieval_summary`、`retrieval_keywords`、`retrieval_questions` |
 | `topic` | 专题调研、系统架构与工程设计笔记（如 `具身学习日志/专题笔记/`） | `date`、`entities`、`related_notes`、`sources` | 必填 `type`、`title`、`topics`、`research_problems`、`retrieval_summary`、`retrieval_keywords`、`retrieval_questions` |
 | `meeting` | 团队同步会、技术路线讨论会纪要 | `date`、`participants`、`entities`、`related_notes`、`sources` | 必填 `type`、`title`、`date`、`sources`、`retrieval_summary`、`retrieval_keywords`、`retrieval_questions` |
 | `reference` | 外部资料、工具与接口整理（如 `具身学习日志/外部资料/`） | `date`、`entities`、`related_notes`、`sources` | 必填 `type`、`title`、`sources`、`retrieval_summary`、`retrieval_keywords` |
@@ -63,7 +58,7 @@ retrieval_questions: []   # 2–6 个该文档能直接回答的自然语言检�
 
 ### 2.3 工作台自动同步追踪字段（系统保留）
 
-当工作台（`dsh-workspace`）自动或批量刷新日志元信息时，会在 Frontmatter 末尾维护 3 个只读追踪字段，手动编写其他笔记时无需填写：
+当工作台自动或批量刷新日志元信息时，会在 Frontmatter 末尾维护 3 个只读追踪字段，手动编写其他笔记时无需填写：
 
 - `meta_updated_at`：最近一次元信息同步时间（ISO 8601）。
 - `meta_source_hash`：生成元信息时的标题与正文内容哈希，用于判断元信息是否过期（`fresh` / `stale`）。
@@ -77,9 +72,9 @@ retrieval_questions: []   # 2–6 个该文档能直接回答的自然语言检�
 
 | 文档类型 | Layer 1（开头轻量概览） | Layer 2（完整正文骨架） |
 | --- | --- | --- |
-| **`paper`（论文精读）** | 严格保留 `## 1. First Impression` 的 8 个字段（`Problem` / `Prior Paradigm & Bottleneck` / `Core Idea` / `Method in a Nutshell` / `Research Delta` / `Key Findings` / `Scope & Limitations` / `Research Takeaway`） | `## 2. Key Insights` 至 `## 10. Discussion Notes & Open Questions`，完整要求见 [论文精读笔记写作规范](PAPER_NOTE_GUIDE.md) 与 [论文精读笔记模板](PAPER_NOTE_TEMPLATE.md) |
+| **`paper`（论文精读）** | 固定 First Impression | 按 [PAPER_NOTE_TEMPLATE.md](PAPER_NOTE_TEMPLATE.md) 与 [PAPER_NOTE_GUIDE.md](PAPER_NOTE_GUIDE.md) 执行。 |
 | **`synthesis` / `topic`（专题调研 / 跨论文综述）** | 开头 1 段直观核心判断（回答“解决什么问题、当前判断是什么、证据边界在哪里”）+ 来源说明引用块 | 按主题自由组织小节，通常包含：核心问题与背景、对比分析/关键证据（表格或定量依据）、设计取舍/推论、未决问题与下一步 |
-| **`meeting` / `discussion`（会议纪要 / 讨论）** | 时间、参会人、原始材料链接（逐字稿/纪要/白板）+ 1 段核心议题与主要结论 | 按核心议题分节（区分会中判断、分歧、建议实验/整理者推论）+ 推进分工与待核项 |
+| **`meeting` / `discussion`（会议纪要 / 讨论）** | 时间、参会人、原始材料链接（逐字稿/纪要/白板）+ 1 段核心议题与主要结论 | 按 [会议整理规范](../skills/source-to-markdown/references/meetings.md) 执行 |
 | **`reference`（外部资料 / 工具整理）** | 来源链接/原件引用 + 适用场景与整理范围 | 按模块/工具/接口结构化展开，保留出处并将个人判断标在摘录旁 |
 | **`idea`（研究想法）** | 一句话核心假设与动机 | 问题与动机、已有方法不足、核心假设、方法草图、最小验证实验、失败条件、下一步 |
 | **`knowledge`（知识点）** | 一句话独立解释 | 直观例子、核心原理、适用条件、边界/反例/误解、相关概念与来源 |
@@ -91,7 +86,7 @@ retrieval_questions: []   # 2–6 个该文档能直接回答的自然语言检�
 
 1. **论文阅读工作台（`code/dsh-workspace/paper-index/index.mjs`）**：
    - 从文件开头 YAML 读取 `type`、`title`、`short_title`、`title_aliases`、`paper_id`、`paper_url`、`authors`、`year`、`venue`、`topics`、`tags`、`methods`、`tasks`、`benchmarks`、`method_families`、`research_problems`、`comparison_axes`、`contribution_types`、`entities`、`related_papers`、`related_notes`、`sources`、`retrieval_summary`、`retrieval_keywords`、`retrieval_questions`。
-   - 论文精读笔记同时校验 `## 1. First Impression` 八项与 `## 2. Key Insights`。
+   - 论文精读结构校验见 PAPER_NOTE_GUIDE.md。
 2. **学习日志工作台（`code/dsh-workspace/workspace/journal-metadata.mjs` & `journal.mjs`）**：
    - 写入并检索上述同一组规范键名（`type`、`title`、`retrieval_summary`、`retrieval_keywords`、`tags`、`topics`、`research_problems`、`entities`、`retrieval_questions` + `meta_*`），读取时向后兼容历史别名（`summary`、`keywords`、`questions`），更新时自动收敛为规范键名并保留其余自定义 Frontmatter 字段。
 3. **研究笔记库 CLI（`code/backend/notes/cli.py`）**：

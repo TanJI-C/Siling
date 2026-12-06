@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { getDefaultPromptText } from './prompts.mjs'
 
 const script = fileURLToPath(new URL('./news.py', import.meta.url))
 const newsSession = (id) => /^library-news-[a-f0-9-]{36}$/.test(id || '')
@@ -63,9 +64,7 @@ export function registerNews(ctx, papers, belongs, scope, prompts) {
     text: ({ agent }) => {
       const loc = belongs(agent?.session) && current.get(agent.session.id)
       if (!loc) return ''
-      const guide = prompts
-        ? prompts.getTextSyncFallback('news.chat')
-        : '使用 library_daily_news 阅读当前版本，按原日报保留报道来源与覆盖缺口。'
+      const guide = prompts ? prompts.getTextSyncFallback('news.chat') : getDefaultPromptText('news.chat')
       return '用户正在阅读每日资讯 ' + loc.date + '（' + loc.version + '）。' + guide
     },
   })

@@ -39,8 +39,8 @@ git submodule update --init --recursive
 研究笔记也以 **Codex 聊天为输入入口**：使用 `$research-notes`，或直接说“把刚才的讨论
 记成笔记”“补充到上次那篇”“找一下之前的想法”。技能负责分类、整理、保存和简短回执，
 无需启动网页。支持知识点、研究想法、讨论、论文笔记与主题综述，保留来源和历史版本。
-操作说明见 [聊天笔记流程](docs/NOTES_CHAT_WORKFLOW.md)，技能源文件位于
-`skills/research-notes/`。后端入口为 `python3 -m backend.cli notes --help`。
+操作说明与技能源文件位于 [skills/research-notes/SKILL.md](skills/research-notes/SKILL.md)
+与 [operations.md](skills/research-notes/references/operations.md)。后端入口为 `python3 -m backend.cli notes --help`。
 
 Run commands from the repository root. The backend now lives under `code/`, so
 set its import path once in the shell:
@@ -262,8 +262,7 @@ reports, paper lists, and reason-aware “少看” feedback; grouped/collapsibl
 library views with insight and
 annotation filters; PDF processing and Markdown/chunk reading; likes, saves,
 marks, notes, highlights, and per-paper structured insights; cross-paper
-idea/insight discussion; and scoped editable preference memory. The repository
-skills live under `skills/`: `research-library` covers local API/CLI operations
-and routing, `paper-reading` points to `docs/PAPER_READING_GUIDE.md`, and
-`paper-reading-note` points to `docs/PAPER_NOTE_GUIDE.md` and
-`docs/PAPER_NOTE_TEMPLATE.md`.
+idea/insight discussion; and scoped editable preference memory. The repository skills live under `skills/`: `research-library` covers local
+API/CLI operations and routing, and `paper-reading` routes paper explanation,
+layered notes, and cross-paper comparison to `docs/PAPER_READING_GUIDE.md`,
+`docs/PAPER_NOTE_GUIDE.md`, and `docs/PAPER_NOTE_TEMPLATE.md`.

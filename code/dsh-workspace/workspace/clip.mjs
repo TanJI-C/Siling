@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { detectMarkdownFeatures, extractClipContent } from './clip-markdown.mjs'
 import { notesCli } from './notes.mjs'
+import { getDefaultPromptText } from './prompts.mjs'
 
 export const CLIP_TARGETS = ['auto', 'notes', 'journal', 'research-notes']
 export const CLIP_GROUPS = ['专题笔记', '每日日志', '外部资料']
@@ -930,14 +931,7 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
       if (!belongs(session) || !CLIP_SESSION_RE.test(session.id)) return ''
       const basket = store.findBasketByChat(session.id) || (store.loaded ? store.activeBasket() : null)
       if (!basket) return ''
-      const fallbackGuide = [
-        '当前处于 Library「随手剪藏」工作窗，用户正在跨端收集与 Codex / Antigravity / Claude Code / ChatGPT 的讨论片段，准备整理成结构化笔记或补充到已有笔记。',
-        '1. 收集篮里的 clips 是原始讨论摘录，不是已验证的论文事实；输出时必须清晰区分「原讨论摘录」「用户补充判断」「模型推论」与「待验证问题」。',
-        '2. 优先保留 clips 中有价值的 Markdown 表格、代码块与 LaTeX 公式，不要把高质量表格压平成散文。',
-        '3. 如果用户想补充到已有笔记、或避免重复建篇，先调用 library_clip(action: "search_notes") 检索目标笔记库，必要时用 library_clip(action: "read_note") 读原文。',
-        '4. 整理完成后，务必通过 library_clip(action: "propose") 提交新建/追加/更新草稿到界面供用户审阅与一键切换落点，不要声称已经落盘。新建笔记正文遵循 docs/NOTE_METADATA_SPEC.md，附带完整 Layer 0 YAML Frontmatter。',
-      ].join('\n')
-      const guide = prompts ? prompts.getTextSyncFallback('clip.chat') : fallbackGuide
+      const guide = prompts ? prompts.getTextSyncFallback('clip.chat') : getDefaultPromptText('clip.chat')
       const payload = {
         basketId: basket.id,
         preferredTarget: basket.target,
@@ -970,7 +964,7 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
   ctx.tools.register({
     name: 'library_clip',
     description:
-      'Inspect the Quick Clip basket (cross-app snippets from ChatGPT/Codex/Antigravity/Claude Code), search or read existing notes across notes (普通笔记), journal (具身学习日志), and research-notes, and propose a new or appended/updated note for GUI review.',
+      'Read the clip basket, search/read notes across notes, journal and research-notes, and propose a new or revised note for GUI review.',
     parameters: {
       type: 'object',
       additionalProperties: false,

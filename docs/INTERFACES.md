@@ -802,29 +802,35 @@ retained by DSH when opened.
 `POST /api/library.prompts` serves the Library Prompt & Skill management page
 (`code/dsh-workspace/workspace/prompts.mjs`, `prompt-visuals.jsx`,
 `prompt-inspector.jsx`, and `prompts-view.jsx`) with the Library workspace
-session scope. `op: "list"` returns the 20 live editable DSH workspace prompt
-slots (including `paper.chatRead`, `paper.chatExplain`, `clip.chat`, `survey.report`, and `survey.chat`, with `visual`
-screen/pipeline/navigation metadata) and 7 interactive
-workspace `screens` (including `notes` for 普通笔记与随手剪藏 and `survey` for 深度调研), the complete feature-to-injection mapping (`injections`),
+session scope. `op: "list"` returns the 20 live editable workspace prompt
+slots (including `paper.deep` shared with Chat 论文导读, `paper.chatExplain`,
+`notes.chat` shared across 具身学习日志 and 普通笔记, `clip.chat`,
+`meeting.minutes`, `survey.report`, `survey.chat`, and `personal.chat`, with
+`visual` screen/pipeline/navigation metadata, plus read-only legacy alias
+resolution for `journal.chat` and `paper.chatRead`) and 8 interactive
+workspace `screens`, the complete feature-to-injection mapping (`injections`),
 discovered repo Skills (`skills/`, deduplicated against `~/.codex/skills`
 symlinks with reverse references, while filtering out unrelated external global
-skills by default — split into five single-responsibility Skills:
-`paper-reading`, `paper-reading-note`, `research-library`, `research-notes`,
-and `source-to-markdown`), and core single-source spec documents (`specs`,
+skills by default — five single-responsibility Skills: `paper-reading`,
+`research-library`, `research-notes`, `source-to-markdown`, and
+`personal-manager`), and core single-source spec documents (`specs`,
 including `docs/PAPER_READING_GUIDE.md`, `docs/PAPER_NOTE_GUIDE.md`,
 `docs/PAPER_NOTE_TEMPLATE.md`, `docs/NOTE_METADATA_SPEC.md`,
-`docs/RESEARCH_SURVEY_GUIDE.md`, `docs/SINGLE_PAPER_WORKFLOW.md`, and `AGENTS.md`). `op: "save"` and
-`op: "reset"` atomically persist or clear user overrides in
-`data/user/prompts/overrides.json` and take effect immediately across runtime
-`systemPrompt.context`, research action `begin`, survey `begin`, and `journal-metadata` LLM
-calls. `op: "readFile"` serves path-confined previews of discovered Skill files
-and registered spec documents. `library_research` `op: "skill"` routes each
-action to its dedicated Skill (`paper-reading` for `deep`, `paper-reading-note`
-for `note`/`comparisonNote`/`impression`/`insight`/`delta`, and
-`research-library` for `verify`) together with the authoritative `docs/`
-guides (`PAPER_READING_GUIDE.md`, `PAPER_NOTE_GUIDE.md`,
-`PAPER_NOTE_TEMPLATE.md`, and `NOTE_METADATA_SPEC.md`), returning a dedicated
-`type: synthesis` template for `comparisonNote`.
+`docs/RESEARCH_SURVEY_GUIDE.md`, `docs/SINGLE_PAPER_WORKFLOW.md`,
+`docs/PERSONAL_MANAGER_DESIGN.md`, `docs/AGENT_BASE_WORKSPACE_SPEC.md`, and
+`AGENTS.md`). `op: "save"` and `op: "reset"` atomically persist or clear user
+overrides in `data/user/prompts/overrides.json` and take effect immediately
+across runtime `systemPrompt.context`, research action `begin`, survey `begin`,
+and `journal-metadata` LLM calls. `op: "readFile"` serves path-confined
+previews of discovered Skill files and registered spec documents.
+`library_research` `op: "skill"` routes each action to its Skill
+(`paper-reading` for `deep`/`note`/`comparisonNote`/`impression`/`insight`/`delta`,
+and `research-library` for `verify`) and progressively loads only the
+task-relevant authoritative `docs/` guides and templates (`PAPER_READING_GUIDE.md`
+for `deep`/`verify`, `PAPER_NOTE_GUIDE.md` + Layer 1 template excerpt for
+`impression`, `PAPER_NOTE_GUIDE.md` for `insight`/`delta`, and full guide +
+template + `NOTE_METADATA_SPEC.md` for `note`/`comparisonNote`, returning
+`SYNTHESIS_NOTE_TEMPLATE` for `comparisonNote`).
 
 `POST /api/library.survey` serves the Research Landscape & Open Problems Survey
 workspace (`code/dsh-workspace/workspace/survey.mjs`, `survey_paper.py`, and

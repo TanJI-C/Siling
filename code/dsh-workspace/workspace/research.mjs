@@ -13,7 +13,7 @@ import { PaperCatalog } from './paper-catalog.mjs'
 import { parsePreview } from '../paper-index/index.mjs'
 import { notesCli } from './notes.mjs'
 import { queueCommand } from './queue.mjs'
-import { PromptRegistry, SYNTHESIS_NOTE_TEMPLATE } from './prompts.mjs'
+import { PromptRegistry, SYNTHESIS_NOTE_TEMPLATE, getDefaultPromptText } from './prompts.mjs'
 import {
   PDF_ALLOWED_ROOTS,
   deriveDownloadUrl,
@@ -25,22 +25,13 @@ import {
 } from './pdf-binding.mjs'
 
 export const actions = {
-  impression: ['First Impression', '提炼研究问题、核心直觉、机制、证据与局限，发布简明 Markdown。'],
-  deep: ['深度解读', '按单一权威规范 docs/PAPER_READING_GUIDE.md 深入导读论文（结合用户选区或问题），分别标记来源事实、推断和未决问题。'],
-  verify: ['核验依据', '围绕选区或洞察寻找支持与反证，列出可复查的原文定位和证据缺口。'],
-  insight: ['提取洞察', '从相关讨论提取一条值得保留的认识，给出类型、判断、依据和出处。'],
-  note: [
-    '生成研究笔记',
-    '读取论文原文、完整相关讨论（分页至结束）、旧笔记、洞察和相关工作。按 docs/PAPER_NOTE_GUIDE.md、docs/PAPER_NOTE_TEMPLATE.md 与 docs/NOTE_METADATA_SPEC.md 发布带 Layer 0 YAML Metadata（type: paper）、First Impression、Full Research Note 的完整草稿。材料不足时标明待核验之处，区分作者结论、用户评价与待验证假设。',
-  ],
-  delta: [
-    '研究增量分析',
-    '逐篇阅读比较对象的轻量索引，按需核对原文或笔记。按指定 dimensions 发布 cells，逐格写明 paper、dimension、text、evidence 和可定位的 section 或 version。核对训练数据、基准、评测协议，缺少证据时明确指出。',
-  ],
-  comparisonNote: [
-    '生成比较笔记',
-    '综合当前比较矩阵、证据、讨论及洞察，按全库统一元信息规范（docs/NOTE_METADATA_SPEC.md）形成带 Layer 0 YAML Frontmatter（type: synthesis，含 title、topics、tags、related_papers、research_problems、method_families、comparison_axes、retrieval_summary、retrieval_keywords、retrieval_questions）的跨论文综合笔记。',
-  ],
+  impression: ['First Impression', getDefaultPromptText('paper.impression')],
+  deep: ['深度解读', getDefaultPromptText('paper.deep')],
+  verify: ['核验依据', getDefaultPromptText('paper.verify')],
+  insight: ['提取洞察', getDefaultPromptText('paper.insight')],
+  note: ['生成研究笔记', getDefaultPromptText('paper.note')],
+  delta: ['研究增量分析', getDefaultPromptText('paper.delta')],
+  comparisonNote: ['生成比较笔记', getDefaultPromptText('paper.comparisonNote')],
 }
 const types = ['论文结论', '实验发现', '用户评价', '模型推断', '待验证假设']
 const bounded = (v, n = 20000) =>
@@ -153,9 +144,9 @@ export class Research {
       archive = p.archive[0]
     this.context.set(p.id, { ...this.context.get(p.id), title: p.title })
     const [chatRead, chatExplain, chatVerify] = await Promise.all([
-      this.prompts.getText('paper.chatRead').catch(() => ''),
-      this.prompts.getText('paper.chatExplain').catch(() => ''),
-      this.prompts.getText('paper.verify').catch(() => ''),
+      this.prompts.getText('paper.deep').catch(() => getDefaultPromptText('paper.deep')),
+      this.prompts.getText('paper.chatExplain').catch(() => getDefaultPromptText('paper.chatExplain')),
+      this.prompts.getText('paper.verify').catch(() => getDefaultPromptText('paper.verify')),
     ])
     return {
       stamp,
@@ -228,12 +219,7 @@ export class Research {
   async skill(kind) {
     if (!Object.hasOwn(actions, kind)) throw Error('未知研究动作')
     const docsDir = join(this.root, 'docs')
-    const [spec, readingGuide, noteGuide, noteTemplate] = await Promise.all([
-      readFile(join(docsDir, 'NOTE_METADATA_SPEC.md'), 'utf8').catch(() => ''),
-      readFile(join(docsDir, 'PAPER_READING_GUIDE.md'), 'utf8').catch(() => ''),
-      readFile(join(docsDir, 'PAPER_NOTE_GUIDE.md'), 'utf8').catch(() => ''),
-      readFile(join(docsDir, 'PAPER_NOTE_TEMPLATE.md'), 'utf8').catch(() => ''),
-    ])
+    const readDoc = (file) => readFile(join(docsDir, file), 'utf8').catch(() => '')
     const bases = [
       join(this.root, 'skills'),
       ...(this.prompts?.codexSkillsDir ? [this.prompts.codexSkillsDir] : []),
@@ -250,15 +236,18 @@ export class Research {
       }
       return null
     }
-    const targetSkill =
-      kind === 'deep'
-        ? 'paper-reading'
-        : ['note', 'comparisonNote', 'impression', 'insight', 'delta'].includes(kind)
-          ? 'paper-reading-note'
-          : 'research-library'
+    const targetSkill = ['deep', 'note', 'comparisonNote', 'impression', 'insight', 'delta'].includes(kind)
+      ? 'paper-reading'
+      : 'research-library'
     const found = (await loadSkillDir(targetSkill)) || (await loadSkillDir('research-library'))
     if (!found) throw Error(`未安装 ${targetSkill} Skill`)
     if (kind === 'note' || kind === 'comparisonNote') {
+      const [spec, readingGuide, noteGuide, noteTemplate] = await Promise.all([
+        readDoc('NOTE_METADATA_SPEC.md'),
+        readDoc('PAPER_READING_GUIDE.md'),
+        readDoc('PAPER_NOTE_GUIDE.md'),
+        kind === 'note' ? readDoc('PAPER_NOTE_TEMPLATE.md') : Promise.resolve(''),
+      ])
       const template = kind === 'comparisonNote' ? SYNTHESIS_NOTE_TEMPLATE : noteTemplate
       return {
         name: found.name,
@@ -269,13 +258,40 @@ export class Research {
         spec,
       }
     }
+    if (kind === 'impression') {
+      const [noteGuide, noteTemplate] = await Promise.all([
+        readDoc('PAPER_NOTE_GUIDE.md'),
+        readDoc('PAPER_NOTE_TEMPLATE.md'),
+      ])
+      const layer1Match = noteTemplate.match(/##\s*1\.\s*First Impression[\s\S]*?(?=\n##\s*2\.)/)
+      return {
+        name: found.name,
+        body: found.body,
+        prompt: noteGuide,
+        readingPrompt: '',
+        template: layer1Match ? layer1Match[0].trim() : noteTemplate,
+        spec: '',
+      }
+    }
+    if (kind === 'insight' || kind === 'delta') {
+      const noteGuide = await readDoc('PAPER_NOTE_GUIDE.md')
+      return {
+        name: found.name,
+        body: found.body,
+        prompt: noteGuide,
+        readingPrompt: '',
+        template: '',
+        spec: '',
+      }
+    }
+    const readingGuide = await readDoc('PAPER_READING_GUIDE.md')
     return {
       name: found.name,
       body: found.body,
       readingPrompt: readingGuide,
-      prompt: kind === 'deep' || kind === 'verify' ? readingGuide || noteGuide : noteGuide,
+      prompt: readingGuide,
       template: '',
-      spec,
+      spec: '',
     }
   }
   insight(s, input) {
@@ -531,10 +547,10 @@ export class Research {
         }
         s.started = true
         s.sessionUsed = true
-        const actionPrompt = await this.prompts.getText('paper.' + q.kind).catch(() => actions[q.kind][1])
+        const actionPrompt = await this.prompts.getText('paper.' + q.kind)
         const instruction =
           actionPrompt +
-          '\n通过 library_research 读取 context、skill、source，按需读取 discussion、note、preview。对纯链接论文可按已配置的 DSH 获取能力核对原文；材料不可访问时如实报告。用 publish 将结果提交到当前 run。'
+          '\n用 library_research 读取 context、source；按动作补齐尚未加载的 skill 规范和 discussion、note、preview。纯链接论文用可用来源核验。用 publish 提交当前 run。'
         return {
           run,
           prompt:
@@ -924,7 +940,7 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
   ctx.tools.register({
     name: 'library_research',
     description:
-      'Read or operate this paper workspace. Use context for paper, selected text/excerpts (with PDF page/block), current run and matrix IDs. Read source by section (page) or literal query (PDF pages include [pX-bY] block IDs for clickable PDF citations `[第 X 页](https://pdf.local/cite?p=X&b=Y)`), note by version/offset, preview of related target, discussion by offset, skill by kind. related/matrix/insight update GUI directly. begin a named action in this same turn. publish a structured result with its run ID. Notes must be complete layered Markdown. Matrix cell evidence must name its original source or the gap. Never save a reviewed note on behalf of the reviewer.',
+      'Read paper context, source by section/page or literal query ([pX-bY] block IDs), note by version/offset, related preview, discussion by offset, and skill by kind. related/matrix/insight update the GUI; begin starts a named action, publish submits the structured result for its run. Note drafts require human review.',
     parameters: {
       type: 'object',
       required: ['op'],

@@ -1,4 +1,0 @@
-interface:
-  display_name: "Paper Reading Note · 分层论文精读笔记"
-  short_description: "按统一规范生成、更新或核对分层 Markdown 论文研究笔记与跨论文比较笔记"
-  default_prompt: "Use $paper-reading-note to generate or update a layered Markdown paper reading note following docs/PAPER_NOTE_GUIDE.md and docs/PAPER_NOTE_TEMPLATE.md."

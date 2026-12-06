@@ -163,7 +163,8 @@ test('PDF auto-binding, manual bind/upload, PyMuPDF bbox index, excerpts context
   assert.equal(detail.src.pdf, true)
   assert.equal(detail.src.pdfSource, 'auto')
   assert.equal(detail.src.pdfPath, 'papers/systems/01_MapReduce_2504.99999v2.pdf')
-  assert.ok(detail.chatPrompts.read.includes('pdf.local/cite'))
+  assert.ok(detail.chatPrompts.read.includes('library_research(op: "skill", kind: "deep")'))
+  assert.ok(!detail.chatPrompts.read.includes('pdf.local/cite'))
 
   // 2. Agent source read returns [p1-bY] indexed text for exact citation grounding
   const srcPage = await work.apply({ op: 'source', paper: pid, section: 1 }, true)

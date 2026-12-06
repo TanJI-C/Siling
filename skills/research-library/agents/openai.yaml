@@ -1,4 +1,4 @@
 interface:
-  display_name: "Research Library · 本地文献库管理与路由"
-  short_description: "管理本地文献库检索、原文定位、反馈、记忆审阅与安全清理，并路由至导读与笔记规范"
-  default_prompt: "Use $research-library to search, locate, verify, or manage papers, feedback, memory, and safe cleanup in the local research library."
+  display_name: "Research Library · 文献库管理"
+  short_description: "检索、定位证据、入库、调研、反馈、偏好审阅与安全清理"
+  default_prompt: "使用 $research-library 检索或管理本地文献库。"

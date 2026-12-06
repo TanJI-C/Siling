@@ -19,10 +19,7 @@ from pathlib import Path
 
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
-DEFAULT_SYSTEM_PROMPT = (
-    "你是一个接口测试助手。只返回一个 JSON 对象，不要返回 Markdown。"
-    "所有自然语言使用简体中文。"
-)
+DEFAULT_SYSTEM_PROMPT = "只返回一个 JSON 对象，不附 Markdown 或解释。"
 DEFAULT_USER_PROMPT = (
     "请用一句简体中文确认模型请求成功。返回格式必须是："
     '{"ok": true, "answer": "模型调用正常。"}'

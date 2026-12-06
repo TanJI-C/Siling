@@ -339,7 +339,7 @@ export async function apply(ctx, config = {}) {
   ctx.tools.register({
     name: 'library_mail',
     description:
-      'Inspect and assist with the user’s multi-account Mail Workspace (Gmail, University email, QQ Mail, etc.). Supports reading workspace context, listing accounts, searching across all mailboxes, reading threads/messages (paginated with offset), summarizing inbox, creating/updating reply or new email drafts for human review (`create_draft`), proposing batch triage actions for human confirmation (`propose_triage`), and archiving a thread to Library notes (`extract_to_note`). NEVER sends or permanently deletes mail directly.',
+      'Read mail context, list accounts, search mailboxes, read threads/messages with offset, summarize inbox. create_draft and propose_triage submit for user review; extract_to_note writes a new Markdown note directly and should only be called when explicitly requested by the user. No send or permanent delete.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -432,8 +432,7 @@ export async function apply(ctx, config = {}) {
         const hub = await ensureHub({ activateWatchers: true })
         const ctxText = await hub.buildPromptContext(sessionId || 'library-mail-global-shared')
         return {
-          promptGuide:
-            '你是用户的邮件工作台 AI 助手。严格遵守安全边界：绝不可直接发送或永久删除邮件；起草回复必须调用 create_draft，批量整理必须调用 propose_triage 交由用户界面确认。',
+          promptGuide: '使用当前邮件工作台上下文。',
           summaryText: ctxText || '',
         }
       },

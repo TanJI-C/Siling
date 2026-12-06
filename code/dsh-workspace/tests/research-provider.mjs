@@ -30,7 +30,7 @@ function decoded(m) {
       x.items ||
       x.title ||
       x.body ||
-      ['research-library', 'paper-reading', 'paper-reading-note'].includes(x.name)
+      ['research-library', 'paper-reading'].includes(x.name)
     )
       return x
     for (const v of Object.values(x)) {

@@ -1,180 +1,64 @@
-# Codex 主导的每日阅读
+# 每日研究阅读与 AI 资讯汇报
 
-Codex 是日常入口：定时执行、阅读原文、中文总结、跨论文讨论和后续追问。
-后台负责抓取、去重、下载、解析、索引、反馈及偏好持久化。
-日常流程不需要启动 Web 服务或打开 `code/frontend/`。
-
-单篇 PDF 或链接的即时解读与入库见 [单篇论文工作流](SINGLE_PAPER_WORKFLOW.md)。
+后台准备材料，当前阅读 Agent 直接总结；不调用后台模型代写。单篇即时解读见 [SINGLE_PAPER_WORKFLOW.md](SINGLE_PAPER_WORKFLOW.md)。通用证据与操作规则见 AGENTS.md。
 
 ## 每日任务
 
-在原项目目录运行，确保使用原来的 `data/runtime/library.db` 和论文路径。
-不为日报另建 worktree。定时任务使用北京时间，当天日期以 `Asia/Shanghai` 为准。
-
-1. 阅读本文件和 `AGENTS.md`。只执行阅读流程，不继续开发或修改项目代码。
-2. 设置 `PYTHONPATH=code` 和 `TZ=Asia/Shanghai`，运行：
-
-   ```bash
-   python3 -m backend.cli worker --once --prepare-only --limit 20
-   python3 -m backend.cli daily-input --date YYYY-MM-DD --output data/output/codex/YYYY-MM-DD/input.json
-   ```
-
-   将 `YYYY-MM-DD` 替换为本次日期。抓取和解析可能较慢，等待完成再导出材料。
-   `--limit 20` 是推荐数量，**不是抓取数量或逐篇阅读数量上限**。
-   抓取仍受现有 arXiv 窗口和分页配置约束。不作全历史回填。
-3. 读取导出的 JSON。`preparation_runs` 是当天抓取的运行记录；`papers` 合并当天各次运行的论文。
-   `preferences` 是已确认偏好；`pending_memory_proposals` 是待审核提案，不能作为已接受偏好。
-   `human_memory` 是用户编辑的背景，出现冲突时保留并说明。
-4. 直接读取每篇的 `evidence_file`。文件包含带 `paper_id`、`chunk_id` 和可用页码的原文片段。
-   不调用后台 `analyze`、`daily-report` 或模型请求脚本代写总结。
-   大文件分批读取。明确列出实际阅读的论文和覆盖范围，不把只读摘要说成读过全文。
-   `metadata_only` 表示正文尚不可用；没有页码时不补造页码。
-5. 用 `recent_reports` 标记过去 14 天已报告过的论文。重复窗口的论文只在有新版本、
-   新证据或新的研究关联时展开。没有新增论文时简短说明，不编造日报发现。
-6. 在 Codex 中写中文日报：今日重点、优先阅读及理由、低优先级论文及理由、研究机会、
-   后续问题。区分“论文事实”“模型推断”“待验证问题”，重要事实附论文 ID 和页码/片段引用。
-   每篇推荐用通俗语言说明问题、方法、证据与局限。每篇收录论文（包括简列候选）附
-   可点击的「原文」链接，优先使用已核实的 arXiv 论文页、DOI/出版社页面或作者官方
-   论文页，有官方 PDF 直链时一并提供。保留抓取输入的来源 URL，缺失时核实补全。
-   继续在同一条目保留「本地 Markdown 正文」链接，使用实际存在文件的绝对路径；
-   不用日报或 evidence JSON 代替论文正文。原文链接无法核实时注明待补，本地正文
-   不存在时说明尚未下载/解析，不编造网址、路径或创建空正文冒充。
-   每篇论文介绍应能独立读懂，不默认读者理解专业术语和缩写。关键术语首次出现时
-   用简明中文解释；缩写给出经原文核实的英文全称、中文含义及其在论文中的作用。
-   特别是论文自定义的任务、方法、模块、指标、数据集或基准缩写（如 JQE、TQA），
-   要明确其为论文定义，不当作行业通用缩写，也不根据字母猜全称。原文未给全称或
-   材料不足时明确说明，只解释已确认的含义。解释紧邻首次出现处，不能仅放文末
-   术语表；必要时用简短例子说明任务输入输出或指标含义。后文优先使用清晰中文
-   简称。短摘要和最终消息同样遵守；提交前检查标题、表格及正文并对照原文核实。
-7. 把完整日报写入 `data/output/codex/YYYY-MM-DD/report.md`。存在旧稿时保留旧稿，使用
-   带时间戳的新文件。通过 CLI 归档，`--paper-id` 重复传入报告涉及的每个真实论文 ID：
-
-   ```bash
-   python3 -m backend.cli archive-report --date YYYY-MM-DD --file data/output/codex/YYYY-MM-DD/report.md --paper-id PAPER_ID
-   ```
-
-   抓取失败、正文不足或阅读未完成时传 `--status partial` 并在正文说明具体缺口。
-   命令校验日期、非空正文和论文 ID，保存 Markdown；引用准确性由 Codex 对照原文核验。
-   同一天只保留一份当前数据库日报，历史 Markdown 文件仍可留存。
-8. 在当前 Codex 任务回复简短摘要及完整日报链接，用户可直接在这里追问。
-   只在新日报完成、材料有实质变化、失败或需要用户操作时通知；同日重复运行且无变化时保持安静。
-
-## 失败和数据保留
-
-准备模式不做后端模型分析，不自动接受偏好提案，不清理未读文献，不覆盖已有日报。
-每次抓取写入独立的 `data/output/preparations/YYYY-MM-DD/*.json`，失败重试不丢失之前的清单。
-如果没有当日准备记录，导出命令只能回退到当日历史日报的论文集合，或者返回
-`selection=no_preparation`。这不是“今天没有新论文”的证据。
-遇到源站/解析错误，保留已有材料并说明失败，不把旧材料当作本次抓取成功。
-
-## Codex 中的反馈和偏好
-
-明确的单篇反馈立即通过 CLI 记录，例如：
+在原仓库与数据库上执行，不新建 worktree，不改代码。以 Asia/Shanghai 日期为准。
 
 ```bash
-python3 -m backend.cli feedback --paper-id PAPER_ID --event liked --no-model --note '用户给出的理由'
-python3 -m backend.cli feedback --paper-id PAPER_ID --event not_relevant --no-model --note '用户给出的理由'
+export PYTHONPATH=code TZ=Asia/Shanghai
+python3 -m backend.cli worker --once --prepare-only --limit 20
+python3 -m backend.cli daily-input --date YYYY-MM-DD --output data/output/codex/YYYY-MM-DD/input.json
 ```
 
-Codex 推断出的长期偏好先形成提案文件：
+`--limit 20` 是推荐数量，不是抓取或阅读上限；遵循现有 arXiv 窗口，不回填全历史。路径中的 `codex` 是既有存储契约，不表示绑定某种运行时。
 
-```json
-{
-  "proposals": [{
-    "operation": "add",
-    "memory_type": "preference",
-    "subject": "user",
-    "predicate": "interest",
-    "value": "查询优化",
-    "scope": "long_term",
-    "confidence": 0.9,
-    "rationale": "用户明确表达了研究兴趣",
-    "evidence": [{"text": "用户原话", "conversation": "实际任务标识或日期"}]
-  }]
-}
-```
+1. 读 input 的 `preparation_runs`、`papers`、`preferences`、`pending_memory_proposals`、`human_memory`、`recent_reports`。待审偏好不是已确认偏好；冲突如实报告。
+2. 阅读每篇实际 `evidence_file`，长文分批；记录覆盖范围。`metadata_only` 表示无正文。与近 14 天报告去重，仅在有新版本、证据或关联时重新展开。
+3. 中文日报包含今日重点、优先/低优先阅读及理由、研究机会、后续问题。每篇介绍可独立理解问题、方法、证据、局限；低优先不代表质量差。术语与出处按 AGENTS.md。每篇保留真实「原文」「官方 PDF」（可用时）和「本地 Markdown 正文」链接，不用报告或 evidence JSON 冒充正文。
+4. 执行 [COMMUNITY_RADAR.md](COMMUNITY_RADAR.md)；结合实验室一手研究与仓库 Releases 补充未知工作，候选去重后精选（初筛约 15 项、精读 3–5 项，兼顾个人相关性与探索性），不为栏目凑数。非论文条目只存报告 Markdown。
+5. 保存 `data/output/codex/YYYY-MM-DD/report.md`；旧稿保留，冲突另存带时间戳文件。用 CLI 归档，`--paper-id` 对每篇真实库内 ID 重复传入：
 
 ```bash
+python3 -m backend.cli archive-report --date YYYY-MM-DD --file data/output/codex/YYYY-MM-DD/report.md --paper-id PAPER_ID
+```
+
+抓取失败、正文不足或阅读不完整用 `--status partial` 并列缺口。同一天数据库只有一份当前日报，历史 Markdown 保留。交付简短摘要和实际报告链接；同日无实质变化不重复通知。
+
+## AI 重大新闻与科学突破
+
+每日检查主要实验室官方 News/Research（OpenAI、Anthropic、Google DeepMind 等）及 Nature、Science、Reuters 等可靠媒体。精选 0–3 条实质新闻，不受个人研究兴趣限制。关注 AI 辅助科学/数学发现、能力突破、重要开源、安全或重大产业事件。注明事件与发布日期、AI/人类各自贡献、重要性、原始链接及验证层级（官方声明、公开证明/代码、形式化、独立复核、同行评议或机构认定）。科学报道核对假设、维度、适用条件与证明/数值结果差异。合并同一事件，只跟进实质验证或修订。
+
+现有跟踪项（用户指定）：OpenAI 2026-09-08 Navier–Stokes 声明 `https://openai.com/index/navier-stokes-solution/`。每次核对是否有独立验证/修订；其声称的光滑外力下有限时间奇点及 Lean 形式化不等同完整问题已获独立确认。
+
+## 模型价格与优惠
+
+关注 GLM、主要提供商和正规云平台的 API 价格、错峰优惠、Coding Plan/订阅、免费额度、配额变化。每日核验官方公告、定价与条款；精选 0–3 条有实际价值的新变化。旧活动仅在条款变化或即将结束且仍有价值时提醒。注明原价/优惠价、币种单位、有效期、时区（换算北京时间）、地区/账号/套餐门槛、配额/速率/并发、领取条件、续费与恢复价；区分输入/输出/缓存/批处理，估算注明负载，未知项据实标注。附官方链接和核验日期；不自动购买或充值。
+
+## 失败与状态
+
+准备模式不分析、不接受记忆、不清理语料、不覆盖日报。每次抓取独立写 `data/output/preparations/YYYY-MM-DD/*.json`；缺当日准备记录时 daily-input 可能回退旧日报或返回 `selection=no_preparation`，不能解释为无新论文。保留失败及部分产物。
+
+## 反馈与偏好
+
+按 research-library 的反馈/记忆规则执行：
+
+```bash
+python3 -m backend.cli feedback --paper-id PAPER_ID --event liked --no-model --note '用户理由'
+python3 -m backend.cli feedback --paper-id PAPER_ID --event not_relevant --no-model --note '用户理由'
 python3 -m backend.cli memory propose --file data/tmp/preference-proposal.json
 python3 -m backend.cli memory pending
 python3 -m backend.cli memory accept --proposal-id PROPOSAL_ID
-python3 -m backend.cli memory reject --proposal-id PROPOSAL_ID --reason '用户给出的理由'
+python3 -m backend.cli memory reject --proposal-id PROPOSAL_ID --reason '用户理由'
 ```
 
-提案导入不会调用模型，也不会自动接受。保留原话、对话来源、提案 ID 和生成审计记录。
-只有用户明确认可或明确要求记住该偏好时才执行接受操作。
+提案文件示例（实际以 CLI 契约为准）：
 
-## 多源 LLM 追踪
+```json
+{"proposals":[{"operation":"add","memory_type":"preference","subject":"user","predicate":"interest","value":"查询优化","scope":"long_term","confidence":0.9,"rationale":"用户明确表达研究兴趣","evidence":[{"text":"用户原话","conversation":"实际任务标识或日期"}]}]}
+```
 
-自2026-11-02的来源可靠性复盘起，每次先按
-[来源探测与修复流程](COMMUNITY_RADAR.md#2026-11-02-起先保证来源可用再执行榜单扫描)
-读取 `data/output/codex/source-health.json`，优先使用已经验证可用的入口，并在同次运行
-完成失败后的备用读取和检索补漏。连续失败必须记录修复动作与复测结果，不能每天
-重复同一路径后只写覆盖缺口。保持原有17次榜单请求、245位置及精选上限；来源维修
-不构成已实现后台采集器，也不改变日报调度或模型设置。
+## 调度契约
 
-自 2026-11-02 起，每天固定检查新智元、机器之心、量子位的近期文章作为发现入口。
-优先公众号公开原文，也可通过已核实的官网同步稿、文章列表和按媒体名称的日期限定
-检索补漏；首次回看近 7 天，之后从上次成功检查时间重叠回看，与近 14 天日报去重。
-逐家记录实际可见文章时间、扫描范围和失败，不把官网、机器改写聚合、转载或搜索
-摘要说成已读微信公众号全文，不声称已接入完整订阅流。详细鉴别和记录要求见
-[中文媒体发现与推广鉴别](COMMUNITY_RADAR.md#中文媒体发现与推广鉴别)。
-三家刊登只提供线索，广告、商业合作和付费论文推广不能替代原始研究证据；未核实
-商业关系时不得断言付费。保留现有精选门槛、深读上限与每天北京时间 12:00 的调度。
-
-每日任务时间为北京时间 12:00，模型为 GPT-6 Astra，推理强度 Low。
-自 2026-09-10 起，定时任务改为独立运行模式（cron）：每次调度新建一个 Codex 任务，
-命名为「YYYY-MM-DD｜AI 与文献日报」，在当天任务中返回结果并供用户追问。
-继续使用原 Library 目录及本地数据，不创建 worktree。新任务从本文档、daily-input
-以及最近日报获取偏好和去重背景，不假设继承原聊天，也不额外创建第二个任务。
-
-除后台 arXiv 准备流程外，Codex 每次在线检查 Hugging Face Daily Papers、热门模型、
-GitHub Trending 与相关仓库 Releases，以及实验室的一手研究发布。尚未接入的渠道
-通过 Codex 联网检索补充，不描述为已经实现的后台采集器。
-同一项工作的论文、博客、仓库和模型合并介绍，区分首次发布、近期走红和实质更新。
-分别判断热度、证据质量和用户相关性，缺失热度指标不编造。初筛约 15 项，优先深读
-3–5 项，包含个人相关工作、领域热点和少量探索项。
-网络材料附直接来源链接和发布日期，不伪造本地论文 ID 或页码。非论文条目保存在
-日报 Markdown 中；数据库归档只传入后台已存在的真实论文 ID。
-
-自 2026-10-06 起，每次还执行 [多榜单技术热点发现流程](COMMUNITY_RADAR.md)，
-固定检查 GitHub 日榜/周榜及轮换语言榜、Reddit 多个技术社区的 Top/Hot/Rising、
-Hacker News Best/Show HN、Hugging Face 论文日/周榜及热门模型/Spaces，X 补充线索。
-轻量扫描最多 245 个列表位置，去重后留 15–20 个候选，最多精读 5 个项目或讨论串，
-在「开源与社区技术热点」精选 0–5 项。先从榜单/RSS和定向检索发现候选，再读原帖、
-核对仓库和技术证据；日榜捕捉新起量，周榜补漏，与最近 14 天报告去重。保留未知项目的无关键词
-发现路径，不全量抓帖子和评论。将实际来源覆盖、失败、候选及可见热度指标写入当日
-`community-radar.json`；每项注明发现榜单，报告末尾注明本次实际榜单覆盖和失败来源。
-缺失指标不编造，热度与技术质量分别判断；跨栏目复用来源并合并同项工作，避免重复。
-现有每日调度不变。
-
-## 调度方式
-
-日报顶部新增「AI 重大新闻与科学突破」，与论文精选并行，重大事件不受数据库研究兴趣限制。
-每天检查 OpenAI News/Research、Anthropic、Google DeepMind 等官方发布，结合 Nature、
-Science、Reuters 等可靠媒体寻找线索与独立专家评论。通常精选 0–3 条；无重要更新不凑数。
-覆盖 AI 辅助科学/数学发现、模型能力突破、重要开源、安全和有实质影响的产业事件。
-每条注明事件与发布日期、AI 和人类各自的贡献、重要性、原始链接及验证状态。
-区分官方声明、公开证明/论文/代码、形式化验证、独立复核、同行评议及机构认定；
-数学/物理新闻核对维度、外力、适用条件及证明与数值结果的差异，不把特例泛化为完整问题。
-同一事件的论文、博客和媒体报道合并，后续只报道实质验证、修正或新发现。
-
-用户指定的跟踪起点是 OpenAI 2026-09-08 的 Navier–Stokes 声明：
-https://openai.com/index/navier-stokes-solution/ 。官方页面声称在光滑外力下构造有限时间
-奇点并提供证明及 Lean 形式化。后续日报须重新核实验证与修订状态，不将此历史记录视为
-已获独立确认的结论；本次未进行证明审计。
-
-日报增加「模型价格与优惠」，关注 GLM 及主要模型提供商、正规云平台的 API 降价、
-夜间/错峰优惠、Coding Plan/订阅活动、免费额度及重要价格或配额调整。每天核验官方
-公告、定价页与活动条款，社区消息只作线索；用户提到的 GLM 夜间活动不视为已确认有效。
-精选 0–3 条新活动或实质变化，无更新不凑数；已报道活动仅在条款变化或临近结束且
-仍有使用价值时提醒。注明产品和模型、原价/优惠价、币种和计费单位、有效期、时段与
-时区（换算北京时间）、账号/地区/套餐门槛、配额/速率/并发限制、领取或充值要求、
-自动续费及到期恢复价格；未公开条件标注未知。区分输入、输出、缓存和批处理计费，
-节省估算写明负载假设，不把高额度或限时免费写成无限使用。附官方链接、核验日期、
-有效状态及适合的使用场景；不自动购买、充值或开通订阅。
-
-当前采用 Codex 定时任务串行调用“后台准备 → Codex 总结”，避免抓取与总结的时间竞争。
-本机须能执行任务并访问此目录。前端及旧的后台分析入口仍保留兼容，但不属于这个日常流程。
-如果将来把抓取迁到常驻机器，可以独立运行 `worker --prepare-only`；届时让 Codex 只读取已完成
-的准备记录，并共享论文与数据库存储。不要同时启动多套抓取调度器。
+沿用现有每日北京时间 12:00、独立任务「YYYY-MM-DD｜AI 与文献日报」，串行准备 → 阅读，使用原 Library 数据；不要重复启动调度或假设继承上轮聊天。快照原配置为 GPT-6 Astra / Low；这是调度配置，不属于行为 Prompt，不在任务中强制切换模型。实际以现有调度器为准。

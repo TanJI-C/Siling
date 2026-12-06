@@ -18,7 +18,7 @@ export const JOURNAL_SPACE = {
   assetPath: 'api/library.journal-asset',
   storagePrefix: 'library.journal.',
   quoteModeKey: 'library.journal.quoteMode',
-  chatPromptId: 'journal.chat',
+  chatPromptId: 'notes.chat',
   metaPromptId: 'journal.metadata',
   searchLabel: '搜索学习日志',
   directoryLabel: '日志目录',

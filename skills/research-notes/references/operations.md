@@ -1,7 +1,6 @@
 # 笔记操作参考
 
-本技能入口 `python3 /Users/tanji/.codex/skills/research-notes/scripts/notes.py`，以下简称 `notes`。
-它转发到现有项目的 `PYTHONPATH=code python3 -m backend.cli notes`，不需要 Web 服务。
+从仓库根目录运行 `PYTHONPATH=code python3 -m backend.cli notes`（下文简称 `notes`，不是 shell 别名）；也可用本 Skill 实际路径下的 `scripts/notes.py`。首次使用先看相应 `--help`；库搬迁用 `--library-root` 或 `RESEARCH_LIBRARY_ROOT` 指定，不在错误目录新建库。无需启动 Web 服务。
 
 ## 数据与字段
 
@@ -23,7 +22,7 @@
   "projects": [],
   "tags": [],
   "paper_ids": [],
-  "sources": [{"kind": "chat", "label": "本次 Codex 讨论（当前可见范围）"}],
+  "sources": [{"kind": "chat", "label": "本次讨论（当前可见范围）"}],
   "origin": {"channel": "codex", "capture": "visible_context_summary", "user_request": "把刚才的知识点记下来"},
   "authorship": "codex_assisted"
 }
@@ -38,7 +37,7 @@
 - evidence_status：unreviewed（默认）/ supported / disputed / refuted；是提示字段，论断的具体范围仍写在正文。
 - relations：`[{"kind":"derived_from","note_id":"实际 ID","revision":1}]`。kind 可为 related / derived_from / explains / supports / questions / applies_to；revision 可选。
 - sources：kind 为 chat / file / url / experience / note / paper。file 使用真实绝对 path；url 使用 http(s) url；note 必须带 note_id 与 revision。
-- paper 来源可带 paper_id、chunk_id、page_start、page_end、quote、artifact_sha256；CLI 核验新来源的论文身份、片段、页码与摘录。已有引用在源文件变化后仍保留并在检查时报告。
+- paper 来源可带 paper_id、chunk_id、page_start、page_end、quote、artifact_sha256；CLI 核验新来源的论文身份、片段、页码与摘录；笔记关联不会自动保护原 PDF，用户要求保留时走论文收藏接口。已有引用在源文件变化后仍保留并在检查时报告。
 
 ## 常用命令
 
@@ -61,13 +60,13 @@ notes restore 完整note_id --revision 当前版本 --from-revision 历史版本
 
 归档使用 `update` 设置 `state=archived`；收藏/置顶用 favorite/pinned。恢复历史内容会形成新版本，不抹去之后发生的修改。撤销新建可以软删除；撤销更新先看历史，选择操作前版本。
 
-create/update/append/delete/restore 支持 request_id 幂等；同一 ID 与同一输入重试不产生额外记录，不同输入重用 ID 会拒绝。request_id 不能只用“今天日期”或“标题”，因为独立操作会冲突。
+create/update/append/delete/restore 支持 request_id 幂等；同一 ID 与同一输入重试不产生额外记录，不同输入重用 ID 会拒绝。request_id 不能仅用日期或标题。revision 冲突须重读当前版本、重做适用增量；存在实质分歧时保留输入并请用户选择。重放回执 current_revision 更新时先读最新版本。
 
 搜索是 Unicode 大小写无关的精确子串检索，以空格分隔的多个词必须全部命中。它不是语义搜索；无结果时换同义词或主题。结果带 total/offset/limit，单页上限 100，按相关度、置顶、更新时间排序。
 
 ## 读取、比较和关系维护
 
-`show` 返回正文、结构化来源、反链、材料状态和生成的实际路径；`history` 返回版本与变更原因。比较时分别读取两个版本，由 Codex 解释实际差异。
+`show` 返回正文、结构化来源、反链、材料状态和生成的实际路径；`history` 返回版本与变更原因。比较时分别读取两个版本，按实际内容解释差异。
 
 提炼笔记用 `relations` 指向原记录，并在 `sources` 固定原 note_id/revision。合并写入新 synthesis，链接所有输入版本；用户没有要求时不改源笔记状态。回收站内容依然可读，删除不级联影响其他笔记或论文。
 

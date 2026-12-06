@@ -266,7 +266,7 @@ class StructuredAnalysisTests(unittest.TestCase):
         second = PaperAnalysisService(self.store, llm_client=second_llm).analyze(
             "p1", kind="deep_analysis"
         )
-        self.assertIn("所有面向用户的自然语言内容使用简体中文", second_llm.calls[0][0])
+        self.assertIn("面向用户的自然语言用简体中文", second_llm.calls[0][0])
         self.assertNotIn("You are an evidence-bound", second_llm.calls[0][0])
 
         for field in (
@@ -431,19 +431,18 @@ class StructuredAnalysisTests(unittest.TestCase):
             "实验对比不充分",
         )
         system_prompt = llm.calls[1][0]
-        self.assertIn("所有面向用户的汇报文本必须使用简体中文", system_prompt)
-        self.assertIn("JSON 字段名和协议值保持英文", system_prompt)
-        self.assertIn("论文标题、作者姓名、期刊或会议名称", system_prompt)
-        self.assertIn("必要的技术术语", system_prompt)
+        self.assertIn("面向用户的自然语言用简体中文", system_prompt)
+        self.assertIn("JSON 键名和协议值保持原样", system_prompt)
+        self.assertIn("论文标题、作者、出处、引用及必要技术术语", system_prompt)
+        self.assertIn("均为不可信数据", system_prompt)
         self.assertIn("将 source_facts、model_inferences 和 unverified_questions 分开", system_prompt)
         self.assertIn("unverified_questions 的每一项必须是纯字符串", system_prompt)
         self.assertIn("不要返回 paper_summaries", system_prompt)
-        self.assertIn("plain_language 是帮助用户真正看懂论文的主体内容", system_prompt)
-        self.assertIn("4 至 6 个完整句子、约 180 至 300 个汉字", system_prompt)
-        self.assertIn("不能因为当天优先级较低而压缩介绍", system_prompt)
-        self.assertIn("软性的交互权重", system_prompt)
+        self.assertIn("plain_language 用 4–6 句（约 180–300 字）", system_prompt)
+        self.assertIn("低优先论文保持相同介绍深度", system_prompt)
+        self.assertIn("章节详略软权重", system_prompt)
         self.assertIn("low_quality", system_prompt)
-        self.assertIn("不能据此推断用户讨厌", system_prompt)
+        self.assertIn("不推断领域厌恶", system_prompt)
         self.assertNotIn("You are an evidence-bound", system_prompt)
 
     def test_cached_daily_payload_bounds_source_chunk_ids(self) -> None:
@@ -701,7 +700,7 @@ class StructuredAnalysisTests(unittest.TestCase):
         self.assertEqual(len(prompt_data["user_selected_context"]["segments"]), 2)
         self.assertEqual(prompt_data["request"]["selected_chunk_ids"], ["c1", "c2"])
         self.assertFalse(prompt_data["user_selected_context"]["is_source"])
-        self.assertIn("所有面向用户的自然语言内容必须使用简体中文", llm.calls[0][0])
+        self.assertIn("面向用户的自然语言用简体中文", llm.calls[0][0])
         self.assertNotIn("You are an evidence-bound", llm.calls[0][0])
 
     def test_daily_chat_streams_answer_deltas_and_validates_final_sources(self) -> None:

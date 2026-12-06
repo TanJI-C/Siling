@@ -4,6 +4,7 @@ import { Journal } from './journal.mjs'
 import { JournalMetadataManager } from './journal-metadata.mjs'
 import { readNote } from './notes.mjs'
 import { validateExcerpts, excerptLimit } from './journal-excerpts.mjs'
+import { getDefaultPromptText } from './prompts.mjs'
 
 export function registerJournal(ctx, papers, belongs, scope, options = {}) {
   const prompts = options.prompts || null
@@ -15,7 +16,7 @@ export function registerJournal(ctx, papers, belongs, scope, options = {}) {
   const contextName = options.contextName || 'library:journal'
   const contextOrder = options.contextOrder ?? 127
   const toolName = options.toolName || 'library_journal'
-  const chatPromptId = options.chatPromptId || 'journal.chat'
+  const chatPromptId = options.chatPromptId || 'notes.chat'
   const metaPromptId = options.metaPromptId || 'journal.metadata'
   const escapedPrefix = sessionPrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const sessionRe = new RegExp(`^${escapedPrefix}[a-f0-9-]{36}$`)
@@ -225,15 +226,19 @@ export function registerJournal(ctx, papers, belongs, scope, options = {}) {
     text: ({ agent }) => {
       const s = belongs(agent?.session) && sessions.get(agent.session.id)
       if (!s?.id) return ''
-      const fallbackGuide = `用户正在阅读${label}。id 是当前文档，selection 是当前临时选区，excerpts 是用户手动追加的片段，每段附有自己的来源文档。将引用作为讨论材料。用 ${toolName} 检索或阅读（检索会匹配标题、统一检索元信息与正文）。整理或总结内容时遵循全库统一笔记规范（docs/NOTE_METADATA_SPEC.md）：先给结论再展开机制与依据，用 propose 提交追加草稿，在界面由用户确认；保留来源，明确区分事实/实验观察、作者或发言者主张与待验证判断（Layer 0 YAML 元信息由工作台统一维护）。`
-      const guide = prompts ? prompts.getTextSyncFallback(chatPromptId) : fallbackGuide
-      return guide + '\n' + JSON.stringify({ id: s.id, selection: s.selection, excerpts: s.excerpts })
+      const guide = prompts ? prompts.getTextSyncFallback(chatPromptId) : getDefaultPromptText(chatPromptId)
+      return (
+        `当前文档类别：${label}；当前笔记工具：${toolName}。\n` +
+        guide +
+        '\n' +
+        JSON.stringify({ id: s.id, selection: s.selection, excerpts: s.excerpts })
+      )
     },
   })
   ctx.tools.register({
     name: toolName,
     description:
-      `Search or read ${label} Markdown and its unified retrieval metadata (type, title, retrieval_summary, retrieval_keywords, tags, topics, research_problems, entities, retrieval_questions). Use propose to append to a document or today after GUI review. Returns bounded excerpts; use offset to continue reading.`,
+      `Search or read ${label} Markdown and retrieval metadata; use offset for pagination. propose submits an append to a document or today for GUI review.`,
     parameters: {
       type: 'object',
       additionalProperties: false,

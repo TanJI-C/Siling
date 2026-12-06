@@ -215,7 +215,7 @@ export function apply(ctx) {
       async getContext({ module, entityId, entityTitle }) {
         const promptMap = {
           paper: 'paper.session',
-          journal: 'journal.chat',
+          journal: 'notes.chat',
           notes: 'notes.chat',
           clip: 'clip.chat',
           meeting: 'meeting.minutes',
@@ -231,6 +231,8 @@ export function apply(ctx) {
           promptGuide = prompts.getTextSyncFallback?.(promptId) || ''
         }
         const summaryLines = [`Library 根目录：${papers.root}`]
+        if (module === 'journal') summaryLines.push('当前文档类别：具身学习日志；当前笔记工具：library_journal')
+        else if (module === 'notes') summaryLines.push('当前文档类别：普通笔记；当前笔记工具：library_notes')
         if (module) summaryLines.push(`当前模块：${module}`)
         if (entityTitle || entityId) summaryLines.push(`当前对象：${entityTitle || entityId}`)
         return { promptGuide, summaryText: summaryLines.join('\n') }
@@ -392,7 +394,7 @@ export function apply(ctx) {
       )
         return ''
       return (
-        '当前 Library 工作台的界面上下文（用户选区，不是论文证据）。使用 library_workspace 检索、读取原文片段或将比较结果展示到主界面；区分笔记摘录、推断和待验证问题。\n' +
+        '当前工作台状态（选区仅作上下文）。使用 library_workspace 查询、阅读、比较或提交草稿。\n' +
         JSON.stringify(workInstance.context(session.id))
       )
     },
