@@ -3,9 +3,42 @@
  * remote-tracking image blocker, and clean Markdown extractor for Agent Chat.
  */
 
-import PostalMime from 'postal-mime'
-import sanitizeHtml from 'sanitize-html'
-import TurndownService from 'turndown'
+import { createRequire } from 'node:module'
+
+const _require = createRequire(import.meta.url)
+let _postalMimeCtor = null
+let _sanitizeHtmlFn = null
+let _turndownInstance = null
+
+async function getPostalMime() {
+  if (!_postalMimeCtor) {
+    const mod = await import('postal-mime')
+    _postalMimeCtor = mod.default || mod
+  }
+  return _postalMimeCtor
+}
+
+function getSanitizeHtml() {
+  if (!_sanitizeHtmlFn) {
+    const loaded = _require('sanitize-html')
+    _sanitizeHtmlFn = loaded.default || loaded
+  }
+  return _sanitizeHtmlFn
+}
+
+function getTurndown() {
+  if (!_turndownInstance) {
+    const TurndownService = _require('turndown')
+    const Ctor = TurndownService.default || TurndownService
+    _turndownInstance = new Ctor({
+      headingStyle: 'atx',
+      codeBlockStyle: 'fenced',
+      bulletListMarker: '-',
+    })
+    _turndownInstance.remove(['style', 'script', 'noscript', 'head', 'title', 'iframe', 'object', 'embed'])
+  }
+  return _turndownInstance
+}
 
 const SAFE_INLINE_IMAGE_TYPES = new Set([
   'image/png',
@@ -17,13 +50,6 @@ const SAFE_INLINE_IMAGE_TYPES = new Set([
   'image/avif',
 ])
 const MAX_INLINE_DATA_URI_BYTES = 1.5 * 1024 * 1024 // 1.5 MiB
-
-const turndown = new TurndownService({
-  headingStyle: 'atx',
-  codeBlockStyle: 'fenced',
-  bulletListMarker: '-',
-})
-turndown.remove(['style', 'script', 'noscript', 'head', 'title', 'iframe', 'object', 'embed'])
 
 export function normalizeMessageId(raw) {
   const s = String(raw || '').trim()
@@ -215,7 +241,7 @@ export function sanitizeEmailHtml(rawHtml, { cidDataMap = new Map(), allowRemote
     'summary',
   ]
 
-  const cleaned = sanitizeHtml(input, {
+  const cleaned = getSanitizeHtml()(input, {
     allowedTags,
     disallowedTagsMode: 'discard',
     nonTextTags: ['script', 'style', 'textarea', 'option', 'noscript', 'iframe', 'object', 'embed', 'form', 'svg', 'math'],
@@ -335,7 +361,7 @@ export function htmlToCleanMarkdown(rawHtml) {
   const sanitized = sanitizeEmailHtml(rawHtml, { allowRemoteImages: false }).html
   if (!sanitized.trim()) return ''
   try {
-    return turndown
+    return getTurndown()
       .turndown(sanitized)
       .replace(/\n{3,}/g, '\n\n')
       .trim()
@@ -362,6 +388,7 @@ export function makeSnippet(text, maxLen = 180) {
  * Parse raw RFC 5322 `.eml` Buffer/string using `postal-mime` into a normalized structure.
  */
 export async function parseRawEmail(rawSource) {
+  const PostalMime = await getPostalMime()
   const parser = new PostalMime()
   const parsed = await parser.parse(rawSource)
 

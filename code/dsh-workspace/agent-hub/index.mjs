@@ -7,10 +7,14 @@
  */
 
 import { mkdir, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { CompanionServer } from './companion-server.mjs'
 import { AgentHub } from './hub.mjs'
-import { readUploadedAsset } from './workspace-fs.mjs'
+
+const _require = createRequire(import.meta.url)
+let _wfsMod = null
+const readUploadedAsset = (...args) => (_wfsMod ??= _require('./workspace-fs.mjs')).readUploadedAsset(...args)
 
 export const name = 'unified-agent-hub'
 export const inject = ['connection']
@@ -45,7 +49,8 @@ export async function apply(ctx, config = {}) {
     config.dataDir ||
     join(process.env.DSH_HOME || join(defaultCwd, 'data/runtime/uaw'), 'uaw')
 
-  const hub = new AgentHub({ defaultCwd, dataDir, autoWarmup: true })
+  const autoWarmup = Boolean(config.autoWarmup || process.env.UAW_AUTO_WARMUP === '1')
+  const hub = new AgentHub({ defaultCwd, dataDir, autoWarmup })
   await hub.init()
   const companion = new CompanionServer({ hub })
   hub.attachCompanionServer(companion)
@@ -57,15 +62,19 @@ export async function apply(ctx, config = {}) {
   if (initialOrigin) void writeBridgeDescriptor(hub, initialOrigin)
   ctx.provide('agentHub', hub)
 
-  // Non-blocking background warmup on plugin startup so the first Agent Workspace
-  // bootstrap returns warm providers, quotas, and native sessions instantly.
-  const warmupTimer = setTimeout(() => {
-    if (!hub.disposed) void hub.warmup('local')
-  }, 60)
-  warmupTimer.unref?.()
+  // Only warm heavy agent runtimes eagerly on boot when explicitly requested;
+  // default mode hydrates cached status/sessions from disk instantly (<5ms)
+  // and connects local runtimes on demand so idle DSH instances keep 0 child processes.
+  let warmupTimer = null
+  if (autoWarmup) {
+    warmupTimer = setTimeout(() => {
+      if (!hub.disposed) void hub.warmup('local')
+    }, 60)
+    warmupTimer.unref?.()
+  }
 
   ctx.effect(() => () => {
-    clearTimeout(warmupTimer)
+    if (warmupTimer) clearTimeout(warmupTimer)
     void companion.stop()
     void hub.dispose()
   })

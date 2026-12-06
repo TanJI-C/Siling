@@ -75,6 +75,7 @@ def main():
     parser.add_argument("--restart", action="store_true", help="Stop the existing DSH web process on this port before launching")
     parser.add_argument("--no-open", action="store_true")
     parser.add_argument("--no-clipper", action="store_true", help="Do not launch the macOS Quick Clip menu bar helper")
+    parser.add_argument("--no-memory-opt", action="store_true", help="Launch legacy pnpm/tsx mode without memory optimizations")
     args = parser.parse_args()
     library = (args.library or library_root()).resolve()
     if not (library / "code/backend").is_dir():
@@ -131,8 +132,11 @@ def main():
                 time.sleep(0.2)
     url = entry(log,args.port)
     if not url:
-        if not (args.dsh/"apps/cli").is_dir() or not shutil.which("pnpm", path=env["PATH"]):
-            raise SystemExit("Provide a built DSH checkout via --dsh and add pnpm to PATH.")
+        compiled_bin = args.dsh / "apps/cli/lib/bin.js"
+        node_bin = shutil.which("node", path=env["PATH"])
+        use_direct = (not args.no_memory_opt) and compiled_bin.is_file() and bool(node_bin)
+        if not (args.dsh/"apps/cli").is_dir() or (not use_direct and not shutil.which("pnpm", path=env["PATH"])):
+            raise SystemExit("Provide a built DSH checkout via --dsh and add node/pnpm to PATH.")
         if not (PLUGIN/"node_modules/esbuild").exists():
             subprocess.run(["npm","ci","--no-audit","--no-fund"],cwd=PLUGIN,env=env,check=True)
         subprocess.run(["npm","run","build"],cwd=PLUGIN,env=env,check=True)
@@ -149,10 +153,56 @@ def main():
         chatgpt_web_plugin = PLUGIN / "agent-plugins/chatgpt-web/index.mjs"
         if chatgpt_web_plugin.is_file():
             plugins.append({"id":"unified-agent-chatgpt-web","name":str(chatgpt_web_plugin)})
-        overlay.write_text(json.dumps([{"id":"ui-settings-models","config":{"credentialOnboarding":False}},{"insert":plugins}],ensure_ascii=False))
+        patch_rows = [{"id":"ui-settings-models","config":{"credentialOnboarding":False}}]
+        if not args.no_memory_opt:
+            # Skip no-op telemetry exporters when no OTLP collector endpoint is configured.
+            if not env.get("DSH_PRODUCT_ANALYTICS_OTLP_URL") and not env.get("OTEL_EXPORTER_OTLP_ENDPOINT"):
+                patch_rows.extend([
+                    {"id":"otel","disabled":True},
+                    {"id":"session-telemetry-otel","disabled":True},
+                ])
+            # Skip harness-dev hot-reload file watchers unless explicitly requested.
+            if env.get("DSH_ENABLE_HMR") != "1":
+                patch_rows.extend([
+                    {"id":"hmr","disabled":True},
+                    {"id":"client-hmr","disabled":True},
+                ])
+        patch_rows.append({"insert":plugins})
+        overlay.write_text(json.dumps(patch_rows,ensure_ascii=False))
         env["DSH_HOME"] = str(runtime/"harness")
-        server = start(["pnpm","dsh","--patch",str(overlay),"--profile","web","--no-open","--host","127.0.0.1","--port",str(args.port)],
-                       args.dsh, env, log)
+        if use_direct:
+            cache_builder = PLUGIN / "build-runtime-cache.mjs"
+            runtime_loader = PLUGIN / "runtime-loader.mjs"
+            if cache_builder.is_file():
+                subprocess.run(
+                    [node_bin, str(cache_builder), "--dsh", str(args.dsh), "--plugin-dir", str(PLUGIN), "--quiet"],
+                    cwd=PLUGIN,
+                    env=env,
+                    check=False,
+                )
+            env.setdefault("UV_THREADPOOL_SIZE", "2")
+            dsh_argv = [
+                node_bin,
+                "--expose-gc",
+                "--optimize-for-size",
+                "--max-semi-space-size=1",
+                "--max-opt=1",
+                "--max-old-space-size=192",
+            ]
+            if runtime_loader.is_file():
+                dsh_argv.extend(["--import", str(runtime_loader)])
+            dsh_argv.extend([
+                str(compiled_bin),
+                "--patch", str(overlay),
+                "--profile", "web",
+                "--no-open",
+                "--host", "127.0.0.1",
+                "--port", str(args.port),
+            ])
+            server = start(dsh_argv, args.dsh, env, log)
+        else:
+            server = start(["pnpm","dsh","--patch",str(overlay),"--profile","web","--no-open","--host","127.0.0.1","--port",str(args.port)],
+                           args.dsh, env, log)
         (runtime/f"web-{args.port}.pid").write_text(str(server.pid))
         url = wait_for(lambda: entry(log,args.port),server,"DSH",log)
     if not args.no_open:

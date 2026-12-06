@@ -2,8 +2,12 @@ import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { lstat, mkdir, readdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
+import { createRequire } from 'node:module'
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path'
-import { parse as parseYaml } from 'yaml'
+
+const _require = createRequire(import.meta.url)
+let _yamlMod = null
+const parseYaml = (...args) => (_yamlMod ??= _require('yaml')).parse(...args)
 
 const FRONTMATTER_RE = /^\uFEFF?---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n|$)/
 const MAX_PROMPT_LENGTH = 80000

@@ -16,10 +16,14 @@ import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { realpathSync } from 'node:fs'
 import { cp, lstat, mkdir, readdir, readFile, realpath, stat, symlink, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import { parseDocument } from 'yaml'
 import { enrichedEnv } from './jsonrpc.mjs'
+
+const _require = createRequire(import.meta.url)
+let _yamlMod = null
+const parseDocument = (...args) => (_yamlMod ??= _require('yaml')).parseDocument(...args)
 
 const execFileAsync = promisify(execFile)
 

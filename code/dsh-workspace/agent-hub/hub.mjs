@@ -11,7 +11,8 @@
 
 import { randomBytes, randomUUID } from 'node:crypto'
 import { createServer as createHttpServer } from 'node:http'
-import { mkdir, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -26,55 +27,62 @@ import {
 } from './contract.mjs'
 import { shellQuote } from './jsonrpc.mjs'
 import { normalizeWorkspacePath, UawStore } from './store.mjs'
-import {
-  getGitCommitDetail,
-  getGitFileDiff,
-  inspectGitWorkspace,
-  listWorkspaceDirs,
-  probeRemoteTarget,
-  readFilePreview,
-  saveUploadedAttachment,
-  searchWorkspaceFiles,
-} from './workspace-fs.mjs'
-import {
-  createGitWorktree,
-  detectWorktreeFromTurns,
-  extractWorktreeSignalsFromItem,
-  listRepoWorktrees,
-  matchSignalsToLinkedWorktrees,
-  preflightRemoveWorktree,
-  removeGitWorktree,
-  WORKTREE_STATUSES,
-} from './worktrees.mjs'
-import {
-  allocateUniqueBotSlug,
-  appendBotJournalEntry,
-  applyMemoryTidyUp,
-  BOT_ACCENTS,
-  botHomeDir,
-  buildBotPreamble,
-  cronMatchesDate,
-  ensureBotHome,
-  forgetBotMemoryFact,
-  getBotTemplate,
-  normalizeAccent,
-  normalizeSchedule,
-  parseMemoryFactLines,
-  planMemoryTidyUp,
-  readBotHomeBundle,
-  readBotHomeFile,
-  removeBotHomeFolder,
-  writeBotHomeFile,
-} from './bots.mjs'
-import { BOT_TEMPLATES } from './bot-templates.mjs'
+
+const _require = createRequire(import.meta.url)
+let _wfsMod = null
+let _wtMod = null
+let _botsMod = null
+let _botTplMod = null
+const _wfs = () => (_wfsMod ??= _require('./workspace-fs.mjs'))
+const _wt = () => (_wtMod ??= _require('./worktrees.mjs'))
+const _bots = () => (_botsMod ??= _require('./bots.mjs'))
+const _botTpl = () => (_botTplMod ??= _require('./bot-templates.mjs'))
+
+const getGitCommitDetail = (...a) => _wfs().getGitCommitDetail(...a)
+const getGitFileDiff = (...a) => _wfs().getGitFileDiff(...a)
+const inspectGitWorkspace = (...a) => _wfs().inspectGitWorkspace(...a)
+const listWorkspaceDirs = (...a) => _wfs().listWorkspaceDirs(...a)
+const probeRemoteTarget = (...a) => _wfs().probeRemoteTarget(...a)
+const readFilePreview = (...a) => _wfs().readFilePreview(...a)
+const saveUploadedAttachment = (...a) => _wfs().saveUploadedAttachment(...a)
+const searchWorkspaceFiles = (...a) => _wfs().searchWorkspaceFiles(...a)
+
+const WORKTREE_STATUSES = Object.freeze(['todo', 'in-progress', 'in-review', 'completed'])
+const createGitWorktree = (...a) => _wt().createGitWorktree(...a)
+const detectWorktreeFromTurns = (...a) => _wt().detectWorktreeFromTurns(...a)
+const extractWorktreeSignalsFromItem = (...a) => _wt().extractWorktreeSignalsFromItem(...a)
+const listRepoWorktrees = (...a) => _wt().listRepoWorktrees(...a)
+const matchSignalsToLinkedWorktrees = (...a) => _wt().matchSignalsToLinkedWorktrees(...a)
+const preflightRemoveWorktree = (...a) => _wt().preflightRemoveWorktree(...a)
+const removeGitWorktree = (...a) => _wt().removeGitWorktree(...a)
+
+const allocateUniqueBotSlug = (...a) => _bots().allocateUniqueBotSlug(...a)
+const appendBotJournalEntry = (...a) => _bots().appendBotJournalEntry(...a)
+const applyMemoryTidyUp = (...a) => _bots().applyMemoryTidyUp(...a)
+const botHomeDir = (...a) => _bots().botHomeDir(...a)
+const buildBotPreamble = (...a) => _bots().buildBotPreamble(...a)
+const cronMatchesDate = (...a) => _bots().cronMatchesDate(...a)
+const ensureBotHome = (...a) => _bots().ensureBotHome(...a)
+const forgetBotMemoryFact = (...a) => _bots().forgetBotMemoryFact(...a)
+const getBotTemplate = (...a) => _bots().getBotTemplate(...a)
+const normalizeAccent = (...a) => _bots().normalizeAccent(...a)
+const normalizeSchedule = (...a) => _bots().normalizeSchedule(...a)
+const parseMemoryFactLines = (...a) => _bots().parseMemoryFactLines(...a)
+const planMemoryTidyUp = (...a) => _bots().planMemoryTidyUp(...a)
+const readBotHomeBundle = (...a) => _bots().readBotHomeBundle(...a)
+const readBotHomeFile = (...a) => _bots().readBotHomeFile(...a)
+const removeBotHomeFolder = (...a) => _bots().removeBotHomeFolder(...a)
+const writeBotHomeFile = (...a) => _bots().writeBotHomeFile(...a)
 
 const HUB_DIR = dirname(fileURLToPath(import.meta.url))
 const UAW_CLI_PATH = join(HUB_DIR, 'uaw-cli.mjs')
 
-const MAX_EVENT_HISTORY = 600
-const MAX_DIAGNOSTIC_LOG = 200
+const MAX_EVENT_HISTORY = 250
+const MAX_DIAGNOSTIC_LOG = 120
+const MAX_LIVE_SESSIONS = 12
 const DEFAULT_BOOTSTRAP_WAIT_MS = 150
 const DEFAULT_CACHE_STALE_MS = 15_000
+const RUNTIME_CACHE_FILENAME = 'runtime-cache.json'
 const MAX_CONSULT_DEPTH = 1
 const DEFAULT_MCP_SCRIPT_PATH = fileURLToPath(new URL('./cross-agent-mcp.mjs', import.meta.url))
 const DEFAULT_EXTENSION_DIR_PATH = fileURLToPath(new URL('../chatgpt-companion-ext', import.meta.url))
@@ -233,6 +241,104 @@ export class AgentHub {
     this.subscribers = new Set()
     this.diagnosticLog = []
     this.disposed = false
+    this._runtimeCachePath = join(this.dataDir, RUNTIME_CACHE_FILENAME)
+    this._runtimeCacheSaveTimer = null
+  }
+
+  _setLiveSession(sessionKey, full) {
+    // Refresh insertion order for LRU eviction
+    if (this.liveSessions.has(sessionKey)) {
+      this.liveSessions.delete(sessionKey)
+    }
+    this.liveSessions.set(sessionKey, full)
+    if (this.liveSessions.size <= MAX_LIVE_SESSIONS) return
+    for (const key of this.liveSessions.keys()) {
+      if (this.liveSessions.size <= MAX_LIVE_SESSIONS) break
+      if (key === sessionKey) continue
+      if (this.activeRuns.has(key) || this._activeConsultSessionKeys.has(key)) continue
+      let hasPending = false
+      for (const req of this.pendingRequests.values()) {
+        if (req.sessionKey === key) {
+          hasPending = true
+          break
+        }
+      }
+      if (!hasPending) {
+        this.liveSessions.delete(key)
+      }
+    }
+  }
+
+  async _loadRuntimeCache() {
+    try {
+      const raw = await readFile(this._runtimeCachePath, 'utf8')
+      const parsed = JSON.parse(raw)
+      if (!parsed || typeof parsed !== 'object') return
+      if (parsed.status && typeof parsed.status === 'object') {
+        for (const [k, v] of Object.entries(parsed.status)) {
+          if (v && typeof v === 'object' && !this.statusCache.has(k)) {
+            this.statusCache.set(k, v)
+          }
+        }
+      }
+      if (parsed.quota && typeof parsed.quota === 'object') {
+        for (const [k, v] of Object.entries(parsed.quota)) {
+          if (v && typeof v === 'object' && !this.quotaCache.has(k)) {
+            this.quotaCache.set(k, v)
+          }
+        }
+      }
+      if (parsed.sessions && typeof parsed.sessions === 'object') {
+        for (const [k, v] of Object.entries(parsed.sessions)) {
+          if (v && Array.isArray(v.rows) && !this.providerSessionsCache.has(k)) {
+            this.providerSessionsCache.set(k, {
+              rows: v.rows,
+              warning: v.warning || null,
+              updatedAt: Number(v.updatedAt) || 0,
+            })
+          }
+        }
+      }
+    } catch {
+      // Cache file missing or unreadable on first start — ignore
+    }
+  }
+
+  _scheduleRuntimeCacheSave() {
+    if (this.disposed || this._runtimeCacheSaveTimer) return
+    this._runtimeCacheSaveTimer = setTimeout(() => {
+      this._runtimeCacheSaveTimer = null
+      void this._flushRuntimeCache()
+    }, 800)
+    this._runtimeCacheSaveTimer.unref?.()
+  }
+
+  async _flushRuntimeCache() {
+    if (this.disposed) return
+    try {
+      await mkdir(this.dataDir, { recursive: true })
+      const payload = {
+        version: 1,
+        savedAt: new Date().toISOString(),
+        status: Object.fromEntries(this.statusCache.entries()),
+        quota: Object.fromEntries(this.quotaCache.entries()),
+        sessions: Object.fromEntries(
+          [...this.providerSessionsCache.entries()].map(([k, v]) => [
+            k,
+            {
+              rows: Array.isArray(v?.rows) ? v.rows.slice(0, 300) : [],
+              warning: v?.warning || null,
+              updatedAt: v?.updatedAt || Date.now(),
+            },
+          ]),
+        ),
+      }
+      const tmp = `${this._runtimeCachePath}.${process.pid}.${Date.now()}.tmp`
+      await writeFile(tmp, JSON.stringify(payload), 'utf8')
+      await rename(tmp, this._runtimeCachePath)
+    } catch {
+      // Non-fatal cache persistence failure
+    }
   }
 
   _sleep(ms) {
@@ -248,6 +354,7 @@ export class AgentHub {
 
   async init() {
     await this.store.load()
+    await this._loadRuntimeCache()
     if (!this.store.data.preferences.defaultCwd && this.defaultCwd) {
       await this.store.updatePreferences({ defaultCwd: this.defaultCwd })
     }
@@ -347,6 +454,10 @@ export class AgentHub {
       try {
         await new Promise((resolve) => srv.close(() => resolve()))
       } catch {}
+    }
+    if (this._runtimeCacheSaveTimer) {
+      clearTimeout(this._runtimeCacheSaveTimer)
+      this._runtimeCacheSaveTimer = null
     }
     for (const timer of this._timers) clearTimeout(timer)
     this._timers.clear()
@@ -996,6 +1107,7 @@ export class AgentHub {
           if (this.disposed || this.providers.get(providerId)?.provider !== provider) return
           const stamped = { ...status, updatedAt: new Date().toISOString() }
           this.statusCache.set(cacheKey, stamped)
+          this._scheduleRuntimeCacheSave()
           this.emitEvent('provider.status', { providerId, targetId, status: stamped })
         } catch (err) {
           if (this.disposed || this.providers.get(providerId)?.provider !== provider) return
@@ -1024,12 +1136,13 @@ export class AgentHub {
           Promise.resolve()
             .then(() => {
               if (this.disposed || this.providers.get(providerId)?.provider !== provider) return null
-              return provider.refreshQuota(targetId)
+              return provider.refreshQuota(targetId, { passive: !force })
             })
             .then((quota) => {
               if (!quota || this.disposed || this.providers.get(providerId)?.provider !== provider) return
               const stamped = { ...quota, updatedAt: new Date().toISOString() }
               this.quotaCache.set(cacheKey, stamped)
+              this._scheduleRuntimeCacheSave()
               this.emitEvent('provider.quota', { providerId, targetId, quota: stamped })
             })
             .catch(() => {}),
@@ -1053,6 +1166,7 @@ export class AgentHub {
                 warning: null,
                 updatedAt: Date.now(),
               })
+              this._scheduleRuntimeCacheSave()
               if (emitSessionsSynced) {
                 const merged = this._buildMergedSessions({ targetId, includeArchived: true })
                 this.emitEvent('sessions.synced', {
@@ -1282,8 +1396,8 @@ export class AgentHub {
       hiddenWorkspaces,
       worktreeMeta: this.store.getWorktreeMetaMap(),
       bots,
-      botTemplates: BOT_TEMPLATES,
-      botAccents: BOT_ACCENTS,
+      botTemplates: _botTpl().BOT_TEMPLATES,
+      botAccents: _bots().BOT_ACCENTS,
       items,
       preferences: this.store.data.preferences,
       targets,
@@ -1323,6 +1437,7 @@ export class AgentHub {
     const status = await provider.getRuntimeStatus(targetId)
     const cacheKey = `${providerId}:${targetId}`
     this.statusCache.set(cacheKey, { ...status, updatedAt: new Date().toISOString() })
+    this._scheduleRuntimeCacheSave()
     this.emitEvent('provider.status', { providerId, targetId, status })
     return status
   }
@@ -1332,10 +1447,11 @@ export class AgentHub {
     if (!meta.capabilities.quotaTracking || typeof provider.refreshQuota !== 'function') {
       return null
     }
-    const quota = await provider.refreshQuota(targetId)
+    const quota = await provider.refreshQuota(targetId, { force: true })
     const cacheKey = `${providerId}:${targetId}`
     if (quota) {
       this.quotaCache.set(cacheKey, { ...quota, updatedAt: new Date().toISOString() })
+      this._scheduleRuntimeCacheSave()
       this.emitEvent('provider.quota', { providerId, targetId, quota })
     }
     return quota
@@ -1390,6 +1506,7 @@ export class AgentHub {
               warning: null,
               updatedAt: Date.now(),
             })
+            this._scheduleRuntimeCacheSave()
           }
           return normalized
         } catch (err) {
@@ -1538,7 +1655,7 @@ export class AgentHub {
       workspaceOrigin: normOrigin,
       turns: Array.isArray(detail.turns) ? detail.turns.map(normalizeTurn) : [],
     }
-    this.liveSessions.set(sessionKey, full)
+    this._setLiveSession(sessionKey, full)
     const metaPatch = {}
     if (title) metaPatch.alias = title
     if (normOrigin) metaPatch.workspaceOrigin = normOrigin
@@ -1587,7 +1704,7 @@ export class AgentHub {
       targetId,
       turns: Array.isArray(detail.turns) ? detail.turns.map(normalizeTurn) : [],
     }
-    this.liveSessions.set(sessionKey, full)
+    this._setLiveSession(sessionKey, full)
     await this._reconcileSessionWorktreeOnLoad(sessionKey, full).catch(() => {})
     return this._decorateDetail(full)
   }
@@ -1910,7 +2027,7 @@ export class AgentHub {
     }
 
     await this.store.patchSessionMeta(newKey, metaPatch)
-    this.liveSessions.set(newKey, full)
+    this._setLiveSession(newKey, full)
     if (parentOrigin) {
       await this.store.patchSessionMeta(newKey, { workspaceOrigin: parentOrigin })
     }
@@ -1993,7 +2110,7 @@ export class AgentHub {
           targetId,
           turns: Array.isArray(reverted.turns) ? reverted.turns.map(normalizeTurn) : [],
         }
-        this.liveSessions.set(sessionKey, fullReverted)
+        this._setLiveSession(sessionKey, fullReverted)
         const reloadedDetail = this._decorateDetail(fullReverted)
         this.emitEvent('session.reloaded', { sessionKey, session: reloadedDetail })
 

@@ -12,10 +12,10 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { createRequire } from 'node:module'
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
-import MarkdownIt from 'markdown-it'
 import { CredentialStore } from './credentials.mjs'
 import { classifyImapError, computeBackoffMs, ImapSmtpTransport, isOAuthAccount } from './imap-client.mjs'
 import { OAuthManager } from './oauth.mjs'
@@ -29,7 +29,16 @@ import {
 import { FOLDER_ROLE_LABELS, getPreset, listPresets, suggestPresetForEmail } from './presets.mjs'
 import { MailStore } from './store.mjs'
 
-const md = new MarkdownIt({ html: false, linkify: true, breaks: true })
+const _require = createRequire(import.meta.url)
+let _md = null
+function getMd() {
+  if (!_md) {
+    const MarkdownIt = _require('markdown-it')
+    const Ctor = MarkdownIt.default || MarkdownIt
+    _md = new Ctor({ html: false, linkify: true, breaks: true })
+  }
+  return _md
+}
 
 const MAX_EXCERPTS = 24
 const MAX_EXCERPT_CHARS = 4000
@@ -67,7 +76,7 @@ function escapeHtml(str) {
 
 function compileEmailBody(markdown) {
   const plain = String(markdown || '').trim()
-  const rendered = md.render(plain)
+  const rendered = getMd().render(plain)
   const html = `<!doctype html><html><body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:14px;line-height:1.65;color:#1f2937;">${rendered}</body></html>`
   return { text: plain, html }
 }
@@ -100,6 +109,7 @@ export class MailHub {
     fetchImpl = globalThis.fetch,
     enableBackgroundSync = true,
     keepAliveOptions = {},
+    backgroundSyncDelayMs = undefined,
   }) {
     this.dataDir = resolve(dataDir)
     this.libraryRoot = libraryRoot ? resolve(libraryRoot) : ''
@@ -109,6 +119,12 @@ export class MailHub {
       ...(keepAliveOptions || {}),
       useWatcherLock: keepAliveOptions?.useWatcherLock ?? !transport,
     }
+    this.backgroundSyncDelayMs =
+      typeof backgroundSyncDelayMs === 'number'
+        ? Math.max(0, backgroundSyncDelayMs)
+        : transport || keepAliveOptions?.useWatcherLock === false
+          ? 0
+          : 20_000
     this.store = new MailStore({ dataDir: this.dataDir })
     this.credentials = new CredentialStore({ dataDir: this.dataDir, backend: credentialBackend })
     this.oauth = new OAuthManager({ credentials: this.credentials, fetchImpl })
@@ -127,6 +143,7 @@ export class MailHub {
     this._watcherLockPath = join(this.dataDir, 'watcher.lock')
     this._ownsWatcherLock = false
     this._watchersActive = false
+    this._bgSyncStartTimer = null
     this._wakeTimer = null
     this._lastWakeTick = Date.now()
     this._lastWakeRunAt = 0
@@ -140,10 +157,14 @@ export class MailHub {
       this._getKeepAliveState(acc)
     }
     if (this.enableBackgroundSync) {
-      if (!this.keepAliveOptions.useWatcherLock || this._tryAcquireWatcherLock()) {
-        this._watchersActive = true
-        this._startWakeDetector()
-        this._startWatchersForEnabledAccounts()
+      if (this.backgroundSyncDelayMs <= 0) {
+        this._maybeStartBackgroundWatchers()
+      } else {
+        this._bgSyncStartTimer = setTimeout(() => {
+          this._bgSyncStartTimer = null
+          if (!this.disposed) this._maybeStartBackgroundWatchers()
+        }, this.backgroundSyncDelayMs)
+        this._bgSyncStartTimer.unref?.()
       }
     }
   }
@@ -186,12 +207,32 @@ export class MailHub {
         }
       }
     } catch {
-      // ignore
+      // Ignore cleanup errors
     }
+  }
+
+  _maybeStartBackgroundWatchers() {
+    if (!this.enableBackgroundSync || this.disposed || this._watchersActive) return
+    if (this.keepAliveOptions.useWatcherLock && !this._tryAcquireWatcherLock()) return
+    this._watchersActive = true
+    this._startWakeDetector()
+    this._startWatchersForEnabledAccounts()
+  }
+
+  ensureWatchersActive() {
+    if (this._bgSyncStartTimer) {
+      clearTimeout(this._bgSyncStartTimer)
+      this._bgSyncStartTimer = null
+    }
+    this._maybeStartBackgroundWatchers()
   }
 
   async dispose() {
     this.disposed = true
+    if (this._bgSyncStartTimer) {
+      clearTimeout(this._bgSyncStartTimer)
+      this._bgSyncStartTimer = null
+    }
     if (this._wakeTimer) {
       clearInterval(this._wakeTimer)
       this._wakeTimer = null

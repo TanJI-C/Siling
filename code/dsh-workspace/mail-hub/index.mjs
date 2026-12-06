@@ -4,10 +4,15 @@
  * Provides `ctx.mailHub`, mounts owner-authenticated Mail HTTP + SSE + Asset + OAuth routes
  * on DeepSeek Harness, and registers the Agent Chat Native `library:mail` context &
  * `library_mail` tool (strictly read + draft + triage-proposal only — zero direct send/delete).
+ *
+ * Lazy-loading optimization: defers importing `./hub.mjs` (SQLite store, account manager,
+ * IMAP/SMTP helpers) until the first Mail HTTP/SSE/tool request or after the deferred
+ * background sync timer (and skips background initialization completely when another live
+ * `dsh` instance already holds `watcher.lock` for the shared mail database).
  */
 
+import { existsSync, readFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
-import { MailHub, renderOAuthCallbackHtml } from './hub.mjs'
 
 export const name = 'library-mail-hub'
 export const inject = ['connection', 'sessions', 'workingDirectory', 'tools', 'systemPrompt']
@@ -18,23 +23,106 @@ export function isMailSession(id) {
   return typeof id === 'string' && (MAIL_SESSION_RE.test(id) || /^library-mail-[a-z0-9-]{12,}$/.test(id))
 }
 
+function anotherWatcherOwnsLock(dataDir) {
+  try {
+    const lockPath = join(dataDir, 'watcher.lock')
+    if (!existsSync(lockPath)) return false
+    const text = readFileSync(lockPath, 'utf8').trim()
+    let pid = NaN
+    if (text.startsWith('{')) {
+      try {
+        pid = Number(JSON.parse(text)?.pid)
+      } catch {}
+    } else {
+      pid = Number.parseInt(text, 10)
+    }
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
 export async function apply(ctx, config = {}) {
   const libraryRoot = config.libraryRoot || config.root || process.cwd()
-  const dataDir =
-    config.dataDir ||
-    join(libraryRoot, 'data/runtime/mail')
+  const dataDir = config.dataDir || join(libraryRoot, 'data/runtime/mail')
+  const enableBackgroundSync = config.enableBackgroundSync !== false
 
-  const hub = new MailHub({
-    dataDir,
-    libraryRoot,
-    credentialBackend: config.credentialBackend,
-    enableBackgroundSync: config.enableBackgroundSync !== false,
+  let hubInstance = null
+  let hubMod = null
+  let hubPromise = null
+  let disposed = false
+
+  async function ensureHub({ activateWatchers = false } = {}) {
+    if (hubInstance) {
+      if (activateWatchers) hubInstance.ensureWatchersActive()
+      return hubInstance
+    }
+    if (!hubPromise) {
+      hubPromise = import('./hub.mjs')
+        .then(async (mod) => {
+          hubMod = mod
+          const inst = new mod.MailHub({
+            dataDir,
+            libraryRoot,
+            credentialBackend: config.credentialBackend,
+            enableBackgroundSync,
+            backgroundSyncDelayMs: 0,
+          })
+          await inst.init()
+          if (disposed) {
+            await inst.dispose()
+            return inst
+          }
+          hubInstance = inst
+          return inst
+        })
+        .catch((err) => {
+          hubPromise = null
+          throw err
+        })
+    }
+    const inst = await hubPromise
+    if (activateWatchers) inst.ensureWatchersActive()
+    return inst
+  }
+
+  // Provide a lazy service handle so Cordis `ctx.mailHub` stays available without eager boot cost.
+  ctx.provide('mailHub', {
+    ensureReady: () => ensureHub(),
+    get instance() {
+      return hubInstance
+    },
   })
-  await hub.init()
-  ctx.provide('mailHub', hub)
+
+  // Deferred background watcher boot: skip loading MailHub completely if another
+  // live DSH instance already holds `watcher.lock` for the shared mail database.
+  let bgTimer = null
+  if (enableBackgroundSync && !config.credentialBackend) {
+    bgTimer = setTimeout(() => {
+      bgTimer = null
+      if (disposed || hubInstance || anotherWatcherOwnsLock(dataDir)) return
+      void ensureHub({ activateWatchers: true }).catch(() => {})
+    }, 20_000)
+    bgTimer.unref?.()
+  }
+
+  if (typeof ctx.on === 'function') {
+    ctx.on('agent/created', async ({ agent }) => {
+      if (isMailSession(agent?.session?.id)) {
+        await ensureHub({ activateWatchers: true })
+      }
+    })
+  }
 
   ctx.effect(() => () => {
-    void hub.dispose()
+    disposed = true
+    if (bgTimer) {
+      clearTimeout(bgTimer)
+      bgTimer = null
+    }
+    if (hubInstance) void hubInstance.dispose()
   })
 
   // 1. Real-time Server-Sent Events stream (`/api/mail.events`)
@@ -43,6 +131,7 @@ export async function apply(ctx, config = {}) {
     methods: ['GET'],
     requestBody: 'buffered',
     async fetch(request) {
+      const hub = await ensureHub({ activateWatchers: true })
       const url = new URL(request.url)
       const sinceParam = url.searchParams.get('since') || request.headers.get('last-event-id') || '0'
       const sinceSeq = Number(sinceParam) || 0
@@ -111,6 +200,7 @@ export async function apply(ctx, config = {}) {
     requestBody: 'buffered',
     async fetch(request) {
       try {
+        const hub = await ensureHub({ activateWatchers: true })
         const body = await request.json()
         const origin = new URL(request.url).origin
         const result = await dispatchMailRpc(hub, body?.op, body, origin)
@@ -131,6 +221,7 @@ export async function apply(ctx, config = {}) {
     requestBody: 'buffered',
     async fetch(request) {
       try {
+        const hub = await ensureHub()
         const url = new URL(request.url)
         const id = url.searchParams.get('id') || ''
         const download = url.searchParams.get('download') === '1'
@@ -139,7 +230,6 @@ export async function apply(ctx, config = {}) {
         const content = await hub.store.readAttachmentContent(att)
         if (!content) return new Response('Attachment blob missing', { status: 404 })
         const safeName = basename(att.filename || 'attachment').replace(/["\r\n]/g, '_')
-        // Force download for active web content types like HTML/SVG to avoid XSS if opened directly
         const forceDownload = download || /html|svg|javascript|xml/i.test(att.mimeType || '')
         return new Response(content, {
           status: 200,
@@ -163,6 +253,7 @@ export async function apply(ctx, config = {}) {
     requestBody: 'buffered',
     async fetch(request) {
       try {
+        const hub = await ensureHub()
         const ct = request.headers.get('content-type') || ''
         let filename = 'attachment'
         let mimeType = 'application/octet-stream'
@@ -205,6 +296,7 @@ export async function apply(ctx, config = {}) {
     methods: ['GET'],
     requestBody: 'buffered',
     async fetch(request) {
+      const hub = await ensureHub({ activateWatchers: true })
       const url = new URL(request.url)
       try {
         const result = await hub.finishOAuthCallback({
@@ -213,14 +305,14 @@ export async function apply(ctx, config = {}) {
           error: url.searchParams.get('error') || '',
           errorDescription: url.searchParams.get('error_description') || '',
         })
-        const html = renderOAuthCallbackHtml({
+        const html = hubMod.renderOAuthCallbackHtml({
           ok: true,
           accountId: result.accountId,
           message: '已完成 OAuth 授权并安全保存令牌，您可以返回邮件工作台继续同步。',
         })
         return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
       } catch (err) {
-        const html = renderOAuthCallbackHtml({
+        const html = hubMod.renderOAuthCallbackHtml({
           ok: false,
           message: err?.message || String(err),
         })
@@ -237,8 +329,8 @@ export async function apply(ctx, config = {}) {
     interpolate: false,
     text: ({ agent }) => {
       const session = agent?.session
-      if (!session || !isMailSession(session.id)) return ''
-      return hub.buildPromptContext(session.id)
+      if (!hubInstance || !session || !isMailSession(session.id)) return ''
+      return hubInstance.buildPromptContext(session.id)
     },
   })
 
@@ -313,6 +405,7 @@ export async function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
     async execute(args, exec) {
+      const hub = await ensureHub({ activateWatchers: true })
       const sessionId = exec?.agent?.session?.id || ''
       const result = await hub.executeAgentTool(args, { sessionId })
       return JSON.stringify(result)
@@ -336,6 +429,7 @@ export async function apply(ctx, config = {}) {
         'extract_to_note',
       ],
       async getContext({ sessionId }) {
+        const hub = await ensureHub({ activateWatchers: true })
         const ctxText = await hub.buildPromptContext(sessionId || 'library-mail-global-shared')
         return {
           promptGuide:
@@ -344,6 +438,7 @@ export async function apply(ctx, config = {}) {
         }
       },
       async executeAction({ action, args = {}, sessionId }) {
+        const hub = await ensureHub({ activateWatchers: true })
         return hub.executeAgentTool({ ...args, action }, { sessionId: sessionId || '' })
       },
     })

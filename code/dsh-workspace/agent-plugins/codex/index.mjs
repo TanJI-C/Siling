@@ -8,8 +8,8 @@
  */
 
 import { execFile } from 'node:child_process'
-import { access, readdir } from 'node:fs/promises'
-import { constants as fsConstants } from 'node:fs'
+import { access, readdir, readFile } from 'node:fs/promises'
+import { constants as fsConstants, existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -385,6 +385,272 @@ export class CodexProvider {
     this.threadState = new Map()
     this.resolvedLocalBinary = ''
     this.localVersion = ''
+    this._lastQuota = new Map()
+    const envIdle = Number(process.env.UAW_AGENT_IDLE_TIMEOUT_MS)
+    this.idleTimeoutMs =
+      typeof config.idleTimeoutMs === 'number'
+        ? Math.max(0, config.idleTimeoutMs)
+        : Number.isFinite(envIdle) && envIdle >= 0
+          ? envIdle
+          : 120_000
+    this._idleSweepTimer = null
+  }
+
+  _hasReadyConnection(targetId = 'local') {
+    const c = this.connections.get(targetId)
+    return Boolean(c && c.ready && c.rpc && !c.rpc.closed)
+  }
+
+  _touchConnection(targetId = 'local') {
+    const c = this.connections.get(targetId)
+    if (c) c.lastActivityAt = Date.now()
+  }
+
+  _ensureIdleSweeper() {
+    if (this.idleTimeoutMs <= 0 || this._idleSweepTimer) return
+    const interval = Math.min(30_000, Math.max(5_000, Math.floor(this.idleTimeoutMs / 2)))
+    this._idleSweepTimer = setInterval(() => this._sweepIdleConnections(), interval)
+    this._idleSweepTimer.unref?.()
+  }
+
+  _hasBusyWork(targetId) {
+    for (const [tKey, st] of this.threadState.entries()) {
+      if (tKey.startsWith(`${targetId}:`) && st?.activeTurnId) return true
+    }
+    for (const req of this.pendingServerRequests.values()) {
+      if (req.targetId === targetId) return true
+    }
+    return false
+  }
+
+  _sweepIdleConnections() {
+    if (this.idleTimeoutMs <= 0) return
+    const now = Date.now()
+    for (const [targetId, conn] of [...this.connections.entries()]) {
+      if (!conn || !conn.ready || conn.target?.kind === 'ws') continue
+      if (this._hasBusyWork(targetId)) {
+        conn.lastActivityAt = now
+        continue
+      }
+      const idleFor = now - (conn.lastActivityAt || conn.connectedAt || now)
+      if (idleFor >= this.idleTimeoutMs) {
+        this.connections.delete(targetId)
+        try { conn.rpc?.close() } catch {}
+        try { conn.proc?.kill?.() } catch {}
+        this.hostApi?.logDiagnostic('info', `[${targetId}] Hibernated idle codex app-server after ${Math.round(idleFor / 1000)}s`)
+      }
+    }
+    if (this.connections.size === 0 && this._idleSweepTimer) {
+      clearInterval(this._idleSweepTimer)
+      this._idleSweepTimer = null
+    }
+  }
+
+  _canUseLocalDiskFastPath(targetId) {
+    if (targetId !== 'local' || this.binaryOverride || this._hasReadyConnection(targetId)) return false
+    const target = this.hostApi?.getTarget?.(targetId)
+    return !target || target.kind === 'local'
+  }
+
+  _codexHomeDir() {
+    return process.env.CODEX_HOME || join(homedir(), '.codex')
+  }
+
+  async _readLocalStatusFast() {
+    if (!this.resolvedLocalBinary) {
+      this.resolvedLocalBinary = await discoverCodexBinary(this.binaryOverride)
+    }
+    if (!this.resolvedLocalBinary) return null
+    const codexHome = this._codexHomeDir()
+    const authPath = join(codexHome, 'auth.json')
+    if (!existsSync(authPath)) return null
+    try {
+      const raw = JSON.parse(await readFile(authPath, 'utf8'))
+      let email = ''
+      let planType = ''
+      let userId = ''
+      const idToken = raw?.tokens?.id_token || raw?.tokens?.access_token
+      if (typeof idToken === 'string' && idToken.includes('.')) {
+        try {
+          const payload = JSON.parse(Buffer.from(idToken.split('.')[1], 'base64url').toString('utf8'))
+          email = payload?.email || ''
+          const authClaim = payload?.['https://api.openai.com/auth'] || {}
+          planType = authClaim?.chatgpt_plan_type || ''
+          userId = authClaim?.chatgpt_user_id || payload?.sub || ''
+        } catch {
+          // Ignore JWT decode issues
+        }
+      }
+      const authenticated = Boolean(raw?.tokens?.access_token || raw?.tokens?.id_token || raw?.OPENAI_API_KEY)
+      const authMode = String(raw?.auth_mode || (raw?.OPENAI_API_KEY ? 'apikey' : 'chatgpt'))
+      return {
+        state: authenticated ? 'ready' : 'auth_required',
+        available: true,
+        authenticated,
+        version: this.localVersion || 'codex app-server',
+        binary: this.resolvedLocalBinary,
+        codexHome,
+        account: authenticated
+          ? {
+              type: authMode,
+              email,
+              planType,
+              workspaceName: '',
+              userId,
+            }
+          : null,
+        transport: 'local',
+        pid: null,
+        hibernated: true,
+      }
+    } catch {
+      return null
+    }
+  }
+
+  async _readLocalConfigFast(nativeSessionId = null) {
+    const codexHome = this._codexHomeDir()
+    const modelsPath = join(codexHome, 'models_cache.json')
+    if (!existsSync(modelsPath)) return null
+    try {
+      const cache = JSON.parse(await readFile(modelsPath, 'utf8'))
+      const rawModels = Array.isArray(cache?.models) ? cache.models : []
+      const models = rawModels
+        .filter((m) => m && m.visibility !== 'hide' && m.visibility !== 'hidden')
+        .map((m) => ({
+          id: m.slug || m.model || m.id,
+          name: m.display_name || m.displayName || m.slug || m.id,
+          description: m.description || '',
+          defaultEffort: m.default_reasoning_level || m.defaultReasoningEffort || 'medium',
+          supportedEfforts: (m.supported_reasoning_levels || m.supportedReasoningEfforts || []).map((e) => ({
+            id: typeof e === 'string' ? e : e.effort || e.reasoningEffort || e.id,
+            label: typeof e === 'string' ? e : e.effort || e.reasoningEffort || e.id,
+            description: typeof e === 'object' ? e.description || '' : '',
+          })),
+          modalities: m.input_modalities || m.inputModalities || ['text'],
+        }))
+        .filter((m) => m.id)
+      if (!models.length) return null
+
+      let cfgModel = ''
+      let cfgEffort = ''
+      let cfgApproval = ''
+      let cfgSandbox = ''
+      const cfgPath = join(codexHome, 'config.toml')
+      if (existsSync(cfgPath)) {
+        const toml = await readFile(cfgPath, 'utf8')
+        const pick = (key) => {
+          const m = new RegExp(`^\\s*${key}\\s*=\\s*["']([^"']+)["']`, 'm').exec(toml)
+          return m ? m[1] : ''
+        }
+        cfgModel = pick('model')
+        cfgEffort = pick('model_reasoning_effort')
+        cfgApproval = pick('approval_policy')
+        cfgSandbox = pick('sandbox_mode')
+      }
+
+      const override = nativeSessionId ? this.threadState.get(this._threadKey('local', nativeSessionId)) : null
+      const currentModel = override?.model || cfgModel || models[0]?.id || ''
+      const matchedModel = models.find((m) => m.id === currentModel) || models[0]
+      const efforts = matchedModel?.supportedEfforts?.length
+        ? matchedModel.supportedEfforts
+        : [
+            { id: 'low', label: 'low' },
+            { id: 'medium', label: 'medium' },
+            { id: 'high', label: 'high' },
+            { id: 'xhigh', label: 'xhigh' },
+          ]
+
+      return {
+        source: 'codex:local-cache',
+        current: {
+          model: currentModel,
+          effort: override?.effort || cfgEffort || matchedModel?.defaultEffort || 'medium',
+          mode: override?.approvalPolicy || cfgApproval || 'on-request',
+          sandbox: override?.sandbox || cfgSandbox || 'workspace-write',
+        },
+        models,
+        efforts,
+        modes: [
+          { id: 'on-request', name: '按需审批 (on-request)', description: '写入/命令按策略询问用户审批' },
+          { id: 'untrusted', name: '严格审批 (untrusted)', description: '非白名单命令均需确认' },
+          { id: 'never', name: '自动执行 (never)', description: '不弹审批确认，受沙箱约束执行' },
+        ],
+        sandboxes: [
+          { id: 'read-only', name: '只读 (read-only)', description: '仅允许读取文件，禁止写入' },
+          { id: 'workspace-write', name: '工作区可写 (workspace-write)', description: '仅允许修改当前工作目录内文件' },
+          { id: 'danger-full-access', name: '完全访问 (full-access)', description: '无沙箱限制，谨慎使用' },
+        ],
+        syncContract: this.syncContract,
+      }
+    } catch {
+      return null
+    }
+  }
+
+  async _readLocalSessionsFast({ includeArchived = false } = {}) {
+    const codexHome = this._codexHomeDir()
+    const dbPath = join(codexHome, 'state_5.sqlite')
+    if (!existsSync(dbPath)) return null
+    let db = null
+    try {
+      const { DatabaseSync } = await import('node:sqlite')
+      db = new DatabaseSync(dbPath, { readOnly: true })
+      const activeStmt = db.prepare(`
+        SELECT id, created_at, updated_at, cwd, title, name, preview, first_user_message,
+               archived, source, model, reasoning_effort, git_branch, git_sha, git_origin_url
+        FROM threads
+        WHERE archived = 0
+        ORDER BY updated_at DESC
+        LIMIT 200
+      `)
+      const activeRows = activeStmt.all()
+      let archivedRows = []
+      if (includeArchived) {
+        const archStmt = db.prepare(`
+          SELECT id, created_at, updated_at, cwd, title, name, preview, first_user_message,
+                 archived, source, model, reasoning_effort, git_branch, git_sha, git_origin_url
+          FROM threads
+          WHERE archived != 0
+          ORDER BY updated_at DESC
+          LIMIT 50
+        `)
+        archivedRows = archStmt.all()
+      }
+      return [...activeRows, ...archivedRows].map((t) => {
+        const preview = String(t.preview || t.first_user_message || '')
+        const firstLine = preview ? preview.split(/\r?\n/)[0].slice(0, 90) : ''
+        const title = String(t.name || t.title || firstLine || 'Codex 会话')
+        const gitInfo =
+          t.git_branch || t.git_sha || t.git_origin_url
+            ? {
+                branch: t.git_branch || null,
+                sha: t.git_sha || null,
+                originUrl: t.git_origin_url || null,
+              }
+            : null
+        return {
+          nativeSessionId: t.id,
+          targetId: 'local',
+          title,
+          preview,
+          cwd: t.cwd || '',
+          createdAt: isoFromUnix(t.created_at),
+          updatedAt: isoFromUnix(t.updated_at),
+          status: 'idle',
+          model: t.model || null,
+          effort: t.reasoning_effort || null,
+          source: t.source || 'codex',
+          archivedNative: Boolean(t.archived),
+          gitInfo,
+          ephemeral: false,
+        }
+      })
+    } catch {
+      return null
+    } finally {
+      try { db?.close() } catch {}
+    }
   }
 
   async init(hostApi) {
@@ -404,6 +670,10 @@ export class CodexProvider {
   }
 
   async dispose() {
+    if (this._idleSweepTimer) {
+      clearInterval(this._idleSweepTimer)
+      this._idleSweepTimer = null
+    }
     for (const req of this.pendingServerRequests.values()) {
       req.reject(new Error('Codex plugin disposed'))
     }
@@ -418,6 +688,7 @@ export class CodexProvider {
   async _ensureConnection(targetId = 'local') {
     const existing = this.connections.get(targetId)
     if (existing && existing.ready && !existing.rpc.closed) {
+      existing.lastActivityAt = Date.now()
       return existing
     }
     if (existing?.connecting) {
@@ -474,6 +745,8 @@ export class CodexProvider {
         ready: false,
         initResult: null,
         loadedThreads: new Set(),
+        connectedAt: Date.now(),
+        lastActivityAt: Date.now(),
       }
       this.connections.set(targetId, conn)
 
@@ -506,6 +779,8 @@ export class CodexProvider {
       rpc.notify('initialized')
       conn.initResult = initResult
       conn.ready = true
+      conn.lastActivityAt = Date.now()
+      this._ensureIdleSweeper()
       this.hostApi?.logDiagnostic('info', `[${targetId}] Connected to codex app-server (${initResult?.userAgent || binaryUsed})`)
       return conn
     })()
@@ -524,8 +799,10 @@ export class CodexProvider {
   }
 
   _handleNotification(targetId, method, params = {}) {
+    this._touchConnection(targetId)
     if (method === 'account/rateLimits/updated') {
       const quota = normalizeCodexRateLimits(params)
+      this._lastQuota.set(targetId, quota)
       this.hostApi?.emitQuota(targetId, quota)
       return
     }
@@ -819,6 +1096,10 @@ export class CodexProvider {
   }
 
   async getRuntimeStatus(targetId = 'local') {
+    if (this._canUseLocalDiskFastPath(targetId)) {
+      const fast = await this._readLocalStatusFast()
+      if (fast) return fast
+    }
     try {
       const conn = await this._ensureConnection(targetId)
       const acc = await conn.rpc.request('account/read', { refreshToken: false })
@@ -854,13 +1135,22 @@ export class CodexProvider {
     }
   }
 
-  async refreshQuota(targetId = 'local') {
+  async refreshQuota(targetId = 'local', { passive = false } = {}) {
+    if (passive && !this._hasReadyConnection(targetId)) {
+      return this._lastQuota.get(targetId) || null
+    }
     const conn = await this._ensureConnection(targetId)
     const res = await conn.rpc.request('account/rateLimits/read', {})
-    return normalizeCodexRateLimits(res)
+    const quota = normalizeCodexRateLimits(res)
+    this._lastQuota.set(targetId, quota)
+    return quota
   }
 
   async getConfig(targetId = 'local', nativeSessionId = null) {
+    if (this._canUseLocalDiskFastPath(targetId)) {
+      const fast = await this._readLocalConfigFast(nativeSessionId)
+      if (fast) return fast
+    }
     const conn = await this._ensureConnection(targetId)
     const [modelsRes, cfgRes] = await Promise.all([
       conn.rpc.request('model/list', { limit: 50 }),
@@ -950,6 +1240,10 @@ export class CodexProvider {
   }
 
   async listSessions({ targetId = 'local', includeArchived = false } = {}) {
+    if (this._canUseLocalDiskFastPath(targetId)) {
+      const fast = await this._readLocalSessionsFast({ includeArchived })
+      if (fast) return fast
+    }
     const conn = await this._ensureConnection(targetId)
     const fetchPaged = async (archived, maxPages, pageLimit) => {
       const out = []

@@ -65,6 +65,8 @@ export class MailStore {
       PRAGMA foreign_keys = ON;
       PRAGMA synchronous = NORMAL;
       PRAGMA busy_timeout = 5000;
+      PRAGMA cache_size = -1024;
+      PRAGMA mmap_size = 0;
 
       CREATE TABLE IF NOT EXISTS accounts (
         id TEXT PRIMARY KEY,

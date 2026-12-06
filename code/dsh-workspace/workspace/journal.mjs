@@ -1,9 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { readdir, readFile, realpath, stat, open, rename, link, unlink, mkdir } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { basename, dirname, extname, join, resolve, relative, sep } from 'node:path'
-import lockfile from 'proper-lockfile'
-import MarkdownIt from 'markdown-it'
 import { journalWiki } from './journal-links.mjs'
 import { identity } from './paper-catalog.mjs'
 import {
@@ -15,7 +14,24 @@ import {
   stripDuplicateLeadingH1,
 } from './journal-metadata.mjs'
 
-const parser = new MarkdownIt({ html: false }).use(journalWiki)
+const _require = createRequire(import.meta.url)
+let _parser = null
+let _lockfile = null
+function getParser() {
+  if (!_parser) {
+    const mod = _require('markdown-it')
+    const MarkdownIt = mod.default || mod
+    _parser = new MarkdownIt({ html: false }).use(journalWiki)
+  }
+  return _parser
+}
+function getLockfile() {
+  if (!_lockfile) {
+    const mod = _require('proper-lockfile')
+    _lockfile = mod.default || mod
+  }
+  return _lockfile
+}
 const folders = ['每日日志', '专题笔记', '外部资料']
 const mime = new Map(
   Object.entries({
@@ -35,13 +51,13 @@ const mime = new Map(
 )
 const dateFormat = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' })
 const digest = (text) => createHash('sha256').update(text).digest('hex')
-const lockDirectory = (dir) => lockfile.lock(dir, { retries: { retries: 8, minTimeout: 35, maxTimeout: 180 } })
+const lockDirectory = (dir) => getLockfile().lock(dir, { retries: { retries: 8, minTimeout: 35, maxTimeout: 180 } })
 const toPosix = (p) => p.split(sep).join('/')
 
 function parseDocument(text) {
   const refs = new Set(),
     headings = []
-  const blocks = parser.parse(text, { journal: true })
+  const blocks = getParser().parse(text, { journal: true })
   for (const [i, block] of blocks.entries()) {
     if (block.type === 'heading_open') {
       const title = (blocks[i + 1]?.children || []).map((token) => token.content).join('')

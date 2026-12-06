@@ -1,14 +1,4 @@
 import { join } from 'node:path'
-import { registerClip } from './clip.mjs'
-import { registerJournal } from './journal-host.mjs'
-import { registerMeeting } from './meeting.mjs'
-import { registerNews } from './news.mjs'
-import { registerPersonal } from './personal.mjs'
-import { PromptRegistry, registerPrompts } from './prompts.mjs'
-import { registerResearch } from './research.mjs'
-import { registerSurvey } from './survey.mjs'
-import { Workspace } from './state.mjs'
-import { queueCommand, registerQueue } from './queue.mjs'
 
 export const name = 'library-research-workspace'
 export const inject = [
@@ -23,13 +13,11 @@ export const inject = [
   'agents',
 ]
 const string = { type: 'string' }
+
 export function apply(ctx) {
-  const papers = ctx.libraryPapers,
-    work = new Workspace(
-      papers,
-      undefined,
-      join(process.env.DSH_HOME || join(papers.root, 'data/runtime/dsh-library'), 'library-views'),
-    )
+  const papers = ctx.libraryPapers
+  const viewsDir = join(process.env.DSH_HOME || join(papers.root, 'data/runtime/dsh-library'), 'library-views')
+
   const belongs = (session) => session && ctx.workingDirectory.get(session) === papers.root
   const scope = (id) => {
     if (typeof id === 'string' && /^browse-[a-f0-9-]{36}$/.test(id)) return id
@@ -41,41 +29,183 @@ export function apply(ctx) {
     }
     throw new Error('请连接 Library 工作目录中的会话')
   }
-  const prompts = new PromptRegistry(papers.root)
-  void prompts.loadOverrides().catch(() => {})
-  registerPrompts(ctx, prompts, scope)
-  const embodiedSpace = registerJournal(ctx, papers, belongs, scope, { prompts })
-  const notesSpace = registerJournal(ctx, papers, belongs, scope, {
-    folder: '普通笔记',
-    label: '普通笔记',
-    apiPath: '/api/library.notes',
-    assetPath: '/api/library.notes-asset',
-    sessionPrefix: 'library-notes-',
-    contextName: 'library:notes',
-    contextOrder: 128,
-    toolName: 'library_notes',
-    chatPromptId: 'notes.chat',
-    metaPromptId: 'journal.metadata',
-    prompts,
+
+  // Intercept `ctx.connection.fetch.register` when lazy feature modules mount so
+  // outer routes registered at startup seamlessly delegate to the real handlers.
+  const routeHandlers = new Map()
+  const fetchProxy = {
+    register(spec) {
+      routeHandlers.set(spec.path, spec.fetch)
+      return () => {
+        if (routeHandlers.get(spec.path) === spec.fetch) routeHandlers.delete(spec.path)
+      }
+    },
+  }
+  const connectionProxy = new Proxy(ctx.connection, {
+    get(target, prop) {
+      if (prop === 'fetch') return fetchProxy
+      const v = Reflect.get(target, prop, target)
+      return typeof v === 'function' ? v.bind(target) : v
+    },
   })
-  registerClip(ctx, papers, belongs, scope, {
-    prompts,
-    journals: { journal: embodiedSpace, notes: notesSpace },
+  const proxyCtx = new Proxy(ctx, {
+    get(target, prop) {
+      if (prop === 'connection') return connectionProxy
+      const v = Reflect.get(target, prop, target)
+      return typeof v === 'function' ? v.bind(target) : v
+    },
   })
-  registerMeeting(ctx, papers, belongs, scope, {
-    prompts,
-    journals: { journal: embodiedSpace, notes: notesSpace },
-  })
-  registerPersonal(ctx, papers, belongs, scope, { prompts })
-  registerNews(ctx, papers, belongs, scope, prompts)
-  const researchWork = registerResearch(ctx, papers, belongs, scope, prompts)
-  registerSurvey(ctx, papers, belongs, scope, prompts, {
-    work: researchWork,
-    journals: { journal: embodiedSpace.journal, notes: notesSpace.journal },
-  })
-  registerQueue(ctx, papers, belongs, prompts)
+
+  // Shared lazy Workspace state (`./state.mjs`)
+  let workInstance = null
+  let workPromise = null
+  async function ensureWork() {
+    if (workInstance) return workInstance
+    if (!workPromise) {
+      workPromise = import('./state.mjs').then(({ Workspace }) => {
+        workInstance = new Workspace(papers, undefined, viewsDir)
+        return workInstance
+      })
+    }
+    return workPromise
+  }
+
+  // Lazy feature initializers (each mounts once on first HTTP route hit or agent start)
+  const mounted = new Map()
+  function once(key, fn) {
+    let p = mounted.get(key)
+    if (!p) {
+      p = Promise.resolve()
+        .then(fn)
+        .catch((err) => {
+          mounted.delete(key)
+          throw err
+        })
+      mounted.set(key, p)
+    }
+    return p
+  }
+
+  const ensurePrompts = () =>
+    once('prompts', async () => {
+      const { PromptRegistry, registerPrompts } = await import('./prompts.mjs')
+      const prompts = new PromptRegistry(papers.root)
+      await prompts.loadOverrides().catch(() => {})
+      registerPrompts(proxyCtx, prompts, scope)
+      return prompts
+    })
+
+  const ensureEmbodied = () =>
+    once('journal', async () => {
+      const [prompts, { registerJournal }] = await Promise.all([ensurePrompts(), import('./journal-host.mjs')])
+      return registerJournal(proxyCtx, papers, belongs, scope, { prompts })
+    })
+
+  const ensureNotes = () =>
+    once('notes', async () => {
+      const [prompts, { registerJournal }] = await Promise.all([ensurePrompts(), import('./journal-host.mjs')])
+      return registerJournal(proxyCtx, papers, belongs, scope, {
+        folder: '普通笔记',
+        label: '普通笔记',
+        apiPath: '/api/library.notes',
+        assetPath: '/api/library.notes-asset',
+        sessionPrefix: 'library-notes-',
+        contextName: 'library:notes',
+        contextOrder: 128,
+        toolName: 'library_notes',
+        chatPromptId: 'notes.chat',
+        metaPromptId: 'journal.metadata',
+        prompts,
+      })
+    })
+
+  const ensureClip = () =>
+    once('clip', async () => {
+      const [prompts, journal, notes, { registerClip }] = await Promise.all([
+        ensurePrompts(),
+        ensureEmbodied(),
+        ensureNotes(),
+        import('./clip.mjs'),
+      ])
+      return registerClip(proxyCtx, papers, belongs, scope, {
+        prompts,
+        journals: { journal, notes },
+      })
+    })
+
+  const ensureMeeting = () =>
+    once('meeting', async () => {
+      const [prompts, journal, notes, { registerMeeting }] = await Promise.all([
+        ensurePrompts(),
+        ensureEmbodied(),
+        ensureNotes(),
+        import('./meeting.mjs'),
+      ])
+      return registerMeeting(proxyCtx, papers, belongs, scope, {
+        prompts,
+        journals: { journal, notes },
+      })
+    })
+
+  const ensurePersonal = () =>
+    once('personal', async () => {
+      const [prompts, { registerPersonal }] = await Promise.all([ensurePrompts(), import('./personal.mjs')])
+      return registerPersonal(proxyCtx, papers, belongs, scope, { prompts })
+    })
+
+  const ensureNews = () =>
+    once('news', async () => {
+      const [prompts, { registerNews }] = await Promise.all([ensurePrompts(), import('./news.mjs')])
+      return registerNews(proxyCtx, papers, belongs, scope, prompts)
+    })
+
+  const ensureResearch = () =>
+    once('research', async () => {
+      const [prompts, { registerResearch }] = await Promise.all([ensurePrompts(), import('./research.mjs')])
+      return registerResearch(proxyCtx, papers, belongs, scope, prompts)
+    })
+
+  const ensureSurvey = () =>
+    once('survey', async () => {
+      const [prompts, work, embodied, notes, { registerSurvey }] = await Promise.all([
+        ensurePrompts(),
+        ensureResearch(),
+        ensureEmbodied(),
+        ensureNotes(),
+        import('./survey.mjs'),
+      ])
+      return registerSurvey(proxyCtx, papers, belongs, scope, prompts, {
+        work,
+        journals: { journal: embodied.journal, notes: notes.journal },
+      })
+    })
+
+  const ensureQueue = () =>
+    once('queue', async () => {
+      const [prompts, mod] = await Promise.all([ensurePrompts(), import('./queue.mjs')])
+      mod.registerQueue(proxyCtx, papers, belongs, prompts)
+      return mod
+    })
+
+  const ensureAllFeatures = () =>
+    Promise.all([
+      ensurePrompts(),
+      ensureEmbodied(),
+      ensureNotes(),
+      ensureClip(),
+      ensureMeeting(),
+      ensurePersonal(),
+      ensureNews(),
+      ensureResearch(),
+      ensureSurvey(),
+      ensureQueue(),
+    ])
+
+  // Register cross-runtime WorkspaceAdapters lazily with AgentHub so Codex /
+  // Antigravity / DSH sessions inside Library or Personal Manager always receive
+  // context & actions without forcing eager boot imports of prompts/personal.
   ctx.inject?.(['agentHub'], (hubCtx) => {
-    const dispose = hubCtx.agentHub.registerWorkspaceAdapter('library', {
+    const disposeLibrary = hubCtx.agentHub.registerWorkspaceAdapter('library', {
       actions: ['catalog', 'paper_preview'],
       async getContext({ module, entityId, entityTitle }) {
         const promptMap = {
@@ -90,7 +220,11 @@ export function apply(ctx) {
           organize: 'queue.organize',
         }
         const promptId = promptMap[module]
-        const promptGuide = promptId ? prompts.getTextSyncFallback?.(promptId) || '' : ''
+        let promptGuide = ''
+        if (promptId) {
+          const prompts = await ensurePrompts()
+          promptGuide = prompts.getTextSyncFallback?.(promptId) || ''
+        }
         const summaryLines = [`Library 根目录：${papers.root}`]
         if (module) summaryLines.push(`当前模块：${module}`)
         if (entityTitle || entityId) summaryLines.push(`当前对象：${entityTitle || entityId}`)
@@ -107,8 +241,84 @@ export function apply(ctx) {
         throw new Error(`未知 Library 动作: ${String(action)}`)
       },
     })
-    hubCtx.effect?.(() => dispose)
+
+    // Lazy shim for Personal Manager adapter; once `personal.mjs` mounts, its
+    // own `registerWorkspaceAdapter('personal', ...)` replaces this shim directly.
+    const lazyPersonalGetContext = async (params) => {
+      if (params?.module === 'personal-general') return null
+      await ensurePersonal()
+      const real = hubCtx.agentHub.workspaceAdapters?.get('personal')
+      if (real?.getContext && real.getContext !== lazyPersonalGetContext) {
+        return real.getContext(params)
+      }
+      return null
+    }
+    const lazyPersonalExecute = async (params) => {
+      await ensurePersonal()
+      const real = hubCtx.agentHub.workspaceAdapters?.get('personal')
+      if (real?.executeAction && real.executeAction !== lazyPersonalExecute) {
+        return real.executeAction(params)
+      }
+      throw new Error(`未知个人管家动作: ${String(params?.action)}`)
+    }
+    const disposePersonal = hubCtx.agentHub.registerWorkspaceAdapter('personal', {
+      actions: ['snapshot', 'search', 'capture', 'propose'],
+      getContext: lazyPersonalGetContext,
+      executeAction: lazyPersonalExecute,
+    })
+
+    hubCtx.effect?.(() => () => {
+      disposeLibrary()
+      disposePersonal()
+    })
   })
+
+  // Register lightweight HTTP route delegates at startup; each loads its feature on first hit.
+  function registerLazyRoute(path, methods, ensureFn, requestBody = 'buffered') {
+    ctx.connection.fetch.register({
+      path,
+      methods,
+      requestBody,
+      async fetch(request) {
+        await ensureFn()
+        const handler = routeHandlers.get(path)
+        if (!handler) {
+          return Response.json({ error: `Route handler unavailable: ${path}` }, { status: 500 })
+        }
+        return handler(request)
+      },
+    })
+  }
+
+  registerLazyRoute('/api/library.prompts', ['POST'], ensurePrompts)
+  registerLazyRoute('/api/library.journal', ['POST'], ensureEmbodied)
+  registerLazyRoute('/api/library.journal-asset', ['GET'], ensureEmbodied)
+  registerLazyRoute('/api/library.notes', ['POST'], ensureNotes)
+  registerLazyRoute('/api/library.notes-asset', ['GET'], ensureNotes)
+  registerLazyRoute('/api/library.clip', ['POST'], ensureClip)
+  registerLazyRoute('/api/library.meeting', ['POST'], ensureMeeting)
+  registerLazyRoute('/api/library.meeting-upload', ['POST'], ensureMeeting)
+  registerLazyRoute('/api/library.meeting-asset', ['GET'], ensureMeeting)
+  registerLazyRoute('/api/library.personal', ['POST'], ensurePersonal)
+  registerLazyRoute('/api/library.news', ['POST'], ensureNews)
+  registerLazyRoute('/api/library.research', ['POST'], ensureResearch)
+  registerLazyRoute('/api/library.paper-asset', ['GET'], ensureResearch)
+  registerLazyRoute('/api/library.paper-pdf-upload', ['POST'], ensureResearch, 'streaming')
+  registerLazyRoute('/api/library.pdfjs-asset', ['GET'], ensureResearch)
+  registerLazyRoute('/api/library.catalog-search', ['POST'], ensureResearch)
+  registerLazyRoute('/api/library.survey', ['POST'], ensureSurvey)
+  registerLazyRoute('/api/library.queue-file', ['GET'], ensureQueue)
+
+  // Ensure all workspace tools & systemPrompt contexts are registered before any
+  // native DSH Agent in this Library workspace builds its tool catalog or prompt.
+  if (typeof ctx.on === 'function') {
+    ctx.on('agent/created', async ({ agent }) => {
+      if (belongs(agent?.session)) {
+        await ensureAllFeatures()
+      }
+    })
+  }
+
   ctx.connection.fetch.register({
     path: '/api/library.workspace',
     methods: ['POST'],
@@ -118,15 +328,20 @@ export function apply(ctx) {
         const q = await request.json()
         const key = scope(q.session)
         if (q.op === 'queue' || q.op === 'markRead' || q.op === 'queueNote') {
-          const result =
-            q.op === 'queueNote'
-              ? await work.read(papers.root, q.id)
-              : await queueCommand(
-                  papers.root,
-                  q.op === 'queue' ? { op: 'list' } : { op: 'mark', id: q.id, done: q.done },
-                )
+          let result
+          if (q.op === 'queueNote') {
+            const work = await ensureWork()
+            result = await work.read(papers.root, q.id)
+          } else {
+            const { queueCommand } = await ensureQueue()
+            result = await queueCommand(
+              papers.root,
+              q.op === 'queue' ? { op: 'list' } : { op: 'mark', id: q.id, done: q.done },
+            )
+          }
           return Response.json(result, { headers: { 'Cache-Control': 'no-store' } })
         }
+        const work = await ensureWork()
         await Promise.all([papers.refresh(), work.load(key)])
         let result
         if (q.op === 'attach') {
@@ -153,6 +368,7 @@ export function apply(ctx) {
       }
     },
   })
+
   ctx.systemPrompt.context({
     name: 'library:workspace',
     order: 126,
@@ -161,19 +377,21 @@ export function apply(ctx) {
     text: ({ agent }) => {
       const session = agent?.session
       if (
+        !workInstance ||
         !belongs(session) ||
         session.id.startsWith('library-general-') ||
         session.id.startsWith('library-mail-') ||
         session.id.startsWith('library-personal-') ||
-        !work.states.has(session.id)
+        !workInstance.states.has(session.id)
       )
         return ''
       return (
         '当前 Library 工作台的界面上下文（用户选区，不是论文证据）。使用 library_workspace 检索、读取原文片段或将比较结果展示到主界面；区分笔记摘录、推断和待验证问题。\n' +
-        JSON.stringify(work.context(session.id))
+        JSON.stringify(workInstance.context(session.id))
       )
     },
   })
+
   ctx.tools.register({
     name: 'library_workspace',
     description:
@@ -200,6 +418,7 @@ export function apply(ctx) {
     async execute(args, exec) {
       if (!belongs(exec.agent?.session)) throw new Error('此工具仅供 Library 工作目录中的会话使用')
       const key = exec.agent.session.id
+      const work = await ensureWork()
       await Promise.all([papers.refresh(), work.load(key)])
       if (
         !['context', 'search', 'read', 'compare', 'evidence', 'draft', 'revise', 'edit-draft'].includes(
