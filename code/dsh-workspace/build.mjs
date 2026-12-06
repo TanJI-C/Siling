@@ -34,6 +34,7 @@ const cssEntry = [
   "@import './workspace/uaw-composer-v2.css';",
   "@import './workspace/uaw-sidebar-v2.css';",
   "@import './workspace/uaw-inspector-v2.css';",
+  "@import './workspace/uaw-worktree-bots.css';",
   "@import './workspace/mail.css';",
 ].join('\n')
 

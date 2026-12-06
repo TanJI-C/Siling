@@ -202,6 +202,13 @@ async function dispatchRpc(hub, op, body = {}) {
         title: body.title,
         archived: body.archived,
       })
+    case 'sessions.bindWorktree':
+      return hub.bindSessionWorktree({
+        sessionKey: body.sessionKey,
+        worktreePath: body.worktreePath || '',
+        source: body.source || 'manual',
+        dismissPath: body.dismissPath || '',
+      })
     case 'workspaces.add':
       return hub.addWorkspace({ path: body.path })
     case 'workspaces.remove':
@@ -241,6 +248,67 @@ async function dispatchRpc(hub, op, body = {}) {
         hash: body.hash,
         targetId: body.targetId || 'local',
       })
+    case 'git.worktrees.list':
+      return hub.listWorktrees({ cwd: body.cwd || '', targetId: body.targetId || 'local' })
+    case 'git.worktrees.create':
+      return hub.createWorktree(body)
+    case 'git.worktrees.preflight':
+      return hub.preflightRemoveWorktree({
+        repoPath: body.repoPath || '',
+        worktreePath: body.worktreePath || '',
+      })
+    case 'git.worktrees.remove':
+      return hub.removeWorktree({
+        repoPath: body.repoPath || '',
+        worktreePath: body.worktreePath || '',
+        deleteBranch: Boolean(body.deleteBranch),
+        force: Boolean(body.force),
+        archiveSessions: body.archiveSessions !== false,
+      })
+    case 'git.worktrees.updateMeta':
+      return hub.updateWorktreeMeta(body)
+    case 'sessions.createSubtopic':
+      return hub.createSubtopic(body)
+    case 'items.list':
+      return { items: await hub.listItems(body) }
+    case 'items.create':
+      return hub.createItem(body)
+    case 'items.update':
+      return hub.updateItem(body)
+    case 'items.answer':
+      return hub.answerItem(body)
+    case 'items.delete':
+      return hub.deleteItem(body)
+    case 'bots.list':
+      return { bots: await hub.listBots() }
+    case 'bots.create':
+      return hub.createBot(body)
+    case 'bots.update':
+      return hub.updateBot(body)
+    case 'bots.delete':
+      return hub.deleteBot(body)
+    case 'bots.openHome':
+      return hub.openBotHome(body)
+    case 'bots.chatTree':
+      return hub.getBotChatTree(body)
+    case 'bots.files.list':
+      return hub.readBotFiles(body)
+    case 'bots.files.read':
+      return hub.readBotFile(body)
+    case 'bots.files.write':
+      return hub.writeBotFile(body)
+    case 'bots.memory.forget':
+      return hub.forgetBotMemory(body)
+    case 'bots.memory.tidyPreview':
+      return hub.previewBotMemoryTidy(body)
+    case 'bots.memory.tidyApply':
+      return hub.applyBotMemoryTidy(body)
+    case 'bots.schedules.save':
+      return hub.saveBotSchedule(body)
+    case 'bots.schedules.delete':
+      return hub.deleteBotSchedule(body)
+    case 'bots.schedules.runNow':
+      return hub.runBotScheduleNow(body)
     case 'files.search':
       return { items: await hub.searchFiles(body.cwd, body.query || '', body.targetId || 'local') }
     case 'files.listDirs':

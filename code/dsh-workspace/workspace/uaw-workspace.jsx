@@ -27,12 +27,17 @@ import { UawComposer } from './uaw-composer.jsx'
 import { UawInspector } from './uaw-inspector.jsx'
 import { UawSettingsModal } from './uaw-settings-modal.jsx'
 import { HandoffModal, TargetsModal } from './uaw-modals.jsx'
+import { CreateWorktreeModal, DeleteWorktreeModal } from './uaw-worktree-modals.jsx'
+import { CreateSubtopicModal } from './uaw-subtopic-modal.jsx'
+import { BotAvatar, BotStudioView, CreateBotModal } from './uaw-bot-studio.jsx'
 import { DshMenuSelect } from './uaw-menu-select.jsx'
 import { DETAIL_MODES } from './uaw-timeline-groups.mjs'
 import {
+  ArrowLeftIcon,
   CheckIcon,
   ChevronDownIcon,
   CloseIcon,
+  CornerDownRightIcon,
   FolderIcon,
   ForkIcon,
   GitBranchIcon,
@@ -209,6 +214,12 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   const [hiddenWorkspaces, setHiddenWorkspaces] = useState(() => initialBoot?.hiddenWorkspaces || [])
   const [homeDir, setHomeDir] = useState(() => initialBoot?.homeDir || '')
   const [pendingRequests, setPendingRequests] = useState(() => initialBoot?.pendingRequests || [])
+  const [worktreeMeta, setWorktreeMeta] = useState(() => initialBoot?.worktreeMeta || {})
+  const [bots, setBots] = useState(() => initialBoot?.bots || [])
+  const [botTemplates, setBotTemplates] = useState(() => initialBoot?.botTemplates || [])
+  const [botAccents, setBotAccents] = useState(() => initialBoot?.botAccents || [])
+  const [items, setItems] = useState(() => initialBoot?.items || [])
+  const [activeBotStudioId, setActiveBotStudioId] = useState('')
 
   const [activeSessionKey, setActiveSessionKey] = useState(() => {
     try {
@@ -269,6 +280,10 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   const [settingsTab, setSettingsTab] = useState('runtimes')
   const [handoffSource, setHandoffSource] = useState(null)
   const [targetsModalOpen, setTargetsModalOpen] = useState(false)
+  const [createWorktreeRepo, setCreateWorktreeRepo] = useState('')
+  const [deleteWorktreeTarget, setDeleteWorktreeTarget] = useState(null)
+  const [subtopicModalState, setSubtopicModalState] = useState(null) // { parentSession, bot }
+  const [createBotOpen, setCreateBotOpen] = useState(false)
 
   const activeSessionKeyRef = useRef(activeSessionKey)
   activeSessionKeyRef.current = activeSessionKey
@@ -382,6 +397,11 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     if (Array.isArray(data.hiddenWorkspaces)) setHiddenWorkspaces(data.hiddenWorkspaces)
     if (data.homeDir) setHomeDir(data.homeDir)
     if (Array.isArray(data.pendingRequests)) setPendingRequests(data.pendingRequests)
+    if (data.worktreeMeta && typeof data.worktreeMeta === 'object') setWorktreeMeta(data.worktreeMeta)
+    if (Array.isArray(data.bots)) setBots(data.bots)
+    if (Array.isArray(data.botTemplates)) setBotTemplates(data.botTemplates)
+    if (Array.isArray(data.botAccents)) setBotAccents(data.botAccents)
+    if (Array.isArray(data.items)) setItems(data.items)
     setLaunchCwd((prev) => {
       if (launchCwdClearedRef.current) return prev
       return prev || data.defaultCwd || ''
@@ -413,6 +433,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   )
 
   const openSession = useCallback(async (sessionKey) => {
+    setActiveBotStudioId('')
     if (!sessionKey) {
       setActiveSessionKey('')
       setActiveSession(null)
@@ -475,6 +496,22 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
             const nextTargets = payload.targets || []
             setTargets(nextTargets)
             patchCachedBootstrap((prev) => ({ ...prev, targets: nextTargets }))
+          } else if (type === 'worktrees.updated') {
+            if (payload.worktreeMeta && typeof payload.worktreeMeta === 'object') {
+              setWorktreeMeta(payload.worktreeMeta)
+              patchCachedBootstrap((prev) => ({ ...prev, worktreeMeta: payload.worktreeMeta }))
+            }
+            setGitRefreshTick((n) => n + 1)
+          } else if (type === 'bots.updated') {
+            if (Array.isArray(payload.bots)) {
+              setBots(payload.bots)
+              patchCachedBootstrap((prev) => ({ ...prev, bots: payload.bots }))
+            }
+          } else if (type === 'items.updated') {
+            if (Array.isArray(payload.items)) {
+              setItems(payload.items)
+              patchCachedBootstrap((prev) => ({ ...prev, items: payload.items }))
+            }
           } else if (type === 'workspaces.updated') {
             if (Array.isArray(payload.customWorkspaces)) setCustomWorkspaces(payload.customWorkspaces)
             if (Array.isArray(payload.hiddenWorkspaces)) setHiddenWorkspaces(payload.hiddenWorkspaces)
@@ -654,12 +691,35 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     }
   }, [launchProviderId, launchTargetId, activeSessionKey, launchProviderState, launchConfig])
 
-  // Inspect Git workspace for active session or launchpad cwd
-  const currentCwd = activeSession ? (activeSession.cwd || '') : launchCwd
+  // Inspect Git workspace for active session (prefer dynamically bound worktreePath!) or launchpad cwd
+  const currentCwd = activeSession ? (activeSession.worktreePath || activeSession.cwd || '') : launchCwd
   const currentTargetId = activeSession?.targetId || launchTargetId || 'local'
   const handleRefreshGit = useCallback(() => {
     setGitRefreshTick((n) => n + 1)
   }, [])
+  const handleBindSessionWorktree = useCallback(
+    async (sessionKey, worktreePath = '', { source = 'manual', dismissPath = '' } = {}) => {
+      if (!sessionKey) return
+      const res = await uawRpc('sessions.bindWorktree', {
+        sessionKey,
+        worktreePath: worktreePath || '',
+        source,
+        dismissPath,
+      })
+      const patch = {
+        worktreePath: res?.worktreePath || '',
+        worktreeBindSource: res?.worktreeBindSource || '',
+        worktreeBindReason: res?.worktreeBindReason || '',
+        worktreeBranch: res?.worktreeBranch || '',
+        worktreeDismissedPaths: res?.worktreeDismissedPaths || [],
+      }
+      setSessions((prev) => prev.map((s) => (s.sessionKey === sessionKey ? { ...s, ...patch } : s)))
+      if (activeSessionKeyRef.current === sessionKey) {
+        setActiveSession((prev) => (prev ? { ...prev, ...patch } : prev))
+      }
+    },
+    [],
+  )
   useEffect(() => {
     if (!currentCwd) {
       setGitInfo(null)
@@ -942,20 +1002,71 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
         </div>
 
         <div className="uaw-topbar-center">
-          {activeSession && (
+          {activeBotStudioId ? (
+            (() => {
+              const studioBot = bots.find((b) => b.id === activeBotStudioId)
+              return studioBot ? (
+                <div className="uaw-chat-heading">
+                  <BotAvatar icon={studioBot.icon} accent={studioBot.accent} size={18} paused={studioBot.paused} />
+                  <span className="uaw-topbar-title">{studioBot.name}</span>
+                  <span className="uaw-branch-pill">常驻 Bot 工作室</span>
+                </div>
+              ) : null
+            })()
+          ) : activeSession ? (
             <div className="uaw-chat-heading">
+              {activeSession.botId && (() => {
+                const ownerBot = bots.find((b) => b.id === activeSession.botId)
+                return ownerBot ? (
+                  <button
+                    type="button"
+                    className="uaw-ctx-crumb-btn"
+                    title={`返回 Bot「${ownerBot.name}」工作室`}
+                    onClick={() => setActiveBotStudioId(ownerBot.id)}
+                  >
+                    <BotAvatar icon={ownerBot.icon} accent={ownerBot.accent} size={15} paused={ownerBot.paused} />
+                    <span>{ownerBot.name}</span>
+                  </button>
+                ) : null
+              })()}
+              {activeSession.parentSessionKey && (
+                <button
+                  type="button"
+                  className="uaw-ctx-crumb-btn"
+                  title="返回父话题"
+                  onClick={() => void openSession(activeSession.parentSessionKey)}
+                >
+                  <ArrowLeftIcon size={11} />
+                  <span>父话题</span>
+                </button>
+              )}
               <RuntimeMark providerId={activeSession.providerId} size={15} className="uaw-chat-heading-ic" />
               <span className="uaw-topbar-title" title={activeSession.title}>
                 {activeSession.title}
               </span>
               {gitInfo?.branch && (
-                <span className="uaw-branch-pill" title={`Git 分支 ${gitInfo.branch}`}>
+                <button
+                  type="button"
+                  className={
+                    'uaw-branch-pill is-clickable' +
+                    (activeSession.worktreePath && activeSession.worktreePath !== activeSession.cwd ? ' is-bound-wt' : '')
+                  }
+                  title={
+                    activeSession.worktreePath && activeSession.worktreePath !== activeSession.cwd
+                      ? `已关联工作树 ${gitInfo.branch} (${activeSession.worktreePath}) — 点击打开 Git 与 Worktree 面板`
+                      : `Git 分支 ${gitInfo.branch} — 点击打开 Git 与 Worktree 面板`
+                  }
+                  onClick={() => {
+                    setInspectorTab('git')
+                    setInspectorOpen(true)
+                  }}
+                >
                   <GitBranchIcon size={11} />
                   <span>{gitInfo.branch}</span>
-                </span>
+                </button>
               )}
             </div>
-          )}
+          ) : null}
         </div>
 
         <div className="uaw-topbar-right">
@@ -1023,7 +1134,25 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
             </button>
           )}
 
-          {activeSession && (
+          {activeSession && !activeBotStudioId && (
+            <button
+              type="button"
+              className="uaw-ghost-btn"
+              data-uaw-new-subtopic-btn=""
+              title="从当前会话开启子话题或派发独立 Worktree 子任务"
+              onClick={() =>
+                setSubtopicModalState({
+                  parentSession: activeSession,
+                  bot: activeSession.botId ? bots.find((b) => b.id === activeSession.botId) || null : null,
+                })
+              }
+            >
+              <CornerDownRightIcon size={13} />
+              <span>子话题</span>
+            </button>
+          )}
+
+          {activeSession && !activeBotStudioId && (
             <button
               type="button"
               className="uaw-ghost-btn"
@@ -1072,12 +1201,18 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               homeDir={homeDir}
               customWorkspaces={customWorkspaces}
               hiddenWorkspaces={hiddenWorkspaces}
+              worktreeMeta={worktreeMeta}
+              liveWorktrees={gitInfo?.worktrees || []}
+              bots={bots}
+              items={items}
               activeSessionKey={activeSessionKey}
+              activeBotStudioId={activeBotStudioId}
               selectedNewProviderId={launchProviderId}
               sseStatus={sseStatus}
               refreshing={refreshing}
               onSelectSession={(key) => void openSession(key)}
               onStartNew={(pid) => {
+                setActiveBotStudioId('')
                 if (pid) setLaunchProviderId(pid)
                 setActiveSessionKey('')
                 setActiveSession(null)
@@ -1085,6 +1220,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                 try { sessionStorage.removeItem('uaw.activeSession') } catch {}
               }}
               onStartNewInProject={(cwd, targetId = 'local') => {
+                setActiveBotStudioId('')
                 if (cwd) {
                   launchCwdClearedRef.current = false
                   setLaunchCwd(cwd)
@@ -1099,10 +1235,34 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               onRenameSession={handleRenameSession}
               onArchiveSession={handleArchiveSession}
               onForkSession={async (key) => {
+                setActiveBotStudioId('')
                 const forked = await uawRpc('sessions.fork', { sessionKey: key })
                 setActiveSessionKey(forked.sessionKey)
                 setActiveSession(forked)
               }}
+              onCreateSubtopic={(parentSession, bot = null) =>
+                setSubtopicModalState({
+                  parentSession: parentSession || null,
+                  bot: bot || (parentSession?.botId ? bots.find((b) => b.id === parentSession.botId) || null : null),
+                })
+              }
+              onCreateWorktree={(repoCwd) => setCreateWorktreeRepo(repoCwd || currentCwd || launchCwd)}
+              onDeleteWorktree={(wt) => setDeleteWorktreeTarget(wt)}
+              onUpdateWorktreeMeta={async (wtPath, patch) => {
+                await uawRpc('git.worktrees.updateMeta', { worktreePath: wtPath, ...patch })
+              }}
+              onBindSessionWorktree={handleBindSessionWorktree}
+              onOpenBotStudio={(botId) => setActiveBotStudioId(botId)}
+              onOpenBotHome={async (botId) => {
+                const res = await uawRpc('bots.openHome', { botId })
+                if (res?.session?.sessionKey) {
+                  setActiveBotStudioId('')
+                  setActiveSessionKey(res.session.sessionKey)
+                  setActiveSession(res.session)
+                  try { sessionStorage.setItem('uaw.activeSession', res.session.sessionKey) } catch {}
+                }
+              }}
+              onOpenCreateBot={() => setCreateBotOpen(true)}
               onOpenHandoff={(s) => setHandoffSource(s)}
               onHandoffSession={(s) => setHandoffSource(s)}
               onAddWorkspace={handleAddWorkspace}
@@ -1142,6 +1302,35 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                 重试连接
               </button>
             </div>
+          ) : activeBotStudioId ? (
+            <BotStudioView
+              bot={bots.find((b) => b.id === activeBotStudioId) || null}
+              providers={providers}
+              onSelectSession={(key) => void openSession(key)}
+              onOpenBotHome={async (botId) => {
+                const res = await uawRpc('bots.openHome', { botId })
+                if (res?.session?.sessionKey) {
+                  setActiveBotStudioId('')
+                  setActiveSessionKey(res.session.sessionKey)
+                  setActiveSession(res.session)
+                  try { sessionStorage.setItem('uaw.activeSession', res.session.sessionKey) } catch {}
+                }
+              }}
+              onOpenSubtopicModal={({ bot, parentSession }) =>
+                setSubtopicModalState({ bot, parentSession })
+              }
+              onBotUpdated={(nextBots) => {
+                if (Array.isArray(nextBots)) setBots(nextBots)
+              }}
+              onBotDeleted={(nextBots, deletedId) => {
+                if (Array.isArray(nextBots)) setBots(nextBots)
+                if (activeBotStudioId === deletedId) setActiveBotStudioId('')
+              }}
+              onItemsUpdated={(nextItems) => {
+                if (Array.isArray(nextItems)) setItems(nextItems)
+              }}
+              onCloseStudio={() => setActiveBotStudioId('')}
+            />
           ) : !activeSessionKey ? (
             /* Exact DeepSeek Harness Centered Hero */
             <div className="uaw-hero">
@@ -1385,6 +1574,53 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
           ) : (
             /* Clean Single-Column Conversation Stage */
             <div className="uaw-session-stage">
+              {activeSession?.worktreePath &&
+                activeSession.worktreeBindSource === 'auto' &&
+                activeSession.worktreePath !== activeSession.cwd && (
+                  <div className="uaw-wt-autobind-banner" role="status" data-uaw-wt-autobind-banner="">
+                    <GitBranchIcon size={13} className="uaw-wt-autobind-ic" />
+                    <span className="uaw-wt-autobind-text">
+                      已自动关联工作树{' '}
+                      <strong>
+                        {activeSession.worktreeBranch ||
+                          worktreeMeta[activeSession.worktreePath]?.displayName ||
+                          baseFolderName(activeSession.worktreePath)}
+                      </strong>
+                      <small className="uaw-wt-autobind-reason">
+                        {activeSession.worktreeBindReason === 'worktree_add'
+                          ? '检测到新建 Worktree'
+                          : '检测到在此目录开发'}
+                      </small>
+                    </span>
+                    <div className="uaw-wt-autobind-actions">
+                      <button
+                        type="button"
+                        className="uaw-wt-autobind-btn is-keep"
+                        onClick={() =>
+                          void handleBindSessionWorktree(activeSession.sessionKey, activeSession.worktreePath, {
+                            source: 'manual',
+                          })
+                        }
+                      >
+                        保留
+                      </button>
+                      <button
+                        type="button"
+                        className="uaw-wt-autobind-btn is-undo"
+                        data-uaw-wt-autobind-undo=""
+                        onClick={() =>
+                          void handleBindSessionWorktree(activeSession.sessionKey, '', {
+                            source: 'manual',
+                            dismissPath: activeSession.worktreePath,
+                          })
+                        }
+                      >
+                        撤销
+                      </button>
+                    </div>
+                  </div>
+                )}
+
               {sessionError && (
                 <div className="uaw-notice is-error uaw-stage-alert" role="alert">
                   {sessionError}
@@ -1464,10 +1700,10 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                     <span>{activeProviderMeta?.name || activeSession?.providerId}</span>
                     <span>·</span>
                     <span>{activeTargetName}</span>
-                    {activeSession?.cwd ? (
+                    {activeSession?.worktreePath || activeSession?.cwd ? (
                       <>
                         <span>·</span>
-                        <span>{shortCwd(activeSession.cwd)}</span>
+                        <span>{shortCwd(activeSession.worktreePath || activeSession.cwd)}</span>
                       </>
                     ) : (
                       <>
@@ -1519,11 +1755,17 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               filePreviewError={filePreviewError}
               onOpenFile={handleOpenFile}
               onNewSessionInCwd={(cwd) => {
+                setActiveBotStudioId('')
                 launchCwdClearedRef.current = !cwd
                 setLaunchCwd(cwd || '')
                 setActiveSessionKey('')
                 setActiveSession(null)
                 try { sessionStorage.removeItem('uaw.activeSession') } catch {}
+              }}
+              onCreateWorktree={(repoCwd) => setCreateWorktreeRepo(repoCwd || currentCwd || launchCwd)}
+              onDeleteWorktree={(wt) => setDeleteWorktreeTarget(wt)}
+              onUpdateWorktreeMeta={async (wtPath, patch) => {
+                await uawRpc('git.worktrees.updateMeta', { worktreePath: wtPath, ...patch })
               }}
               onClose={() => setInspectorOpen(false)}
             />
@@ -1586,6 +1828,73 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
         onSaved={async () => {
           const res = await uawRpc('targets.list')
           setTargets(res.targets || [])
+        }}
+      />
+
+      <CreateWorktreeModal
+        open={Boolean(createWorktreeRepo)}
+        repoPath={createWorktreeRepo}
+        providers={providers}
+        defaultProviderId={launchProviderId}
+        onClose={() => setCreateWorktreeRepo('')}
+        onCreated={(res) => {
+          setGitRefreshTick((n) => n + 1)
+          if (res?.session?.sessionKey) {
+            setActiveBotStudioId('')
+            setActiveSessionKey(res.session.sessionKey)
+            setActiveSession(res.session)
+            try { sessionStorage.setItem('uaw.activeSession', res.session.sessionKey) } catch {}
+          }
+        }}
+      />
+
+      <DeleteWorktreeModal
+        open={Boolean(deleteWorktreeTarget)}
+        repoPath={deleteWorktreeTarget?.repoRoot || currentCwd}
+        worktree={deleteWorktreeTarget}
+        onClose={() => setDeleteWorktreeTarget(null)}
+        onDeleted={(res) => {
+          setGitRefreshTick((n) => n + 1)
+          if (res?.worktreePath && activeSession?.cwd?.startsWith(res.worktreePath)) {
+            setActiveSessionKey('')
+            setActiveSession(null)
+          }
+        }}
+      />
+
+      <CreateSubtopicModal
+        open={Boolean(subtopicModalState)}
+        parentSession={subtopicModalState?.parentSession || null}
+        bot={subtopicModalState?.bot || null}
+        providers={providers}
+        items={items}
+        defaultCwd={currentCwd || launchCwd}
+        onClose={() => setSubtopicModalState(null)}
+        onCreated={(res) => {
+          if (res?.session?.sessionKey) {
+            setActiveBotStudioId('')
+            setActiveSessionKey(res.session.sessionKey)
+            setActiveSession(res.session)
+            try { sessionStorage.setItem('uaw.activeSession', res.session.sessionKey) } catch {}
+            if (!res.autoSent && res.draftPrompt) {
+              setDrafts((prev) => ({ ...prev, [res.session.sessionKey]: res.draftPrompt }))
+            }
+          }
+        }}
+      />
+
+      <CreateBotModal
+        open={createBotOpen}
+        templates={botTemplates}
+        accents={botAccents}
+        providers={providers}
+        workspaceChoices={launchCwdChoices}
+        defaultProviderId={launchProviderId}
+        defaultCwd={currentCwd || launchCwd}
+        onClose={() => setCreateBotOpen(false)}
+        onCreated={(res) => {
+          if (Array.isArray(res?.bots)) setBots(res.bots)
+          if (res?.bot?.id) setActiveBotStudioId(res.bot.id)
         }}
       />
     </div>
