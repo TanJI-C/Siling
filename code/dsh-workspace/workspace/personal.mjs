@@ -1358,5 +1358,58 @@ export function registerPersonal(ctx, papers, belongs, scope, options = {}) {
     },
   })
 
+  // Register cross-runtime WorkspaceAdapter with AgentHub when available
+  // so Codex / Antigravity sessions opened inside Personal Manager receive
+  // live state context and can submit human-confirmed proposals via bridge CLI.
+  ctx.inject?.(['agentHub'], (hubCtx) => {
+    const dispose = hubCtx.agentHub.registerWorkspaceAdapter('personal', {
+      actions: ['snapshot', 'search', 'capture', 'propose'],
+      async getContext({ module }) {
+        if (module === 'personal-general') return null
+        const snap = await store.snapshot()
+        return {
+          promptGuide: prompts?.getTextSyncFallback?.('personal.chat') || '',
+          summaryText: JSON.stringify(compactContextForAgent(snap)),
+        }
+      },
+      async executeAction({ action, args = {} }) {
+        if (action === 'snapshot') {
+          const snap = await store.snapshot()
+          return compactContextForAgent(snap)
+        }
+        if (action === 'search') {
+          await store.ensureFresh()
+          return store.search(args.query || '')
+        }
+        if (action === 'capture') {
+          const res = await store.quickCapture(args.text || '', args.overrides || {})
+          return {
+            status: '已记入',
+            recordType: res.recordType,
+            id: res.created.id,
+            title: res.recordType === 'subscription' ? res.created.name : res.created.title,
+            signals: res.parsed.signals,
+          }
+        }
+        if (action === 'propose') {
+          const res = await store.addProposal({
+            title: args.title,
+            summary: args.summary,
+            source: args.source,
+            actions: args.actions,
+          })
+          return {
+            status: '已推送至界面待确认',
+            proposalId: res.proposal.id,
+            title: res.proposal.title,
+            actionCount: res.proposal.actions.length,
+          }
+        }
+        throw new Error(`未知个人管家动作: ${String(action)}`)
+      },
+    })
+    hubCtx.effect?.(() => dispose)
+  })
+
   return { store }
 }

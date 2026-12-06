@@ -1146,53 +1146,48 @@ export function ClipView({
 
       {!compact && data && (
         <PrimaryConversation>
-          <div className="lw-context lw-context-compact">
-            <div className="lw-context-line">
-              <small className="lw-context-tag">随手剪藏</small>
-              <strong
-                className="lw-context-title"
-                title={
-                  basket
-                    ? `${basket.items.length} 条片段 · 落点：${TARGET_OPTIONS.find((t) => t.id === basket.target)?.short || basket.target}`
-                    : '随手剪藏收集篮'
-                }
-              >
-                {basket
-                  ? `${basket.items.length} 条片段 · ${TARGET_OPTIONS.find((t) => t.id === basket.target)?.short || basket.target}`
-                  : '随手剪藏'}
-              </strong>
-              <PromptPin id="clip.chat" label="随手剪藏 Prompt" />
-            </div>
-          </div>
           {config?.agentEnabled ? (
             <div ref={chatWrapRef} className="qc-primary-chat">
-              <div className="qc-quick-prompts" role="group" aria-label="快捷整理指令">
-                {QUICK_PROMPTS.map((qp) => (
-                  <button
-                    key={qp.label}
-                    type="button"
-                    className="qc-prompt-chip"
-                    onClick={() => {
-                      if (!fillComposerInput(chatWrapRef.current, qp.text)) {
-                        navigator.clipboard?.writeText(qp.text).catch(() => {})
-                        setNotice('已复制提示词，请粘贴到下方输入框')
-                      }
-                    }}
-                  >
-                    {qp.label}
-                  </button>
-                ))}
-              </div>
               {chatSession ? (
                 <AgentConversation
                   key={chatSession.id}
                   session={chatSession}
-                  ctx={ctx}
-                  SessionProvider={SessionProvider}
-                  renderSlot={renderSlot}
+                  workspaceOrigin={{
+                    workspace: 'library',
+                    module: 'clip',
+                    label: 'Library · 剪藏',
+                    entityId: basket?.id || '',
+                    entityTitle: basket ? `${basket.items.length} 条片段` : '随手剪藏',
+                  }}
+                  contextStrip={
+                    <div className="acw-ctx-row">
+                      <span className="acw-ctx-tag">随手剪藏</span>
+                      <span
+                        className="acw-ctx-text is-strong"
+                        title={
+                          basket
+                            ? `${basket.items.length} 条片段 · 落点：${TARGET_OPTIONS.find((t) => t.id === basket.target)?.short || basket.target}`
+                            : '随手剪藏收集篮'
+                        }
+                      >
+                        {basket
+                          ? `${basket.items.length} 条片段 · ${TARGET_OPTIONS.find((t) => t.id === basket.target)?.short || basket.target}`
+                          : '随手剪藏收集篮'}
+                      </span>
+                      <div className="acw-ctx-tools">
+                        <PromptPin id="clip.chat" label="随手剪藏 Prompt" />
+                      </div>
+                    </div>
+                  }
+                  quickActions={QUICK_PROMPTS.map((qp, idx) => ({
+                    id: `clip-qp-${idx}`,
+                    label: qp.label,
+                    mode: 'prefill',
+                    prompt: qp.text,
+                  }))}
                 />
               ) : (
-                <p className="lw-loading" role="status">
+                <p className="acw-loading" role="status">
                   正在连接 Agent 会话…
                 </p>
               )}

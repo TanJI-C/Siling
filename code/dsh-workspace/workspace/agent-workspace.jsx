@@ -1,61 +1,112 @@
-import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
+/**
+ * Library & Personal Manager adapter over the unified `AgentChatWindowPlugin`.
+ *
+ * Zero duplicate window chrome or DSH `conversation.content` embeds:
+ * - Window shell (floating / move / 8-edge resize / right-edge snap-to-dock /
+ *   minimize / maximize / cross-workspace persistence) comes directly from
+ *   `../agent-chat-window/window-frame.jsx`.
+ * - Scoped session drawer comes directly from
+ *   `../agent-chat-window/workspace-session-drawer.jsx`.
+ * - Embedded chat engine (UawTimeline + UawComposer + ModelEffortPicker +
+ *   PermissionPicker + Runtime Switcher `DSH / Codex / Antigravity`) comes
+ *   directly from `../agent-chat-window/chat-session-view.jsx`.
+ * - Every session automatically appends to `Agent 工作台` under the `Library`
+ *   project with its `workspaceOrigin` badge.
+ */
+
+import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { ChatPanel, useChatWindow } from './chat-panel.jsx'
-import { routeChatFiles, taskTitles } from './queue-view.jsx'
+import { inferWorkspaceOrigin } from '../agent-hub/contract.mjs'
+import {
+  ChatSessionView,
+  readSharedRuntime,
+  subscribeSharedRuntime,
+  useChatWindowLayout,
+  WindowFrame,
+  WorkspaceSessionDrawer,
+  writeSharedRuntime,
+} from '../agent-chat-window/index.mjs'
 import { PromptPin } from './prompt-inspector.jsx'
-import { SessionDrawer } from './session-drawer.jsx'
+import { routeChatFiles, taskTitles } from './queue-view.jsx'
+import {
+  getCachedBootstrap,
+  prefetchUawBootstrap,
+  subscribeUawStream,
+  uawRpc,
+} from './uaw-api.mjs'
+import { FlatListIcon } from './uaw-icons.jsx'
 
 const Agent = createContext(null)
 
 export const libraryChatKind = (id) => /^library-(catalog|general|add|organize|search)-[a-f0-9-]{36}$/.exec(id)?.[1]
 
-const sessionHints = {
-  general: '不附带当前页面上下文',
-  add: '发送论文链接、附件或文件路径。',
-  organize: '发送笔记与论文。整理后会列出缺少的检索字段，并将匹配的论文标为已读。',
-}
-
-const TAB_NEW_LABELS = {
-  catalog: '新建论文库对话',
-  general: '新建自由对话',
-  'personal-general': '新建自由对话',
-  add: '新建待读任务',
-  organize: '新建整理任务',
-  search: '新建论文库对话',
-}
-
-const TAB_SCOPE_LABELS = {
-  catalog: '仅论文库对话',
-  general: '仅自由对话',
-  'personal-general': '仅自由对话',
-  add: '仅新增待读',
-  organize: '仅整理笔记',
-  search: '仅检索对话',
+const TAB_CONTEXT_META = {
+  catalog: {
+    tag: '论文库',
+    text: '检索、比较与管理全部馆藏论文',
+  },
+  general: {
+    tag: '自由对话',
+    text: '不附带当前页面上下文',
+  },
+  'personal-general': {
+    tag: '自由对话',
+    text: '不附带个人管家数据上下文',
+  },
+  search: {
+    tag: '检索对话',
+    text: '围绕当前语义检索结果追问与核验',
+  },
+  add: {
+    tag: '新增待读',
+    text: '发送论文链接、附件或文件路径，自动归入待读清单',
+    promptId: 'queue.add',
+    promptLabel: '新增待读 Prompt',
+  },
+  organize: {
+    tag: '整理笔记',
+    text: '发送笔记与论文，自动核对检索字段并标记已读',
+    promptId: 'queue.organize',
+    promptLabel: '整理笔记 Prompt',
+  },
 }
 
 let sharedActiveByWorkspace = { library: 'main', personal: 'main' }
 let sharedAgentSessions = {}
 
-function HeaderGlyph({ kind }) {
-  const path =
-    kind === 'sessions'
-      ? 'M3.5 5h17v14h-17z M9 5v14 M5.8 8.5h1.2 M5.8 11.5h1.2 M5.8 14.5h1.2'
-      : 'M12 5v14 M5 12h14'
-  return (
-    <svg
-      aria-hidden="true"
-      viewBox="0 0 24 24"
-      width="14"
-      height="14"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.7"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d={path} />
-    </svg>
-  )
+function useSharedHubSnapshot() {
+  const cached = getCachedBootstrap()
+  const [providers, setProviders] = useState(() => cached?.providers || [])
+  const [sessions, setSessions] = useState(() => cached?.sessions || [])
+  const [pendingRequests, setPendingRequests] = useState(() => cached?.pendingRequests || [])
+
+  useEffect(() => {
+    let alive = true
+    const apply = (data) => {
+      if (!alive || !data) return
+      if (Array.isArray(data.providers)) setProviders(data.providers)
+      if (Array.isArray(data.sessions)) setSessions(data.sessions)
+      if (Array.isArray(data.pendingRequests)) setPendingRequests(data.pendingRequests)
+    }
+    const cur = getCachedBootstrap()
+    if (cur) apply(cur)
+    else {
+      prefetchUawBootstrap()
+        .then(apply)
+        .catch(() => {})
+    }
+    const unsub = subscribeUawStream({
+      onEvent() {
+        apply(getCachedBootstrap())
+      },
+    })
+    return () => {
+      alive = false
+      unsub()
+    }
+  }, [])
+
+  return { providers, sessions, pendingRequests }
 }
 
 export function useAgentPage(root, primaryLabel, defaultOpen, defaultMode) {
@@ -72,8 +123,6 @@ export function useAgentPage(root, primaryLabel, defaultOpen, defaultMode) {
   return agent
 }
 
-// Keep the native paper/legacy composer under its owning DSH session context,
-// while displaying it in the same persistent window as the task conversations.
 export function PrimaryConversation({ children }) {
   const { primaryHost } = useContext(Agent)
   return primaryHost && createPortal(children, primaryHost)
@@ -82,19 +131,18 @@ export function PrimaryConversation({ children }) {
 export function AgentWorkspace({
   legacy,
   workspaceKind = 'library',
-  chatSlot = 'library.agent-chat',
-  ctx,
-  useSessions,
-  useWorkspaces,
-  SessionProvider,
-  renderSlot,
   historyChat,
+  onOpenInAgentBase,
+  onOpenSettings,
   children,
 }) {
   const isPersonal = workspaceKind === 'personal'
+  const hostRef = useRef(null)
   const [page, setPage] = useState({ root: '', primaryLabel: '', defaultOpen: false, defaultMode: 'floating' })
   const catalogPage = !page.primaryLabel
-  const chat = useChatWindow(page.defaultOpen, page.defaultMode)
+  const layout = useChatWindowLayout({ defaultOpen: page.defaultOpen, defaultMode: page.defaultMode })
+  const { providers, sessions: hubSessions, pendingRequests } = useSharedHubSnapshot()
+
   const [primaryHost, setPrimaryHost] = useState(null)
   const [activeByWorkspace, setActiveByWorkspaceState] = useState(() => sharedActiveByWorkspace)
   const active = activeByWorkspace[workspaceKind] || 'main'
@@ -117,20 +165,22 @@ export function AgentWorkspace({
       return next
     })
   }, [])
-  const [drawerOpen, setDrawerOpen] = useState(false)
+  const drawerOpen = layout.drawerOpen
+  const [liveSessionKey, setLiveSessionKey] = useState('')
+  const [runningCount, setRunningCount] = useState(0)
   const [primaryMeta, setPrimaryMeta] = useState({
     sessionId: '',
-    kind: 'catalog',
+    kind: isPersonal ? 'personal' : 'catalog',
     paperId: '',
-    scopeLabel: '仅论文库对话',
-    newLabel: '新建论文库对话',
+    scopeLabel: isPersonal ? '仅个人管家对话' : '仅论文库对话',
+    newLabel: isPersonal ? '新建个人管家对话' : '新建论文库对话',
   })
   const primaryHandlersRef = useRef({
     onNewSession: null,
     onOpenSession: null,
     paperTitleById: null,
   })
-  const drawerToggleRef = useRef(null)
+  const activeChatRef = useRef(null)
   const current = !isPersonal && active === 'main' && catalogPage ? 'catalog' : active
   const [fileError, setFileError] = useState('')
   const previousHistory = useRef('')
@@ -164,28 +214,20 @@ export function AgentWorkspace({
   useLayoutEffect(() => {
     if (historyChat && historyChat !== previousHistory.current) {
       const kind = libraryChatKind(historyChat)
-      setSessions((old) => ({ ...old, [kind]: { id: historyChat, existing: true } }))
-      setActive(kind === 'catalog' ? 'main' : kind)
-      chat.show()
+      if (kind) {
+        setSessions((old) => ({ ...old, [kind]: { id: historyChat, existing: true, root: page.root } }))
+        setActive(kind === 'catalog' ? 'main' : kind)
+        layout.show()
+      }
     }
     previousHistory.current = historyChat
-  }, [historyChat])
+  }, [historyChat, page.root, setSessions, setActive, layout])
 
-  // The catalog entry is available before the list request returns. Connect
-  // on demand, keeping the same native composer while other pages are open.
   useEffect(() => {
-    if (!chat.open || current !== 'catalog' || !page.root || sessions.catalog) return
+    if (!layout.open || current !== 'catalog' || !page.root || sessions.catalog) return
     const catalog = { id: 'library-catalog-' + crypto.randomUUID(), root: page.root }
     setSessions((old) => (old.catalog ? old : { ...old, catalog }))
-  }, [chat.open, current, page.root, sessions.catalog])
-
-  // Close drawer whenever the chat window itself is minimized or workspace switches.
-  useEffect(() => {
-    if (!chat.open) setDrawerOpen(false)
-  }, [chat.open])
-  useEffect(() => {
-    setDrawerOpen(false)
-  }, [workspaceKind])
+  }, [layout.open, current, page.root, sessions.catalog, setSessions])
 
   const select = useCallback(
     (kind, fresh = false) => {
@@ -197,46 +239,40 @@ export function AgentWorkspace({
       }
       setFileError('')
       setActive(storageKind)
-      chat.show()
+      layout.show()
     },
-    [isPersonal, page.root, sessions, setActive, chat],
+    [isPersonal, page.root, sessions, setActive, setSessions, layout],
   )
 
   const registerSearchChat = useCallback(
     (id, existing = true) => {
       setSessions((old) => ({ ...old, search: { id, existing, root: page.root } }))
     },
-    [page.root],
+    [page.root, setSessions],
   )
 
-  const activeSessionId =
-    current === 'main' ? primaryMeta.sessionId : sessions[current]?.id || ''
-
-  const currentScope =
-    current === 'main'
-      ? {
-          kind: primaryMeta.kind || 'catalog',
-          paperId: primaryMeta.paperId || '',
-          label: primaryMeta.scopeLabel || '',
-        }
-      : {
-          kind: current,
-          paperId: '',
-          label: TAB_SCOPE_LABELS[current] || '',
-        }
-
-  const newActionLabel =
-    current === 'main'
-      ? primaryMeta.newLabel || '新建当前对话'
-      : TAB_NEW_LABELS[current] || '新建对话'
+  const activeNativeId = current === 'main' ? primaryMeta.sessionId : sessions[current]?.id || ''
+  const activeSessionKey =
+    liveSessionKey ||
+    (current !== 'main' && sessions[current]?.sessionKey
+      ? sessions[current].sessionKey
+      : activeNativeId
+        ? `dsh:local:${activeNativeId}`
+        : '')
 
   const handleNewCurrent = useCallback(() => {
     if (!page.root) return
     setFileError('')
+    if (activeChatRef.current?.createNewSession) {
+      void activeChatRef.current.createNewSession()
+      layout.show()
+      return
+    }
+    const curRuntime = readSharedRuntime('dsh')
     if (current === 'main') {
-      if (primaryHandlersRef.current.onNewSession) {
-        primaryHandlersRef.current.onNewSession()
-        chat.show()
+      if (primaryHandlersRef.current.onNewSession && curRuntime === 'dsh') {
+        primaryHandlersRef.current.onNewSession({ providerId: curRuntime })
+        layout.show()
         return
       }
       select('catalog', true)
@@ -246,45 +282,67 @@ export function AgentWorkspace({
     const id = 'library-' + targetKind + '-' + crypto.randomUUID()
     setSessions((old) => ({ ...old, [targetKind]: { id, root: page.root } }))
     setActive(targetKind === 'catalog' && catalogPage ? 'main' : targetKind)
-    chat.show()
-  }, [page.root, current, catalogPage, select, chat])
+    layout.show()
+  }, [page.root, current, catalogPage, select, setSessions, setActive, layout])
 
-  const handleNewGeneral = useCallback(() => {
-    if (!page.root) return
-    const targetKind = isPersonal ? 'personal-general' : 'general'
-    const id = 'library-' + targetKind + '-' + crypto.randomUUID()
-    setSessions((old) => ({ ...old, [targetKind]: { id, root: page.root } }))
-    setFileError('')
-    setActive(targetKind)
-    chat.show()
-  }, [isPersonal, page.root, setActive, chat])
-
-  const handleSelectHistorySession = useCallback(
-    (id, meta) => {
+  const handleSelectHistoryRow = useCallback(
+    (row) => {
+      if (!row?.sessionKey) return
       setFileError('')
-      if (!meta) return
-      if (['catalog', 'general', 'personal-general', 'search', 'add', 'organize'].includes(meta.kind)) {
-        setSessions((old) => ({ ...old, [meta.kind]: { id, existing: true, root: page.root } }))
-        setActive(meta.kind === 'catalog' && catalogPage ? 'main' : meta.kind)
-        chat.show()
+      const mod = row.workspaceOrigin?.module || ''
+      const nativeId = row.nativeSessionId || ''
+      if (
+        row.providerId === 'dsh' &&
+        ['catalog', 'general', 'personal-general', 'search', 'add', 'organize'].includes(mod)
+      ) {
+        setSessions((old) => ({
+          ...old,
+          [mod]: { id: nativeId, sessionKey: row.sessionKey, providerId: row.providerId, existing: true, root: page.root },
+        }))
+        setActive(mod === 'catalog' && catalogPage ? 'main' : mod)
+        layout.show()
         return
       }
-      if (primaryHandlersRef.current.onOpenSession) {
-        primaryHandlersRef.current.onOpenSession(id, meta)
+      if (primaryHandlersRef.current.onOpenSession && (mod === primaryMeta.kind || (isPersonal && mod === 'personal'))) {
+        primaryHandlersRef.current.onOpenSession(nativeId, {
+          kind: mod || (isPersonal ? 'personal' : 'catalog'),
+          paperId: row.workspaceOrigin?.entityId || '',
+          sessionKey: row.sessionKey,
+          providerId: row.providerId,
+        })
         setActive('main')
-        chat.show()
+        layout.show()
+        return
       }
+      // External runtime session (Codex / Antigravity) or direct UAW sessionKey:
+      const targetTab = isPersonal ? 'personal-general' : 'catalog'
+      setSessions((old) => ({
+        ...old,
+        [targetTab]: {
+          id: nativeId,
+          sessionKey: row.sessionKey,
+          providerId: row.providerId,
+          existing: true,
+          root: row.cwd || page.root,
+          workspaceOrigin: row.workspaceOrigin,
+        },
+      }))
+      setActive(targetTab === 'catalog' && catalogPage ? 'main' : targetTab)
+      layout.show()
     },
-    [page.root, catalogPage, setActive, chat],
+    [page.root, catalogPage, isPersonal, primaryMeta.kind, setSessions, setActive, layout],
   )
 
-  const handleArchivedCurrent = useCallback(() => {
-    handleNewCurrent()
-  }, [handleNewCurrent])
+  const handlePin = useCallback(async (key, pinned) => {
+    await uawRpc('sessions.updateMeta', { sessionKey: key, pinned })
+  }, [])
 
-  const closeDrawer = useCallback(() => {
-    setDrawerOpen(false)
-    requestAnimationFrame(() => drawerToggleRef.current?.focus())
+  const handleRename = useCallback(async (key, title) => {
+    await uawRpc('sessions.updateMeta', { sessionKey: key, title })
+  }, [])
+
+  const handleArchive = useCallback(async (key, archived) => {
+    await uawRpc('sessions.updateMeta', { sessionKey: key, archived })
   }, [])
 
   const route = (e) => routeChatFiles(e, setFileError)
@@ -302,195 +360,388 @@ export function AgentWorkspace({
         ...taskTitles,
       }
 
+  const contextValue = useMemo(
+    () => ({
+      workspaceKind,
+      cwd: page.root,
+      providers,
+      pendingRequests,
+      setPage,
+      registerPrimary,
+      primaryHost,
+      select,
+      registerSearchChat,
+      primaryVisible: layout.open && current === 'main',
+      openInAgentBase: (key) => onOpenInAgentBase?.(key || activeSessionKey),
+      openSettings: () => onOpenSettings?.(),
+      registerActiveChatRef: (refObj) => {
+        activeChatRef.current = refObj
+      },
+      reportActiveSessionKey: (key) => {
+        setLiveSessionKey((prev) => (prev === key ? prev : key || ''))
+      },
+      sendPrompt: (text, opts) => {
+        layout.show()
+        return activeChatRef.current?.sendPrompt?.(text, opts)
+      },
+      prefillComposer: (text) => {
+        layout.show()
+        activeChatRef.current?.prefillComposer?.(text)
+      },
+      onRunningDelta: (delta) => setRunningCount((c) => Math.max(0, c + delta)),
+    }),
+    [
+      workspaceKind,
+      page.root,
+      providers,
+      pendingRequests,
+      registerPrimary,
+      primaryHost,
+      select,
+      registerSearchChat,
+      layout,
+      current,
+      onOpenInAgentBase,
+      activeSessionKey,
+      onOpenSettings,
+    ],
+  )
+
+  const titleLabel = isPersonal ? '个人管家' : '研究助手'
+
   return (
-    <Agent.Provider
-      value={{
-        setPage,
-        registerPrimary,
-        primaryHost,
-        select,
-        registerSearchChat,
-        primaryVisible: chat.open && current === 'main',
-      }}
-    >
+    <Agent.Provider value={contextValue}>
       <div
+        ref={hostRef}
         className={'lw-root' + (legacy ? '' : ' rd-root') + (isPersonal ? ' pmw-root' : '')}
         data-library-workspace
         data-personal-workspace={isPersonal || undefined}
         data-research-desk={legacy || isPersonal ? undefined : true}
-        data-agent-docked={chat.docked || undefined}
-        style={{ '--lw-chat': chat.width + 'px' }}
+        data-agent-docked={layout.docked || undefined}
+        data-acw-docked={layout.docked ? 'true' : undefined}
+        style={{
+          '--lw-chat': layout.dockWidth + 'px',
+          '--acw-dock-width': layout.dockWidth + 'px',
+        }}
         onDragEnterCapture={route}
         onDragOverCapture={route}
         onDropCapture={route}
         onPasteCapture={route}
       >
         {children}
-        <div className="lw-agent-surface">
-          <ChatPanel
-            chat={chat}
-            titleLabel={isPersonal ? '个人管家' : '研究助手'}
-            drawerOpen={drawerOpen}
-            leading={
-              <div className="lw-chat-leading">
+        <WindowFrame
+          hostRef={hostRef}
+          layout={layout}
+          workspaceId={workspaceKind}
+          titleLabel={titleLabel}
+          running={runningCount > 0}
+          leading={
+            <button
+              type="button"
+              className={'acw-icon-btn' + (drawerOpen ? ' is-active' : '')}
+              data-acw-action="toggle-drawer"
+              aria-label="会话列表"
+              aria-expanded={drawerOpen}
+              aria-pressed={drawerOpen}
+              title={drawerOpen ? '收起会话子窗口' : `打开${titleLabel}会话子窗口`}
+              onClick={() => layout.toggleDrawer()}
+            >
+              <FlatListIcon size={14} />
+            </button>
+          }
+          tabs={
+            <div className="acw-tabs" role="tablist" aria-label="助手对话模式">
+              {Object.entries(tabEntries).map(([kind, label]) => (
                 <button
-                  ref={drawerToggleRef}
+                  key={kind}
                   type="button"
-                  className={'lw-window-button lw-session-toggle' + (drawerOpen ? ' is-open' : '')}
-                  aria-label="会话列表"
-                  aria-expanded={drawerOpen}
-                  aria-pressed={drawerOpen}
-                  title={drawerOpen ? '收起会话列表' : '打开会话列表'}
-                  onClick={() => setDrawerOpen((v) => !v)}
+                  role="tab"
+                  className={'acw-tab' + (active === kind ? ' is-active' : '')}
+                  aria-selected={active === kind}
+                  aria-pressed={active === kind}
+                  title={TAB_CONTEXT_META[kind]?.text || label}
+                  disabled={kind !== 'main' && !page.root}
+                  onClick={() => select(kind)}
                 >
-                  <HeaderGlyph kind="sessions" />
+                  {label}
                 </button>
-                <button
-                  type="button"
-                  className="lw-window-button lw-quick-new"
-                  aria-label="新建当前会话"
-                  title={newActionLabel}
-                  disabled={!page.root}
-                  onClick={handleNewCurrent}
-                >
-                  <HeaderGlyph kind="new" />
-                </button>
-              </div>
-            }
-            tabs={
-              <div className="lw-agent-tabs" role="group" aria-label="助手会话">
-                {Object.entries(tabEntries).map(([kind, label]) => (
-                  <button
-                    key={kind}
-                    type="button"
-                    aria-pressed={active === kind}
-                    title={kind === 'general' || kind === 'personal-general' ? sessionHints.general : undefined}
-                    disabled={kind !== 'main' && !page.root}
-                    onClick={() => select(kind)}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            }
-            drawer={
-              <SessionDrawer
-                open={drawerOpen}
-                onClose={closeDrawer}
-                workspaceKind={workspaceKind}
-                ctx={ctx}
-                useSessions={useSessions}
-                useWorkspaces={useWorkspaces}
-                activeSessionId={activeSessionId}
-                currentScope={currentScope}
-                newActionLabel={newActionLabel}
-                canCreate={Boolean(page.root)}
-                onNewCurrent={handleNewCurrent}
-                onNewGeneral={handleNewGeneral}
-                onSelectSession={handleSelectHistorySession}
-                onArchivedCurrent={handleArchivedCurrent}
-                paperTitleById={(paperId) => primaryHandlersRef.current.paperTitleById?.(paperId) || ''}
-              />
-            }
-          >
-            {fileError && (
-              <p className="lw-error" role="alert">
-                {fileError}
-              </p>
-            )}
-            <div
-              ref={setPrimaryHost}
-              className="lw-conversation-pane"
-              data-conversation-kind="main"
-              hidden={current !== 'main'}
+              ))}
+            </div>
+          }
+          drawerOpen={drawerOpen}
+          drawer={
+            <WorkspaceSessionDrawer
+              workspaceId={workspaceKind}
+              workspaceLabel={titleLabel}
+              currentModule={current === 'main' ? primaryMeta.kind : current}
+              currentEntityId={current === 'main' ? primaryMeta.paperId : ''}
+              sessions={hubSessions}
+              providers={providers}
+              activeSessionKey={activeSessionKey}
+              onSelectSession={handleSelectHistoryRow}
+              onNewSession={handleNewCurrent}
+              onPinSession={handlePin}
+              onRenameSession={handleRename}
+              onArchiveSession={handleArchive}
+              onOpenInAgentBase={(key) => onOpenInAgentBase?.(key || activeSessionKey)}
+              onClose={() => layout.setDrawerOpen(false)}
             />
-            {current === 'catalog' && !sessions.catalog && chat.open && (
-              <p role="status">正在连接论文库对话…</p>
-            )}
-            {Object.entries(sessions).map(([kind, session]) => {
-              const hint = sessionHints[kind === 'personal-general' ? 'general' : kind]
-              return (
-                <div
-                  key={session.id}
-                  className="lw-conversation-pane"
-                  data-conversation-kind={kind}
-                  hidden={current !== kind}
-                >
-                  {hint && (
-                    <div className="lw-task-context">
-                      <span title={hint}>{hint}</span>
-                      {kind === 'add' && <PromptPin id="queue.add" label="新增待读 Prompt" />}
-                      {kind === 'organize' && <PromptPin id="queue.organize" label="整理笔记 Prompt" />}
-                      <button type="button" disabled={!page.root} onClick={() => select(kind, true)}>
-                        新建会话
-                      </button>
-                    </div>
-                  )}
-                  <AgentConversation {...{ ctx, SessionProvider, renderSlot, session, chatSlot }} />
-                </div>
-              )
-            })}
-          </ChatPanel>
-        </div>
+          }
+        >
+          {fileError && (
+            <p className="lw-error" role="alert">
+              {fileError}
+            </p>
+          )}
+          <div
+            ref={setPrimaryHost}
+            className="lw-conversation-pane"
+            data-conversation-kind="main"
+            hidden={current !== 'main'}
+          />
+          {current === 'catalog' && !sessions.catalog && layout.open && (
+            <p className="acw-loading" role="status">正在连接论文库对话…</p>
+          )}
+          {Object.entries(sessions).map(([kind, session]) => {
+            const ctxMeta = TAB_CONTEXT_META[kind] || { tag: '助手', text: '与 Agent 持续协作' }
+            const tabOrigin =
+              session.workspaceOrigin ||
+              inferWorkspaceOrigin(session.id) || {
+                workspace: workspaceKind,
+                module: kind,
+              }
+            const contextNode = (
+              <div className="acw-ctx-row">
+                <span className="acw-ctx-tag">{ctxMeta.tag}</span>
+                <span className="acw-ctx-text" title={ctxMeta.text}>
+                  {ctxMeta.text}
+                </span>
+                {ctxMeta.promptId && (
+                  <div className="acw-ctx-tools">
+                    <PromptPin id={ctxMeta.promptId} label={ctxMeta.promptLabel} />
+                  </div>
+                )}
+              </div>
+            )
+            return (
+              <div
+                key={session.sessionKey || session.id}
+                className="lw-conversation-pane"
+                data-conversation-kind={kind}
+                hidden={current !== kind}
+              >
+                <AgentConversation
+                  active={current === kind}
+                  session={session}
+                  workspaceOrigin={tabOrigin}
+                  contextStrip={contextNode}
+                  onNewSession={async ({ providerId: nextProv }) => {
+                    if (nextProv === 'dsh') {
+                      const targetKind = kind === 'search' ? 'catalog' : kind
+                      const nextNativeId = 'library-' + targetKind + '-' + crypto.randomUUID()
+                      const created = await uawRpc('sessions.create', {
+                        providerId: 'dsh',
+                        targetId: 'local',
+                        sessionId: nextNativeId,
+                        cwd: page.root,
+                        workspaceOrigin: tabOrigin,
+                      })
+                      setSessions((old) => ({
+                        ...old,
+                        [targetKind]: {
+                          id: nextNativeId,
+                          sessionKey: created.sessionKey,
+                          providerId: 'dsh',
+                          root: page.root,
+                          workspaceOrigin: tabOrigin,
+                        },
+                      }))
+                      return { sessionKey: created.sessionKey }
+                    }
+                    return null
+                  }}
+                />
+              </div>
+            )
+          })}
+        </WindowFrame>
       </div>
     </Agent.Provider>
   )
 }
 
+/**
+ * Unified embedded Agent conversation used inside every Library & Personal view.
+ * Backed 100% by `ChatSessionView` (`AgentHub` + `UawTimeline` + `UawComposer` +
+ * Runtime Picker `DSH / Codex / Antigravity` + `ModelEffortPicker` + `PermissionPicker`).
+ */
 export function AgentConversation({
+  active = true,
   session,
-  ctx,
-  SessionProvider,
-  renderSlot,
-  chatSlot = 'library.agent-chat',
   pendingContext = false,
+  quickActions = [],
+  contextStrip = null,
+  excerpts = [],
+  onRemoveExcerpt,
+  onClearExcerpts,
+  workspaceOrigin = null,
+  workspaceContext = null,
+  placeholder = '',
+  onBeforeSend,
+  onNewSession,
+  onTimelineLinkClick,
 }) {
-  const { id, existing, root } = session
-  const [ref, setRef] = useState(null),
-    [error, setError] = useState(''),
-    [attempt, setAttempt] = useState(0)
+  const agent = useContext(Agent)
+  const { id = '', root = '', sessionKey: initialKey = '', providerId: initialProvider = '' } = session || {}
+  const effectiveCwd = root || agent?.cwd || ''
+  const [sharedRuntime, setSharedRuntime] = useState(() =>
+    readSharedRuntime(getCachedBootstrap()?.preferences?.defaultProviderId || 'dsh'),
+  )
+  const [pinnedProvider, setPinnedProvider] = useState(() =>
+    initialKey ? initialProvider || initialKey.split(':')[0] || '' : '',
+  )
+  const providerId = pinnedProvider || sharedRuntime || 'dsh'
+  const [boundSessionKey, setBoundSessionKey] = useState(() => {
+    const startProv = initialKey ? initialProvider || initialKey.split(':')[0] || 'dsh' : readSharedRuntime(getCachedBootstrap()?.preferences?.defaultProviderId || 'dsh')
+    if (initialKey) return initialKey
+    return id && startProv === 'dsh' ? `dsh:local:${id}` : ''
+  })
+  const chatViewRef = useRef(null)
+  const wasRunningRef = useRef(false)
+
+  // Keep global preferred Agent runtime in sync across ALL workspaces & tabs
   useEffect(() => {
-    let alive = true,
-      hold
-    setRef(null)
-    setError('')
-    async function connect() {
-      if (!existing && !ctx.sessions.list.getSnapshot().byId[id]) {
-        const target = await ctx.sessions.create({ sessionId: id, cwd: root })
-        if (target !== id) throw new Error('DSH 未能打开指定会话')
-      }
-      if (!alive) return
-      hold = ctx.sessions.retain(id, { source: 'libraryAgent', facets: { conversation: true } })
-      await hold.ready
-      if (alive) setRef(hold)
-    }
-    connect().catch((e) => {
-      if (alive) setError(e.message)
+    return subscribeSharedRuntime((nextRuntime) => {
+      setSharedRuntime(nextRuntime)
+      setPinnedProvider('')
+      setBoundSessionKey((prev) => {
+        if (prev && prev.startsWith(`${nextRuntime}:`)) return prev
+        return nextRuntime === 'dsh' && id ? `dsh:local:${id}` : ''
+      })
     })
-    return () => {
-      alive = false
-      hold?.release()
+  }, [id])
+
+  useEffect(() => {
+    if (initialKey) {
+      const explicitProv = initialProvider || initialKey.split(':')[0] || readSharedRuntime('dsh')
+      setPinnedProvider(explicitProv)
+      setBoundSessionKey(initialKey)
+      return
     }
-  }, [ctx, id, existing, root, attempt])
+    setPinnedProvider('')
+    const currentProv = readSharedRuntime(getCachedBootstrap()?.preferences?.defaultProviderId || 'dsh')
+    setSharedRuntime(currentProv)
+    setBoundSessionKey((prev) => {
+      if (currentProv === 'dsh') return id ? `dsh:local:${id}` : ''
+      if (prev && prev.startsWith(`${currentProv}:`)) return prev
+      return ''
+    })
+  }, [id, initialKey, initialProvider])
+
+  const resolvedOrigin = useMemo(
+    () =>
+      workspaceOrigin ||
+      session?.workspaceOrigin ||
+      inferWorkspaceOrigin(id) || {
+        workspace: agent?.workspaceKind || 'library',
+      },
+    [workspaceOrigin, session?.workspaceOrigin, id, agent?.workspaceKind],
+  )
+
+  const handleRunningChange = useCallback(
+    (isRun) => {
+      if (isRun === wasRunningRef.current) return
+      wasRunningRef.current = isRun
+      agent?.onRunningDelta?.(isRun ? 1 : -1)
+    },
+    [agent],
+  )
+
+  useEffect(() => {
+    return () => {
+      if (wasRunningRef.current) {
+        wasRunningRef.current = false
+        agent?.onRunningDelta?.(-1)
+      }
+    }
+  }, [agent])
+
+  const handleProviderChange = useCallback(
+    (nextProvider) => {
+      const clean = writeSharedRuntime(nextProvider)
+      setPinnedProvider('')
+      setSharedRuntime(clean)
+      setBoundSessionKey(clean === 'dsh' && id ? `dsh:local:${id}` : '')
+      uawRpc('preferences.update', { patch: { defaultProviderId: clean } }).catch(() => {})
+    },
+    [id],
+  )
+
+  const handleNew = useCallback(async () => {
+    const targetProv = sharedRuntime || providerId || 'dsh'
+    setPinnedProvider('')
+    if (onNewSession) {
+      const res = await onNewSession({ providerId: targetProv })
+      if (res?.sessionKey) {
+        setBoundSessionKey(res.sessionKey)
+        return
+      }
+      if (res?.handled) return
+    }
+    const nextNative =
+      targetProv === 'dsh'
+        ? `library-${resolvedOrigin.module || resolvedOrigin.workspace || 'general'}-${crypto.randomUUID()}`
+        : undefined
+    const created = await uawRpc('sessions.create', {
+      providerId: targetProv,
+      targetId: 'local',
+      sessionId: nextNative,
+      cwd: effectiveCwd,
+      workspaceOrigin: resolvedOrigin,
+    })
+    setBoundSessionKey(created.sessionKey)
+  }, [onNewSession, sharedRuntime, providerId, resolvedOrigin, effectiveCwd])
+
+  useEffect(() => {
+    if (!active) return
+    if (agent?.registerActiveChatRef && chatViewRef.current) {
+      agent.registerActiveChatRef({
+        sendPrompt: (text, opts) => chatViewRef.current?.sendPrompt?.(text, opts),
+        prefillComposer: (text) => chatViewRef.current?.prefillComposer?.(text),
+        createNewSession: handleNew,
+      })
+    }
+    agent?.reportActiveSessionKey?.(boundSessionKey)
+  }, [active, agent, handleNew, boundSessionKey])
+
   return (
-    <div className="lw-chat-body" inert={pendingContext} aria-busy={pendingContext || undefined}>
-      {error ? (
-        <div role="alert">
-          {error}{' '}
-          <button
-            onClick={() => {
-              setError('')
-              setAttempt((v) => v + 1)
-            }}
-          >
-            重试连接
-          </button>
-        </div>
-      ) : ref ? (
-        <SessionProvider session={ref}>{renderSlot(chatSlot, {})}</SessionProvider>
-      ) : (
-        <p>正在连接 Agent 会话…</p>
-      )}
+    <div className="lw-chat-body" inert={pendingContext ? '' : undefined}>
+      <ChatSessionView
+        ref={chatViewRef}
+        workspaceId={resolvedOrigin.workspace || agent?.workspaceKind || 'library'}
+        cwd={effectiveCwd}
+        sessionKey={boundSessionKey}
+        nativeSessionId={providerId === 'dsh' ? id : ''}
+        providerId={providerId}
+        workspaceOrigin={resolvedOrigin}
+        workspaceContext={workspaceContext}
+        quickActions={quickActions}
+        contextStrip={contextStrip}
+        excerpts={excerpts}
+        onRemoveExcerpt={onRemoveExcerpt}
+        onClearExcerpts={onClearExcerpts}
+        placeholder={placeholder}
+        providers={agent?.providers || []}
+        pendingRequests={agent?.pendingRequests || []}
+        onSessionResolved={(created) => setBoundSessionKey(created.sessionKey)}
+        onProviderChange={handleProviderChange}
+        onBeforeSend={onBeforeSend}
+        onNewSession={handleNew}
+        onOpenInAgentBase={(key) => agent?.openInAgentBase?.(key || boundSessionKey)}
+        onOpenSettings={() => agent?.openSettings?.()}
+        onTimelineLinkClick={onTimelineLinkClick}
+        onRunningChange={handleRunningChange}
+      />
     </div>
   )
 }

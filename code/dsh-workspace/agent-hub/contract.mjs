@@ -138,9 +138,103 @@ export function normalizeTurn(turn = {}) {
   }
 }
 
+export const WORKSPACE_ORIGIN_SPECS = Object.freeze({
+  library: Object.freeze({ id: 'library', label: 'Library', tone: 'library' }),
+  personal: Object.freeze({ id: 'personal', label: '个人管家', tone: 'personal' }),
+  mail: Object.freeze({ id: 'mail', label: '邮件', tone: 'mail' }),
+})
+
+const LIBRARY_MODULE_LABELS = Object.freeze({
+  paper: 'Library · 论文',
+  catalog: 'Library · 论文库',
+  journal: 'Library · 日志',
+  notes: 'Library · 笔记',
+  news: 'Library · 资讯',
+  clip: 'Library · 剪藏',
+  meeting: 'Library · 会议',
+  survey: 'Library · 调研',
+  search: 'Library · 检索',
+  add: 'Library · 待读',
+  organize: 'Library · 整理',
+  general: 'Library',
+})
+
+const PERSONAL_MODULE_LABELS = Object.freeze({
+  personal: '个人管家',
+  'personal-general': '个人管家 · 自由',
+})
+
+const MAIL_MODULE_LABELS = Object.freeze({
+  'mail-thread': '邮件 · 线程',
+  'mail-global': '邮件',
+})
+
+export function defaultWorkspaceOriginLabel(workspace, module = '') {
+  const ws = String(workspace || '').trim()
+  const mod = String(module || '').trim()
+  if (ws === 'library') return LIBRARY_MODULE_LABELS[mod] || 'Library'
+  if (ws === 'personal') return PERSONAL_MODULE_LABELS[mod] || '个人管家'
+  if (ws === 'mail') return MAIL_MODULE_LABELS[mod] || '邮件'
+  return WORKSPACE_ORIGIN_SPECS[ws]?.label || ws
+}
+
+export function normalizeWorkspaceOrigin(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const workspace = String(raw.workspace || '').trim().toLowerCase()
+  if (!workspace || !/^[a-z0-9][a-z0-9-_]{0,31}$/.test(workspace)) return null
+  const module = String(raw.module || '').trim()
+  const label = String(raw.label || defaultWorkspaceOriginLabel(workspace, module)).trim().slice(0, 64)
+  const out = { workspace, label }
+  if (module) out.module = module.slice(0, 48)
+  if (raw.entityId != null && String(raw.entityId).trim()) {
+    out.entityId = String(raw.entityId).trim().slice(0, 128)
+  }
+  if (raw.entityTitle != null && String(raw.entityTitle).trim()) {
+    out.entityTitle = String(raw.entityTitle).trim().slice(0, 160)
+  }
+  return out
+}
+
+/**
+ * Deterministically infer `workspaceOrigin` from legacy/domain DSH session IDs
+ * so pre-refactor sessions immediately carry accurate badges in Agent Base.
+ */
+export function inferWorkspaceOrigin(nativeSessionId = '') {
+  const id = String(nativeSessionId || '').trim()
+  if (!id) return null
+  if (/^library-personal-general-[a-f0-9-]+$/i.test(id)) {
+    return normalizeWorkspaceOrigin({ workspace: 'personal', module: 'personal-general' })
+  }
+  if (/^library-personal-[a-f0-9-]+$/i.test(id)) {
+    return normalizeWorkspaceOrigin({ workspace: 'personal', module: 'personal' })
+  }
+  const mailThread = id.match(/^library-mail-thread-([a-z0-9_-]+)/i)
+  if (mailThread) {
+    return normalizeWorkspaceOrigin({ workspace: 'mail', module: 'mail-thread', entityId: mailThread[1] })
+  }
+  if (/^library-mail-/i.test(id)) {
+    return normalizeWorkspaceOrigin({ workspace: 'mail', module: 'mail-global' })
+  }
+  const paper = id.match(/^library-paper-([a-z0-9._-]+?)(?:-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?$/i)
+  if (paper) {
+    return normalizeWorkspaceOrigin({ workspace: 'library', module: 'paper', entityId: paper[1] })
+  }
+  const survey = id.match(/^library-survey-([a-z0-9._-]+)/i)
+  if (survey) {
+    return normalizeWorkspaceOrigin({ workspace: 'library', module: 'survey', entityId: survey[1] })
+  }
+  const generic = id.match(/^library-(catalog|journal|notes|news|clip|meeting|search|add|organize|general)-/i)
+  if (generic) {
+    return normalizeWorkspaceOrigin({ workspace: 'library', module: generic[1].toLowerCase() })
+  }
+  return null
+}
+
 export function normalizeSessionSummary(providerId, targetId, raw = {}) {
   const nativeSessionId = String(raw.nativeSessionId || raw.id || '')
   if (!nativeSessionId) return null
+  const workspaceOrigin =
+    normalizeWorkspaceOrigin(raw.workspaceOrigin) || inferWorkspaceOrigin(nativeSessionId)
   return {
     sessionKey: makeSessionKey(providerId, targetId, nativeSessionId),
     providerId,
@@ -159,6 +253,7 @@ export function normalizeSessionSummary(providerId, targetId, raw = {}) {
     archivedNative: Boolean(raw.archivedNative),
     gitInfo: raw.gitInfo || null,
     ephemeral: Boolean(raw.ephemeral),
+    workspaceOrigin,
   }
 }
 

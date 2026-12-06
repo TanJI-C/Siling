@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { uawRpc } from './uaw-api.mjs'
 import { AgentConversation, PrimaryConversation, useAgentPage } from './agent-workspace.jsx'
 import { PromptInspectBanner, PromptPin, usePromptInspector } from './prompt-inspector.jsx'
 import { SearchField, SettingsIcon, WorkspaceFrame, WorkspaceSwitcher, openDshSettings } from './workbench.jsx'
@@ -756,6 +757,26 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
     [binding, applySnapshot],
   )
 
+  const [historySessionOverride, setHistorySessionOverride] = useState(null)
+
+  const createPersonalChatSession = useCallback(async () => {
+    setActiveChatOverride('')
+    setHistorySessionOverride(null)
+    const res = await runOp('newChat')
+    const nextId = res?.chatSessionId || res?.snapshot?.chatSessionId
+    if (nextId) {
+      const created = await uawRpc('sessions.create', {
+        providerId: 'dsh',
+        targetId: 'local',
+        sessionId: nextId,
+        cwd: res?.snapshot?.root || data?.root || '',
+        workspaceOrigin: { workspace: 'personal', module: 'personal', label: '个人管家' },
+      })
+      return created
+    }
+    return null
+  }, [runOp, data?.root, setActiveChatOverride])
+
   useEffect(() => {
     agent.registerPrimary?.(
       {
@@ -765,16 +786,26 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
         newLabel: '新建个人管家对话',
       },
       {
-        onNewSession: () => {
-          setActiveChatOverride('')
-          void runOp('newChat')
+        onNewSession: ({ providerId } = {}) => {
+          if (!providerId || providerId === 'dsh') {
+            void createPersonalChatSession()
+          }
         },
         onOpenSession: (id, meta) => {
-          if (meta?.kind === 'personal' && id) setActiveChatOverride(id)
+          if (meta?.sessionKey) {
+            setHistorySessionOverride({
+              id: id || '',
+              sessionKey: meta.sessionKey,
+              providerId: meta.providerId || 'dsh',
+            })
+            if (meta.providerId === 'dsh' && id) setActiveChatOverride(id)
+          } else if (meta?.kind === 'personal' && id) {
+            setActiveChatOverride(id)
+          }
         },
       },
     )
-  }, [agent, effectiveChatId, runOp, setActiveChatOverride])
+  }, [agent, effectiveChatId, createPersonalChatSession, setActiveChatOverride])
 
   const today = data?.today || ''
   const goals = data?.goals || []
@@ -1739,40 +1770,57 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
 
         <PrimaryConversation>
           {data && (
-            <>
-              <div className="lw-task-context">
-                <span>自动同步今日日程、承诺、订阅、目标停滞与 Library 活跃度</span>
-                <PromptPin id="personal.chat" label="个人管家 Prompt" />
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => {
-                    setActiveChatOverride('')
-                    void runOp('newChat')
-                  }}
-                >
-                  新建会话
-                </button>
-              </div>
-              <div className="qc-quick-prompts">
-                {AI_RITUALS.map((r) => (
-                  <button
-                    key={r.id}
-                    type="button"
-                    className="qc-prompt-chip"
-                    onClick={() => fillAgentComposer(r.prompt)}
+            <AgentConversation
+              active={agent.primaryVisible}
+              key={historySessionOverride?.sessionKey || effectiveChatId}
+              session={{
+                id: historySessionOverride?.id || effectiveChatId,
+                sessionKey: historySessionOverride?.sessionKey || '',
+                providerId: historySessionOverride?.providerId || '',
+                existing: Boolean(activeChatOverride || historySessionOverride),
+                root: data.root,
+              }}
+              workspaceOrigin={{
+                workspace: 'personal',
+                module: 'personal',
+                label: '个人管家',
+              }}
+              workspaceContext={{
+                workspace: 'personal',
+                module: 'personal',
+              }}
+              contextStrip={
+                <div className="acw-ctx-row">
+                  <span className="acw-ctx-tag">个人管家</span>
+                  <span
+                    className="acw-ctx-text"
+                    title="自动同步今日日程、承诺、订阅、目标停滞与 Library 活跃度"
                   >
-                    {r.label}
-                  </button>
-                ))}
-              </div>
-              <AgentConversation
-                session={{ id: effectiveChatId, existing: Boolean(activeChatOverride), root: data.root }}
-                ctx={ctx}
-                SessionProvider={SessionProvider}
-                renderSlot={renderSlot}
-              />
-            </>
+                    自动同步今日日程、承诺、订阅、目标停滞与 Library 活跃度
+                  </span>
+                  <div className="acw-ctx-tools">
+                    <PromptPin id="personal.chat" label="个人管家 Prompt" />
+                  </div>
+                </div>
+              }
+              quickActions={AI_RITUALS.map((r) => ({
+                id: r.id,
+                label: r.label,
+                mode: 'prefill',
+                prompt: r.prompt,
+              }))}
+              onNewSession={async ({ providerId }) => {
+                setHistorySessionOverride(null)
+                if (providerId === 'dsh') {
+                  const created = await createPersonalChatSession()
+                  if (created?.sessionKey) {
+                    return { sessionKey: created.sessionKey }
+                  }
+                  return { handled: true }
+                }
+                return null
+              }}
+            />
           )}
         </PrimaryConversation>
       </WorkspaceFrame>

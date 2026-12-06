@@ -8,7 +8,7 @@ import { PromptsView } from './prompts-view.jsx'
 import { SurveyView } from './survey-view.jsx'
 import { PromptInspectBanner, PromptPin, usePromptInspector } from './prompt-inspector.jsx'
 import { Markdown } from './markdown.jsx'
-import { PrimaryConversation, useAgentPage } from './agent-workspace.jsx'
+import { AgentConversation, PrimaryConversation, useAgentPage } from './agent-workspace.jsx'
 import { CatalogIcon, Library, useCatalogSearch } from './catalog-view.jsx'
 import { stages } from './catalog-query.mjs'
 import { WorkspaceFrame, DocumentDialog, WorkspaceSwitcher, SettingsIcon, openDshSettings } from './workbench.jsx'
@@ -1628,167 +1628,181 @@ function Reading({
         )}
       </main>
       <PrimaryConversation>
-        <div className="lw-context lw-context-compact jr-chat-context rd-chat-context">
-          <div className="jr-context-top">
-            <span className="jr-context-doc" title={d?.card.title}>
-              <small className="lw-context-tag">
-                {tab === 'PDF' && d?.src?.pdf ? `PDF · p.${pdfPage}` : tab}
-              </small>
-              <strong className="lw-context-title">{d?.card.title}</strong>
-            </span>
-            <PromptPin id="paper.session" label="论文对话 Prompt" />
-            <div className="jr-quote-controls jr-quote-controls-compact">
-              <label>
-                <select
-                  aria-label="论文划词模式"
-                  title="划词引用模式：自动跟随（1 段）或手动追加"
-                  value={quoteMode}
-                  onChange={(e) => changeQuoteMode(e.target.value)}
-                >
-                  <option value="auto">划词: 跟随</option>
-                  <option value="manual">划词: 手动</option>
-                </select>
-              </label>
-            </div>
-          </div>
-          {followed?.text && (
-            <div className="jr-live-quote lw-context-quote" title={followed.text}>
-              {followed.page ? (
-                <button
-                  type="button"
-                  className="rd-quote-page-btn"
-                  onClick={() => jumpToPdf({ page: followed.page, block: followed.block, quote: followed.text.slice(0, 120) })}
-                >
-                  第 {followed.page} 页
-                </button>
-              ) : (
-                <small>选区</small>
-              )}
-              <span>
-                {followed.text.slice(0, 96)}
-                {followed.text.length > 96 ? '…' : ''}
-              </span>
-              <button
-                type="button"
-                className="rd-quote-pin-btn"
-                title="固定到手动引用列表"
-                onClick={() => appendExcerpt(followed)}
-              >
-                固定
-              </button>
-            </div>
-          )}
-          {excerpts.length > 0 && (
-            <details
-              className="jr-quotes"
-              open={quotesOpen}
-              onToggle={(e) => setQuotesOpen(e.currentTarget.open)}
-            >
-              <summary>
-                手动引用 {excerpts.length} 段 · {excerpts.reduce((n, item) => n + item.text.length, 0)} 字
-              </summary>
-              <ol>
-                {excerpts.map((item, i) => (
-                  <li key={i + '\n' + item.text.slice(0, 48)}>
-                    <div>
-                      {item.page ? (
-                        <button
-                          type="button"
-                          onClick={() => jumpToPdf({ page: item.page, block: item.block, quote: item.text.slice(0, 120) })}
-                        >
-                          PDF 第 {item.page} 页{item.block ? ` · #${item.block}` : ''}
-                        </button>
-                      ) : (
-                        <small>{item.source || '选区'}</small>
-                      )}
+        <div className="lw-chat-body" onClickCapture={handleCitationClickCapture}>
+          <AgentConversation
+            key={sid}
+            session={{ id: sid, root: root || '' }}
+            workspaceOrigin={{
+              workspace: 'library',
+              module: 'paper',
+              label: 'Library · 论文',
+              entityId: id,
+              entityTitle: d?.card?.title || '',
+            }}
+            workspaceContext={{
+              workspace: 'library',
+              module: 'paper',
+              entityId: id,
+              entityTitle: d?.card?.title || '',
+              excerpts,
+            }}
+            contextStrip={
+              <>
+                <div className="acw-ctx-row">
+                  <span className="acw-ctx-tag">
+                    {tab === 'PDF' && d?.src?.pdf ? `PDF · p.${pdfPage}` : tab}
+                  </span>
+                  <span className="acw-ctx-text is-strong" title={d?.card?.title || '论文对话'}>
+                    {d?.card?.title || '正在读取论文…'}
+                  </span>
+                  <div className="acw-ctx-tools">
+                    <PromptPin id="paper.session" label="论文对话 Prompt" />
+                    <select
+                      className="acw-ctx-select"
+                      aria-label="论文划词模式"
+                      title="划词引用模式：自动跟随（1 段）或手动追加"
+                      value={quoteMode}
+                      onChange={(e) => changeQuoteMode(e.target.value)}
+                    >
+                      <option value="auto">划词: 跟随</option>
+                      <option value="manual">划词: 手动</option>
+                    </select>
+                  </div>
+                </div>
+                {followed?.text && (
+                  <div className="acw-ctx-subline" title={followed.text}>
+                    {followed.page ? (
                       <button
                         type="button"
-                        aria-label={'移除第 ' + (i + 1) + ' 段引用'}
-                        onClick={() => updateExcerpts(excerpts.filter((_, idx) => idx !== i))}
+                        className="acw-ctx-mini-btn"
+                        onClick={() =>
+                          jumpToPdf({
+                            page: followed.page,
+                            block: followed.block,
+                            quote: followed.text.slice(0, 120),
+                          })
+                        }
                       >
-                        移除
+                        第 {followed.page} 页
                       </button>
-                    </div>
-                    <blockquote>{item.text}</blockquote>
-                  </li>
-                ))}
-              </ol>
-              <button type="button" onClick={() => updateExcerpts([])}>
-                清空引用
-              </button>
-            </details>
-          )}
-          {quoteError && <small role="alert">{quoteError}</small>}
-          {d && (
-            <div className="rd-chat-prompts" role="toolbar" aria-label="论文阅读快捷指令">
-              <button
-                type="button"
-                disabled={actionDisabled || !!sendingPrompt}
-                title="直接在对话流中按科研导读框架精讲论文并附带可点击 PDF 引用"
-                onClick={() => sendChatPrompt('read')}
-              >
-                {sendingPrompt === 'read' ? '发送中…' : '论文导读'}
-              </button>
-              <PromptPin id="paper.chatRead" label="对话导读 Prompt" />
-              <button
-                type="button"
-                className={hasQuoteForChat ? 'rd-prompt-accent' : undefined}
-                disabled={actionDisabled || !!sendingPrompt || !hasQuoteForChat}
-                title={hasQuoteForChat ? '在对话流中精讲当前划选/引用的 PDF 片段' : '先在左侧 PDF 划词或追加引用后再解释'}
-                onClick={() => sendChatPrompt('explain')}
-              >
-                {sendingPrompt === 'explain' ? '发送中…' : '解释选区'}
-              </button>
-              <PromptPin id="paper.chatExplain" label="划词精讲 Prompt" />
-              <button
-                type="button"
-                disabled={actionDisabled || !!sendingPrompt}
-                title="在对话流中核验当前选区或核心主张并附带 PDF 引用"
-                onClick={() => sendChatPrompt('verify')}
-              >
-                核验依据
-              </button>
-              <span className="rd-prompt-sep" aria-hidden="true" />
-              <ActionButton
-                active={active?.kind === 'note' && active?.trigger === 'chat-note'}
-                busyAny={busyAny}
-                disabled={actionDisabled}
-                canceling={canceling}
-                label="总结笔记"
-                stopLabel="停止笔记"
-                onRun={() => run('note', '', { trigger: 'chat-note' })}
-                onCancel={cancel}
-              />
-              <PromptPin id="paper.note" label="笔记总结 Prompt" />
-              <ActionButton
-                active={active?.kind === 'impression' && active?.trigger === 'chat-impression'}
-                busyAny={busyAny}
-                disabled={actionDisabled}
-                canceling={canceling}
-                label="速览"
-                stopLabel="停止速览"
-                onRun={() => run('impression', '', { trigger: 'chat-impression' })}
-                onCancel={cancel}
-              />
-              <ActionButton
-                active={active?.kind === 'insight' && active?.trigger === 'chat-insight'}
-                busyAny={busyAny}
-                disabled={actionDisabled}
-                canceling={canceling}
-                label="提洞察"
-                stopLabel="停止提取"
-                onRun={() => run('insight', '', { trigger: 'chat-insight' })}
-                onCancel={cancel}
-              />
-            </div>
-          )}
-        </div>
-        <div className="lw-chat-body" onClickCapture={handleCitationClickCapture}>
-          {hold ? (
-            <SessionProvider session={hold}>{renderSlot('library.agent-chat', {})}</SessionProvider>
-          ) : (
-            <p>正在连接论文会话…</p>
-          )}
+                    ) : (
+                      <span className="acw-ctx-tag">选区</span>
+                    )}
+                    <span>
+                      {followed.text.slice(0, 96)}
+                      {followed.text.length > 96 ? '…' : ''}
+                    </span>
+                    <button
+                      type="button"
+                      className="acw-ctx-mini-btn"
+                      title="固定到手动引用列表"
+                      onClick={() => appendExcerpt(followed)}
+                    >
+                      固定
+                    </button>
+                  </div>
+                )}
+                {quoteError && (
+                  <span className="acw-ctx-alert" role="alert">
+                    {quoteError}
+                  </span>
+                )}
+              </>
+            }
+            excerpts={excerpts.map((item, idx) => ({
+              id: idx,
+              label: item.page ? `p.${item.page} · ${item.text.slice(0, 26)}` : item.text.slice(0, 32),
+              text: item.text,
+            }))}
+            onRemoveExcerpt={(idx) => updateExcerpts(excerpts.filter((_, i) => i !== idx))}
+            onClearExcerpts={() => updateExcerpts([])}
+            quickActions={
+              d
+                ? [
+                    {
+                      id: 'paper-read',
+                      label: sendingPrompt === 'read' ? '发送中…' : '论文导读',
+                      title: '直接在对话流中按科研导读框架精讲论文并附带可点击 PDF 引用',
+                      mode: 'callback',
+                      disabled: actionDisabled || !!sendingPrompt,
+                      onTrigger: () => sendChatPrompt('read'),
+                    },
+                    {
+                      id: 'paper-explain',
+                      label: sendingPrompt === 'explain' ? '发送中…' : '解释选区',
+                      title: hasQuoteForChat
+                        ? '在对话流中精讲当前划选/引用的 PDF 片段'
+                        : '先在左侧 PDF 划词或追加引用后再解释',
+                      mode: 'callback',
+                      tone: hasQuoteForChat ? 'accent' : 'default',
+                      disabled: actionDisabled || !!sendingPrompt || !hasQuoteForChat,
+                      onTrigger: () => sendChatPrompt('explain'),
+                    },
+                    {
+                      id: 'paper-verify',
+                      label: '核验依据',
+                      title: '在对话流中核验当前选区或核心主张并附带 PDF 引用',
+                      mode: 'callback',
+                      disabled: actionDisabled || !!sendingPrompt,
+                      onTrigger: () => sendChatPrompt('verify'),
+                    },
+                    {
+                      id: 'paper-note',
+                      label: active?.kind === 'note' && active?.trigger === 'chat-note' ? '停止笔记' : '总结笔记',
+                      title: '生成结构化论文阅读笔记',
+                      mode: 'callback',
+                      tone: active?.kind === 'note' && active?.trigger === 'chat-note' ? 'danger' : 'default',
+                      disabled:
+                        active?.kind === 'note' && active?.trigger === 'chat-note'
+                          ? canceling
+                          : actionDisabled || busyAny,
+                      onTrigger: () =>
+                        active?.kind === 'note' && active?.trigger === 'chat-note'
+                          ? cancel()
+                          : run('note', '', { trigger: 'chat-note' }),
+                    },
+                    {
+                      id: 'paper-impression',
+                      label:
+                        active?.kind === 'impression' && active?.trigger === 'chat-impression' ? '停止速览' : '速览',
+                      title: '生成 5 维 First Impression 速览卡',
+                      mode: 'callback',
+                      tone:
+                        active?.kind === 'impression' && active?.trigger === 'chat-impression' ? 'danger' : 'default',
+                      disabled:
+                        active?.kind === 'impression' && active?.trigger === 'chat-impression'
+                          ? canceling
+                          : actionDisabled || busyAny,
+                      onTrigger: () =>
+                        active?.kind === 'impression' && active?.trigger === 'chat-impression'
+                          ? cancel()
+                          : run('impression', '', { trigger: 'chat-impression' }),
+                    },
+                    {
+                      id: 'paper-insight',
+                      label: active?.kind === 'insight' && active?.trigger === 'chat-insight' ? '停止提取' : '提洞察',
+                      title: '提炼跨论文启发与方法洞察',
+                      mode: 'callback',
+                      tone: active?.kind === 'insight' && active?.trigger === 'chat-insight' ? 'danger' : 'default',
+                      disabled:
+                        active?.kind === 'insight' && active?.trigger === 'chat-insight'
+                          ? canceling
+                          : actionDisabled || busyAny,
+                      onTrigger: () =>
+                        active?.kind === 'insight' && active?.trigger === 'chat-insight'
+                          ? cancel()
+                          : run('insight', '', { trigger: 'chat-insight' }),
+                    },
+                  ]
+                : []
+            }
+            onTimelineLinkClick={(href) => {
+              const parsed = parseCitationHref(href)
+              if (!parsed) return false
+              jumpToPdf(parsed)
+              return true
+            }}
+          />
         </div>
       </PrimaryConversation>
     </>

@@ -119,7 +119,7 @@ test('PromptRegistry persists overrides, exposes injection maps, and discovers/r
   }
 
   // Global specs must never duplicate files that already live inside skills/.
-  assert.equal(initial.data.specs.length, 8)
+  assert.equal(initial.data.specs.length, 9)
   for (const spec of initial.data.specs) {
     assert.ok(!spec.path.startsWith('skills/'), `Spec ${spec.id} duplicates a skill file: ${spec.path}`)
   }

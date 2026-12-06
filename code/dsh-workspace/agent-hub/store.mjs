@@ -64,9 +64,10 @@ const DEFAULT_DATA = () => ({
   companionToken: '',
   consultHistory: [],
   preferences: {
-    defaultProviderId: 'codex',
+    defaultProviderId: 'dsh',
     defaultTargetId: 'local',
     defaultCwd: '',
+    detailMode: 'standard',
   },
 })
 

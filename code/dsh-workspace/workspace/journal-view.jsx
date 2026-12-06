@@ -1459,47 +1459,83 @@ export function JournalView({
         )}
       </main>
       <PrimaryConversation>
-        <div className="lw-context lw-context-compact jr-chat-context">
-          <div className="jr-context-top">
-            <span
-              className="jr-context-doc"
-              title={[space.shortLabel, doc?.group, doc?.title].filter(Boolean).join(' · ')}
-            >
-              {doc?.group && <small className="lw-context-tag">{doc.group}</small>}
-              <strong className="lw-context-title">{doc?.title}</strong>
-            </span>
-            <PromptPin id={space.chatPromptId} label={`${space.chatLabel} Prompt`} />
-            <QuoteControls {...controls} compact />
-          </div>
-          {followed && (
-            <div className="jr-live-quote lw-context-quote" title={followed}>
-              <small>选区 {followed.length}字</small>
-              <span>{followed}</span>
-            </div>
-          )}
-          {excerpts.length > 0 && <details className="jr-quotes" open={quotesOpen} onToggle={(e) => setQuotesOpen(e.currentTarget.open)}>
-            <summary>手动引用 {excerpts.length} 段 · {excerpts.reduce((n, item) => n + item.text.length, 0)} 字</summary>
-            <ol>
-              {excerpts.map((item, i) => <li key={item.id + '\n' + item.text}>
-                <div><small>{item.id.replace(/\.md$/, '')}</small>
-                  <button type="button" aria-label={'移除第 ' + (i + 1) + ' 段引用'}
-                    onClick={() => updateExcerpts(excerpts.filter((_, index) => index !== i))}>移除</button></div>
-                <blockquote>{item.text}</blockquote>
-              </li>)}
-            </ol>
-            <button type="button" onClick={() => updateExcerpts([])}>清空引用</button>
-          </details>}
-          {quoteError && <small role="alert">{quoteError}</small>}
-          {syncError ? <small role="alert">引用同步失败 · {syncError}{' '}
-            <button type="button" onClick={() => setSyncAttempt((n) => n + 1)}>重试同步</button></small>
-            : docId && !contextReady && <small role="status">正在同步上下文…</small>}
-        </div>
-        {view?.root && (
+        {view?.root ? (
           <AgentConversation
             key={chat}
-            {...{ session, ctx, SessionProvider, renderSlot }}
+            session={session}
             pendingContext={!contextReady || !!syncError}
+            workspaceOrigin={{
+              workspace: 'library',
+              module: space.id === 'notes' ? 'notes' : 'journal',
+              label: space.id === 'notes' ? 'Library · 笔记' : 'Library · 日志',
+              entityId: docId || '',
+              entityTitle: doc?.title || space.shortLabel,
+            }}
+            workspaceContext={{
+              workspace: 'library',
+              module: space.id === 'notes' ? 'notes' : 'journal',
+              entityId: docId || '',
+              entityTitle: doc?.title || space.shortLabel,
+            }}
+            contextStrip={
+              <>
+                <div className="acw-ctx-row">
+                  <span className="acw-ctx-tag">{doc?.group || space.shortLabel}</span>
+                  <span
+                    className="acw-ctx-text is-strong"
+                    title={[space.shortLabel, doc?.group, doc?.title].filter(Boolean).join(' · ')}
+                  >
+                    {doc?.title || `选择一篇${space.itemLabel}即可对话`}
+                  </span>
+                  <div className="acw-ctx-tools">
+                    <PromptPin id={space.chatPromptId} label={`${space.chatLabel} Prompt`} />
+                    <QuoteControls {...controls} compact />
+                  </div>
+                </div>
+                {followed && (
+                  <div className="acw-ctx-subline" title={followed}>
+                    <span className="acw-ctx-tag">选区 {followed.length}字</span>
+                    <span>{followed}</span>
+                  </div>
+                )}
+                {quoteError && (
+                  <span className="acw-ctx-alert" role="alert">
+                    {quoteError}
+                  </span>
+                )}
+                {syncError ? (
+                  <span className="acw-ctx-alert" role="alert">
+                    引用同步失败 · {syncError}
+                    <button
+                      type="button"
+                      className="acw-ctx-mini-btn"
+                      onClick={() => setSyncAttempt((n) => n + 1)}
+                    >
+                      重试同步
+                    </button>
+                  </span>
+                ) : (
+                  docId &&
+                  !contextReady && (
+                    <span className="acw-ctx-status" role="status">
+                      正在同步上下文…
+                    </span>
+                  )
+                )}
+              </>
+            }
+            excerpts={excerpts.map((item, idx) => ({
+              id: idx,
+              label: `${item.id.replace(/\.md$/, '')} · ${item.text.slice(0, 22)}`,
+              text: item.text,
+            }))}
+            onRemoveExcerpt={(idx) => updateExcerpts(excerpts.filter((_, index) => index !== idx))}
+            onClearExcerpts={() => updateExcerpts([])}
           />
+        ) : (
+          <p className="acw-loading" role="status">
+            正在连接{space.chatLabel}…
+          </p>
         )}
       </PrimaryConversation>
     </>

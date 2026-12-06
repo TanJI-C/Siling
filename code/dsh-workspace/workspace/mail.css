@@ -109,6 +109,11 @@
   display: flex;
   flex-direction: row;
   overflow: hidden;
+  transition: margin-right 140ms ease;
+}
+
+.mail-root[data-acw-docked='true'] > .mail-body {
+  margin-right: calc(var(--acw-dock-width, 440px) + 5px);
 }
 
 .mail-resize-handle {

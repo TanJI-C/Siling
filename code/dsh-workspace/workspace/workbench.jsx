@@ -86,23 +86,35 @@ export function SettingsIcon({ size = 14 }) {
   )
 }
 
-export function WorkspaceSwitcher({ active, onOrdinary, onLibrary, onAgents, onMail, onPersonal, mailUnread = 0, compact = false }) {
+export function WorkspaceSwitcher({
+  active,
+  onOrdinary,
+  onLibrary,
+  onAgents,
+  onMail,
+  onPersonal,
+  mailUnread = 0,
+  compact = false,
+  showOrdinary = false,
+}) {
   return (
     <div
       className={'lw-ws-switch' + (compact ? ' lw-ws-switch-compact' : '')}
       role="group"
       aria-label="切换工作区"
     >
-      <button
-        type="button"
-        className="lw-ws-option"
-        aria-pressed={active === 'ordinary'}
-        title="切换到普通工作区（DSH 原生对话与侧栏）"
-        onClick={active === 'ordinary' ? undefined : onOrdinary}
-      >
-        <WorkspaceIcon kind="ordinary" size={13} />
-        <span>普通对话</span>
-      </button>
+      {onAgents && (
+        <button
+          type="button"
+          className="lw-ws-option"
+          aria-pressed={active === 'agents'}
+          title="切换到 Agent 工作台（主底座：DSH 内置 / Codex / Antigravity 统一会话与配置）"
+          onClick={active === 'agents' ? undefined : onAgents}
+        >
+          <WorkspaceIcon kind="agents" size={13} />
+          <span>Agent 工作台</span>
+        </button>
+      )}
       <button
         type="button"
         className="lw-ws-option"
@@ -113,16 +125,16 @@ export function WorkspaceSwitcher({ active, onOrdinary, onLibrary, onAgents, onM
         <WorkspaceIcon kind="library" size={13} />
         <span>Library</span>
       </button>
-      {onAgents && (
+      {onPersonal && (
         <button
           type="button"
           className="lw-ws-option"
-          aria-pressed={active === 'agents'}
-          title="切换到 Unified Agent Workspace（统一多 Agent 运行时工作台）"
-          onClick={active === 'agents' ? undefined : onAgents}
+          aria-pressed={active === 'personal'}
+          title="切换到个人管家工作区（日程、承诺、订阅、生活事务与目标防偏航）"
+          onClick={active === 'personal' ? undefined : onPersonal}
         >
-          <WorkspaceIcon kind="agents" size={13} />
-          <span>Agent 工作台</span>
+          <WorkspaceIcon kind="personal" size={13} />
+          <span>个人管家</span>
         </button>
       )}
       {onMail && (
@@ -130,23 +142,23 @@ export function WorkspaceSwitcher({ active, onOrdinary, onLibrary, onAgents, onM
           type="button"
           className="lw-ws-option"
           aria-pressed={active === 'mail'}
-          title="切换到邮件工作台（多邮箱聚合 + Agent Chat Native）"
+          title="切换到邮件工作台（多邮箱聚合 + 统一 Agent Chat 浮窗）"
           onClick={active === 'mail' ? undefined : onMail}
         >
           <WorkspaceIcon kind="mail" size={13} />
           <span>邮件{mailUnread > 0 ? ` (${mailUnread > 99 ? '99+' : mailUnread})` : ''}</span>
         </button>
       )}
-      {onPersonal && (
+      {showOrdinary && onOrdinary && (
         <button
           type="button"
           className="lw-ws-option"
-          aria-pressed={active === 'personal'}
-          title="切换到个人管理工作区（日程、承诺、订阅、生活事务与目标防偏航）"
-          onClick={active === 'personal' ? undefined : onPersonal}
+          aria-pressed={active === 'ordinary'}
+          title="切换到原始 DSH 界面"
+          onClick={active === 'ordinary' ? undefined : onOrdinary}
         >
-          <WorkspaceIcon kind="personal" size={13} />
-          <span>个人管理</span>
+          <WorkspaceIcon kind="ordinary" size={13} />
+          <span>普通对话</span>
         </button>
       )}
     </div>

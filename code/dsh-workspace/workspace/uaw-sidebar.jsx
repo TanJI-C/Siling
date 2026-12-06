@@ -20,6 +20,7 @@ import { createPortal } from 'react-dom'
 import { formatRelativeTime, uawRpc } from './uaw-api.mjs'
 import { UawContextMenu } from './uaw-context-menu.jsx'
 import { SettingsIcon } from './workbench.jsx'
+import { formatWorkspaceOriginBadge } from '../agent-chat-window/contract.mjs'
 import {
   ArchiveIcon,
   BellIcon,
@@ -1240,7 +1241,19 @@ export function UawSidebar({
         return false
       }
       if (q) {
-        const hay = [s.title, s.preview, s.cwd, s.providerId, s.gitInfo?.branch, s.targetId]
+        const hay = [
+          s.title,
+          s.preview,
+          s.cwd,
+          s.providerId,
+          s.gitInfo?.branch,
+          s.targetId,
+          s.workspaceOrigin?.workspace,
+          s.workspaceOrigin?.module,
+          s.workspaceOrigin?.label,
+          s.workspaceOrigin?.entityTitle,
+          ...(s.tags || []),
+        ]
           .filter(Boolean)
           .join(' ')
           .toLowerCase()
@@ -1999,6 +2012,14 @@ export function UawSidebar({
                   <PinIcon size={11} className="uaw-pin-ic is-pinned" />
                 </span>
               )}
+              {s.workspaceOrigin && (() => {
+                const ob = formatWorkspaceOriginBadge(s.workspaceOrigin)
+                return ob ? (
+                  <span className={`uaw-origin-badge is-${ob.tone}`} title={`工作区来源：${ob.label}`}>
+                    {ob.label}
+                  </span>
+                ) : null
+              })()}
               {agentFilter === 'all' && !isChildSubtopic && <span className={'uaw-session-badge' + (isChatGpt ? ' is-gpt' : '')}>{badge}</span>}
               <span className="uaw-session-time">{formatRelativeTime(s.updatedAt || s.createdAt)}</span>
             </span>

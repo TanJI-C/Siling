@@ -1056,7 +1056,7 @@ export const PROMPT_DEFINITIONS = [
       screen: 'personal',
       screenLabel: '个人管理工作区',
       triggerLabel: '右下角「个人管家」及工作区预设',
-      triggerLocation: '顶部三向切换「个人管理」→ 右下角持久 Agent Chat 窗口（「个人管家」标签与预设快捷按钮）',
+      triggerLocation: '顶栏「个人管家」→ 统一 Agent Chat 浮窗插件（「个人管家」标签与预设快捷按钮）',
       assembly: [
         { kind: 'prompt', label: '本条 Prompt 指令', detail: '随手记批量拆解、Proposal 人工确认机制与目标防偏航体检规范' },
         { kind: 'context', label: '个人管理实时快照', detail: '今日日程/聚焦、收件箱、承诺雷达、订阅续费、目标停滞与 Library 活跃度' },
@@ -1111,7 +1111,13 @@ export const SPEC_DOCUMENTS = [
     id: 'spec:personal-manager',
     name: '个人管理工作区设计规范',
     path: 'docs/PERSONAL_MANAGER_DESIGN.md',
-    description: '共用 DSH 底座的日程、承诺追踪、生活事务、账户订阅、ToDoList 与目标防偏航设计原则与数据边界。',
+    description: '共用 Agent 底座的日程、承诺追踪、生活事务、账户订阅、ToDoList 与目标防偏航设计原则与数据边界。',
+  },
+  {
+    id: 'spec:agent-base',
+    name: 'Agent 底座与工作区浮窗插件规范',
+    path: 'docs/AGENT_BASE_WORKSPACE_SPEC.md',
+    description: '以 Agent 工作台（AgentHub）为核心底座，封装 DSH/Codex/Antigravity 统一运行时、workspaceOrigin 归属徽章及可复用 AgentChatWindowPlugin 契约的唯一权威规范。',
   },
   {
     id: 'spec:agents',

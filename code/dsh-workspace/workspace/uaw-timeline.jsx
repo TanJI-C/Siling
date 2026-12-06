@@ -974,7 +974,9 @@ export function UawTimeline({
   providerMeta,
   detailMode = 'standard',
   pendingRequests = [],
+  compact = false,
   onOpenFile,
+  onLinkClick,
   onJumpSession,
   onOpenHandoff,
   onBranchTurn,
@@ -1162,9 +1164,19 @@ export function UawTimeline({
       ? session.branchedFrom.inheritedTurnCount - 1
       : -1
 
+  const handleContainerClick = (e) => {
+    if (!onLinkClick) return
+    const link = e.target?.closest?.('a[href]')
+    if (!link) return
+    const href = link.getAttribute('href') || ''
+    if (href && onLinkClick(href, e) === true) {
+      e.preventDefault()
+      e.stopPropagation()
+    }
+  }
   return (
-    <div className="uaw-timeline-wrap">
-      <div className="uaw-timeline" ref={containerRef} onScroll={handleScroll}>
+    <div className={'uaw-timeline-wrap' + (compact ? ' is-compact' : '')}>
+      <div className="uaw-timeline" ref={containerRef} onScroll={handleScroll} onClick={handleContainerClick}>
         <div className="uaw-timeline-inner">
           {(session?.providerId === 'chatgpt-web' || session?.webCompanion || session?.readOnly) && (
             <div className="uaw-web-companion-banner" data-uaw-web-companion-banner>

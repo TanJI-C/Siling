@@ -1,0 +1,247 @@
+---
+type: design_spec
+title: "Agent Base & Workspace Chat Plugin Architecture Specification"
+topics:
+  - unified-agent-workspace
+  - workspace-architecture
+  - agent-chat-plugin
+tags:
+  - architecture
+  - specification
+  - agent-hub
+  - workspace-plugin
+  - dsh-provider
+research_problems:
+  - "How to center the entire multi-workspace application around AgentHub (Agent 工作台) as the single base while supporting Library, Personal Manager, Mail, and future workspaces cleanly"
+  - "How to unify floating/docked Agent Chat windows, session tracking, and model/mode/permission settings across all workspaces via a reusable plugin contract"
+retrieval_summary: "Authoritative architectural specification defining Agent 工作台 (AgentHub) as the primary platform base, DSH as a standard AgentHub runtime plugin alongside Codex and Antigravity, workspaceOrigin session provenance under the Library project, the reusable Agent Chat Window Plugin contract, unified mode/model/permission settings, and cross-runtime context/proposal bridging."
+retrieval_keywords:
+  - AgentHub
+  - DshProvider
+  - AgentChatWindowPlugin
+  - workspaceOrigin
+  - WorkspaceAdapter
+  - PermissionPicker
+  - ModelEffortPicker
+retrieval_questions:
+  - "How are Library, Personal Manager, and Mail sessions appended to Agent 工作台?"
+  - "How does a new workspace integrate the reusable floating/docked Agent Chat Window plugin?"
+  - "How do DSH, Codex, and Antigravity share one settings/mode/permission system and workspace context bridge?"
+---
+
+# Agent Base & Workspace Chat Plugin Architecture Specification
+
+> **Status**: Authoritative Single Source of Truth (SSOT) for the Agent-Base Refactor  
+> **Scope**: `code/dsh-workspace/` (`agent-hub/`, `agent-plugins/`, `agent-chat-window/`, `workspace/`, `mail-hub/`)  
+> **Non-Goal**: Patching `code/deepseek-harness/` submodule (zero-intrusion Cordis plugin architecture remains mandatory; see ADR-001 in [UNIFIED_AGENT_WORKSPACE_DESIGN.md](UNIFIED_AGENT_WORKSPACE_DESIGN.md)).
+
+---
+
+## 1. Platform Topology: Agent Base + Extra Workspaces
+
+The application is organized into **4 clean architectural layers**:
+
+```mermaid
+flowchart TB
+  subgraph L4["Layer 4: Extra Domain Workspaces (on top of Agent Base)"]
+    W1["Library (#workspace=library)\n论文 / 日志 / 笔记 / 资讯 / 剪藏 / 会议 / 调研 / Prompt"]
+    W2["个人管家 (#workspace=personal)\n今日 / 事项承诺 / 订阅生活 / 目标防偏航"]
+    W3["邮件 (#workspace=mail)\n多账号收件箱 / 线程阅读 / 草稿 / 分诊提案"]
+  end
+
+  subgraph L3["Layer 3: Reusable Agent Chat Window Plugin (agent-chat-window/)"]
+    WIN["WindowFrame (浮窗移动 / 8向缩放 / 最小化 / 右侧自动吸附停靠 / 最大化 / 跨工作区尺寸同步)"]
+    ENG["ChatSessionView (复用 UawTimeline + UawComposer + ModelEffortPicker + PermissionPicker + 全局同步 RuntimePicker)"]
+    QA["QuickActionsBar (各工作区声明式快捷按钮: send / prefill / callback)"]
+    DRW["Left Attached Session Sub-Window (主窗尺寸不变，左侧附着 268px 会话子窗口 + 跳转 Agent 工作台 ↗)"]
+  end
+
+  subgraph L2["Layer 2: Primary Base — Agent 工作台 (#workspace=agents)"]
+    UAW["UnifiedAgentWorkspace (主入口 / 项目目录树 + 来源徽章 / Git & Files Inspector / 跨 Agent Handoff / 统一设置中心)"]
+    HUB["AgentHub (ctx.agentHub · /api/uaw.rpc · /api/uaw.events SSE · UawStore · WorkspaceBridge)"]
+  end
+
+  subgraph L1["Layer 1: Pluggable Agent Runtimes (agent-plugins/*)"]
+    P1["dsh (DSH 内置 Agent · 原生 Cordis 工具 & 上下文)"]
+    P2["codex (Codex CLI · JSON-RPC 2.0 / SSH / WS)"]
+    P3["antigravity (Antigravity CLI · ACP JSON-RPC 2.0 / SSH)"]
+  end
+
+  W1 & W2 & W3 --> L3
+  L3 --> HUB
+  UAW --> HUB
+  HUB --> P1 & P2 & P3
+```
+
+### 1.1 Top-Bar Navigation Contract
+- **Unified Height**: Every workspace header is strictly `44px` (`--lw-topbar-height: 44px`).
+- **Primary Workspace Order (`WorkspaceSwitcher`)**:
+  1. **`Agent 工作台`** (`#workspace=agents`) — **Default entry** when no previous workspace is stored.
+  2. **`Library`** (`#workspace=library`)
+  3. **`个人管家`** (`#workspace=personal`)
+  4. **`邮件`** (`#workspace=mail`)
+- **Retirement of Separate 「普通对话」 Tab**:
+  - Everyday standalone chat is now served natively inside **`Agent 工作台`** via the built-in `dsh` runtime (alongside `codex` and `antigravity`).
+  - `?workspace=ordinary` remains an explicit URL escape hatch if needed for debugging DSH's native view, and DSH global model/API-key settings remain directly reachable via `openDshSettings(ctx)` inside the unified settings center (`UawSettingsModal`) and workspace gear actions.
+
+---
+
+## 2. Unified Agent Runtime Base (`agent-hub` + `agent-plugins/dsh`)
+
+### 2.1 DSH as a First-Class `AgentHub` Runtime Plugin
+- **Location**: `code/dsh-workspace/agent-plugins/dsh/index.mjs`
+- **Cordis Plugin**: `name = 'unified-agent-dsh'`, `inject = ['agentHub', 'sessions', 'agents', 'sessionController', 'sessionQuery', 'sessionProjections', 'workspaceRegistry', 'llm', 'agentDefaultModel', 'permissionPresets', 'commands']`
+- **Provider ID**: `'dsh'` (`badge: 'DSH'`, `name: 'DSH 内置'`, `protocol: 'dsh-host/cordis-inprocess'`)
+- **Capabilities**:
+  - `sessionList: true`, `sessionResume: true`, `sessionFork: true`, `sessionRename: 'native'`, `sessionArchive: 'native'`, `sessionCompact: true`
+  - `streaming: true`, `interrupt: true`, `steerWhileRunning: true`
+  - `interactiveApproval: true`, `userInputRequests: true`
+  - `reasoningStream: true`, `toolCallStream: true`, `diffView: true`, `planView: true`
+  - `imageAttachments: true`, `fileReferences: true`
+  - `modelSelection: true`, `reasoningEffortSelection: true`, `executionModeSelection: true`, `sandboxSelection: true`
+  - `slashCommands: true`, `accountStatus: true`
+  - `remoteSsh: false`, `remoteWs: false`, `quotaTracking: false`
+- **Exact Session ID Preservation**:
+  - `createSession({ sessionId, cwd, model, effort, mode, sandbox, title })` passes optional `sessionId` directly to `ctx.sessionController.create({ sessionId, cwd })`.
+  - This guarantees all existing domain session IDs (`library-paper-*`, `library-journal-*`, `library-notes-*`, `library-clip-*`, `library-meeting-*`, `library-news-*`, `library-survey-*`, `library-personal-*`, `library-mail-global-*`, `library-mail-thread-*`, `library-add-*`, `library-organize-*`, `library-search-*`) continue to trigger every existing DSH Cordis tool and `ctx.systemPrompt.context` with **zero regression**.
+- **Composite Model ID Format**:
+  - DSH models belong to configurable LLM providers (`provider` + `model`). `DshProvider` encodes model IDs as `${provider}::${model}` in `ModelOption.id` (displaying `model.name` as label and `group.name` as description) and decodes back to `{ provider, model, reasoningEffort }` when calling `ctx.sessionController.selectModel` / `ctx.agentDefaultModel.saveSelection`.
+- **Unified Permission & Mode Axis**:
+  - `sandboxes`: `read-only`, `workspace-write`, `danger-full-access` (from `ctx.permissionPresets.catalog()`).
+  - `modes`: `on-request` (`按需审批`), `plan` (`Plan 规划模式`, toggles `/plan` via `ctx.commands.execute`), `never` (`自动免审批`).
+  - Integrates seamlessly with UAW's existing `PermissionPicker` 4 quick presets + independent sandbox/approval controls.
+- **Live Streaming & History Normalization**:
+  - Subscribes globally (`{ global: true }`) to `agent/assistant-stream`, `session/event`, `agent/status`, `agent/error`, `approval/request` (`{ prepend: true }`), and `user-questions/request` (`{ prepend: true }`).
+  - Reconstructs identical `Turn[]` + 10 standard UAW `TimelineItem` types (`user_message`, `assistant_message`, `reasoning`, `command_execution`, `file_change`, `tool_call`, `web_search`, `plan`, `image_output`, `system_notice`) for both live streams and historical `ctx.sessionQuery.observeSession()` loads.
+  - Because `DshProvider` observes all DSH sessions globally, even structured background actions (e.g., Library `paper.note`, `paper.impression`, `survey.report`) automatically stream live into both the floating `AgentChatWindow` and `Agent 工作台`.
+
+---
+
+## 3. Session Provenance & Appending to `Agent 工作台`
+
+### 3.1 `workspaceOrigin` Contract
+Every session created or used from an extra workspace carries structured `workspaceOrigin` metadata persisted in `UawStore` (`$DSH_HOME/uaw/store.json`):
+
+```ts
+export interface WorkspaceOrigin {
+  workspace: 'library' | 'personal' | 'mail' // extensible string id
+  module?: string      // e.g. 'paper' | 'catalog' | 'journal' | 'notes' | 'clip' | 'meeting' | 'news' | 'survey' | 'add' | 'organize' | 'search' | 'general' | 'personal' | 'personal-general' | 'mail-thread' | 'mail-global'
+  label: string        // concise UI badge label, e.g. 'Library · 论文', '个人管家', '邮件'
+  entityId?: string    // e.g. paperId, threadId, basketId, meetingId, surveyId
+  entityTitle?: string // human-readable item title
+}
+```
+
+### 3.2 Automatic Appending & Project Grouping Rules
+1. **Unified Project Placement**: All sessions created in `Library`, `个人管家`, and `邮件` MUST set `cwd = libraryRoot`. Consequently, in `Agent 工作台` they automatically appear inside the existing **`Library` project directory group** (no separate top-level workspace tree fragmentation).
+2. **Origin Badge Display**: Any session carrying `workspaceOrigin` displays a compact, color-toned origin badge (e.g. `Library · 论文`, `个人管家`, `邮件`) on the sidebar row and active session header in `Agent 工作台`, and is searchable by its workspace/module label.
+3. **Zero-Migration Historical Inference**: `agent-hub/contract.mjs` exports `inferWorkspaceOrigin(nativeSessionId)` which deterministically infers `workspaceOrigin` for pre-existing `library-*` DSH sessions so legacy history immediately shows accurate origin badges without requiring a store migration.
+4. **Scoped In-Window Drawer + Jump to Base**:
+   - Inside an extra workspace's floating `AgentChatWindow`, the session drawer filters to sessions matching `workspaceOrigin.workspace === workspaceId` (with optional sub-scope toggle for the current entity/module vs. all sessions in that workspace).
+   - Every floating chat window provides a one-click **「在 Agent 工作台打开 ↗」** action that switches to `#workspace=agents` and focuses the exact same `sessionKey` (unlocking Git/Files Inspector, cross-agent Handoff, full-width timeline, and multi-thread comparison).
+
+---
+
+## 4. Reusable Agent Chat Window Plugin (`code/dsh-workspace/agent-chat-window/`)
+
+### 4.1 Strict Separation of Responsibilities
+Extra workspaces (`Library`, `个人管家`, `邮件`, and future workspaces) **MUST NOT** implement their own floating windows, resize handles, snap-to-dock logic, composer cards, model/permission pickers, or DSH `conversation.content` embeds.
+
+Instead, every extra workspace registers with **`AgentChatWindowPlugin`** under `code/dsh-workspace/agent-chat-window/`:
+
+| File | Responsibility |
+| :--- | :--- |
+| `contract.mjs` | Declarative plugin schema (`normalizeWorkspaceChatConfig`, `normalizeQuickAction`, `WORKSPACE_BADGE_TONES`), shared runtime/detailMode pub-sub (`readSharedRuntime`/`writeSharedRuntime`/`subscribeSharedRuntime`), and default persistence keys |
+| `window-frame.jsx` | Reusable window chrome: floating drag-move, 8-way resize, viewport clamping, right-edge snap-to-dock preview & commit, left-drag detach, docked splitter drag, minimize to bottom-right pill, maximize/restore, keyboard support, **left attached session sub-window**, and cross-workspace singleton geometry (`open`, `mode`, `dockWidth`, `floatRect`, `drawerOpen`) |
+| `chat-session-view.jsx` | Embedded UAW chat core: connects to `uaw-api.mjs` SSE + RPC, enforces the **Canonical 6-Band Vertical Layout**, renders `UawTimeline` + `UawComposer` (`ModelEffortPicker`, `PermissionPicker`, Runtime Picker `DSH / Codex / Antigravity`, `@files`, `/` commands, uploads, `ApprovalDock`, Steer/Stop) |
+| `workspace-session-drawer.jsx` | Scoped `AgentHub` session list rendered inside the **Left Attached Session Sub-Window**: search, scope toggle (`全部 <工作区>` / `仅当前上下文`), runtime & origin badges, pin/rename/archive, `+ 新建`, and one-click jump to `Agent 工作台` |
+| `quick-actions-bar.jsx` | Declarative per-workspace quick action chips supporting `'send'` (auto-send prompt), `'prefill'` (fill composer for review/paste), and `'callback'` (custom structured action such as `paper.note` / `survey.report`) |
+| `AgentChatWindowPlugin.jsx` | `<AgentChatWindowProvider>` + `<AgentChatWindow>` + `useAgentChatWindow()` hook exposing imperative helpers (`open`, `close`, `focus`, `selectTab`, `sendPrompt`, `prefillComposer`, `createSession`, `selectSession`, `switchRuntime`, `openInAgentBase`) |
+| `agent-chat-window.css` | Self-contained styles for window chrome, left attached sub-window, canonical `.acw-ctx-*` context strip, snap preview, quick actions, runtime switcher, and compact embedded UAW timeline/composer (built into `workspace/client.js` via `build.mjs`) |
+
+### 4.2 Canonical 6-Band Vertical Layout Contract (All Workspaces & All Modes)
+Every Agent Chat window across **every workspace** (`Library`, `个人管家`, `邮件`, and future workspaces) and **every internal mode/tab** (`论文库对话`, `论文对话`, `日志/笔记`, `剪藏`, `会议`, `资讯`, `调研`, `自由对话`, `新增待读`, `整理笔记`, `个人管家`, `当前邮件`, `全邮箱助手`) MUST strictly follow one identical 6-band top-to-bottom layout:
+
+1. **Band 1 — Window Header (`.acw-header`, fixed `40px` height)**:
+   - Left: single `[≡]` toggle button for the Left Attached Session Sub-Window (NEVER a duplicate `+` button) + status dot + workspace assistant title.
+   - Center: segmented mode tabs (`.acw-tabs`).
+   - Right: `[停靠/浮窗]` `[最大化]` `[最小化]`.
+2. **Band 2 — Runtime & Action Strip (`.acw-runtime-strip`, `36px`, single row)**:
+   - Left: shared runtime pills (`Codex` / `Antigravity` / `DSH`), synchronized globally across all workspaces.
+   - Right: workspace origin badge (`.acw-origin-tag`) + **single canonical `[+]` new-session button** + `[↗]` open in Agent 工作台 + `[⚙]` settings.
+3. **Band 3 — Unified Context Strip (`.acw-context-strip`, `≥34px`)**:
+   - ALWAYS placed **below** Band 2 (never above the runtime strip), using `.acw-ctx-row` (`<span class="acw-ctx-tag">` + `<span class="acw-ctx-text">` + optional `.acw-ctx-tools` for `<PromptPin>` / quote-mode select / count).
+   - MUST NOT contain a duplicate `新建会话` text button.
+4. **Band 4 — Conditional Excerpts / Config Hint / Error Banner**:
+   - `.acw-excerpts-bar` (pinned PDF/Journal/Mail quotes), `.acw-config-hint`, `.acw-error-banner`.
+5. **Band 5 — Shared Timeline (`.acw-timeline-area`)**:
+   - Compact `UawTimeline`.
+6. **Band 6 — Bottom Composer Dock (`.acw-composer-dock`)**:
+   - Declarative `QuickActionsBar` (all per-workspace & per-mode quick action chips live here — never above the runtime strip) + compact `UawComposer`.
+
+### 4.3 Left Attached Session Sub-Window Contract
+- Clicking `[≡]` opens a dedicated sibling `<aside class="acw-side-subwindow">` (`268px` wide, `8px` gap) attached directly to the **LEFT** edge of the Agent Chat window.
+- **Invariant**: Opening or closing the left sub-window MUST keep the main Agent Chat window's bounding rect `(x, y, width, height)` in floating mode and `dockWidth` in docked mode **100% unchanged**.
+- In floating mode, the sub-window matches the main window's exact `top`, `height`, `40px` header alignment, and `16px` border radius, moving in lockstep during drag/resize. (If dragged flush against the viewport left edge with `< 210px` room, it cleanly repositions without overlapping.)
+- In maximized mode, it splits inside `.acw-stage.is-split` as a `268px` left column beside the conversation pane.
+- Selecting a session or creating a new session keeps the sub-window open for rapid side-by-side browsing until dismissed via `[≡]` or `✕`.
+
+### 4.4 Declarative Registration API (Checklist for Future Workspaces)
+To add a new extra workspace on top of Agent Base:
+1. Register the workspace view and topbar entry in `workspace/workbench.jsx` & `workspace/client.jsx` (44px `.lw-top` header).
+2. Add its `workspaceOrigin` tone/label metadata to `agent-chat-window/contract.mjs` & `agent-hub/contract.mjs`.
+3. Optionally register a host-side adapter with `ctx.agentHub.registerWorkspaceAdapter(workspaceId, { getContext, executeAction })` so external runtimes (`codex`, `antigravity`) receive live context and can trigger proposals/drafts.
+4. Mount `<AgentChatWindow>` (or register via `useAgentChatWindow()`) passing declarative config:
+   - `workspaceId`: `'library' | 'personal' | 'mail' | '<new>'`
+   - `titleLabel`: Window/launcher label (e.g., `'研究助手'`, `'个人管家'`, `'邮件助手'`)
+   - `cwd`: `libraryRoot`
+   - `tabs`: `[{ id, label, sessionKey?, nativeSessionId?, workspaceOrigin, defaultProviderId?, allowRuntimeSwitch?, quickActions?, contextStrip? }]`
+   - `quickActions`: `[{ id, label, title?, mode: 'send' | 'prefill' | 'callback', prompt?, onTrigger? }]`
+   - `excerpts`: optional pinned selection/quote chips with remove/clear callbacks
+   - `onBeforeSend`: optional async context-sync hook before dispatching a turn
+   - `onTimelineLinkClick`: optional link interceptor (e.g. `https://pdf.local/cite?p=X&b=Y` in Library PDF reader)
+   - `onOpenInAgentBase(sessionKey)`: switches to `Agent 工作台` and selects `sessionKey`
+
+---
+
+## 5. Unified Configuration & Mode Synchronization
+
+All Agent Chat surfaces (`Agent 工作台` + every `AgentChatWindowPlugin` instance) share **one single configuration layer**:
+
+| Setting | Source of Truth | Shared UI Control | Scope |
+| :--- | :--- | :--- | :--- |
+| **Runtime** (`dsh` / `codex` / `antigravity`) | `localStorage['acw.preferredRuntime.v1']` + `acw:runtime-changed` event + `UawStore.preferences.defaultProviderId` | Runtime Pills in Band 2 & Agent Base Hero | **Synchronized live across ALL workspaces & modes** (explicitly opened history rows retain their session's own runtime until switched) |
+| **Window Size & Layout** (`open`, `mode`, `floatRect`, `dockWidth`, `drawerOpen`) | Module singleton `sharedState` in `window-frame.jsx` + `localStorage['acw.floatRect.v1' \| 'acw.dockWidth.v1']` | Drag / 8-edge resize / snap-to-dock / `[≡]` toggle | **Shared identically across Library, 个人管家, 邮件, and keep-alive workspaces** |
+| **Model & Reasoning Effort** | Active provider `getConfig` / `updateConfig` (`config.update` RPC) | `ModelEffortPicker` (unified model list + stepped effort slider) | Synced bidirectionally with provider & persisted |
+| **Sandbox & Execution / Plan Mode** | Active provider `getConfig` / `updateConfig` (`sandbox`, `mode`) | `PermissionPicker` (4 quick presets + Sandbox & Approval/Plan pills) | Synced bidirectionally with provider & persisted |
+| **Timeline Detail Mode** (`compact`/`standard`/`detailed`/`verbose`) | `localStorage['uaw.timeline.detailMode.v1']` + `UawStore.preferences.detailMode` | Settings Modal + Header menu | Synchronized live across Agent Base & all workspace chat windows via custom event |
+| **Settings Modal** | `UawSettingsModal` + `openDshSettings(ctx)` bridge | Topbar gear button opens unified `UawSettingsModal`, which includes a direct **「配置 DSH 模型与 API Key」** entry to open DSH's provider/account modal | Consistent across all workspaces |
+
+---
+
+## 6. Cross-Runtime Workspace Context & Action Bridge
+
+When a user switches the Agent Chat Window inside `Library`, `个人管家`, or `邮件` to an external runtime (`codex` or `antigravity`):
+1. **`AgentHub` Workspace Adapter Registry** (`ctx.agentHub.registerWorkspaceAdapter(workspaceId, adapter)`):
+   - `getContext({ module, entityId, sessionId, extra })` returns `{ label, summaryText, promptGuide, cliHint }`.
+   - `executeAction({ action, args, sessionId })` executes a domain action (e.g. `personal.propose`, `personal.capture`, `mail.create_draft`, `mail.propose_triage`, `clip.propose`, `meeting.propose`, `journal.propose`) with full human-confirmation safety gates (never bypassing confirm/review!).
+2. **Automatic Context Envelope**:
+   - On `turns.send` for non-`dsh` providers, if `workspaceOrigin` or `workspaceContext` is present, `AgentHub` resolves the live adapter context and attaches a concise, structured `<workspace_context>` block (respecting untrusted-content fencing for Mail!) plus bridge CLI invocation instructions.
+   - For the `dsh` provider, `AgentHub` skips redundant text injection because DSH's native `ctx.systemPrompt.context` and in-process Cordis tools are already active on the exact `nativeSessionId`.
+3. **Loopback Bridge CLI (`agent-hub/workspace-bridge-cli.mjs`)**:
+   - `AgentHub` exposes a localhost-only loopback bridge endpoint (`POST /api/uaw.workspace-bridge` authenticated with a per-process ephemeral bearer token passed via env / bridge config file with `0o600` permissions) so Codex and Antigravity can invoke registered workspace adapters (`context`, `search`, `propose`, `create_draft`, etc.) and surface the exact same Proposal Cards and Draft Editors in the browser UI.
+
+---
+
+## 7. Safety & Verification Invariants
+
+1. **Human Confirmation Gates Preserved**: Proposals (`personal_manager.propose`, `library_clip.propose`, `library_meeting.propose`, `library_journal.propose`, `library_mail.create_draft` / `propose_triage`) NEVER auto-commit or auto-send without human UI confirmation, regardless of runtime (`dsh`, `codex`, `antigravity`).
+2. **Zero Submodule Edits**: `code/deepseek-harness/` remains completely unmodified.
+3. **No Cross-Workspace Window Duplication**: Mail, Personal Manager, and Library all mount `<AgentChatWindow>` from `code/dsh-workspace/agent-chat-window/`; `MailNativeChat` is retired.
+4. **Verification Suite**:
+   - Unit tests for `DshProvider`, `workspaceOrigin` inference & persistence, `WorkspaceAdapter` bridge, `AgentChatWindow` contract & state helpers, plus full existing `npm test` suite.
+   - Real build (`npm run build`) and Playwright / browser E2E verification on an isolated port (`3088`) confirming:
+     - Topbar order (`Agent 工作台 | Library | 个人管家 | 邮件`, 44px parity)
+     - Floating / drag-move / snap-to-dock / minimize / maximize chat window in Library, 个人管家, and 邮件
+     - Per-workspace quick buttons & unified `ModelEffortPicker` / `PermissionPicker` / Runtime switcher
+     - Sessions created in Library, 个人管家, and 邮件 automatically appearing under the `Library` project in `Agent 工作台` with accurate origin badges!

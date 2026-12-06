@@ -10,14 +10,17 @@
  */
 
 import { randomBytes, randomUUID } from 'node:crypto'
-import { stat } from 'node:fs/promises'
+import { createServer as createHttpServer } from 'node:http'
+import { mkdir, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  inferWorkspaceOrigin,
   makeSessionKey,
   normalizeSessionSummary,
   normalizeTurn,
+  normalizeWorkspaceOrigin,
   parseSessionKey,
   validateProvider,
 } from './contract.mjs'
@@ -182,6 +185,13 @@ export class AgentHub {
 
     /** @type {Map<string, { meta: object, provider: object }>} */
     this.providers = new Map()
+    /** @type {Map<string, { id: string, getContext?: Function, executeAction?: Function, actions?: string[] }>} */
+    this.workspaceAdapters = new Map()
+    this.bridgeToken = randomBytes(24).toString('hex')
+    this.bridgeFile = join(this.dataDir, 'bridge.json')
+    this.bridgeBaseUrl = ''
+    this._bridgeServer = null
+    this.enableBridgeServer = options.enableBridgeServer !== false
     /** @type {Map<string, object>} Cached live session detail by sessionKey */
     this.liveSessions = new Map()
     /** @type {Map<string, object>} Active run state by sessionKey */
@@ -250,6 +260,78 @@ export class AgentHub {
       }, 45_000)
       this._scheduleTimer.unref?.()
     }
+    if (this.enableBridgeServer) {
+      await this._startBridgeServer().catch(() => {})
+    }
+  }
+
+  async _startBridgeServer() {
+    if (this._bridgeServer || this.disposed) return
+    const server = createHttpServer((req, res) => {
+      const sendJson = (status, payload) => {
+        res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+        res.end(JSON.stringify(payload))
+      }
+      if (req.method !== 'POST' || req.url !== '/api/uaw.workspace-bridge') {
+        sendJson(404, { error: 'Not found' })
+        return
+      }
+      const auth = String(req.headers.authorization || '')
+      if (auth !== `Bearer ${this.bridgeToken}`) {
+        sendJson(403, { error: 'Invalid bridge token' })
+        return
+      }
+      const chunks = []
+      let size = 0
+      req.on('data', (chunk) => {
+        size += chunk.length
+        if (size <= 2 * 1024 * 1024) chunks.push(chunk)
+      })
+      req.on('end', () => {
+        void (async () => {
+          try {
+            const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+            if (body?.op === 'context') {
+              const context = await this.resolveWorkspaceContext(body)
+              sendJson(200, { context })
+              return
+            }
+            const result = await this.executeWorkspaceAction({
+              workspace: body?.workspace,
+              action: body?.action,
+              args: body?.args || {},
+              sessionId: body?.sessionId || '',
+            })
+            sendJson(200, { ok: true, result })
+          } catch (err) {
+            sendJson(400, { error: err?.message || String(err) })
+          }
+        })()
+      })
+    })
+    await new Promise((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(0, '127.0.0.1', () => {
+        server.off('error', reject)
+        resolve()
+      })
+    })
+    server.unref?.()
+    this._bridgeServer = server
+    const addr = server.address()
+    if (addr && typeof addr === 'object' && addr.port) {
+      this.bridgeBaseUrl = `http://127.0.0.1:${addr.port}`
+      await mkdir(dirname(this.bridgeFile), { recursive: true })
+      await writeFile(
+        this.bridgeFile,
+        JSON.stringify(
+          { baseUrl: this.bridgeBaseUrl, token: this.bridgeToken, pid: process.pid, updatedAt: new Date().toISOString() },
+          null,
+          2,
+        ),
+        { encoding: 'utf8', mode: 0o600 },
+      )
+    }
   }
 
   async dispose() {
@@ -258,6 +340,13 @@ export class AgentHub {
     if (this._scheduleTimer) {
       clearInterval(this._scheduleTimer)
       this._scheduleTimer = null
+    }
+    if (this._bridgeServer) {
+      const srv = this._bridgeServer
+      this._bridgeServer = null
+      try {
+        await new Promise((resolve) => srv.close(() => resolve()))
+      } catch {}
     }
     for (const timer of this._timers) clearTimeout(timer)
     this._timers.clear()
@@ -847,6 +936,11 @@ export class AgentHub {
     if (pendingForSession.some((r) => r.kind === 'approval')) status = 'waiting_approval'
     else if (pendingForSession.some((r) => r.kind === 'user_input')) status = 'waiting_input'
 
+    const workspaceOrigin =
+      normalizeWorkspaceOrigin(meta.workspaceOrigin) ||
+      normalizeWorkspaceOrigin(summary.workspaceOrigin) ||
+      inferWorkspaceOrigin(summary.nativeSessionId)
+
     return {
       ...summary,
       title: meta.alias || summary.title || '新会话',
@@ -855,6 +949,7 @@ export class AgentHub {
       pinned: Boolean(meta.pinned),
       archived: summary.archivedNative || Boolean(meta.archived),
       tags: Array.isArray(meta.tags) ? meta.tags : [],
+      workspaceOrigin,
       handoffFrom: meta.handoffFrom || null,
       handoffTo: Array.isArray(meta.handoffTo) ? meta.handoffTo : [],
       branchedFrom: meta.branchedFrom || null,
@@ -1036,7 +1131,11 @@ export class AgentHub {
     }
   }
 
-  _mergeAndSortSessions(rawLists, warnings = [], { providerId = null, query = '', includeArchived = false } = {}) {
+  _mergeAndSortSessions(
+    rawLists,
+    warnings = [],
+    { providerId = null, workspace = '', query = '', includeArchived = false } = {},
+  ) {
     const byKey = new Map()
     for (const list of rawLists) {
       for (const item of list) {
@@ -1058,10 +1157,25 @@ export class AgentHub {
     if (!includeArchived) {
       sessions = sessions.filter((s) => !s.archived)
     }
+    const wsFilter = String(workspace || '').trim().toLowerCase()
+    if (wsFilter) {
+      sessions = sessions.filter((s) => s.workspaceOrigin?.workspace === wsFilter)
+    }
     const q = String(query || '').trim().toLowerCase()
     if (q) {
       sessions = sessions.filter((s) => {
-        const hay = [s.title, s.preview, s.cwd, s.providerId, s.gitInfo?.branch, ...(s.tags || [])]
+        const hay = [
+          s.title,
+          s.preview,
+          s.cwd,
+          s.providerId,
+          s.gitInfo?.branch,
+          s.workspaceOrigin?.workspace,
+          s.workspaceOrigin?.module,
+          s.workspaceOrigin?.label,
+          s.workspaceOrigin?.entityTitle,
+          ...(s.tags || []),
+        ]
           .filter(Boolean)
           .join(' ')
           .toLowerCase()
@@ -1250,7 +1364,13 @@ export class AgentHub {
   /**
    * Discover and aggregate sessions from ALL registered providers.
    */
-  async listAllSessions({ providerId = null, targetId = 'local', query = '', includeArchived = false } = {}) {
+  async listAllSessions({
+    providerId = null,
+    targetId = 'local',
+    workspace = '',
+    query = '',
+    includeArchived = false,
+  } = {}) {
     await this.store.load()
     const entries = providerId
       ? [this._getProvider(providerId)]
@@ -1279,18 +1399,103 @@ export class AgentHub {
       }),
     )
 
-    return this._mergeAndSortSessions(rawLists, warnings, { providerId, query, includeArchived })
+    return this._mergeAndSortSessions(rawLists, warnings, { providerId, workspace, query, includeArchived })
+  }
+
+  /**
+   * Register a domain workspace adapter (e.g. `library`, `personal`, `mail`)
+   * so external runtimes (`codex`, `antigravity`) receive live workspace context
+   * and can execute human-gated proposal/draft actions via the loopback bridge.
+   */
+  registerWorkspaceAdapter(workspaceId, adapter = {}) {
+    const id = String(workspaceId || '').trim().toLowerCase()
+    if (!id) throw new Error('workspaceId is required')
+    this.workspaceAdapters.set(id, {
+      id,
+      getContext: typeof adapter.getContext === 'function' ? adapter.getContext : null,
+      executeAction: typeof adapter.executeAction === 'function' ? adapter.executeAction : null,
+      actions: Array.isArray(adapter.actions) ? adapter.actions : [],
+    })
+    return () => {
+      if (this.workspaceAdapters.get(id)?.getContext === adapter.getContext) {
+        this.workspaceAdapters.delete(id)
+      }
+    }
+  }
+
+  async resolveWorkspaceContext({ workspace, module = '', entityId = '', entityTitle = '', sessionId = '', extra = null } = {}) {
+    const id = String(workspace || '').trim().toLowerCase()
+    if (!id) return null
+    const adapter = this.workspaceAdapters.get(id)
+    if (!adapter?.getContext) return null
+    try {
+      return await adapter.getContext({ workspace: id, module, entityId, entityTitle, sessionId, extra })
+    } catch (err) {
+      this._logDiag('warn', 'hub', `Workspace adapter "${id}" getContext failed`, { error: err?.message || String(err) })
+      return null
+    }
+  }
+
+  async executeWorkspaceAction({ workspace, action, args = {}, sessionId = '' } = {}) {
+    const id = String(workspace || '').trim().toLowerCase()
+    const adapter = this.workspaceAdapters.get(id)
+    if (!adapter?.executeAction) {
+      throw new Error(`工作区 "${id || '(unknown)'}" 未注册可执行动作桥接`)
+    }
+    return adapter.executeAction({ action, args, sessionId })
+  }
+
+  async _buildExternalWorkspacePrompt({ sessionKey, nativeSessionId, text, workspaceOrigin, workspaceContext }) {
+    const origin = normalizeWorkspaceOrigin(workspaceOrigin) || normalizeWorkspaceOrigin(workspaceContext)
+    if (!origin) return text
+    const parts = []
+    parts.push(`<workspace_context workspace="${origin.workspace}"${origin.module ? ` module="${origin.module}"` : ''} label="${origin.label}">`)
+    if (origin.entityTitle || origin.entityId) {
+      parts.push(`当前对象：${[origin.entityTitle, origin.entityId ? `(${origin.entityId})` : ''].filter(Boolean).join(' ')}`)
+    }
+    const adapterCtx = await this.resolveWorkspaceContext({
+      workspace: origin.workspace,
+      module: origin.module || workspaceContext?.module || '',
+      entityId: origin.entityId || workspaceContext?.entityId || '',
+      entityTitle: origin.entityTitle || workspaceContext?.entityTitle || '',
+      sessionId: nativeSessionId,
+      extra: workspaceContext?.extra || null,
+    })
+    if (adapterCtx?.promptGuide) parts.push(String(adapterCtx.promptGuide).trim())
+    if (adapterCtx?.summaryText) parts.push(String(adapterCtx.summaryText).trim())
+    if (workspaceContext?.summaryText) parts.push(String(workspaceContext.summaryText).trim())
+    if (Array.isArray(workspaceContext?.excerpts) && workspaceContext.excerpts.length > 0) {
+      parts.push('用户附加选区引用：')
+      for (const ex of workspaceContext.excerpts.slice(0, 12)) {
+        const label = ex.label || ex.source || ''
+        const body = String(ex.text || '').trim().slice(0, 2000)
+        if (body) parts.push(`- ${label ? `[${label}] ` : ''}${body}`)
+      }
+    }
+    const adapter = this.workspaceAdapters.get(origin.workspace)
+    if (adapter?.executeAction && this.bridgeFile) {
+      const actionList = adapter.actions?.length ? `（支持动作：${adapter.actions.join(', ')}）` : ''
+      parts.push(
+        `如需写入提案/草稿并即时同步到当前工作区界面${actionList}，可执行：\n` +
+          `UAW_BRIDGE_FILE="${this.bridgeFile}" node code/dsh-workspace/agent-hub/workspace-bridge-cli.mjs ${origin.workspace} <action> --session "${nativeSessionId}" --json '<JSON>'`,
+      )
+    }
+    parts.push('</workspace_context>')
+    return `${parts.join('\n')}\n\n${text}`
   }
 
   async createSession({
     providerId,
     targetId = 'local',
+    sessionId = undefined,
     cwd = undefined,
     model = undefined,
     effort = undefined,
     mode = undefined,
     sandbox = undefined,
     title = undefined,
+    workspaceOrigin = undefined,
+    tags = undefined,
   }) {
     await this.store.load()
     const { provider, meta } = this._getProvider(providerId)
@@ -1311,6 +1516,7 @@ export class AgentHub {
 
     const detail = await provider.createSession({
       targetId,
+      sessionId,
       cwd: effectiveCwd,
       model,
       effort,
@@ -1319,23 +1525,42 @@ export class AgentHub {
       title,
     })
     const sessionKey = makeSessionKey(providerId, targetId, detail.nativeSessionId)
+    const normOrigin =
+      normalizeWorkspaceOrigin(workspaceOrigin) ||
+      normalizeWorkspaceOrigin(detail.workspaceOrigin) ||
+      inferWorkspaceOrigin(detail.nativeSessionId)
     const full = {
       ...detail,
       sessionKey,
       providerId,
       targetId,
+      cwd: detail.cwd || effectiveCwd,
+      workspaceOrigin: normOrigin,
       turns: Array.isArray(detail.turns) ? detail.turns.map(normalizeTurn) : [],
     }
     this.liveSessions.set(sessionKey, full)
-    if (title) {
-      await this.store.patchSessionMeta(sessionKey, { alias: title })
+    const metaPatch = {}
+    if (title) metaPatch.alias = title
+    if (normOrigin) metaPatch.workspaceOrigin = normOrigin
+    if (Array.isArray(tags) && tags.length > 0) metaPatch.tags = tags.map((t) => String(t).trim()).filter(Boolean)
+    if (Object.keys(metaPatch).length > 0) {
+      await this.store.patchSessionMeta(sessionKey, metaPatch)
     }
     const merged = this._decorateDetail(full)
+    // Upsert into providerSessionsCache so subsequent bootstraps & workspace drawers see it immediately
+    const cacheKey = `${providerId}:${targetId}`
+    const cached = this.providerSessionsCache.get(cacheKey)
+    const summary = normalizeSessionSummary(providerId, targetId, merged)
+    if (cached && summary) {
+      const idx = cached.rows.findIndex((r) => r.sessionKey === sessionKey)
+      if (idx >= 0) cached.rows[idx] = summary
+      else cached.rows.unshift(summary)
+    }
     this.emitEvent('session.created', { session: merged })
     return merged
   }
 
-  async loadSession(sessionKey, { cwd = '' } = {}) {
+  async loadSession(sessionKey, { cwd = '', optional = false } = {}) {
     await this.store.load()
     const { providerId, targetId, nativeSessionId } = parseSessionKey(sessionKey)
     const { provider } = this._getProvider(providerId)
@@ -1346,7 +1571,15 @@ export class AgentHub {
       return this._decorateDetail(existingLive)
     }
 
-    const detail = await provider.loadSession(nativeSessionId, { targetId, cwd })
+    let detail
+    try {
+      detail = await provider.loadSession(nativeSessionId, { targetId, cwd })
+    } catch (err) {
+      if (optional) {
+        return { exists: false, session: null, sessionKey }
+      }
+      throw err
+    }
     const full = {
       ...detail,
       sessionKey,
@@ -1397,7 +1630,18 @@ export class AgentHub {
 
   async sendPrompt(
     sessionKey,
-    { text = '', displayText = undefined, attachments = [], references = [], model, effort, mode, sandbox } = {},
+    {
+      text = '',
+      displayText = undefined,
+      attachments = [],
+      references = [],
+      model,
+      effort,
+      mode,
+      sandbox,
+      workspaceOrigin = null,
+      workspaceContext = null,
+    } = {},
   ) {
     await this.store.load()
     const { providerId, targetId, nativeSessionId } = parseSessionKey(sessionKey)
@@ -1444,6 +1688,27 @@ export class AgentHub {
       }
     }
 
+    const normOrigin = normalizeWorkspaceOrigin(workspaceOrigin)
+    if (normOrigin) {
+      const existingMeta = this.store.getSessionMeta(sessionKey)
+      if (!existingMeta?.workspaceOrigin || normOrigin.entityId !== existingMeta.workspaceOrigin.entityId) {
+        await this.store.patchSessionMeta(sessionKey, { workspaceOrigin: normOrigin })
+        const live = this.liveSessions.get(sessionKey)
+        if (live) live.workspaceOrigin = normOrigin
+        this._patchCachedSession(sessionKey, (row) => ({ ...row, workspaceOrigin: normOrigin }))
+        this.emitEvent('session.updated', { sessionKey, patch: { workspaceOrigin: normOrigin } })
+      }
+    }
+
+    if (providerId !== 'dsh' && (workspaceContext || normOrigin)) {
+      effectiveText = await this._buildExternalWorkspacePrompt({
+        sessionKey,
+        nativeSessionId,
+        text: effectiveText,
+        workspaceOrigin: normOrigin || this.store.getSessionMeta(sessionKey)?.workspaceOrigin || null,
+        workspaceContext,
+      })
+    }
     const res = await provider.sendPrompt(
       nativeSessionId,
       { text: effectiveText, displayText: visibleText, attachments, references },
@@ -1479,9 +1744,12 @@ export class AgentHub {
     if (meta.capabilities.readOnly) {
       throw new Error('只读会话不支持直接分支，请使用「迁移 Agent」继续')
     }
-
     const source = this.liveSessions.get(sessionKey) || (await this.loadSession(sessionKey))
     const sourceMeta = this.store.getSessionMeta(sessionKey) || {}
+    const parentOrigin =
+      normalizeWorkspaceOrigin(sourceMeta.workspaceOrigin) ||
+      normalizeWorkspaceOrigin(source?.workspaceOrigin) ||
+      inferWorkspaceOrigin(nativeSessionId)
     const sourceTurns = Array.isArray(source.turns) ? source.turns : []
     const sourceInherited = Array.isArray(sourceMeta.inheritedTurns) ? sourceMeta.inheritedTurns : []
 
@@ -1531,6 +1799,7 @@ export class AgentHub {
           sessionKey: newKey,
           providerId,
           targetId,
+          workspaceOrigin: parentOrigin,
           turns: Array.isArray(detail.turns) ? detail.turns.map(normalizeTurn) : [],
         }
         branchMode = 'native_turn'
@@ -1552,6 +1821,7 @@ export class AgentHub {
         sessionKey: newKey,
         providerId,
         targetId,
+        workspaceOrigin: parentOrigin,
         turns: Array.isArray(detail.turns) ? detail.turns.map(normalizeTurn) : [],
       }
       branchMode = 'native_full'
@@ -1574,6 +1844,7 @@ export class AgentHub {
         mode: source.mode || undefined,
         sandbox: source.sandbox || undefined,
         title: branchTitle,
+        workspaceOrigin: parentOrigin,
       })
       newKey = created.sessionKey
       full = this.liveSessions.get(newKey) || created
@@ -1640,6 +1911,9 @@ export class AgentHub {
 
     await this.store.patchSessionMeta(newKey, metaPatch)
     this.liveSessions.set(newKey, full)
+    if (parentOrigin) {
+      await this.store.patchSessionMeta(newKey, { workspaceOrigin: parentOrigin })
+    }
     const merged = this._decorateDetail(full)
 
     if (alreadyCreatedEvent) {
@@ -1930,7 +2204,7 @@ export class AgentHub {
    * Persists changes to the overlay store (and native runtime when supported)
    * and broadcasts a single `session.updated` SSE event with `{ sessionKey, patch }`.
    */
-  async updateSessionMeta({ sessionKey, pinned, title, archived } = {}) {
+  async updateSessionMeta({ sessionKey, pinned, title, archived, workspaceOrigin, tags } = {}) {
     if (!sessionKey || typeof sessionKey !== 'string') {
       throw new Error('缺少 sessionKey')
     }
@@ -1940,6 +2214,24 @@ export class AgentHub {
     if (typeof pinned === 'boolean') {
       await this.store.patchSessionMeta(sessionKey, { pinned })
       patch.pinned = pinned
+    }
+
+    if (workspaceOrigin !== undefined) {
+      const normOrigin = normalizeWorkspaceOrigin(workspaceOrigin)
+      await this.store.patchSessionMeta(sessionKey, { workspaceOrigin: normOrigin })
+      const live = this.liveSessions.get(sessionKey)
+      if (live) live.workspaceOrigin = normOrigin
+      this._patchCachedSession(sessionKey, (row) => ({ ...row, workspaceOrigin: normOrigin }))
+      patch.workspaceOrigin = normOrigin
+    }
+
+    if (Array.isArray(tags)) {
+      const cleanTags = tags.map((t) => String(t).trim()).filter(Boolean)
+      await this.store.patchSessionMeta(sessionKey, { tags: cleanTags })
+      const live = this.liveSessions.get(sessionKey)
+      if (live) live.tags = cleanTags
+      this._patchCachedSession(sessionKey, (row) => ({ ...row, tags: cleanTags }))
+      patch.tags = cleanTags
     }
 
     if (typeof title === 'string' && title.trim()) {
@@ -2194,6 +2486,7 @@ export class AgentHub {
       targetId: targetTargetId,
       cwd,
       title: newTitle,
+      workspaceOrigin: source.workspaceOrigin || undefined,
     })
 
     await this.store.recordHandoff({
