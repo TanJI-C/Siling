@@ -15,17 +15,26 @@ function readRect() {
   return null
 }
 
+let sharedChatOpen = null
+let sharedChatMode = null
+let sharedRestoreMode = 'floating'
+
 export function useChatWindow(defaultOpen, defaultMode = 'floating') {
-  const [userOpen, setOpen] = useState(null)
+  const [userOpen, setUserOpen] = useState(() => sharedChatOpen)
   const open = userOpen ?? defaultOpen
-  const [userMode, setUserMode] = useState(null)
+  const [userMode, setUserMode] = useState(() => sharedChatMode)
   const mode = userMode ?? defaultMode
-  const restoreMode = useRef('floating')
+  const restoreMode = useRef(sharedRestoreMode)
   const [width, setWidth] = useState(() =>
     clamp(Number(localStorage.getItem('library.chatWidth')) || 480, 280, 960),
   )
 
+  function setOpen(next) {
+    sharedChatOpen = next
+    setUserOpen(next)
+  }
   function setMode(next) {
+    sharedChatMode = next
     setUserMode(next)
   }
   function resizeSidebar(value) {
@@ -34,9 +43,13 @@ export function useChatWindow(defaultOpen, defaultMode = 'floating') {
     localStorage.setItem('library.chatWidth', String(next))
   }
   function maximize() {
-    if (mode === 'maximized') setUserMode(restoreMode.current)
-    else {
+    if (mode === 'maximized') {
+      sharedChatMode = restoreMode.current
+      setUserMode(restoreMode.current)
+    } else {
       restoreMode.current = mode
+      sharedRestoreMode = mode
+      sharedChatMode = 'maximized'
       setUserMode('maximized')
     }
   }
@@ -120,7 +133,7 @@ function adjust(start, dx, dy, edge, host) {
   return { x, y, width, height }
 }
 
-export function ChatPanel({ chat, leading, tabs, drawer, drawerOpen = false, children }) {
+export function ChatPanel({ chat, leading, tabs, drawer, drawerOpen = false, titleLabel = '研究助手', children }) {
   const [rect, setRect] = useState(readRect)
   const [snap, setSnap] = useState(false)
   const panel = useRef(null)
@@ -278,7 +291,7 @@ export function ChatPanel({ chat, leading, tabs, drawer, drawerOpen = false, chi
       <aside
         ref={panel}
         hidden={!chat.open}
-        aria-label="研究助手"
+        aria-label={titleLabel}
         className={'lw-chat lw-' + mode}
         style={style}
       >
@@ -289,12 +302,12 @@ export function ChatPanel({ chat, leading, tabs, drawer, drawerOpen = false, chi
             type="button"
             className="lw-drag"
             aria-label="移动聊天浮窗"
-            title={docked ? '研究助手 · 向左拖出侧栏' : '研究助手 · 拖动移动窗口，拖至右边缘停靠'}
+            title={docked ? `${titleLabel} · 向左拖出侧栏` : `${titleLabel} · 拖动移动窗口，拖至右边缘停靠`}
             onDoubleClick={chat.maximize}
             {...controls('move')}
           >
             <Icon name="chat" />
-            <span className="lw-drag-label">研究助手</span>
+            <span className="lw-drag-label">{titleLabel}</span>
           </button>
           {tabs}
           <div className="lw-window-actions">
@@ -348,15 +361,15 @@ export function ChatPanel({ chat, leading, tabs, drawer, drawerOpen = false, chi
           ref={launcher}
           type="button"
           className="lw-chat-launcher"
-          aria-label="唤出研究助手"
-          title="唤出研究助手"
+          aria-label={'唤出' + titleLabel}
+          title={'唤出' + titleLabel}
           onClick={() => {
             chat.show()
             requestAnimationFrame(() => title.current?.focus())
           }}
         >
           <Icon name="chat" />
-          <span>研究助手</span>
+          <span>{titleLabel}</span>
         </button>
       )}
     </>

@@ -1794,7 +1794,7 @@ function Reading({
     </>
   )
 }
-export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgents, onMail, SessionProvider, renderSlot }) {
+export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgents, onMail, onPersonal, SessionProvider, renderSlot }) {
   const [cards, setCards] = useState(null),
     [error, setError] = useState(''),
     [folder, setFolder] = useState(''),
@@ -1912,7 +1912,14 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
   )
   const search = useCatalogSearch({ ctx, binding, folder, registerSearchChat })
   const inspector = usePromptInspector()
-  const [promptFocus, setPromptFocus] = useState(null)
+  const [promptFocus, setPromptFocus] = useState(() => {
+    const pendingId = sessionStorage.getItem('library.pendingPrompt')
+    if (pendingId) {
+      sessionStorage.removeItem('library.pendingPrompt')
+      return { id: pendingId, tab: 'Prompt 编辑', seq: Date.now() }
+    }
+    return null
+  })
   function area(value) {
     sessionStorage.setItem(areaKey, value)
     try {
@@ -2259,6 +2266,10 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
           if (nav.assistantTab) setTimeout(() => selectAgent(nav.assistantTab), 80)
           return ''
         }
+        if (nav.section === 'personal') {
+          onPersonal?.()
+          return ''
+        }
         if (nav.paper) {
           const targetId = id || cards?.[0]?.id
           if (!targetId) {
@@ -2295,7 +2306,15 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
   return (
     <>
       <header className="lw-top rd-catalog-bar">
-        <WorkspaceSwitcher active="library" onOrdinary={ordinary} onLibrary={() => {}} onAgents={onAgents} onMail={onMail} compact />
+        <WorkspaceSwitcher
+          active="library"
+          onOrdinary={ordinary}
+          onLibrary={() => home(stages[0])}
+          onAgents={onAgents}
+          onMail={onMail}
+          onPersonal={onPersonal}
+          compact
+        />
         <nav className="lw-nav" aria-label="论文库导航">
           {stages.map((f) => (
             <button key={f} aria-current={section === 'papers' && !id && stage === f ? 'page' : undefined} onClick={() => home(f)}>

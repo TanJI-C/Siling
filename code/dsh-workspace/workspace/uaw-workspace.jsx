@@ -189,7 +189,7 @@ function baseFolderName(p = '') {
   return parts[parts.length - 1] || p || '无工作区'
 }
 
-export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, onOrdinary, onLibrary, onMail }) {
+export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, onOrdinary, onLibrary, onMail, onPersonal }) {
   const initialBootRef = useRef(undefined)
   if (initialBootRef.current === undefined) {
     initialBootRef.current = getCachedBootstrap()
@@ -926,6 +926,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
             onLibrary={onLibrary}
             onAgents={() => {}}
             onMail={onMail}
+            onPersonal={onPersonal}
             compact
           />
           <span className="uaw-topbar-sep" aria-hidden="true" />

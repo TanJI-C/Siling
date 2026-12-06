@@ -105,6 +105,14 @@ Host 的 `POST /api/library.meeting`、`POST /api/library.meeting-upload`、`GET
 
 Host 的 `POST /api/library.survey` 与 Agent 工具 `library_survey` 服务深度调研工作台。
 
+## 个人管理工作区（Personal Manager）
+
+与「Library 工作台」共用同一套 DSH 底座（等高 44px 顶栏三向切换器 `普通对话 | Library | 个人管理`、跨工作区持久化且会话严格隔离的右下角统一 Agent Chat、Prompt 管理中心与本地数据规范），完整设计依据与竞品拆解见 [docs/PERSONAL_MANAGER_DESIGN.md](../../docs/PERSONAL_MANAGER_DESIGN.md)：
+
+- **统一右下角「个人管家」Agent Chat**：遵循全站单一 Agent Chat 交互原则，不另设顶部随手记栏或重复入口；切换 `Library ↔ 个人管理 ↔ 普通对话` 时保留右下角聊天窗口的打开/悬浮/停靠状态与尺寸，同时自动切换工作区专属预设按钮（「✦ 随手记/拆解」「✦ 晨间规划」「✦ 晚间收尾」「✦ 整理收件箱」「✦ 贴账单录入」「✦ 订阅体检」「✦ 防偏航体检」）并严格隔离各自会话抽屉。
+- **四个克制视角**：「今日」（今日日程 + 建议 ≤3 项的今日聚焦 + 1-click 精力记录 + 承诺与等待雷达 + 近期续费）、「事项与承诺」（收件箱/待办/日程/我欠谁/谁欠我/周期生活事务，支持手动「＋ 新增事项」与周期完成自动滚动下期）、「订阅与生活」（多币种折算月/年固定支出、即将续费预警、一键推进下周期、待取消标记与 AI 贴账单录入）、「目标与防偏航」（近 7 天主线专注度与杂事占比、停滞天数、7 天精力节律点阵，以及只读联动 Library 近期笔记活跃度）。
+- **AI 提案人工门禁**：Host 的 `POST /api/library.personal`、上下文 `library:personal`、工具 `personal_manager`（支持 `snapshot` / `search` / `capture` / `propose`）与可编辑 Prompt 槽位 `personal.chat` 服务该工作区；批量整理、账单录入、规划与防偏航调整均以勾选提案卡片呈现，确认后原子写入 `data/user/personal-manager/state.json`（并同步投影可读概览 `data/user/personal-manager/overview.md`）。同源 CLI 见 `workspace/personal-cli.mjs`，专职 Skill 见 `skills/personal-manager/SKILL.md`。
+
 ## Prompt 与 Skill 管理
 
 在「Library 工作台」顶部打开「Prompt 管理」，可以统一查看和配置全库 Prompt 与 Skill：

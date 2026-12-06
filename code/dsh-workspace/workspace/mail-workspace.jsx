@@ -349,6 +349,7 @@ export function MailWorkspace({
   onOrdinary,
   onLibrary,
   onAgents,
+  onPersonal,
 }) {
   const cached = getCachedMailBootstrap()
   const [bootstrap, setBootstrap] = useState(cached)
@@ -764,6 +765,7 @@ export function MailWorkspace({
             onLibrary={onLibrary}
             onAgents={onAgents}
             onMail={() => {}}
+            onPersonal={onPersonal}
             mailUnread={counts.inboxUnread || 0}
             compact
           />
