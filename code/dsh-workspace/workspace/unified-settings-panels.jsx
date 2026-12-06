@@ -1,0 +1,1160 @@
+/**
+ * Modular settings panels for the global Unified Settings Center:
+ *  - Appearance & Font Size controls (bound live to DSH `ctx.theme`)
+ *  - macOS Desktop Floating Assistant (`LibraryQuickClip`) one-stop control center
+ *  - Per-workspace extra settings panels (`agents`, `library`, `personal`, `mail`)
+ */
+
+import React, { useEffect, useState } from 'react'
+import {
+  CheckIcon,
+  CpuIcon,
+  RefreshIcon,
+  ServerIcon,
+  ShieldIcon,
+  SparkleIcon,
+  RuntimeMark,
+} from './uaw-icons.jsx'
+
+const THEME_OPTIONS = [
+  { id: 'light', label: '浅色', desc: '明亮清晰的工作台配色' },
+  { id: 'dark', label: '深色', desc: '低眩光暗色主题' },
+  { id: 'system', label: '跟随系统', desc: '自动跟随 macOS / 浏览器外观' },
+]
+
+const FONT_ROLE_META = [
+  { role: 'text', label: '正文字号', min: 10, max: 22, fallback: 14 },
+  { role: 'code', label: '代码字号', min: 10, max: 16, fallback: 11 },
+  { role: 'terminal', label: '终端字号', min: 10, max: 20, fallback: 13 },
+]
+
+const MEETING_ENGINE_OPTIONS = [
+  { id: 'doubao-flash', label: '豆包语音极速版 API（火山引擎 · 中文/中英混排高精度）' },
+  { id: 'local-mlx-whisper', label: '本地 MLX-Whisper（Apple Silicon 离线免费）' },
+  { id: 'local-whisper', label: '本地 OpenAI Whisper（离线免费）' },
+  { id: 'local-whisper-cli', label: '本地 whisper.cpp CLI（离线免费）' },
+  { id: 'local-custom', label: '自定义本地 ASR 命令' },
+]
+
+const MEETING_LOCAL_MODELS = ['tiny', 'base', 'small', 'medium', 'large-v3', 'large-v3-turbo']
+const MEETING_TARGET_OPTIONS = [
+  { id: 'journal', label: '具身学习日志' },
+  { id: 'notes', label: '普通笔记' },
+  { id: 'research-notes', label: '研究笔记库（notes CLI）' },
+]
+const MEETING_GROUP_OPTIONS = ['专题笔记', '外部资料', '每日日志']
+
+function SwitchControl({ checked, disabled = false, onChange, label, desc, dataAttr }) {
+  return (
+    <label className={'uaw-switch-row' + (disabled ? ' is-disabled' : '')}>
+      <span className="uaw-switch-copy">
+        <strong>{label}</strong>
+        {desc ? <small>{desc}</small> : null}
+      </span>
+      <span className="uaw-switch-wrap">
+        <input
+          type="checkbox"
+          className="uaw-switch-input"
+          checked={Boolean(checked)}
+          disabled={disabled}
+          onChange={(e) => onChange?.(e.target.checked)}
+          {...(dataAttr ? { [dataAttr]: '' } : {})}
+        />
+        <span className="uaw-switch-track" aria-hidden="true">
+          <span className="uaw-switch-thumb" />
+        </span>
+      </span>
+    </label>
+  )
+}
+
+export function AppearanceSection({
+  themeState,
+  onThemeChange,
+  onFontSizeChange,
+  clipperStatus,
+  clipperBusy,
+  onToggleFloatingDock,
+  onOpenDesktopTab,
+}) {
+  const preference = themeState?.preference || 'system'
+  const fontSizes = themeState?.fontSizes || {}
+  const canTheme = Boolean(onThemeChange)
+
+  const dockActive = Boolean(clipperStatus?.running && clipperStatus?.dockVisible)
+  const dockDesired = Boolean(clipperStatus?.config?.showFloatingDock)
+
+  return (
+    <>
+      <section className="uaw-settings-card" data-settings-appearance>
+        <div className="uaw-settings-sec-header">
+          <div className="uaw-settings-sec-row">
+            <strong>外观主题</strong>
+            <span className="uaw-settings-pill">全工作区即时生效</span>
+          </div>
+          <p>切换浅色、深色或跟随系统外观，与 DeepSeek Harness 底层配色持久化同步。</p>
+        </div>
+
+        <div className="uaw-settings-theme-grid" role="group" aria-label="外观主题">
+          {THEME_OPTIONS.map((opt) => {
+            const active = preference === opt.id
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                aria-pressed={active}
+                disabled={!canTheme}
+                data-settings-theme={opt.id}
+                className={'uaw-settings-theme-card' + (active ? ' is-active' : '')}
+                onClick={() => onThemeChange?.(opt.id)}
+              >
+                <span className={`uaw-theme-swatch is-${opt.id}`} aria-hidden="true" />
+                <span className="uaw-theme-label-row">
+                  <strong>{opt.label}</strong>
+                  {active && <CheckIcon size={12} strokeWidth={2.5} />}
+                </span>
+                <small>{opt.desc}</small>
+              </button>
+            )
+          })}
+        </div>
+
+        {onFontSizeChange && (
+          <div className="uaw-settings-font-row">
+            {FONT_ROLE_META.map(({ role, label, min, max, fallback }) => {
+              const value = Number(fontSizes[role]) || fallback
+              return (
+                <div key={role} className="uaw-font-stepper-item">
+                  <span>{label}</span>
+                  <div className="uaw-font-stepper">
+                    <button
+                      type="button"
+                      className="uaw-mini-btn"
+                      disabled={value <= min}
+                      aria-label={`减小${label}`}
+                      onClick={() => onFontSizeChange(role, Math.max(min, value - 1))}
+                    >
+                      −
+                    </button>
+                    <span className="uaw-font-val">{value}px</span>
+                    <button
+                      type="button"
+                      className="uaw-mini-btn"
+                      disabled={value >= max}
+                      aria-label={`增大${label}`}
+                      onClick={() => onFontSizeChange(role, Math.min(max, value + 1))}
+                    >
+                      ＋
+                    </button>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </section>
+
+      {clipperStatus && clipperStatus.supported !== false && (
+        <section className="uaw-settings-card uaw-clipper-quick-card">
+          <div className="uaw-settings-card-head">
+            <div className="uaw-settings-sec-header" style={{ flex: 1 }}>
+              <div className="uaw-settings-sec-row">
+                <strong>macOS 桌面悬浮助手</strong>
+                <span
+                  className={
+                    'uaw-settings-status ' +
+                    (dockActive ? 'is-ready' : clipperStatus.running ? 'is-degraded' : 'is-unavailable')
+                  }
+                >
+                  <span className="uaw-settings-status-dot" />
+                  {dockActive ? '悬浮栏已开启' : clipperStatus.running ? '后台运行（悬浮栏已隐藏）' : '未运行'}
+                </span>
+              </div>
+              <p>一站式开关桌面悬浮栏（会议双轨录音 + 一键划词/剪贴板收集），无需切去顶部菜单栏操作。</p>
+            </div>
+            <div className="uaw-clipper-quick-actions">
+              <button
+                type="button"
+                className={dockActive ? 'uaw-mini-btn is-danger-soft' : 'uaw-btn-primary is-compact'}
+                disabled={clipperBusy}
+                data-clipper-quick-toggle=""
+                onClick={() => onToggleFloatingDock?.(!dockActive)}
+              >
+                {clipperBusy ? '处理中…' : dockActive ? '关闭悬浮栏' : dockDesired && !clipperStatus.running ? '启动并显示' : '开启悬浮栏'}
+              </button>
+              <button type="button" className="uaw-mini-btn" onClick={onOpenDesktopTab}>
+                详细设置 →
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
+    </>
+  )
+}
+
+export function DesktopAssistantPanel({
+  status,
+  loading = false,
+  busy = false,
+  error = '',
+  notice = '',
+  onRefresh,
+  onStart,
+  onStop,
+  onUpdateConfig,
+  onAction,
+  onBuild,
+}) {
+  if (loading && !status) {
+    return <div className="uaw-settings-empty">正在检测 macOS 桌面悬浮助手状态…</div>
+  }
+
+  if (status && status.supported === false) {
+    return (
+      <section className="uaw-settings-card">
+        <div className="uaw-settings-sec-header">
+          <strong>当前平台不支持原生桌面悬浮助手</strong>
+          <p>
+            `LibraryQuickClip.app` 为 macOS 原生 Swift 应用（当前系统：{status.platform || 'unknown'}）。Web 端研究助手与随手剪藏功能仍可正常使用。
+          </p>
+        </div>
+      </section>
+    )
+  }
+
+  const st = status || {}
+  const cfg = st.config || {}
+  const dockShown = Boolean(st.running && st.dockVisible)
+  const isRecording = st.recordingState && st.recordingState !== 'idle'
+
+  return (
+    <div className="uaw-settings-stack" data-desktop-assistant-panel>
+      {error && (
+        <div className="uaw-settings-alert is-error" role="alert">
+          {error}
+        </div>
+      )}
+      {notice && (
+        <div className="uaw-settings-alert is-info" role="status">
+          {notice}
+        </div>
+      )}
+      {st.needsRebuild && (
+        <div className="uaw-settings-alert is-warn" role="status">
+          <span>
+            当前运行中的 <code>LibraryQuickClip.app</code> 为旧版本，暂不支持从网页实时热切换悬浮栏。点击下方「重新构建并重启」即可升级。
+          </span>
+          {st.canBuild && (
+            <button type="button" className="uaw-mini-btn is-primary" disabled={busy} onClick={() => onBuild?.()}>
+              {busy ? '构建中…' : '重新构建并重启'}
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Hero Status + One-Stop Primary Controls */}
+      <section className="uaw-settings-card">
+        <div className="uaw-settings-card-head">
+          <div className="uaw-settings-sec-header">
+            <div className="uaw-settings-sec-row">
+              <strong>Library 桌面悬浮助手（LibraryQuickClip）</strong>
+              <span
+                className={
+                  'uaw-settings-status ' +
+                  (st.running ? (dockShown ? 'is-ready' : 'is-degraded') : 'is-unavailable')
+                }
+              >
+                <span className="uaw-settings-status-dot" />
+                {st.running
+                  ? dockShown
+                    ? '运行中 · 悬浮栏已显示'
+                    : '运行中 · 悬浮栏已隐藏'
+                  : st.appInstalled
+                    ? '未运行'
+                    : '尚未构建'}
+              </span>
+            </div>
+            <p>
+              原生非抢焦桌面悬浮栏（会议双轨系统+麦克风录音、会中打标记、跨软件划词与剪贴板收集），在这里即可完成启停、显隐、配置与构建。
+            </p>
+          </div>
+          <button
+            type="button"
+            className="uaw-mini-btn"
+            disabled={loading || busy}
+            onClick={() => onRefresh?.()}
+          >
+            <RefreshIcon size={12} className={loading ? 'uaw-spin-svg' : ''} />
+            <span>刷新</span>
+          </button>
+        </div>
+
+        <div className="uaw-settings-kpi-grid">
+          <div className="uaw-settings-kpi">
+            <span>进程状态</span>
+            <strong>{st.running ? `PID ${st.pid || '—'}` : '已停止'}</strong>
+          </div>
+          <div className="uaw-settings-kpi">
+            <span>桌面悬浮栏</span>
+            <strong>{dockShown ? '显示中' : '已隐藏'}</strong>
+          </div>
+          <div className="uaw-settings-kpi">
+            <span>绑定工作台端口</span>
+            <strong>{st.port || st.dshPort || 3081}</strong>
+          </div>
+          <div className="uaw-settings-kpi">
+            <span>辅助功能权限</span>
+            <strong>
+              {st.accessibilityTrusted === true
+                ? '已授权 ✓'
+                : st.accessibilityTrusted === false
+                  ? '未授权'
+                  : '启动后检测'}
+            </strong>
+          </div>
+        </div>
+
+        <div className="uaw-clipper-action-bar">
+          {!st.appInstalled && st.canBuild ? (
+            <button
+              type="button"
+              className="uaw-btn-primary"
+              disabled={busy}
+              data-clipper-build-btn=""
+              onClick={() => onBuild?.({ showFloatingDock: true })}
+            >
+              {busy ? '正在编译构建…' : '一键构建并启动悬浮助手'}
+            </button>
+          ) : !st.running ? (
+            <button
+              type="button"
+              className="uaw-btn-primary"
+              disabled={busy}
+              data-clipper-start-btn=""
+              onClick={() => onStart?.({ showFloatingDock: true, buildIfMissing: true })}
+            >
+              {busy ? '启动中…' : '启动桌面悬浮助手'}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="uaw-btn-secondary"
+              disabled={busy || isRecording}
+              title={isRecording ? '正在会议录音中，请先停止录音' : '完全退出 LibraryQuickClip 进程'}
+              data-clipper-stop-btn=""
+              onClick={() => onStop?.()}
+            >
+              {busy ? '处理中…' : isRecording ? '录音中（受保护）' : '退出悬浮助手'}
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="uaw-btn-secondary"
+            disabled={busy || (!st.appInstalled && !st.running)}
+            data-clipper-panel-btn=""
+            onClick={() => onAction?.(st.panelVisible ? 'closePanel' : 'openPanel')}
+          >
+            {st.panelVisible ? '隐藏独立剪藏浮窗' : '临时打开独立剪藏浮窗'}
+          </button>
+
+          {st.canBuild && st.appInstalled && (
+            <button
+              type="button"
+              className="uaw-mini-btn"
+              disabled={busy || isRecording}
+              title="重新编译 code/mac-clipper 并重启应用"
+              onClick={() => onBuild?.()}
+            >
+              {busy ? '构建中…' : '重新构建并重启'}
+            </button>
+          )}
+        </div>
+      </section>
+
+      {/* Primary Switches */}
+      <section className="uaw-settings-card">
+        <div className="uaw-settings-sec-header">
+          <strong>悬浮栏与行为控制</strong>
+          <p>所有修改实时同步至 macOS 顶部菜单栏并持久化到 <code>~/.library-quick-clip.json</code>。</p>
+        </div>
+
+        <div className="uaw-switch-list">
+          <SwitchControl
+            label="显示桌面悬浮栏（录音 + 划词）"
+            desc="开启后在桌面显示可拖动/可收起的悬浮胶囊；若助手未运行将自动启动并显示。"
+            checked={st.running ? dockShown : Boolean(cfg.showFloatingDock)}
+            disabled={busy}
+            dataAttr="data-clipper-dock-toggle"
+            onChange={(next) => onUpdateConfig?.({ showFloatingDock: next })}
+          />
+          <SwitchControl
+            label="随工作台启动自动拉起桌面悬浮助手"
+            desc="通过「打开工作台.command」或 launch.py 启动工作台时自动在后台启动 LibraryQuickClip。"
+            checked={cfg.autoLaunchOnWorkspaceStart !== false}
+            disabled={busy}
+            dataAttr="data-clipper-autolaunch-toggle"
+            onChange={(next) => onUpdateConfig?.({ autoLaunchOnWorkspaceStart: next })}
+          />
+          <SwitchControl
+            label="跟随 DeepSeek Harness 自动退出"
+            desc="关闭工作台后端后自动退出悬浮助手（会议录音期间受保护不会中断）；关闭此项则独立常驻。"
+            checked={cfg.followDshLifecycle !== false}
+            disabled={busy}
+            onChange={(next) => onUpdateConfig?.({ followDshLifecycle: next })}
+          />
+          <SwitchControl
+            label="启用剪藏全局快捷键（⌥C 划词 / ⌥X 唤出 / ⌥V 剪贴板）"
+            desc="关闭后仅通过桌面悬浮栏或菜单栏按钮操作，避免与其他软件快捷键冲突。"
+            checked={cfg.hotkeysEnabled !== false}
+            disabled={busy}
+            onChange={(next) => onUpdateConfig?.({ hotkeysEnabled: next })}
+          />
+          <SwitchControl
+            label="独立剪藏悬浮窗置顶显示"
+            desc="使用独立跨全屏剪藏浮窗时保持在普通窗口上方。"
+            checked={cfg.alwaysOnTop !== false}
+            disabled={busy}
+            onChange={(next) => onUpdateConfig?.({ alwaysOnTop: next })}
+          />
+        </div>
+
+        <div className="uaw-settings-inline-field">
+          <div className="uaw-switch-copy">
+            <strong>⌥X 唤出方式</strong>
+            <small>选择按下 ⌥X 或点击悬浮栏「剪藏页」时打开默认浏览器工作台还是独立轻量悬浮窗。</small>
+          </div>
+          <div className="uaw-settings-seg-bar is-compact" role="group" aria-label="唤出方式">
+            <button
+              type="button"
+              className={'uaw-settings-seg-btn' + ((cfg.openMode || 'web') === 'web' ? ' is-active' : '')}
+              disabled={busy}
+              onClick={() => onUpdateConfig?.({ openMode: 'web' })}
+            >
+              浏览器 Web 工作台
+            </button>
+            <button
+              type="button"
+              className={'uaw-settings-seg-btn' + (cfg.openMode === 'panel' ? ' is-active' : '')}
+              disabled={busy}
+              onClick={() => onUpdateConfig?.({ openMode: 'panel' })}
+            >
+              独立轻量悬浮窗
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Permissions & Diagnostics */}
+      <section className="uaw-settings-card">
+        <div className="uaw-settings-sec-header">
+          <div className="uaw-settings-sec-row">
+            <strong>系统权限与路径</strong>
+            <ShieldIcon size={14} />
+          </div>
+          <p>
+            录制线上会议对方声音需授权「屏幕与系统音频录制」；一键静默划词需授权「辅助功能」（不授权仍可使用剪贴板收集与录音）。
+          </p>
+        </div>
+
+        <div className="uaw-clipper-action-bar">
+          <button
+            type="button"
+            className="uaw-mini-btn"
+            disabled={busy}
+            onClick={() => onAction?.('openAccessibilitySettings')}
+          >
+            打开「辅助功能」权限设置 ↗
+          </button>
+          <button
+            type="button"
+            className="uaw-mini-btn"
+            disabled={busy}
+            onClick={() => onAction?.('openAudioSettings')}
+          >
+            打开「系统音频 / 麦克风」设置 ↗
+          </button>
+        </div>
+
+        <div className="uaw-settings-meta-lines">
+          {st.bundlePath && (
+            <div>
+              <span>应用路径</span>
+              <code>{st.bundlePath}</code>
+            </div>
+          )}
+          {st.configPath && (
+            <div>
+              <span>配置文件</span>
+              <code>{st.configPath}</code>
+            </div>
+          )}
+          {st.hotkeyStatus && (
+            <div>
+              <span>快捷键状态</span>
+              <span>{st.hotkeyStatus}</span>
+            </div>
+          )}
+        </div>
+      </section>
+    </div>
+  )
+}
+
+export function AgentsWorkspaceSettingsPanel({
+  providers = [],
+  targets = [],
+  defaultProviderId = '',
+  hiddenWorkspaces = [],
+  onDefaultProviderChange,
+  onOpenTargets,
+  onGoDisplayTab,
+}) {
+  const runnable = providers.filter((p) => !p.capabilities?.readOnly && p.id !== 'chatgpt-web')
+  const remoteTargets = targets.filter((t) => t.id !== 'local')
+
+  return (
+    <div className="uaw-settings-stack" data-workspace-specific-panel="agents">
+      <section className="uaw-settings-card">
+        <div className="uaw-settings-sec-header">
+          <div className="uaw-settings-sec-row">
+            <strong>默认新建会话 Agent 运行时</strong>
+            <CpuIcon size={14} />
+          </div>
+          <p>在 Agent 工作台及各扩展工作区新建对话时默认选用的运行时，全局实时同步。</p>
+        </div>
+
+        {runnable.length === 0 ? (
+          <div className="uaw-settings-empty is-compact">暂无可选运行时。</div>
+        ) : (
+          <div className="uaw-settings-radio-grid">
+            {runnable.map((p) => {
+              const active = defaultProviderId === p.id
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  className={'uaw-settings-radio-card' + (active ? ' is-active' : '')}
+                  onClick={() => onDefaultProviderChange?.(p.id)}
+                >
+                  <div className="uaw-settings-radio-top">
+                    <span className={'uaw-settings-radio-dot' + (active ? ' is-checked' : '')}>
+                      {active && <CheckIcon size={10} strokeWidth={2.6} />}
+                    </span>
+                    <RuntimeMark providerId={p.id} size={14} />
+                    <strong>{p.name}</strong>
+                  </div>
+                  <p>{p.protocol || p.id}</p>
+                </button>
+              )
+            })}
+          </div>
+        )}
+      </section>
+
+      <section className="uaw-settings-card">
+        <div className="uaw-settings-card-head">
+          <div className="uaw-settings-sec-header">
+            <div className="uaw-settings-sec-row">
+              <strong>远程服务器 CLI 目标</strong>
+              <span className="uaw-settings-pill">{remoteTargets.length} 台远程</span>
+            </div>
+            <p>通过 SSH 隧道或 WebSocket 连接远程开发机上的 Codex / Antigravity CLI。</p>
+          </div>
+          {onOpenTargets && (
+            <button type="button" className="uaw-btn-secondary" onClick={onOpenTargets}>
+              <ServerIcon size={13} />
+              <span>管理远程目标</span>
+            </button>
+          )}
+        </div>
+        {remoteTargets.length > 0 && (
+          <div className="uaw-settings-ws-list">
+            {remoteTargets.map((t) => (
+              <div key={t.id} className="uaw-settings-ws-row">
+                <ServerIcon size={14} className="uaw-settings-ws-ic" />
+                <div className="uaw-settings-ws-copy">
+                  <strong>{t.name || t.id}</strong>
+                  <small>{t.host || t.wsUrl || t.kind}</small>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {hiddenWorkspaces.length > 0 && (
+        <section className="uaw-settings-card">
+          <div className="uaw-settings-card-head">
+            <div className="uaw-settings-sec-header">
+              <strong>已隐藏的项目目录（{hiddenWorkspaces.length}）</strong>
+              <p>可在「外观与偏好」中随时一键恢复显示。</p>
+            </div>
+            <button type="button" className="uaw-mini-btn" onClick={onGoDisplayTab}>
+              前往恢复 →
+            </button>
+          </div>
+        </section>
+      )}
+    </div>
+  )
+}
+
+export function LibraryWorkspaceSettingsPanel({
+  clipConfig,
+  meetingConfig,
+  loading = false,
+  saving = false,
+  error = '',
+  savedMsg = '',
+  onSaveClipConfig,
+  onSaveMeetingConfig,
+  onRefresh,
+}) {
+  const [engine, setEngine] = useState('doubao-flash')
+  const [dualTrackMode, setDualTrackMode] = useState('energy-1x')
+  const [trimSilence, setTrimSilence] = useState(true)
+  const [defaultTarget, setDefaultTarget] = useState('journal')
+  const [defaultGroup, setDefaultGroup] = useState('专题笔记')
+  const [preferExternal, setPreferExternal] = useState(true)
+  const [autoMigrate, setAutoMigrate] = useState(true)
+  const [keepRawTracks, setKeepRawTracks] = useState(false)
+  const [appKey, setAppKey] = useState('')
+  const [accessKey, setAccessKey] = useState('')
+  const [apiKey, setApiKey] = useState('')
+  const [resourceId, setResourceId] = useState('volc.bigasr.auc_turbo')
+  const [endpoint, setEndpoint] = useState('')
+  const [localModel, setLocalModel] = useState('small')
+  const [localLanguage, setLocalLanguage] = useState('zh')
+  const [customCommand, setCustomCommand] = useState('')
+
+  useEffect(() => {
+    if (!meetingConfig) return
+    setEngine(meetingConfig.engine || 'doubao-flash')
+    setDualTrackMode(meetingConfig.dualTrackMode || 'energy-1x')
+    setTrimSilence(meetingConfig.trimSilence !== false)
+    setDefaultTarget(meetingConfig.defaultTarget || 'journal')
+    setDefaultGroup(meetingConfig.defaultGroup || '专题笔记')
+    setPreferExternal(meetingConfig.preferExternalAudioArchive !== false)
+    setAutoMigrate(meetingConfig.autoMigrateOnMount !== false)
+    setKeepRawTracks(Boolean(meetingConfig.keepRawTracks))
+    setResourceId(meetingConfig.doubao?.resourceId || 'volc.bigasr.auc_turbo')
+    setEndpoint(meetingConfig.doubao?.endpoint || '')
+    setLocalModel(meetingConfig.local?.model || 'small')
+    setLocalLanguage(meetingConfig.local?.language ?? 'zh')
+    setCustomCommand(meetingConfig.local?.customCommand || '')
+  }, [meetingConfig])
+
+  async function submitMeeting(e) {
+    e.preventDefault()
+    await onSaveMeetingConfig?.({
+      engine,
+      dualTrackMode,
+      trimSilence,
+      defaultTarget,
+      defaultGroup,
+      preferExternalAudioArchive: preferExternal,
+      autoMigrateOnMount: autoMigrate,
+      keepRawTracks,
+      doubao: {
+        ...(appKey.trim() ? { appKey: appKey.trim() } : {}),
+        ...(accessKey.trim() ? { accessKey: accessKey.trim() } : {}),
+        ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+        resourceId: resourceId.trim(),
+        endpoint: endpoint.trim(),
+      },
+      local: {
+        model: localModel,
+        language: localLanguage,
+        customCommand,
+      },
+    })
+    setAppKey('')
+    setAccessKey('')
+    setApiKey('')
+  }
+
+  return (
+    <div className="uaw-settings-stack" data-workspace-specific-panel="library">
+      {error && (
+        <div className="uaw-settings-alert is-error" role="alert">
+          {error}
+        </div>
+      )}
+      {savedMsg && (
+        <div className="uaw-settings-alert is-info" role="status">
+          {savedMsg}
+        </div>
+      )}
+
+      {/* 1. Quick Clip Settings */}
+      <section className="uaw-settings-card">
+        <div className="uaw-settings-card-head">
+          <div className="uaw-settings-sec-header">
+            <div className="uaw-settings-sec-row">
+              <strong>随手剪藏设置</strong>
+              {clipConfig && (
+                <span className={'uaw-settings-pill' + (clipConfig.enabled ? ' is-accent' : '')}>
+                  {clipConfig.enabled ? '已开启' : '已关闭'}
+                </span>
+              )}
+            </div>
+            <p>控制 Library 顶栏的「随手剪藏」入口、内嵌 Agent 对话以及保存归档行为。</p>
+          </div>
+          <button type="button" className="uaw-mini-btn" disabled={loading || saving} onClick={onRefresh}>
+            <RefreshIcon size={12} className={loading ? 'uaw-spin-svg' : ''} />
+            <span>刷新</span>
+          </button>
+        </div>
+
+        {!clipConfig ? (
+          <div className="uaw-settings-empty is-compact">{loading ? '正在加载随手剪藏配置…' : '暂未读取到剪藏配置。'}</div>
+        ) : (
+          <div className="uaw-switch-list">
+            <SwitchControl
+              label="启用随手剪藏功能"
+              desc="关闭后隐藏 Library 顶栏入口并暂停后端接收剪藏。"
+              checked={clipConfig.enabled}
+              disabled={saving}
+              dataAttr="data-library-clip-enabled"
+              onChange={(enabled) => onSaveClipConfig?.({ enabled })}
+            />
+            <SwitchControl
+              label="内嵌 Agent Chat（整理与提案）"
+              desc="关闭后退化为极简纯收集篮 + 一键直接保存。"
+              checked={clipConfig.agentEnabled}
+              disabled={saving}
+              onChange={(agentEnabled) => onSaveClipConfig?.({ agentEnabled })}
+            />
+            <SwitchControl
+              label="保存后自动归档并开启新收集篮"
+              desc="落盘后保留历史篮子记录，同时切出空白篮准备下一轮收集。"
+              checked={clipConfig.autoClearAfterSave}
+              disabled={saving}
+              onChange={(autoClearAfterSave) => onSaveClipConfig?.({ autoClearAfterSave })}
+            />
+            <SwitchControl
+              label="自动附带来源 App 与链接元信息"
+              desc="在直存笔记中保留来源窗口标题、URL 与收集时间。"
+              checked={clipConfig.preserveSourceMeta}
+              disabled={saving}
+              onChange={(preserveSourceMeta) => onSaveClipConfig?.({ preserveSourceMeta })}
+            />
+          </div>
+        )}
+      </section>
+
+      {/* 2. Meeting ASR & External Drive Archiving */}
+      <section className="uaw-settings-card">
+        <div className="uaw-settings-sec-header">
+          <div className="uaw-settings-sec-row">
+            <strong>会议语音转写与外置盘归档</strong>
+            {meetingConfig?.externalDrive && (
+              <span className={'uaw-settings-pill' + (meetingConfig.externalDrive.available ? ' is-accent' : '')}>
+                {meetingConfig.externalDrive.available
+                  ? `外置盘已挂载：${meetingConfig.externalDrive.volumeName || '外置盘'}`
+                  : '外置盘未挂载'}
+              </span>
+            )}
+          </div>
+          <p>统一配置豆包语音识别 API、本地离线 Whisper 引擎及移动硬盘音频归档策略。</p>
+        </div>
+
+        {!meetingConfig ? (
+          <div className="uaw-settings-empty is-compact">{loading ? '正在加载会议设置…' : '暂未读取到会议配置。'}</div>
+        ) : (
+          <form className="uaw-ws-form" onSubmit={submitMeeting}>
+            <div className="uaw-ws-form-grid">
+              <label className="uaw-ws-field">
+                <span>默认转写引擎</span>
+                <select value={engine} onChange={(e) => setEngine(e.target.value)}>
+                  {MEETING_ENGINE_OPTIONS.map((o) => (
+                    <option key={o.id} value={o.id}>
+                      {o.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="uaw-ws-field">
+                <span>双轨录音转写方式</span>
+                <select value={dualTrackMode} onChange={(e) => setDualTrackMode(e.target.value)}>
+                  <option value="energy-1x">1× 省费模式（推荐）</option>
+                  <option value="separate-tracks">双轨分转模式（抗抢话）</option>
+                </select>
+              </label>
+            </div>
+
+            <div className="uaw-ws-form-grid">
+              <label className="uaw-ws-field">
+                <span>豆包 App Key {meetingConfig.doubao?.appKeyHint ? `(${meetingConfig.doubao.appKeyHint})` : ''}</span>
+                <input
+                  type="password"
+                  autoComplete="off"
+                  placeholder="留空保持不变"
+                  value={appKey}
+                  onChange={(e) => setAppKey(e.target.value)}
+                />
+              </label>
+              <label className="uaw-ws-field">
+                <span>豆包 Access Key {meetingConfig.doubao?.accessKeyHint ? `(${meetingConfig.doubao.accessKeyHint})` : ''}</span>
+                <input
+                  type="password"
+                  autoComplete="off"
+                  placeholder="留空保持不变"
+                  value={accessKey}
+                  onChange={(e) => setAccessKey(e.target.value)}
+                />
+              </label>
+            </div>
+
+            <div className="uaw-ws-form-grid">
+              <label className="uaw-ws-field">
+                <span>或单字段 X-Api-Key {meetingConfig.doubao?.apiKeyHint ? `(${meetingConfig.doubao.apiKeyHint})` : ''}</span>
+                <input
+                  type="password"
+                  autoComplete="off"
+                  placeholder="留空保持不变"
+                  value={apiKey}
+                  onChange={(e) => setApiKey(e.target.value)}
+                />
+              </label>
+              <label className="uaw-ws-field">
+                <span>Resource ID</span>
+                <input value={resourceId} onChange={(e) => setResourceId(e.target.value)} placeholder="volc.bigasr.auc_turbo" />
+              </label>
+            </div>
+
+            <div className="uaw-ws-form-grid">
+              <label className="uaw-ws-field">
+                <span>本地 Whisper 模型</span>
+                <select value={localModel} onChange={(e) => setLocalModel(e.target.value)}>
+                  {MEETING_LOCAL_MODELS.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="uaw-ws-field">
+                <span>本地识别语言</span>
+                <input value={localLanguage} onChange={(e) => setLocalLanguage(e.target.value)} placeholder="zh / en / auto" />
+              </label>
+            </div>
+
+            <div className="uaw-ws-form-grid">
+              <label className="uaw-ws-field">
+                <span>默认纪要落点</span>
+                <select value={defaultTarget} onChange={(e) => setDefaultTarget(e.target.value)}>
+                  {MEETING_TARGET_OPTIONS.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="uaw-ws-field">
+                <span>默认分类目录</span>
+                <select value={defaultGroup} onChange={(e) => setDefaultGroup(e.target.value)}>
+                  {MEETING_GROUP_OPTIONS.map((g) => (
+                    <option key={g} value={g}>
+                      {g}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            <label className="uaw-ws-field">
+              <span>自定义本地 ASR 命令（可选，支持 {'{audio}'} 与 {'{output}'}）</span>
+              <input
+                value={customCommand}
+                onChange={(e) => setCustomCommand(e.target.value)}
+                placeholder="例如：python3 my_asr.py --input {audio} --out {output}"
+              />
+            </label>
+
+            <div className="uaw-switch-list is-dense">
+              <SwitchControl
+                label="上传豆包 API 前自动裁剪 >3 秒长静音"
+                checked={trimSilence}
+                onChange={setTrimSilence}
+              />
+              <SwitchControl
+                label="挂载移动硬盘时默认直接归档录音到外置盘"
+                checked={preferExternal}
+                onChange={setPreferExternal}
+              />
+              <SwitchControl
+                label="插盘时自动校验并迁移本机待归档录音"
+                checked={autoMigrate}
+                onChange={setAutoMigrate}
+              />
+              <SwitchControl
+                label="转写完成后保留原始分轨 WAV"
+                checked={keepRawTracks}
+                onChange={setKeepRawTracks}
+              />
+            </div>
+
+            <div className="uaw-ws-form-foot">
+              <button type="submit" className="uaw-btn-primary" disabled={saving}>
+                {saving ? '保存中…' : '保存会议与归档设置'}
+              </button>
+            </div>
+          </form>
+        )}
+      </section>
+    </div>
+  )
+}
+
+export function PersonalWorkspaceSettingsPanel({
+  settings,
+  loading = false,
+  saving = false,
+  error = '',
+  savedMsg = '',
+  onSave,
+  onRefresh,
+}) {
+  const [baseCurrency, setBaseCurrency] = useState('CNY')
+  const [dailyFocusLimit, setDailyFocusLimit] = useState(3)
+  const [staleGoalDays, setStaleGoalDays] = useState(7)
+  const [upcomingDays, setUpcomingDays] = useState(7)
+  const [fxRates, setFxRates] = useState({})
+
+  useEffect(() => {
+    if (!settings) return
+    setBaseCurrency(settings.baseCurrency || 'CNY')
+    setDailyFocusLimit(Number(settings.dailyFocusLimit) || 3)
+    setStaleGoalDays(Number(settings.staleGoalDays) || 7)
+    setUpcomingDays(Number(settings.upcomingDays) || 7)
+    setFxRates({ ...(settings.fxRates || {}) })
+  }, [settings])
+
+  async function submit(e) {
+    e.preventDefault()
+    const cleanFx = {}
+    for (const [k, v] of Object.entries(fxRates)) {
+      const n = Number(v)
+      if (Number.isFinite(n) && n > 0) cleanFx[k] = n
+    }
+    await onSave?.({
+      baseCurrency,
+      dailyFocusLimit: Number(dailyFocusLimit) || 3,
+      staleGoalDays: Number(staleGoalDays) || 7,
+      upcomingDays: Number(upcomingDays) || 7,
+      fxRates: cleanFx,
+    })
+  }
+
+  return (
+    <div className="uaw-settings-stack" data-workspace-specific-panel="personal">
+      {error && (
+        <div className="uaw-settings-alert is-error" role="alert">
+          {error}
+        </div>
+      )}
+      {savedMsg && (
+        <div className="uaw-settings-alert is-info" role="status">
+          {savedMsg}
+        </div>
+      )}
+
+      <section className="uaw-settings-card">
+        <div className="uaw-settings-card-head">
+          <div className="uaw-settings-sec-header">
+            <strong>个人管家偏好与汇率设置</strong>
+            <p>配置今日聚焦建议数量、目标防偏航停滞阈值、订阅续费预警窗口与多币种折算汇率。</p>
+          </div>
+          <button type="button" className="uaw-mini-btn" disabled={loading || saving} onClick={onRefresh}>
+            <RefreshIcon size={12} className={loading ? 'uaw-spin-svg' : ''} />
+            <span>刷新</span>
+          </button>
+        </div>
+
+        {!settings ? (
+          <div className="uaw-settings-empty is-compact">{loading ? '正在加载个人管家设置…' : '暂未读取到个人管家配置。'}</div>
+        ) : (
+          <form className="uaw-ws-form" onSubmit={submit}>
+            <div className="uaw-ws-form-grid">
+              <label className="uaw-ws-field">
+                <span>基准结算币种</span>
+                <select value={baseCurrency} onChange={(e) => setBaseCurrency(e.target.value)}>
+                  {Object.keys(fxRates).map((code) => (
+                    <option key={code} value={code}>
+                      {code}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="uaw-ws-field">
+                <span>今日聚焦上限（1–8 项）</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={8}
+                  value={dailyFocusLimit}
+                  onChange={(e) => setDailyFocusLimit(Number(e.target.value))}
+                />
+              </label>
+            </div>
+
+            <div className="uaw-ws-form-grid">
+              <label className="uaw-ws-field">
+                <span>目标停滞告警天数（2–60 天）</span>
+                <input
+                  type="number"
+                  min={2}
+                  max={60}
+                  value={staleGoalDays}
+                  onChange={(e) => setStaleGoalDays(Number(e.target.value))}
+                />
+              </label>
+              <label className="uaw-ws-field">
+                <span>近期续费提醒窗口（3–30 天）</span>
+                <input
+                  type="number"
+                  min={3}
+                  max={30}
+                  value={upcomingDays}
+                  onChange={(e) => setUpcomingDays(Number(e.target.value))}
+                />
+              </label>
+            </div>
+
+            <div className="uaw-settings-sec-header" style={{ marginTop: 6 }}>
+              <strong>多币种折算汇率（1 单位外币 = ? CNY）</strong>
+            </div>
+            <div className="uaw-ws-form-grid is-fx">
+              {Object.entries(fxRates).map(([code, rate]) => (
+                <label key={code} className="uaw-ws-field">
+                  <span>{code}</span>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0.0001"
+                    value={rate}
+                    onChange={(e) => setFxRates((prev) => ({ ...prev, [code]: e.target.value }))}
+                  />
+                </label>
+              ))}
+            </div>
+
+            <div className="uaw-ws-form-foot">
+              <button type="submit" className="uaw-btn-primary" disabled={saving} data-personal-settings-save="">
+                {saving ? '保存中…' : '保存个人管家设置'}
+              </button>
+            </div>
+          </form>
+        )}
+      </section>
+    </div>
+  )
+}
+
+export function MailWorkspaceSettingsPanel({
+  accounts = [],
+  loading = false,
+  syncing = false,
+  error = '',
+  notice = '',
+  onRefresh,
+  onSyncAll,
+  onSyncAccount,
+  onAddAccount,
+  onEditAccount,
+}) {
+  return (
+    <div className="uaw-settings-stack" data-workspace-specific-panel="mail">
+      {error && (
+        <div className="uaw-settings-alert is-error" role="alert">
+          {error}
+        </div>
+      )}
+      {notice && (
+        <div className="uaw-settings-alert is-info" role="status">
+          {notice}
+        </div>
+      )}
+
+      <section className="uaw-settings-card">
+        <div className="uaw-settings-card-head">
+          <div className="uaw-settings-sec-header">
+            <div className="uaw-settings-sec-row">
+              <strong>已接入邮箱账号</strong>
+              <span className="uaw-settings-pill">{accounts.length} 个账号</span>
+            </div>
+            <p>管理 Gmail / 学校邮箱 / QQ 邮箱 / 自定义 IMAP 账号与后台同步周期。</p>
+          </div>
+          <div className="uaw-clipper-quick-actions">
+            <button type="button" className="uaw-mini-btn" disabled={loading || syncing} onClick={onRefresh}>
+              <RefreshIcon size={12} className={loading ? 'uaw-spin-svg' : ''} />
+              <span>刷新</span>
+            </button>
+            <button
+              type="button"
+              className="uaw-mini-btn"
+              disabled={syncing || accounts.length === 0}
+              onClick={onSyncAll}
+            >
+              {syncing ? '同步中…' : '全部同步'}
+            </button>
+            <button type="button" className="uaw-btn-primary is-compact" onClick={onAddAccount}>
+              ＋ 添加邮箱
+            </button>
+          </div>
+        </div>
+
+        {accounts.length === 0 ? (
+          <div className="uaw-settings-empty is-compact">
+            {loading ? '正在加载邮箱账号…' : '尚未接入任何邮箱账号，点击右上角「＋ 添加邮箱」即可快速配置。'}
+          </div>
+        ) : (
+          <div className="uaw-settings-ws-list">
+            {accounts.map((acc) => (
+              <div key={acc.id} className="uaw-settings-ws-row">
+                <span className="uaw-mail-acc-swatch" style={{ background: acc.color || '#3b82f6' }} aria-hidden="true" />
+                <div className="uaw-settings-ws-copy">
+                  <strong>{acc.label || acc.email}</strong>
+                  <small>
+                    {acc.email} · 每 {acc.syncIntervalSec || 180}s 同步
+                    {acc.lastError ? ` · 错误: ${acc.lastError}` : acc.enabled === false ? ' · 已暂停' : ' · 正常'}
+                  </small>
+                </div>
+                <div className="uaw-clipper-quick-actions">
+                  <button
+                    type="button"
+                    className="uaw-mini-btn"
+                    disabled={syncing}
+                    onClick={() => onSyncAccount?.(acc.id)}
+                  >
+                    同步
+                  </button>
+                  <button type="button" className="uaw-mini-btn" onClick={() => onEditAccount?.(acc)}>
+                    配置
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <section className="uaw-settings-card">
+        <div className="uaw-settings-sec-header">
+          <div className="uaw-settings-sec-row">
+            <strong>隐私与安全边界</strong>
+            <SparkleIcon size={13} />
+          </div>
+          <p>
+            所有 HTML 邮件默认在严格沙箱 iframe 中渲染并拦截外部追踪像素；AI 工具仅允许创建草稿与分诊提案，绝不直接发信或永久删信。
+          </p>
+        </div>
+      </section>
+    </div>
+  )
+}

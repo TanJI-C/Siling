@@ -1,0 +1,577 @@
+import { execFile } from 'node:child_process'
+import { access, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+
+const execFileAsync = promisify(execFile)
+
+export const DEFAULT_CLIPPER_CONFIG = Object.freeze({
+  port: 3081,
+  hotkeysEnabled: true,
+  openMode: 'web',
+  alwaysOnTop: true,
+  showFloatingDock: true,
+  followDshLifecycle: true,
+  autoStartWorkspace: false,
+  autoLaunchOnWorkspaceStart: true,
+  doubleTapThresholdMs: 420,
+})
+
+const ALLOWED_ACTIONS = new Set([
+  'openPanel',
+  'closePanel',
+  'openAccessibilitySettings',
+  'openAudioSettings',
+])
+
+async function pathExists(p) {
+  if (!p) return false
+  try {
+    await access(p)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function readJsonOrNull(filePath) {
+  try {
+    return JSON.parse(await readFile(filePath, 'utf8'))
+  } catch {
+    return null
+  }
+}
+
+async function atomicWriteJson(filePath, obj) {
+  await mkdir(dirname(filePath), { recursive: true })
+  const tmp = `${filePath}.${randomUUID()}.tmp`
+  await writeFile(tmp, JSON.stringify(obj, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
+  await rename(tmp, filePath)
+}
+
+function detectPortFromArgv() {
+  const idx = process.argv.indexOf('--port')
+  if (idx >= 0 && process.argv[idx + 1] && /^\d+$/.test(process.argv[idx + 1])) {
+    return Number(process.argv[idx + 1])
+  }
+  return 0
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms))
+}
+
+export function sanitizeClipperPatch(raw = {}) {
+  const src = raw && typeof raw === 'object' ? raw : {}
+  const out = {}
+  if (typeof src.showFloatingDock === 'boolean') out.showFloatingDock = src.showFloatingDock
+  if (typeof src.hotkeysEnabled === 'boolean') out.hotkeysEnabled = src.hotkeysEnabled
+  if (src.openMode === 'web' || src.openMode === 'panel') out.openMode = src.openMode
+  if (typeof src.alwaysOnTop === 'boolean') out.alwaysOnTop = src.alwaysOnTop
+  if (typeof src.followDshLifecycle === 'boolean') {
+    out.followDshLifecycle = src.followDshLifecycle
+    out.autoStartWorkspace = !src.followDshLifecycle
+  }
+  if (typeof src.autoLaunchOnWorkspaceStart === 'boolean') {
+    out.autoLaunchOnWorkspaceStart = src.autoLaunchOnWorkspaceStart
+  }
+  return out
+}
+
+export class DesktopAssistantController {
+  constructor(libraryRoot, options = {}) {
+    this.libraryRoot = resolve(libraryRoot)
+    const defaultCheckout = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
+    this.checkoutRoot = resolve(options.checkoutRoot || defaultCheckout)
+    this.platform = options.platform || process.platform
+    this.homeDir = resolve(options.homeDir || homedir())
+    this.configFile = resolve(options.configFile || join(this.homeDir, '.library-quick-clip.json'))
+    this.bridgeFile = resolve(
+      options.bridgeFile || join(this.libraryRoot, 'data/runtime/meetings/recorder-bridge.json'),
+    )
+    this.dshPort = Number(options.dshPort) || detectPortFromArgv() || (this.isLinkedWorktree ? 3082 : 3081)
+    this.dshPid = Number(options.dshPid) || process.pid
+    this.fetchImpl = options.fetchImpl || globalThis.fetch
+    this.execFileImpl = options.execFileImpl || execFileAsync
+    this.killImpl = options.killImpl || ((pid, sig) => process.kill(pid, sig))
+    this.buildPromise = null
+  }
+
+  get isLinkedWorktree() {
+    return this.checkoutRoot !== this.libraryRoot
+  }
+
+  async findAppBundle() {
+    const candidates = this.isLinkedWorktree
+      ? [
+          join(this.checkoutRoot, 'code/mac-clipper/build/LibraryQuickClip.app'),
+          join(this.homeDir, 'Applications/LibraryQuickClip.app'),
+          join(this.libraryRoot, 'code/mac-clipper/build/LibraryQuickClip.app'),
+        ]
+      : [
+          join(this.homeDir, 'Applications/LibraryQuickClip.app'),
+          join(this.checkoutRoot, 'code/mac-clipper/build/LibraryQuickClip.app'),
+        ]
+    for (const candidate of candidates) {
+      if (await pathExists(join(candidate, 'Contents/MacOS/LibraryQuickClip'))) {
+        return candidate
+      }
+    }
+    return ''
+  }
+
+  async findBuildScript() {
+    const candidates = [
+      join(this.checkoutRoot, 'code/mac-clipper/build_app.sh'),
+      join(this.libraryRoot, 'code/mac-clipper/build_app.sh'),
+    ]
+    for (const candidate of candidates) {
+      if (await pathExists(candidate)) return candidate
+    }
+    return ''
+  }
+
+  async readSavedConfig() {
+    const raw = await readJsonOrNull(this.configFile)
+    const defaults = {
+      ...DEFAULT_CLIPPER_CONFIG,
+      workspaceCheckout: this.checkoutRoot,
+      libraryRoot: this.libraryRoot,
+      port: this.dshPort,
+    }
+    if (!raw || typeof raw !== 'object') return defaults
+    return {
+      ...defaults,
+      ...raw,
+      port: Number(raw.port) > 0 ? Number(raw.port) : defaults.port,
+      openMode: raw.openMode === 'panel' ? 'panel' : 'web',
+      showFloatingDock: typeof raw.showFloatingDock === 'boolean' ? raw.showFloatingDock : true,
+      hotkeysEnabled: typeof raw.hotkeysEnabled === 'boolean' ? raw.hotkeysEnabled : true,
+      alwaysOnTop: typeof raw.alwaysOnTop === 'boolean' ? raw.alwaysOnTop : true,
+      followDshLifecycle: typeof raw.followDshLifecycle === 'boolean' ? raw.followDshLifecycle : true,
+      autoStartWorkspace: typeof raw.autoStartWorkspace === 'boolean' ? raw.autoStartWorkspace : false,
+      autoLaunchOnWorkspaceStart:
+        typeof raw.autoLaunchOnWorkspaceStart === 'boolean' ? raw.autoLaunchOnWorkspaceStart : true,
+      doubleTapThresholdMs: Number(raw.doubleTapThresholdMs) > 0 ? Number(raw.doubleTapThresholdMs) : 420,
+    }
+  }
+
+  async writeSavedConfig(patch = {}) {
+    const current = await this.readSavedConfig()
+    const clean = sanitizeClipperPatch(patch)
+    const next = {
+      ...current,
+      ...clean,
+      workspaceCheckout: current.workspaceCheckout || this.checkoutRoot,
+      libraryRoot: current.libraryRoot || this.libraryRoot,
+      port: Number(current.port) > 0 ? Number(current.port) : this.dshPort,
+    }
+    await atomicWriteJson(this.configFile, next)
+    return next
+  }
+
+  isPidAlive(pid) {
+    if (!pid || !Number.isFinite(Number(pid))) return false
+    try {
+      this.killImpl(Number(pid), 0)
+      return true
+    } catch (err) {
+      return err?.code === 'EPERM'
+    }
+  }
+
+  async readBridgeInfo() {
+    const info = await readJsonOrNull(this.bridgeFile)
+    if (!info || !info.port || !info.token) return null
+    if (info.pid && !this.isPidAlive(info.pid)) return null
+    return info
+  }
+
+  async bridgeRequest(info, path, method = 'GET', body = null, timeoutMs = 2500) {
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs)
+    try {
+      const res = await this.fetchImpl(`http://127.0.0.1:${info.port}${path}`, {
+        method,
+        headers: {
+          'X-Recorder-Token': info.token,
+          ...(body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+        signal: ctrl.signal,
+      })
+      const data = await res.json().catch(() => ({}))
+      return { reachable: true, status: res.status, ok: res.ok, data }
+    } catch (err) {
+      return { reachable: false, status: 0, ok: false, error: err?.message || String(err) }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  async probeBridge() {
+    const info = await this.readBridgeInfo()
+    if (!info) return { running: false, supportsLiveControl: false, info: null, live: null, legacyStatus: null }
+    const assistantRes = await this.bridgeRequest(info, '/assistant/status', 'GET', null, 1800)
+    if (assistantRes.reachable && assistantRes.ok) {
+      return {
+        running: true,
+        supportsLiveControl: true,
+        info,
+        live: assistantRes.data,
+        legacyStatus: null,
+      }
+    }
+    if (assistantRes.reachable && assistantRes.status === 404) {
+      const legacyRes = await this.bridgeRequest(info, '/status', 'GET', null, 1500)
+      if (legacyRes.reachable && legacyRes.ok) {
+        return {
+          running: true,
+          supportsLiveControl: false,
+          info,
+          live: null,
+          legacyStatus: legacyRes.data,
+        }
+      }
+    }
+    return { running: false, supportsLiveControl: false, info: null, live: null, legacyStatus: null }
+  }
+
+  async status() {
+    const supported = this.platform === 'darwin'
+    const [appPath, buildScriptPath, saved, bridge] = await Promise.all([
+      supported ? this.findAppBundle() : Promise.resolve(''),
+      supported ? this.findBuildScript() : Promise.resolve(''),
+      this.readSavedConfig(),
+      supported
+        ? this.probeBridge()
+        : Promise.resolve({ running: false, supportsLiveControl: false, info: null, live: null, legacyStatus: null }),
+    ])
+
+    const live = bridge.live
+    const config = {
+      showFloatingDock:
+        bridge.supportsLiveControl && typeof live?.showFloatingDock === 'boolean'
+          ? live.showFloatingDock
+          : saved.showFloatingDock,
+      hotkeysEnabled:
+        bridge.supportsLiveControl && typeof live?.hotkeysEnabled === 'boolean'
+          ? live.hotkeysEnabled
+          : saved.hotkeysEnabled,
+      openMode:
+        bridge.supportsLiveControl && (live?.openMode === 'web' || live?.openMode === 'panel')
+          ? live.openMode
+          : saved.openMode,
+      alwaysOnTop:
+        bridge.supportsLiveControl && typeof live?.alwaysOnTop === 'boolean'
+          ? live.alwaysOnTop
+          : saved.alwaysOnTop,
+      followDshLifecycle:
+        bridge.supportsLiveControl && typeof live?.followDshLifecycle === 'boolean'
+          ? live.followDshLifecycle
+          : saved.followDshLifecycle,
+      autoLaunchOnWorkspaceStart:
+        bridge.supportsLiveControl && typeof live?.autoLaunchOnWorkspaceStart === 'boolean'
+          ? live.autoLaunchOnWorkspaceStart
+          : saved.autoLaunchOnWorkspaceStart,
+    }
+
+    return {
+      supported,
+      platform: this.platform,
+      appInstalled: Boolean(appPath),
+      appPath,
+      canBuild: Boolean(buildScriptPath),
+      running: bridge.running,
+      supportsLiveControl: bridge.supportsLiveControl,
+      needsRebuild: bridge.running && !bridge.supportsLiveControl,
+      pid: bridge.running ? Number(live?.pid || bridge.info?.pid || 0) || null : null,
+      bundlePath: live?.bundlePath || appPath || '',
+      port: Number(live?.port || saved.port || this.dshPort),
+      dshPort: this.dshPort,
+      dockVisible: bridge.running
+        ? bridge.supportsLiveControl
+          ? Boolean(live?.dockVisible)
+          : Boolean(saved.showFloatingDock)
+        : false,
+      panelVisible: Boolean(live?.panelVisible),
+      accessibilityTrusted:
+        typeof live?.accessibilityTrusted === 'boolean' ? live.accessibilityTrusted : null,
+      hotkeyStatus: typeof live?.hotkeyStatus === 'string' ? live.hotkeyStatus : '',
+      recordingState: live?.recordingState || bridge.legacyStatus?.state || 'idle',
+      config,
+      configPath: this.configFile,
+      building: Boolean(this.buildPromise),
+    }
+  }
+
+  async waitForBridgeState(expectedRunning, timeoutMs = 4500) {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      const probe = await this.probeBridge()
+      if (probe.running === expectedRunning) return probe
+      await sleep(180)
+    }
+    return this.probeBridge()
+  }
+
+  async start(options = {}) {
+    if (this.platform !== 'darwin') {
+      throw new Error('桌面悬浮助手仅支持 macOS')
+    }
+    const patch = {}
+    if (typeof options.showFloatingDock === 'boolean') {
+      patch.showFloatingDock = options.showFloatingDock
+    }
+    const saved = Object.keys(patch).length > 0 ? await this.writeSavedConfig(patch) : await this.readSavedConfig()
+
+    const current = await this.probeBridge()
+    if (current.running) {
+      if (current.supportsLiveControl && Object.keys(patch).length > 0) {
+        await this.bridgeRequest(current.info, '/assistant/config', 'POST', patch, 2500)
+      }
+      return this.status()
+    }
+
+    let appPath = await this.findAppBundle()
+    if (!appPath && options.buildIfMissing) {
+      await this.build({ restart: false })
+      appPath = await this.findAppBundle()
+    }
+    if (!appPath) {
+      throw new Error('尚未检测到已构建的 LibraryQuickClip.app，请先点击「一键构建并启动」')
+    }
+
+    const args = [
+      '-n',
+      '-g',
+      '-a',
+      appPath,
+      '--args',
+      '--port',
+      String(this.dshPort),
+      '--workspace',
+      this.checkoutRoot,
+      '--library',
+      this.libraryRoot,
+      saved.followDshLifecycle ? '--follow-dsh' : '--standalone',
+      saved.showFloatingDock ? '--show-dock' : '--hide-dock',
+    ]
+    if (this.dshPid > 0 && saved.followDshLifecycle) {
+      args.push('--dsh-pid', String(this.dshPid))
+    }
+
+    await this.execFileImpl('/usr/bin/open', args, { timeout: 10_000 })
+    await this.waitForBridgeState(true, options.waitMs ?? 4500)
+    return this.status()
+  }
+
+  async stop(options = {}) {
+    if (this.platform !== 'darwin') {
+      throw new Error('桌面悬浮助手仅支持 macOS')
+    }
+    const force = Boolean(options.force)
+    const current = await this.probeBridge()
+    if (!current.running) return this.status()
+
+    const recState = current.live?.recordingState || current.legacyStatus?.state || 'idle'
+    if (recState !== 'idle' && !force) {
+      throw new Error('当前正在会议录音中，请先停止录音后再关闭悬浮助手')
+    }
+
+    if (current.supportsLiveControl) {
+      const res = await this.bridgeRequest(current.info, '/assistant/action', 'POST', { action: 'quit', force }, 3000)
+      if (res.reachable && !res.ok) {
+        throw new Error(res.data?.error || '退出悬浮助手失败')
+      }
+    } else if (current.info?.pid) {
+      try {
+        this.killImpl(Number(current.info.pid), 'SIGTERM')
+      } catch (err) {
+        if (err?.code !== 'ESRCH') throw err
+      }
+    }
+
+    await this.waitForBridgeState(false, options.waitMs ?? 2500)
+    return this.status()
+  }
+
+  async updateConfig(rawPatch = {}) {
+    const patch = sanitizeClipperPatch(rawPatch)
+    if (Object.keys(patch).length === 0) {
+      return this.status()
+    }
+    await this.writeSavedConfig(patch)
+
+    if (this.platform !== 'darwin') {
+      return this.status()
+    }
+
+    const current = await this.probeBridge()
+    if (patch.showFloatingDock === true && !current.running) {
+      const appPath = await this.findAppBundle()
+      if (appPath) {
+        return this.start({ showFloatingDock: true })
+      }
+      const st = await this.status()
+      return {
+        ...st,
+        notice: '已开启悬浮栏偏好；尚未检测到 LibraryQuickClip.app，请点击「一键构建并启动」',
+      }
+    }
+
+    if (current.running && current.supportsLiveControl) {
+      const res = await this.bridgeRequest(current.info, '/assistant/config', 'POST', patch, 3000)
+      if (!res.reachable || !res.ok) {
+        throw new Error(res.data?.error || res.error || '同步配置到悬浮助手失败')
+      }
+      return this.status()
+    }
+
+    const st = await this.status()
+    if (current.running && !current.supportsLiveControl) {
+      return {
+        ...st,
+        notice: '配置已写入磁盘；当前运行的悬浮助手版本较旧，请点击「重新构建并重启」以支持网页即时控制',
+      }
+    }
+    return st
+  }
+
+  async performAction(action, payload = {}) {
+    if (this.platform !== 'darwin') {
+      throw new Error('桌面悬浮助手仅支持 macOS')
+    }
+    if (!ALLOWED_ACTIONS.has(action)) {
+      throw new Error(`不支持的悬浮助手动作: ${String(action)}`)
+    }
+
+    let current = await this.probeBridge()
+    if (action === 'openAccessibilitySettings' && (!current.running || !current.supportsLiveControl)) {
+      await this.execFileImpl(
+        '/usr/bin/open',
+        ['x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'],
+        { timeout: 5000 },
+      )
+      return this.status()
+    }
+    if (action === 'openAudioSettings' && (!current.running || !current.supportsLiveControl)) {
+      await this.execFileImpl(
+        '/usr/bin/open',
+        ['x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'],
+        { timeout: 5000 },
+      )
+      return this.status()
+    }
+
+    if (action === 'openPanel' && !current.running) {
+      await this.start()
+      current = await this.probeBridge()
+    }
+
+    if (!current.running) {
+      throw new Error('桌面悬浮助手尚未运行，请先启动后再执行此操作')
+    }
+    if (!current.supportsLiveControl) {
+      throw new Error('当前运行的悬浮助手版本较旧，请先点击「重新构建并重启」')
+    }
+
+    const res = await this.bridgeRequest(
+      current.info,
+      '/assistant/action',
+      'POST',
+      { action, ...(payload && typeof payload === 'object' ? payload : {}) },
+      3500,
+    )
+    if (!res.reachable || !res.ok) {
+      throw new Error(res.data?.error || res.error || '执行悬浮助手操作失败')
+    }
+    return this.status()
+  }
+
+  async build(options = {}) {
+    if (this.platform !== 'darwin') {
+      throw new Error('构建 LibraryQuickClip.app 仅支持 macOS')
+    }
+    const buildScript = await this.findBuildScript()
+    if (!buildScript) {
+      throw new Error('未找到 code/mac-clipper/build_app.sh 构建脚本')
+    }
+
+    if (!this.buildPromise) {
+      this.buildPromise = this.execFileImpl('/bin/bash', [buildScript], {
+        cwd: dirname(buildScript),
+        timeout: 180_000,
+        maxBuffer: 4 * 1024 * 1024,
+      }).finally(() => {
+        this.buildPromise = null
+      })
+    }
+
+    const { stdout = '', stderr = '' } = await this.buildPromise
+    const restart = options.restart !== false
+    if (restart) {
+      const current = await this.probeBridge()
+      if (current.running) {
+        await this.stop({ force: false })
+      }
+      await this.start({ showFloatingDock: options.showFloatingDock })
+    }
+    const st = await this.status()
+    const combined = [stdout, stderr].filter(Boolean).join('\n').trim()
+    return {
+      ...st,
+      built: true,
+      buildOutput: combined.split('\n').slice(-8).join('\n'),
+    }
+  }
+}
+
+export function registerClipperControl(ctx, papers, options = {}) {
+  const controller = new DesktopAssistantController(papers.root, options)
+
+  ctx.connection.fetch.register({
+    path: '/api/library.clipper',
+    methods: ['POST'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      try {
+        const q = await request.json().catch(() => ({}))
+        const op = String(q?.op || 'status')
+        let result
+        if (op === 'status') {
+          result = await controller.status()
+        } else if (op === 'start') {
+          result = await controller.start({
+            showFloatingDock: q.showFloatingDock,
+            buildIfMissing: Boolean(q.buildIfMissing),
+          })
+        } else if (op === 'stop') {
+          result = await controller.stop({ force: Boolean(q.force) })
+        } else if (op === 'config') {
+          result = await controller.updateConfig(q.config || q)
+        } else if (op === 'action') {
+          result = await controller.performAction(q.action, q.payload || q)
+        } else if (op === 'build') {
+          result = await controller.build({
+            restart: q.restart !== false,
+            showFloatingDock: q.showFloatingDock,
+          })
+        } else {
+          throw new Error(`未知悬浮助手操作: ${op}`)
+        }
+        return Response.json(result, { headers: { 'Cache-Control': 'no-store' } })
+      } catch (err) {
+        return Response.json(
+          { error: err?.message || String(err) },
+          { status: 400, headers: { 'Cache-Control': 'no-store' } },
+        )
+      }
+    },
+  })
+
+  return controller
+}

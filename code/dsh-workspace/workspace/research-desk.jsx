@@ -11,7 +11,7 @@ import { Markdown } from './markdown.jsx'
 import { AgentConversation, PrimaryConversation, useAgentPage } from './agent-workspace.jsx'
 import { CatalogIcon, Library, useCatalogSearch } from './catalog-view.jsx'
 import { stages } from './catalog-query.mjs'
-import { WorkspaceFrame, DocumentDialog, WorkspaceSwitcher, SettingsIcon, openDshSettings } from './workbench.jsx'
+import { WorkspaceFrame, DocumentDialog, WorkspaceSwitcher, WorkspaceSettingsButton } from './workbench.jsx'
 import { PdfBindDialog, PdfReader } from './pdf-reader.jsx'
 import { parseCitationHref } from './pdf-match.mjs'
 const tabs = ['PDF', '速览', '原文', '笔记', '洞察', '相关工作', '比较', '讨论', '历史']
@@ -1874,6 +1874,16 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
   })
   const [clipEnabled, setClipEnabled] = useState(true)
   const [clipCount, setClipCount] = useState(0)
+  useEffect(() => {
+    const onClipCfg = (e) => {
+      const cfg = e?.detail
+      if (cfg && typeof cfg.enabled === 'boolean') {
+        setClipEnabled(cfg.enabled)
+      }
+    }
+    window.addEventListener('library:clip-config-changed', onClipCfg)
+    return () => window.removeEventListener('library:clip-config-changed', onClipCfg)
+  }, [])
   const [meetingRecState, setMeetingRecState] = useState({ recording: false, elapsedMs: 0 })
   const [clipChatOverride, setClipChatOverride] = useState(() => (fromClip ? workspaceSession : ''))
   const [activeClipChat, setActiveClipChat] = useState(() => (fromClip ? workspaceSession : ''))
@@ -2377,15 +2387,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
           </button>
           <button className="rd-import" aria-label="导入论文" title="导入论文" disabled={!folder} onClick={() => selectAgent('add')}><span aria-hidden="true">＋</span><span>导入论文</span></button>
           <PromptPin id="queue.add" label="导入待读" />
-          <button
-            type="button"
-            className="lw-top-icon-btn"
-            aria-label="设置"
-            title="DSH 设置（主题、模型、快捷键）"
-            onClick={() => openDshSettings(ctx)}
-          >
-            <SettingsIcon size={15} />
-          </button>
+          <WorkspaceSettingsButton workspace="library" />
         </div>
       </header>
       <WorkspaceFrame className="rd-shell">

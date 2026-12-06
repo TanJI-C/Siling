@@ -1,0 +1,309 @@
+import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import {
+  DesktopAssistantController,
+  registerClipperControl,
+  sanitizeClipperPatch,
+} from '../workspace/clipper-control.mjs'
+
+async function startMockBridge(handlers = {}) {
+  const token = 'test-bridge-token-abc'
+  const requests = []
+  const server = createServer(async (req, res) => {
+    if (req.headers['x-recorder-token'] !== token) {
+      res.writeHead(401, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: 'Unauthorized' }))
+      return
+    }
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}
+    requests.push({ method: req.method, url: req.url, body })
+    const key = `${req.method} ${req.url}`
+    const fn = handlers[key]
+    if (!fn) {
+      res.writeHead(404, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: 'Not found' }))
+      return
+    }
+    try {
+      const result = await fn(body)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify(result))
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: err.message }))
+    }
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  const port = server.address().port
+  return {
+    port,
+    token,
+    requests,
+    close: () => new Promise((r) => server.close(r)),
+  }
+}
+
+async function createFakeApp(appDir) {
+  const binDir = join(appDir, 'Contents/MacOS')
+  await mkdir(binDir, { recursive: true })
+  const bin = join(binDir, 'LibraryQuickClip')
+  await writeFile(bin, '#!/bin/sh\nexit 0\n', 'utf8')
+  await chmod(bin, 0o755)
+}
+
+test('sanitizeClipperPatch filters unknown keys and syncs autoStartWorkspace with followDshLifecycle', () => {
+  const clean = sanitizeClipperPatch({
+    showFloatingDock: false,
+    hotkeysEnabled: true,
+    openMode: 'panel',
+    alwaysOnTop: false,
+    followDshLifecycle: false,
+    autoLaunchOnWorkspaceStart: false,
+    evil: 'ignored',
+  })
+  assert.deepEqual(clean, {
+    showFloatingDock: false,
+    hotkeysEnabled: true,
+    openMode: 'panel',
+    alwaysOnTop: false,
+    followDshLifecycle: false,
+    autoStartWorkspace: true,
+    autoLaunchOnWorkspaceStart: false,
+  })
+  assert.deepEqual(sanitizeClipperPatch({ openMode: 'invalid' }), {})
+})
+
+test('DesktopAssistantController handles live bridge status, config toggle, actions, and stop protection', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'clipper-ctrl-'))
+  let dockVisible = true
+  let openMode = 'web'
+  let autoLaunch = true
+  let recordingState = 'idle'
+  let quitCalled = false
+  let bridgeAlive = true
+
+  const bridge = await startMockBridge({
+    'GET /assistant/status': () => {
+      if (!bridgeAlive) throw new Error('stopped')
+      return {
+        running: true,
+        supportsLiveControl: true,
+        pid: process.pid,
+        bundlePath: join(dir, 'code/mac-clipper/build/LibraryQuickClip.app'),
+        port: 3082,
+        dockVisible,
+        showFloatingDock: dockVisible,
+        hotkeysEnabled: true,
+        openMode,
+        alwaysOnTop: true,
+        followDshLifecycle: true,
+        autoLaunchOnWorkspaceStart: autoLaunch,
+        panelVisible: false,
+        accessibilityTrusted: true,
+        hotkeyStatus: 'CGEventTap',
+        recordingState,
+      }
+    },
+    'POST /assistant/config': (patch) => {
+      if (typeof patch.showFloatingDock === 'boolean') dockVisible = patch.showFloatingDock
+      if (patch.openMode) openMode = patch.openMode
+      if (typeof patch.autoLaunchOnWorkspaceStart === 'boolean') autoLaunch = patch.autoLaunchOnWorkspaceStart
+      return { ok: true, dockVisible, openMode, autoLaunchOnWorkspaceStart: autoLaunch }
+    },
+    'POST /assistant/action': (payload) => {
+      if (payload.action === 'quit') {
+        if (recordingState !== 'idle' && !payload.force) {
+          throw new Error('正在录音中')
+        }
+        quitCalled = true
+        bridgeAlive = false
+        return { ok: true, quitting: true }
+      }
+      return { ok: true, action: payload.action }
+    },
+  })
+
+  try {
+    const appDir = join(dir, 'code/mac-clipper/build/LibraryQuickClip.app')
+    await createFakeApp(appDir)
+    const bridgeFile = join(dir, 'data/runtime/meetings/recorder-bridge.json')
+    await mkdir(join(dir, 'data/runtime/meetings'), { recursive: true })
+    await writeFile(bridgeFile, JSON.stringify({ pid: process.pid, port: bridge.port, token: bridge.token }))
+    const configFile = join(dir, '.library-quick-clip.json')
+
+    const ctrl = new DesktopAssistantController(dir, {
+      platform: 'darwin',
+      checkoutRoot: dir,
+      homeDir: dir,
+      configFile,
+      bridgeFile,
+      dshPort: 3082,
+      dshPid: process.pid,
+    })
+
+    const st1 = await ctrl.status()
+    assert.equal(st1.supported, true)
+    assert.equal(st1.appInstalled, true)
+    assert.equal(st1.running, true)
+    assert.equal(st1.supportsLiveControl, true)
+    assert.equal(st1.dockVisible, true)
+    assert.equal(st1.accessibilityTrusted, true)
+
+    // Toggle floating dock off live and verify persistence
+    const st2 = await ctrl.updateConfig({ showFloatingDock: false, openMode: 'panel', autoLaunchOnWorkspaceStart: false })
+    assert.equal(st2.dockVisible, false)
+    assert.equal(st2.config.showFloatingDock, false)
+    assert.equal(st2.config.openMode, 'panel')
+    assert.equal(st2.config.autoLaunchOnWorkspaceStart, false)
+
+    const persisted = JSON.parse(await readFile(configFile, 'utf8'))
+    assert.equal(persisted.showFloatingDock, false)
+    assert.equal(persisted.autoLaunchOnWorkspaceStart, false)
+
+    // Perform openPanel action
+    await ctrl.performAction('openPanel')
+    assert.ok(bridge.requests.some((r) => r.url === '/assistant/action' && r.body.action === 'openPanel'))
+
+    // Recording protection blocks stop unless forced
+    recordingState = 'recording'
+    await assert.rejects(() => ctrl.stop(), /录音中/)
+    assert.equal(quitCalled, false)
+
+    recordingState = 'idle'
+    const st3 = await ctrl.stop({ waitMs: 600 })
+    assert.equal(quitCalled, true)
+    assert.equal(st3.running, false)
+  } finally {
+    await bridge.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('DesktopAssistantController auto-starts app when toggling showFloatingDock on while stopped', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'clipper-autostart-'))
+  const launchedCommands = []
+  let bridgeStarted = false
+
+  const bridge = await startMockBridge({
+    'GET /assistant/status': () => ({
+      running: true,
+      supportsLiveControl: true,
+      pid: process.pid,
+      dockVisible: true,
+      showFloatingDock: true,
+      hotkeysEnabled: true,
+      openMode: 'web',
+      alwaysOnTop: true,
+      followDshLifecycle: true,
+      autoLaunchOnWorkspaceStart: true,
+      recordingState: 'idle',
+    }),
+  })
+
+  try {
+    const appDir = join(dir, 'code/mac-clipper/build/LibraryQuickClip.app')
+    await createFakeApp(appDir)
+    const bridgeFile = join(dir, 'data/runtime/meetings/recorder-bridge.json')
+    const configFile = join(dir, '.library-quick-clip.json')
+
+    const ctrl = new DesktopAssistantController(dir, {
+      platform: 'darwin',
+      checkoutRoot: dir,
+      homeDir: dir,
+      configFile,
+      bridgeFile,
+      dshPort: 3082,
+      dshPid: 99999,
+      execFileImpl: async (cmd, args) => {
+        launchedCommands.push([cmd, args])
+        if (cmd === '/usr/bin/open' && !bridgeStarted) {
+          bridgeStarted = true
+          await mkdir(join(dir, 'data/runtime/meetings'), { recursive: true })
+          await writeFile(bridgeFile, JSON.stringify({ pid: process.pid, port: bridge.port, token: bridge.token }))
+        }
+        return { stdout: '', stderr: '' }
+      },
+    })
+
+    const initial = await ctrl.status()
+    assert.equal(initial.running, false)
+    assert.equal(initial.dockVisible, false)
+
+    const afterToggle = await ctrl.updateConfig({ showFloatingDock: true })
+    assert.equal(launchedCommands.length, 1)
+    assert.equal(launchedCommands[0][0], '/usr/bin/open')
+    assert.ok(launchedCommands[0][1].includes('--show-dock'))
+    assert.ok(launchedCommands[0][1].includes('3082'))
+    assert.equal(afterToggle.running, true)
+    assert.equal(afterToggle.dockVisible, true)
+  } finally {
+    await bridge.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('DesktopAssistantController gracefully detects legacy bridge without /assistant/status and supports HTTP route registration', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'clipper-legacy-'))
+  const bridge = await startMockBridge({
+    'GET /status': () => ({ state: 'idle', elapsedMs: 0 }),
+  })
+
+  try {
+    const bridgeFile = join(dir, 'data/runtime/meetings/recorder-bridge.json')
+    await mkdir(join(dir, 'data/runtime/meetings'), { recursive: true })
+    await writeFile(bridgeFile, JSON.stringify({ pid: process.pid, port: bridge.port, token: bridge.token }))
+
+    let routeHandler = null
+    registerClipperControl(
+      {
+        connection: {
+          fetch: {
+            register(route) {
+              if (route.path === '/api/library.clipper') routeHandler = route.fetch
+            },
+          },
+        },
+      },
+      { root: dir },
+      {
+        platform: 'darwin',
+        checkoutRoot: dir,
+        homeDir: dir,
+        configFile: join(dir, '.library-quick-clip.json'),
+        bridgeFile,
+      },
+    )
+    assert.ok(routeHandler, '/api/library.clipper route registered')
+
+    const res = await routeHandler(
+      new Request('http://127.0.0.1/api/library.clipper', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ op: 'status' }),
+      }),
+    )
+    assert.equal(res.status, 200)
+    const data = await res.json()
+    assert.equal(data.running, true)
+    assert.equal(data.supportsLiveControl, false)
+    assert.equal(data.needsRebuild, true)
+
+    const badRes = await routeHandler(
+      new Request('http://127.0.0.1/api/library.clipper', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ op: 'nonexistent' }),
+      }),
+    )
+    assert.equal(badRes.status, 400)
+  } finally {
+    await bridge.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})

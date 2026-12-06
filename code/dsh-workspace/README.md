@@ -4,7 +4,7 @@
 
 在 macOS 上打开同目录的 `打开工作台.command`。也可以在此目录运行 `python3 launch.py`。启动器复用或启动本机 Library API（8787），从项目内已构建的 `code/deepseek-harness` 子模块启动专用 Web 实例（3081），并用 DSH 生成的入口打开默认浏览器。重开时使用同一启动器。DSH 源码在其他位置时，传入 `--dsh /path/to/deepseek-harness`。
 
-顶部导航栏左侧以 **「Agent 工作台」为主底座**，后接 **「Library / 个人管家 / 邮件」** 等扩展工作区（唯一权威架构规范见 [AGENT_BASE_WORKSPACE_SPEC.md](../../docs/AGENT_BASE_WORKSPACE_SPEC.md)），支持一键互切并自动记住上次打开的工作区（跨刷新与新标签页生效，也支持 `?workspace=agents|library|personal|mail` 直达）。原「普通对话」已融入 `Agent 工作台` 的内置 `DSH` 运行时（`agent-plugins/dsh/index.mjs`，与 `Codex CLI`、`Antigravity CLI` 并列作为 `agent-hub` 标准插件）。所有扩展工作区（Library、个人管家、邮件）统一挂载可复用的 **`agent-chat-window/` 浮窗插件**：共享同一套窗口样式、最小化、右侧自动吸附停靠、自由拖动缩放与运行时/模型/推理强度/权限模式配置，各工作区仅声明专属快捷按钮与上下文；在任一扩展工作区调用 Agent Chat 产生的会话都会自动归入 `Agent 工作台` 的 Library 项目下并以来源徽章区分，并支持一键跳转到 `Agent 工作台` 查看完整 Inspector 或跨 Agent 交接（Handoff）。
+顶部导航栏左侧以 **「Agent 工作台」为主底座**，后接 **「Library / 个人管家 / 邮件」** 等扩展工作区（唯一权威架构规范见 [AGENT_BASE_WORKSPACE_SPEC.md](../../docs/AGENT_BASE_WORKSPACE_SPEC.md)），支持一键互切并自动记住上次打开的工作区（跨刷新与新标签页生效，也支持 `?workspace=agents|library|personal|mail` 直达）。所有工作区顶部导航栏最右侧统一放置 **⚙ 工作台设置** 入口，原地弹出同一套全局统一设置中心（`外观与偏好`、`桌面悬浮助手` 一站式控制 macOS `LibraryQuickClip`、`运行时与额度`、`同步与能力`、`协作与扩展`、`连接与诊断` + 按当前工作区动态呈现的专属设置页，并保留直达原生 DSH 模型与快捷键设置的入口）。原「普通对话」已融入 `Agent 工作台` 的内置 `DSH` 运行时（`agent-plugins/dsh/index.mjs`，与 `Codex CLI`、`Antigravity CLI` 并列作为 `agent-hub` 标准插件）。所有扩展工作区（Library、个人管家、邮件）统一挂载可复用的 **`agent-chat-window/` 浮窗插件**：共享同一套窗口样式、最小化、右侧自动吸附停靠、自由拖动缩放与运行时/模型/推理强度/权限模式配置，各工作区仅声明专属快捷按钮与上下文；在任一扩展工作区调用 Agent Chat 产生的会话都会自动归入 `Agent 工作台` 的 Library 项目下并以来源徽章区分，并支持一键跳转到 `Agent 工作台` 查看完整 Inspector 或跨 Agent 交接（Handoff）。
 
 ## Unified Agent Workspace（统一多 Agent 工作台）
 

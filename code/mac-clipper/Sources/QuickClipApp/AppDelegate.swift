@@ -186,6 +186,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         "micPath": result.micPath,
                         "systemPath": result.systemPath,
                     ]
+                },
+                onAssistantStatus: { [weak self] in
+                    guard let self else { return ["running": false] }
+                    return self.assistantStatusDictOnMain()
+                },
+                onAssistantConfig: { [weak self] patch in
+                    guard let self else {
+                        throw NSError(domain: "LibraryQuickClip", code: 1, userInfo: [NSLocalizedDescriptionKey: "悬浮助手未就绪"])
+                    }
+                    return self.applyAssistantConfigOnMain(patch)
+                },
+                onAssistantAction: { [weak self] action, payload in
+                    guard let self else {
+                        throw NSError(domain: "LibraryQuickClip", code: 1, userInfo: [NSLocalizedDescriptionKey: "悬浮助手未就绪"])
+                    }
+                    return try self.performAssistantActionOnMain(action, payload: payload)
                 }
             )
         )
@@ -209,6 +225,126 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "micPath": s.micPath,
             "systemPath": s.systemPath,
         ]
+    }
+
+    private func runOnMain<T>(_ work: () throws -> T) rethrows -> T {
+        if Thread.isMainThread {
+            return try work()
+        }
+        return try DispatchQueue.main.sync(execute: work)
+    }
+
+    private func assistantStatusDictOnMain() -> [String: Any] {
+        runOnMain {
+            let rec = recorder.snapshot()
+            return [
+                "running": true,
+                "supportsLiveControl": true,
+                "pid": Int(ProcessInfo.processInfo.processIdentifier),
+                "bundlePath": Bundle.main.bundlePath,
+                "port": config.port,
+                "workspaceCheckout": config.workspaceCheckout,
+                "libraryRoot": config.libraryRoot,
+                "dockVisible": dockController.isVisible,
+                "showFloatingDock": config.showFloatingDock,
+                "hotkeysEnabled": config.hotkeysEnabled,
+                "openMode": config.openMode,
+                "alwaysOnTop": config.alwaysOnTop,
+                "followDshLifecycle": config.followDshLifecycle,
+                "autoLaunchOnWorkspaceStart": config.autoLaunchOnWorkspaceStart,
+                "panelVisible": panelController.isVisible,
+                "accessibilityTrusted": AXIsProcessTrusted(),
+                "hotkeyStatus": hotKeyManager.statusDescription,
+                "recordingState": rec.state.rawValue,
+                "recordingMode": rec.mode.rawValue,
+            ]
+        }
+    }
+
+    private func applyAssistantConfigOnMain(_ patch: [String: Any]) -> [String: Any] {
+        runOnMain {
+            if let showDock = patch["showFloatingDock"] as? Bool {
+                config.showFloatingDock = showDock
+                if showDock {
+                    dockController.show()
+                } else {
+                    dockController.hide()
+                }
+            }
+            if let hk = patch["hotkeysEnabled"] as? Bool, hk != config.hotkeysEnabled {
+                config.hotkeysEnabled = hk
+                if hk {
+                    hotKeyManager.start()
+                } else {
+                    hotKeyManager.stop()
+                }
+            }
+            if let mode = patch["openMode"] as? String, ["web", "panel"].contains(mode) {
+                config.openMode = mode
+            }
+            if let onTop = patch["alwaysOnTop"] as? Bool {
+                config.alwaysOnTop = onTop
+                panelController.applyAlwaysOnTop(onTop)
+            }
+            if let follow = patch["followDshLifecycle"] as? Bool {
+                config.followDshLifecycle = follow
+                config.autoStartWorkspace = !follow
+                missedHealthChecks = 0
+            }
+            if let autoLaunch = patch["autoLaunchOnWorkspaceStart"] as? Bool {
+                config.autoLaunchOnWorkspaceStart = autoLaunch
+            }
+            persistConfig()
+            refreshMenuStates()
+            return assistantStatusDictOnMain()
+        }
+    }
+
+    private func performAssistantActionOnMain(_ action: String, payload: [String: Any]) throws -> [String: Any] {
+        try runOnMain {
+            switch action {
+            case "openPanel":
+                panelController.show(returningFocusTo: nil)
+                return assistantStatusDictOnMain()
+            case "closePanel":
+                panelController.hide(restoreFocus: false)
+                return assistantStatusDictOnMain()
+            case "openAccessibilitySettings":
+                if !AXIsProcessTrusted() {
+                    promptAccessibilityIfNeeded()
+                }
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                    NSWorkspace.shared.open(url)
+                }
+                return assistantStatusDictOnMain()
+            case "openAudioSettings":
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                    NSWorkspace.shared.open(url)
+                }
+                return assistantStatusDictOnMain()
+            case "quit":
+                let force = payload["force"] as? Bool ?? false
+                if recorder.snapshot().state != .idle && !force {
+                    throw NSError(
+                        domain: "LibraryQuickClip",
+                        code: 2,
+                        userInfo: [NSLocalizedDescriptionKey: "当前正在会议录音中，请先停止录音后再退出悬浮助手"]
+                    )
+                }
+                var snap = assistantStatusDictOnMain()
+                snap["quitting"] = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    NSApp.terminate(nil)
+                }
+                return snap
+            default:
+                throw NSError(
+                    domain: "LibraryQuickClip",
+                    code: 3,
+                    userInfo: [NSLocalizedDescriptionKey: "未知操作: \(action)"]
+                )
+            }
+        }
     }
 
     // MARK: - Native Floating Dock Recording Flow

@@ -11,7 +11,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { WorkspaceSwitcher, SettingsIcon, openDshSettings } from './workbench.jsx'
+import { WorkspaceSwitcher, WorkspaceSettingsButton, openWorkspaceSettings } from './workbench.jsx'
 import {
   applyLiveEventToSession,
   formatTokens,
@@ -39,7 +39,6 @@ import { UawTimeline } from './uaw-timeline.jsx'
 import { UawComposer } from './uaw-composer.jsx'
 import { UawConsultModal } from './uaw-consult-modal.jsx'
 import { UawInspector } from './uaw-inspector.jsx'
-import { UawSettingsModal } from './uaw-settings-modal.jsx'
 import { HandoffModal, TargetsModal } from './uaw-modals.jsx'
 import { CreateWorktreeModal, DeleteWorktreeModal } from './uaw-worktree-modals.jsx'
 import { CreateSubtopicModal } from './uaw-subtopic-modal.jsx'
@@ -189,10 +188,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   const [filePreview, setFilePreview] = useState(null)
   const [filePreviewLoading, setFilePreviewLoading] = useState(false)
   const [filePreviewError, setFilePreviewError] = useState('')
-  const [diagnostics, setDiagnostics] = useState(null)
 
-  const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settingsTab, setSettingsTab] = useState('runtimes')
   const [deleteTarget, setDeleteTarget] = useState(null)
   const [deleting, setDeleting] = useState(false)
   const deleteDialog = useRef(null)
@@ -230,9 +226,8 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
       !activeProviderForReadOnly?.capabilities?.streaming,
   )
 
-  const openSettings = useCallback((tab = 'runtimes') => {
-    setSettingsTab(tab || 'runtimes')
-    setSettingsOpen(true)
+  const openSettings = useCallback((tab = 'general') => {
+    openWorkspaceSettings({ workspace: 'agents', tab: tab || 'general' })
   }, [])
 
   const openHandoffFor = useCallback((sessionObj, preferredTargetId = '') => {
@@ -629,22 +624,23 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     }
   }, [applyBootstrapData, loadBootstrap, openSession])
 
-  // Listen for cross-workspace jumps ("在 Agent 工作台打开 ↗") and unified settings triggers
+  // Listen for cross-workspace jumps ("在 Agent 工作台打开 ↗") and sub-modal actions from UnifiedSettingsHost
   useEffect(() => {
     const onFocusSession = (e) => {
       const key = e?.detail?.sessionKey
       if (key) void openSession(key)
     }
-    const onOpenSettings = (e) => {
-      openSettings(e?.detail?.tab || 'runtimes')
-    }
+    const onOpenTargetsEvent = () => setTargetsModalOpen(true)
+    const onOpenConsultEvent = () => setConsultModalOpen(true)
     window.addEventListener('uaw:focus-session', onFocusSession)
-    window.addEventListener('uaw:open-settings', onOpenSettings)
+    window.addEventListener('uaw:open-targets', onOpenTargetsEvent)
+    window.addEventListener('uaw:open-consult', onOpenConsultEvent)
     return () => {
       window.removeEventListener('uaw:focus-session', onFocusSession)
-      window.removeEventListener('uaw:open-settings', onOpenSettings)
+      window.removeEventListener('uaw:open-targets', onOpenTargetsEvent)
+      window.removeEventListener('uaw:open-consult', onOpenConsultEvent)
     }
-  }, [openSession, openSettings])
+  }, [openSession])
 
   // Load launchpad native config whenever launchProviderId / launchTargetId changes (or becomes ready)
   const launchProviderState = providerMap.get(launchProviderId)?.status?.state || ''
@@ -1000,43 +996,6 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     }
   }, [])
 
-  const handleLoadDiagnostics = useCallback(async () => {
-    try {
-      const d = await uawRpc('diagnostics.get')
-      setDiagnostics(d)
-    } catch {
-      // ignore
-    }
-  }, [])
-
-  const handleRefreshCompanion = useCallback(async () => {
-    try {
-      const [info, logRes] = await Promise.all([
-        uawGetCompanionInfo(),
-        uawGetConsultLog({ limit: 50 }).catch(() => null),
-      ])
-      if (info) setCompanionInfo(info)
-      if (Array.isArray(logRes?.items)) setConsultLog(logRes.items)
-      return info
-    } catch {
-      return null
-    }
-  }, [])
-
-  const handleImportChatGpt = useCallback(
-    async (payload) => {
-      const res = await uawImportChatGpt(payload)
-      void handleRefreshCompanion()
-      const importedKey = res?.session?.sessionKey || res?.synced?.[0]?.sessionKey
-      if (importedKey) {
-        setSettingsOpen(false)
-        void openSession(importedKey)
-      }
-      return res
-    },
-    [handleRefreshCompanion, openSession],
-  )
-
   const focusComposerInput = useCallback(() => {
     setTimeout(() => {
       const el = document.querySelector('.uaw-composer-input')
@@ -1368,16 +1327,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
             <PanelRightIcon size={16} />
           </button>
 
-          <button
-            type="button"
-            className="uaw-ghost-icon"
-            data-uaw-settings-trigger
-            aria-label="工作台设置"
-            title="工作台设置（运行时、配额、展示与诊断）"
-            onClick={() => openSettings('runtimes')}
-          >
-            <SettingsIcon size={15} />
-          </button>
+          <WorkspaceSettingsButton workspace="agents" className="uaw-ghost-icon" />
         </div>
       </header>
 
@@ -2091,46 +2041,6 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
             onClick={() => void handleDeleteChat(deleteTarget)}>{deleting ? '正在删除…' : '永久删除'}</button>
         </div>
       </dialog>}
-      <UawSettingsModal
-        open={settingsOpen}
-        initialTab={settingsTab}
-        providers={providers}
-        targets={targets}
-        session={activeSession}
-        diagnostics={diagnostics}
-        sseStatus={sseStatus}
-        detailMode={detailMode}
-        hiddenWorkspaces={hiddenWorkspaces}
-        companionInfo={companionInfo}
-        consultLog={consultLog}
-        onDetailModeChange={updateDetailMode}
-        onRefreshStatus={async (pid) => {
-          const st = await uawRpc('providers.status', { providerId: pid, targetId: currentTargetId })
-          setProviders((prev) => prev.map((p) => (p.id === pid ? { ...p, status: st } : p)))
-        }}
-        onRefreshQuota={async (pid) => {
-          const q = await uawRpc('providers.quota', { providerId: pid, targetId: currentTargetId })
-          if (q) setProviders((prev) => prev.map((p) => (p.id === pid ? { ...p, quota: q } : p)))
-        }}
-        onLoadDiagnostics={handleLoadDiagnostics}
-        onRefreshCompanion={handleRefreshCompanion}
-        onImportChatGpt={handleImportChatGpt}
-        onOpenConsult={() => {
-          setSettingsOpen(false)
-          setConsultModalOpen(true)
-        }}
-        onOpenTargets={() => {
-          setSettingsOpen(false)
-          setTargetsModalOpen(true)
-        }}
-        onOpenDshSettings={() => {
-          setSettingsOpen(false)
-          openDshSettings(ctx)
-        }}
-        onRestoreWorkspace={handleRestoreWorkspace}
-        onClose={() => setSettingsOpen(false)}
-      />
-
       {/* Cross-Agent Prompt Optimizer & Consultation Modal */}
       <UawConsultModal
         open={consultModalOpen}

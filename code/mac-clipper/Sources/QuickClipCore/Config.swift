@@ -10,6 +10,7 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
     public var showFloatingDock: Bool
     public var followDshLifecycle: Bool
     public var autoStartWorkspace: Bool
+    public var autoLaunchOnWorkspaceStart: Bool
     public var doubleTapThresholdMs: Int
 
     public init(
@@ -22,6 +23,7 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         showFloatingDock: Bool = true,
         followDshLifecycle: Bool = true,
         autoStartWorkspace: Bool = false,
+        autoLaunchOnWorkspaceStart: Bool = true,
         doubleTapThresholdMs: Int = 420
     ) {
         self.workspaceCheckout = workspaceCheckout
@@ -33,12 +35,14 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         self.showFloatingDock = showFloatingDock
         self.followDshLifecycle = followDshLifecycle
         self.autoStartWorkspace = autoStartWorkspace
+        self.autoLaunchOnWorkspaceStart = autoLaunchOnWorkspaceStart
         self.doubleTapThresholdMs = doubleTapThresholdMs
     }
 
     private enum CodingKeys: String, CodingKey {
         case workspaceCheckout, libraryRoot, port, hotkeysEnabled, openMode,
-             alwaysOnTop, showFloatingDock, followDshLifecycle, autoStartWorkspace, doubleTapThresholdMs
+             alwaysOnTop, showFloatingDock, followDshLifecycle, autoStartWorkspace,
+             autoLaunchOnWorkspaceStart, doubleTapThresholdMs
     }
 
     public init(from decoder: Decoder) throws {
@@ -52,6 +56,7 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         self.showFloatingDock = try c.decodeIfPresent(Bool.self, forKey: .showFloatingDock) ?? true
         self.followDshLifecycle = try c.decodeIfPresent(Bool.self, forKey: .followDshLifecycle) ?? true
         self.autoStartWorkspace = try c.decodeIfPresent(Bool.self, forKey: .autoStartWorkspace) ?? false
+        self.autoLaunchOnWorkspaceStart = try c.decodeIfPresent(Bool.self, forKey: .autoLaunchOnWorkspaceStart) ?? true
         self.doubleTapThresholdMs = try c.decodeIfPresent(Int.self, forKey: .doubleTapThresholdMs) ?? 420
     }
 
@@ -176,6 +181,10 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
                     cfg.openMode = args[i + 1]
                     i += 1
                 }
+            case "--show-dock":
+                cfg.showFloatingDock = true
+            case "--hide-dock":
+                cfg.showFloatingDock = false
             default:
                 break
             }

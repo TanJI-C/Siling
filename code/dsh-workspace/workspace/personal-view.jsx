@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { uawRpc } from './uaw-api.mjs'
 import { AgentConversation, PrimaryConversation, useAgentPage } from './agent-workspace.jsx'
 import { PromptInspectBanner, PromptPin, usePromptInspector } from './prompt-inspector.jsx'
-import { SearchField, SettingsIcon, WorkspaceFrame, WorkspaceSwitcher, openDshSettings } from './workbench.jsx'
+import { SearchField, WorkspaceFrame, WorkspaceSettingsButton, WorkspaceSwitcher } from './workbench.jsx'
 import {
   CURRENCY_SYMBOLS,
   CYCLE_LABELS,
@@ -724,10 +724,15 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
     const timer = setInterval(() => {
       pull(false).catch(() => {})
     }, 2600)
+    const onSettingsChanged = () => {
+      pull(true).catch(() => {})
+    }
+    window.addEventListener('library:personal-settings-changed', onSettingsChanged)
     return () => {
       aliveRef.current = false
       ac.abort()
       clearInterval(timer)
+      window.removeEventListener('library:personal-settings-changed', onSettingsChanged)
     }
   }, [pull])
 
@@ -881,15 +886,7 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
         </nav>
         <div className="rd-tools">
           <PromptPin id="personal.chat" label="个人管家 Prompt" />
-          <button
-            type="button"
-            className="lw-top-icon-btn"
-            aria-label="设置"
-            title="DSH 设置（主题、模型、快捷键）"
-            onClick={() => openDshSettings(ctx)}
-          >
-            <SettingsIcon size={15} />
-          </button>
+          <WorkspaceSettingsButton workspace="personal" />
         </div>
       </header>
 

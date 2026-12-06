@@ -3,6 +3,7 @@ import { diffLines } from 'diff'
 import { AgentConversation, PrimaryConversation } from './agent-workspace.jsx'
 import { Markdown } from './markdown.jsx'
 import { PromptPin } from './prompt-inspector.jsx'
+import { openWorkspaceSettings } from './workbench.jsx'
 
 const TARGET_OPTIONS = [
   { id: 'journal', label: '具身学习日志', short: '具身日志' },
@@ -609,7 +610,16 @@ export function MeetingView({
   useEffect(() => {
     const ac = new AbortController()
     load(selectedId, ac.signal)
-    return () => ac.abort()
+    const onExternalRefresh = () => {
+      void load(selectedId)
+    }
+    window.addEventListener('library:meeting-config-changed', onExternalRefresh)
+    window.addEventListener('library:clipper-updated', onExternalRefresh)
+    return () => {
+      ac.abort()
+      window.removeEventListener('library:meeting-config-changed', onExternalRefresh)
+      window.removeEventListener('library:clipper-updated', onExternalRefresh)
+    }
   }, [binding])
 
   const meeting = data?.meeting || null
@@ -1223,7 +1233,15 @@ export function MeetingView({
 
               {!recorder?.reachable && !(isNativeRecording || browserRec) && (
                 <p className="mv-hint">
-                  提示：未检测到 macOS 桌面悬浮栏助手（<code>LibraryQuickClip</code>）。如需录制线上会议对方声音，请运行 <code>launch.py</code> 启动带悬浮栏的工作台；直接点「开始录音」将自动降级为浏览器麦克风录音。
+                  提示：未检测到 macOS 桌面悬浮栏助手（<code>LibraryQuickClip</code>）。如需录制线上会议对方声音，可在{' '}
+                  <button
+                    type="button"
+                    className="mv-inline-link-btn"
+                    onClick={() => openWorkspaceSettings({ workspace: 'library', tab: 'desktop' })}
+                  >
+                    设置 → 桌面悬浮助手
+                  </button>{' '}
+                  一键启动；直接点「开始录音」将自动降级为浏览器麦克风录音。
                 </p>
               )}
 

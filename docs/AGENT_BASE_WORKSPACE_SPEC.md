@@ -215,7 +215,7 @@ All Agent Chat surfaces (`Agent 工作台` + every `AgentChatWindowPlugin` insta
 | **Model & Reasoning Effort** | Active provider `getConfig` / `updateConfig` (`config.update` RPC) | `ModelEffortPicker` (unified model list + stepped effort slider) | Synced bidirectionally with provider & persisted |
 | **Sandbox & Execution / Plan Mode** | Active provider `getConfig` / `updateConfig` (`sandbox`, `mode`) | `PermissionPicker` (4 quick presets + Sandbox & Approval/Plan pills) | Synced bidirectionally with provider & persisted |
 | **Timeline Detail Mode** (`compact`/`standard`/`detailed`/`verbose`) | `localStorage['uaw.timeline.detailMode.v1']` + `UawStore.preferences.detailMode` | Settings Modal + Header menu | Synchronized live across Agent Base & all workspace chat windows via custom event |
-| **Settings Modal** | `UawSettingsModal` + `openDshSettings(ctx)` bridge | Topbar gear button opens unified `UawSettingsModal`, which includes a direct **「配置 DSH 模型与 API Key」** entry to open DSH's provider/account modal | Consistent across all workspaces |
+| **Unified Settings Center** | Global `UnifiedSettingsHost` (`shell.overlay` portal) + `UawSettingsModal` + `ctx.theme` + `POST /api/library.clipper` + `openDshSettings(ctx)` bridge | Canonical `WorkspaceSettingsButton` placed uniformly at the **far right of the 44px top navigation bar** in ALL workspaces (`Agent 工作台`, `Library`, `个人管家`, `邮件`, Legacy Library). Opens the exact same modal **in-place** without switching workspaces, with 6 identical global tabs (`general`, `desktop`, `runtimes`, `capabilities`, `bridge`, `diag`) plus 1 active-workspace tab (`ws-agents` / `ws-library` / `ws-personal` / `ws-mail`) and direct **「DSH 模型与快捷键设置 ↗」** bridge | 100% unified across all workspaces |
 
 ---
 

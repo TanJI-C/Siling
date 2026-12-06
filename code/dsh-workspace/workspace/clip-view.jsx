@@ -650,12 +650,14 @@ export function ClipView({
       }, 60)
     }
     window.addEventListener('library:clip-updated', onUpdated)
+    window.addEventListener('library:clip-config-changed', onUpdated)
     window.addEventListener('library:clip-focus-input', onFocusInput)
     window.addEventListener('focus', onFocus)
     return () => {
       ac.abort()
       clearInterval(timer)
       window.removeEventListener('library:clip-updated', onUpdated)
+      window.removeEventListener('library:clip-config-changed', onUpdated)
       window.removeEventListener('library:clip-focus-input', onFocusInput)
       window.removeEventListener('focus', onFocus)
     }

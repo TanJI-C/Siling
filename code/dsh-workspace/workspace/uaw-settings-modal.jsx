@@ -36,6 +36,15 @@ import {
   RuntimeMark,
 } from './uaw-icons.jsx'
 import { DETAIL_MODES } from './uaw-timeline-groups.mjs'
+import { WorkspaceIcon } from './workbench.jsx'
+import {
+  AppearanceSection,
+  DesktopAssistantPanel,
+  AgentsWorkspaceSettingsPanel,
+  LibraryWorkspaceSettingsPanel,
+  PersonalWorkspaceSettingsPanel,
+  MailWorkspaceSettingsPanel,
+} from './unified-settings-panels.jsx'
 
 const SYNC_MODE_LABELS = {
   read_only: { text: '原生只读', cls: 'is-ro' },
@@ -131,18 +140,77 @@ const MCP_TOOL_NAMES = [
   'uaw_read_chatgpt_session',
 ]
 
-const NAV_TABS = [
+function DesktopDockIcon({ size = 15, className = '' }) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.65"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className || undefined}
+    >
+      <rect x="3" y="4.5" width="18" height="12.5" rx="2.5" />
+      <rect x="6.5" y="13" width="11" height="3.2" rx="1.6" fill="currentColor" stroke="none" opacity="0.28" />
+      <path d="M8.5 20h7" />
+      <path d="M12 17v3" />
+    </svg>
+  )
+}
+
+const WORKSPACE_META = {
+  agents: {
+    id: 'agents',
+    tabId: 'ws-agents',
+    label: 'Agent 工作台',
+    tabLabel: 'Agent 工作台',
+    subtitle: '配置默认新建会话 Agent 运行时、远程服务器 CLI 目标与目录管理',
+  },
+  library: {
+    id: 'library',
+    tabId: 'ws-library',
+    label: 'Library',
+    tabLabel: 'Library 设置',
+    subtitle: '管理随手剪藏开关、会议语音转写引擎与移动硬盘归档策略',
+  },
+  personal: {
+    id: 'personal',
+    tabId: 'ws-personal',
+    label: '个人管家',
+    tabLabel: '个人管家设置',
+    subtitle: '配置基准币种、多币种汇率以及今日聚焦与防偏航提醒阈值',
+  },
+  mail: {
+    id: 'mail',
+    tabId: 'ws-mail',
+    label: '邮件',
+    tabLabel: '邮件工作台设置',
+    subtitle: '管理已接入的多邮箱账号、后台同步周期与快速同步操作',
+  },
+}
+
+const GLOBAL_NAV_TABS = [
+  {
+    id: 'general',
+    label: '外观与偏好',
+    subtitle: '切换全局浅色/深色外观、字号、悬浮栏快捷开关、工具步骤折叠粒度与隐藏目录',
+    Icon: SlidersIcon,
+  },
+  {
+    id: 'desktop',
+    label: '桌面悬浮助手',
+    subtitle: '一站式启停 macOS 桌面悬浮栏（会议双轨录音 + 一键划词）、快捷键与跨全屏浮窗',
+    Icon: DesktopDockIcon,
+  },
   {
     id: 'runtimes',
     label: '运行时与额度',
     subtitle: '管理本地与远程 Agent 运行时、账号状态及订阅配额',
     Icon: CpuIcon,
-  },
-  {
-    id: 'display',
-    label: '展示与偏好',
-    subtitle: '控制工具步骤折叠粒度与已隐藏的工作区列表',
-    Icon: SlidersIcon,
   },
   {
     id: 'capabilities',
@@ -151,18 +219,26 @@ const NAV_TABS = [
     Icon: LayersIcon,
   },
   {
-    id: 'diag',
-    label: '连接与诊断',
-    subtitle: '检查 SSE 事件流、已解析 CLI 进程与协议日志',
-    Icon: TerminalIcon,
-  },
-  {
     id: 'bridge',
     label: '协作与扩展',
     subtitle: '配置 ChatGPT 网页双向扩展桥接 (v0.4.0)、跨供应商 MCP 桥接与调用审计',
     Icon: BridgePuzzleIcon,
   },
+  {
+    id: 'diag',
+    label: '连接与诊断',
+    subtitle: '检查 SSE 事件流、已解析 CLI 进程与协议日志',
+    Icon: TerminalIcon,
+  },
 ]
+
+function normalizeTabId(tab, workspaceTabId) {
+  if (!tab || tab === 'display') return 'general'
+  if (tab === 'workspace') return workspaceTabId || 'general'
+  if (GLOBAL_NAV_TABS.some((t) => t.id === tab)) return tab
+  if (tab === workspaceTabId) return tab
+  return 'general'
+}
 
 function folderBaseName(p = '') {
   const parts = String(p || '').replace(/\/+$/, '').split('/').filter(Boolean)
@@ -186,16 +262,38 @@ function sseStateText(sseStatus) {
 
 export function UawSettingsModal({
   open,
-  initialTab = 'runtimes',
+  initialTab = 'general',
+  activeWorkspace = 'agents',
   providers = [],
   targets = [],
   session = null,
   diagnostics = null,
   sseStatus = 'connected',
   detailMode = 'standard',
+  defaultProviderId = '',
   hiddenWorkspaces = [],
   companionInfo = null,
   consultLog = [],
+  themeState = null,
+  onThemeChange,
+  onFontSizeChange,
+  clipperState = null,
+  onRefreshClipper,
+  onStartClipper,
+  onStopClipper,
+  onUpdateClipperConfig,
+  onClipperAction,
+  onBuildClipper,
+  workspaceSettingsState = null,
+  onRefreshWorkspaceSettings,
+  onSaveClipConfig,
+  onSaveMeetingConfig,
+  onSavePersonalSettings,
+  onSyncAllMail,
+  onSyncMailAccount,
+  onAddMailAccount,
+  onEditMailAccount,
+  onDefaultProviderChange,
   onDetailModeChange,
   onRefreshStatus,
   onRefreshQuota,
@@ -208,7 +306,17 @@ export function UawSettingsModal({
   onOpenConsult,
   onClose,
 }) {
-  const validInitialTab = NAV_TABS.some((t) => t.id === initialTab) ? initialTab : 'runtimes'
+  const wsMeta = WORKSPACE_META[activeWorkspace] || WORKSPACE_META.agents
+  const workspaceTab = useMemo(
+    () => ({
+      id: wsMeta.tabId,
+      label: wsMeta.tabLabel,
+      subtitle: wsMeta.subtitle,
+      workspaceKind: wsMeta.id,
+    }),
+    [wsMeta],
+  )
+  const validInitialTab = normalizeTabId(initialTab, workspaceTab.id)
   const [activeTab, setActiveTab] = useState(validInitialTab)
   const [capProviderId, setCapProviderId] = useState('')
   const [busyStatusById, setBusyStatusById] = useState({})
@@ -229,9 +337,19 @@ export function UawSettingsModal({
 
   useEffect(() => {
     if (open) {
-      setActiveTab(NAV_TABS.some((t) => t.id === initialTab) ? initialTab : 'runtimes')
+      setActiveTab(normalizeTabId(initialTab, workspaceTab.id))
     }
-  }, [open, initialTab])
+  }, [open, initialTab, workspaceTab.id])
+
+  useEffect(() => {
+    if (!open || activeTab !== 'desktop') return
+    void Promise.resolve(onRefreshClipper?.()).catch(() => {})
+  }, [open, activeTab, onRefreshClipper])
+
+  useEffect(() => {
+    if (!open || activeTab !== workspaceTab.id) return
+    void Promise.resolve(onRefreshWorkspaceSettings?.(wsMeta.id)).catch(() => {})
+  }, [open, activeTab, workspaceTab.id, wsMeta.id, onRefreshWorkspaceSettings])
 
   useEffect(() => {
     if (!open) return
@@ -341,7 +459,11 @@ export function UawSettingsModal({
 
   if (!open) return null
 
-  const activeNavMeta = NAV_TABS.find((t) => t.id === activeTab) || NAV_TABS[0]
+  const activeNavMeta =
+    GLOBAL_NAV_TABS.find((t) => t.id === activeTab) ||
+    (activeTab === workspaceTab.id ? workspaceTab : GLOBAL_NAV_TABS[0])
+  const clipperStatus = clipperState?.status || null
+  const clipperDockActive = Boolean(clipperStatus?.running && clipperStatus?.dockVisible)
 
   const copyWithFeedback = (text, key) => {
     if (!text) return
@@ -486,21 +608,24 @@ export function UawSettingsModal({
     <div className="uaw-modal-backdrop uaw-settings-backdrop" onClick={onClose}>
       <div
         className="uaw-modal uaw-settings-modal"
-        data-uaw-settings-modal
+        data-uaw-settings-modal=""
+        data-unified-settings-modal=""
+        data-settings-workspace={wsMeta.id}
         role="dialog"
         aria-modal="true"
-        aria-label="工作台设置"
+        aria-label="设置"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Left Navigation Column */}
         <aside className="uaw-settings-nav" aria-label="设置分类">
           <div className="uaw-settings-nav-head">
             <h3 className="uaw-settings-nav-title">工作台设置</h3>
-            <span className="uaw-settings-nav-sub">Agent Workspace</span>
+            <span className="uaw-settings-nav-sub">当前 · {wsMeta.label}</span>
           </div>
 
           <nav className="uaw-settings-nav-list" role="tablist" aria-orientation="vertical">
-            {NAV_TABS.map(({ id, label, Icon }) => {
+            <div className="uaw-settings-nav-group-label">全局通用</div>
+            {GLOBAL_NAV_TABS.map(({ id, label, Icon }) => {
               const isActive = activeTab === id
               return (
                 <button
@@ -514,12 +639,23 @@ export function UawSettingsModal({
                 >
                   <Icon size={15} className="uaw-settings-nav-ic" />
                   <span className="uaw-settings-nav-label">{label}</span>
+                  {id === 'desktop' && clipperStatus?.supported !== false && (
+                    <span className="uaw-settings-nav-trailing">
+                      <span
+                        className={
+                          'uaw-dot ' +
+                          (clipperDockActive ? 'is-ready' : clipperStatus?.running ? 'is-degraded' : 'is-unavailable')
+                        }
+                        aria-hidden="true"
+                      />
+                    </span>
+                  )}
                   {id === 'runtimes' && providers.length > 0 && (
                     <span className="uaw-settings-nav-badge">
                       {readyCount}/{providers.length}
                     </span>
                   )}
-                  {id === 'display' && normalizedHiddenWorkspaces.length > 0 && (
+                  {id === 'general' && normalizedHiddenWorkspaces.length > 0 && (
                     <span className="uaw-settings-nav-badge">{normalizedHiddenWorkspaces.length}</span>
                   )}
                   {id === 'diag' && sseStatus !== 'connected' && (
@@ -536,6 +672,22 @@ export function UawSettingsModal({
                 </button>
               )
             })}
+
+            <div className="uaw-settings-nav-divider" aria-hidden="true" />
+            <div className="uaw-settings-nav-group-label">当前工作区专属</div>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === workspaceTab.id}
+              data-uaw-settings-tab={workspaceTab.id}
+              data-workspace-settings-tab={wsMeta.id}
+              className={'uaw-settings-nav-item' + (activeTab === workspaceTab.id ? ' is-active' : '')}
+              onClick={() => setActiveTab(workspaceTab.id)}
+            >
+              <WorkspaceIcon kind={wsMeta.id} size={15} />
+              <span className="uaw-settings-nav-label">{workspaceTab.label}</span>
+              <span className="uaw-settings-nav-badge is-ws">专属</span>
+            </button>
           </nav>
 
           <div className="uaw-settings-nav-foot">
@@ -546,7 +698,7 @@ export function UawSettingsModal({
                 style={{ width: '100%', marginBottom: 8, justifyContent: 'center', fontSize: 12 }}
                 onClick={onOpenDshSettings}
               >
-                DSH 模型与外观设置 ↗
+                DSH 模型与快捷键设置 ↗
               </button>
             )}
             <div className="uaw-settings-sse-chip">
@@ -763,13 +915,23 @@ export function UawSettingsModal({
               </div>
             )}
 
-            {/* TAB 2: Display & Preferences */}
-            {activeTab === 'display' && (
+            {/* TAB: Appearance, Quick Dock Toggle & Display Preferences */}
+            {activeTab === 'general' && (
               <div className="uaw-settings-stack">
+                <AppearanceSection
+                  themeState={themeState}
+                  onThemeChange={onThemeChange}
+                  onFontSizeChange={onFontSizeChange}
+                  clipperStatus={clipperStatus}
+                  clipperBusy={Boolean(clipperState?.busy)}
+                  onToggleFloatingDock={(next) => onUpdateClipperConfig?.({ showFloatingDock: next })}
+                  onOpenDesktopTab={() => setActiveTab('desktop')}
+                />
+
                 <section className="uaw-settings-card">
                   <div className="uaw-settings-sec-header">
                     <strong>工作细节展示</strong>
-                    <p>设置对话时间线中思考过程、终端命令与工具调用的默认折叠详略程度。</p>
+                    <p>设置对话时间线中思考过程、终端命令与工具调用的默认折叠详略程度（全工作区实时同步）。</p>
                   </div>
                   <div className="uaw-settings-radio-grid" role="radiogroup" aria-label="工作细节展示">
                     {DETAIL_MODES.map((m) => {
@@ -838,6 +1000,74 @@ export function UawSettingsModal({
                   )}
                 </section>
               </div>
+            )}
+
+            {/* TAB: macOS Desktop Floating Assistant */}
+            {activeTab === 'desktop' && (
+              <DesktopAssistantPanel
+                status={clipperStatus}
+                loading={Boolean(clipperState?.loading)}
+                busy={Boolean(clipperState?.busy)}
+                error={clipperState?.error || ''}
+                notice={clipperState?.notice || ''}
+                onRefresh={onRefreshClipper}
+                onStart={onStartClipper}
+                onStop={onStopClipper}
+                onUpdateConfig={onUpdateClipperConfig}
+                onAction={onClipperAction}
+                onBuild={onBuildClipper}
+              />
+            )}
+
+            {/* TAB: Workspace-Specific Extra Settings */}
+            {activeTab === 'ws-agents' && (
+              <AgentsWorkspaceSettingsPanel
+                providers={providers}
+                targets={targets}
+                defaultProviderId={defaultProviderId}
+                hiddenWorkspaces={normalizedHiddenWorkspaces}
+                onDefaultProviderChange={onDefaultProviderChange}
+                onOpenTargets={onOpenTargets}
+                onGoDisplayTab={() => setActiveTab('general')}
+              />
+            )}
+            {activeTab === 'ws-library' && (
+              <LibraryWorkspaceSettingsPanel
+                clipConfig={workspaceSettingsState?.library?.clipConfig || null}
+                meetingConfig={workspaceSettingsState?.library?.meetingConfig || null}
+                loading={Boolean(workspaceSettingsState?.loading)}
+                saving={Boolean(workspaceSettingsState?.saving)}
+                error={workspaceSettingsState?.error || ''}
+                savedMsg={workspaceSettingsState?.savedMsg || ''}
+                onSaveClipConfig={onSaveClipConfig}
+                onSaveMeetingConfig={onSaveMeetingConfig}
+                onRefresh={() => onRefreshWorkspaceSettings?.('library')}
+              />
+            )}
+            {activeTab === 'ws-personal' && (
+              <PersonalWorkspaceSettingsPanel
+                settings={workspaceSettingsState?.personal?.settings || null}
+                loading={Boolean(workspaceSettingsState?.loading)}
+                saving={Boolean(workspaceSettingsState?.saving)}
+                error={workspaceSettingsState?.error || ''}
+                savedMsg={workspaceSettingsState?.savedMsg || ''}
+                onSave={onSavePersonalSettings}
+                onRefresh={() => onRefreshWorkspaceSettings?.('personal')}
+              />
+            )}
+            {activeTab === 'ws-mail' && (
+              <MailWorkspaceSettingsPanel
+                accounts={workspaceSettingsState?.mail?.accounts || []}
+                loading={Boolean(workspaceSettingsState?.loading)}
+                syncing={Boolean(workspaceSettingsState?.saving)}
+                error={workspaceSettingsState?.error || ''}
+                notice={workspaceSettingsState?.savedMsg || ''}
+                onRefresh={() => onRefreshWorkspaceSettings?.('mail')}
+                onSyncAll={onSyncAllMail}
+                onSyncAccount={onSyncMailAccount}
+                onAddAccount={onAddMailAccount}
+                onEditAccount={onEditMailAccount}
+              />
             )}
 
             {/* TAB 3: Sync Contract & Capability Discovery */}
