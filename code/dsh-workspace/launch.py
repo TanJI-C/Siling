@@ -81,14 +81,28 @@ def main():
         raise SystemExit("Select the Library checkout with code/backend using --library.")
     linked = CHECKOUT != library
     args.port = args.port or (3082 if linked else 3081)
-    args.dsh = (args.dsh or library / "code" / "deepseek-harness").resolve()
+    if args.dsh:
+        args.dsh = args.dsh.resolve()
+    else:
+        candidate = library / "code" / "deepseek-harness"
+        if not (candidate / "apps/cli").is_dir():
+            common = subprocess.check_output(
+                ["git", "-C", str(CHECKOUT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                text=True,
+            ).strip()
+            candidate = Path(common).parent / "code" / "deepseek-harness"
+        args.dsh = candidate.resolve()
     runtime = CHECKOUT / "data/runtime" / (f"dsh-journal-{args.port}" if linked else "dsh-library")
     runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
     log = runtime / f"web-{args.port}.log"
     env = os.environ.copy()
     # Prefer the local toolchain provisioned for the source checkout when available.
     cache = Path.home() / ".cache/dsh-build-tools"
-    bins = [cache / "node24/node_modules/node-bin-darwin-arm64/bin", cache / "node_modules/.bin"]
+    bins = [
+        cache / "node24/node_modules/node-bin-darwin-arm64/bin",
+        cache / "node_modules/.bin",
+        Path.home() / ".local/bin",
+    ]
     env["PATH"] = os.pathsep.join([*(str(p) for p in bins if p.is_dir()), env["PATH"]])
     api = "http://127.0.0.1:8787"
     if not healthy(api + "/api/health"):
@@ -125,7 +139,11 @@ def main():
         overlay = runtime / "library.patch.yml"
         overlay.write_text(json.dumps([{"id":"ui-settings-models","config":{"credentialOnboarding":False}},{"insert":[
             {"id":"library-paper-index","name":str(PLUGIN/"paper-index/index.mjs"),"config":{"root":str(library),"api":api}},
-            {"id":"library-research-workspace","name":str(PLUGIN/"workspace/index.mjs")}]}],ensure_ascii=False))
+            {"id":"library-research-workspace","name":str(PLUGIN/"workspace/index.mjs")},
+            {"id":"unified-agent-hub","name":str(PLUGIN/"agent-hub/index.mjs"),"config":{"defaultCwd":str(CHECKOUT)}},
+            {"id":"unified-agent-codex","name":str(PLUGIN/"agent-plugins/codex/index.mjs")},
+            {"id":"unified-agent-antigravity","name":str(PLUGIN/"agent-plugins/antigravity/index.mjs")},
+            {"id":"unified-agent-chatgpt-web","name":str(PLUGIN/"agent-plugins/chatgpt-web/index.mjs")}]}],ensure_ascii=False))
         env["DSH_HOME"] = str(runtime/"harness")
         server = start(["pnpm","dsh","--patch",str(overlay),"--profile","web","--no-open","--host","127.0.0.1","--port",str(args.port)],
                        args.dsh, env, log)

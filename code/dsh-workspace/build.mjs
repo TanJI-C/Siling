@@ -30,6 +30,10 @@ const cssEntry = [
   "@import '@milkdown/crepe/theme/common/table.css';",
   "@import '@milkdown/crepe/theme/common/latex.css';",
   "@import './workspace/style.css';",
+  "@import './workspace/uaw.css';",
+  "@import './workspace/uaw-composer-v2.css';",
+  "@import './workspace/uaw-sidebar-v2.css';",
+  "@import './workspace/uaw-inspector-v2.css';",
 ].join('\n')
 
 const [cssResult, result] = await Promise.all([

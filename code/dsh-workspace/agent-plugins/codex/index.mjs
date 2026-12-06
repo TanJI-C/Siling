@@ -1,0 +1,1180 @@
+/**
+ * Cordis Plugin: `unified-agent-codex`
+ *
+ * Native Codex CLI runtime plugin speaking the official `codex app-server`
+ * JSON-RPC 2.0 protocol over stdio (local or SSH) or WebSocket (`ws://`/`wss://`).
+ * Preserves native ~/.codex authentication, subscription plan, rate limits,
+ * model catalog, reasoning efforts, historical threads, and interactive approvals.
+ */
+
+import { execFile } from 'node:child_process'
+import { access, readdir } from 'node:fs/promises'
+import { constants as fsConstants } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+import { normalizeQuotaBucket, normalizeTurn } from '../../agent-hub/contract.mjs'
+import { enrichedEnv, JsonRpcClient, spawnStdioProcess } from '../../agent-hub/jsonrpc.mjs'
+
+const execFileAsync = promisify(execFile)
+
+export const name = 'unified-agent-codex'
+export const inject = ['agentHub']
+
+async function isExecutable(filePath) {
+  if (!filePath) return false
+  try {
+    await access(filePath, fsConstants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Locate the newest native `codex` binary installed on the local machine.
+ */
+export async function discoverCodexBinary(overridePath = '') {
+  if (overridePath && (await isExecutable(overridePath))) return overridePath
+
+  // 1. Check PATH first
+  try {
+    const { stdout } = await execFileAsync('which', ['codex'], { env: enrichedEnv(), timeout: 3000 })
+    const found = stdout.trim().split(/\r?\n/)[0]
+    if (found && (await isExecutable(found))) return found
+  } catch {
+    // Continue searching standard official installation locations
+  }
+
+  // 2. Check VS Code official OpenAI ChatGPT / Codex extension binaries (pick newest version)
+  const extDir = join(homedir(), '.vscode', 'extensions')
+  try {
+    const entries = await readdir(extDir)
+    const codexDirs = entries
+      .filter((e) => e.startsWith('openai.chatgpt-'))
+      .sort()
+      .reverse()
+    const archCandidates = process.arch === 'arm64' ? ['macos-aarch64', 'linux-aarch64'] : ['macos-x86_64', 'linux-x86_64']
+    for (const dir of codexDirs) {
+      for (const arch of archCandidates) {
+        const candidate = join(extDir, dir, 'bin', arch, 'codex')
+        if (await isExecutable(candidate)) return candidate
+      }
+    }
+  } catch {
+    // Ignore if ~/.vscode/extensions does not exist
+  }
+
+  // 3. Check macOS ChatGPT desktop app bundled codex-cli
+  const macAppBin = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex'
+  if (await isExecutable(macAppBin)) return macAppBin
+
+  return ''
+}
+
+function isoFromUnix(ts) {
+  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return null
+  const ms = ts > 1e12 ? ts : ts * 1000
+  return new Date(ms).toISOString()
+}
+
+function countDiffLines(diffText = '') {
+  let additions = 0
+  let deletions = 0
+  for (const line of String(diffText || '').split(/\r?\n/)) {
+    if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) continue
+    if (line.startsWith('+')) additions++
+    else if (line.startsWith('-')) deletions++
+  }
+  return { additions, deletions }
+}
+
+/**
+ * Convert a native Codex `ThreadItem` into a UAW normalized timeline item.
+ */
+export function normalizeCodexItem(item) {
+  if (!item || typeof item !== 'object') return null
+  const id = String(item.id || `item-${Math.random().toString(36).slice(2, 9)}`)
+  switch (item.type) {
+    case 'userMessage': {
+      const blocks = Array.isArray(item.content) ? item.content : []
+      const textParts = []
+      const attachments = []
+      for (const b of blocks) {
+        if (b?.type === 'text' && typeof b.text === 'string') textParts.push(b.text)
+        else if (b?.type === 'localImage' && b.path) {
+          attachments.push({ kind: 'image', path: b.path, name: b.path.split('/').pop() })
+        } else if (b?.type === 'image' && b.url) {
+          attachments.push({ kind: 'image', url: b.url, name: 'image' })
+        } else if (b?.type === 'mention' && b.path) {
+          attachments.push({ kind: 'file', path: b.path, name: b.name || b.path })
+        }
+      }
+      return {
+        id,
+        type: 'user_message',
+        text: textParts.join('\n'),
+        attachments,
+      }
+    }
+    case 'agentMessage':
+      return {
+        id,
+        type: 'assistant_message',
+        text: String(item.text || ''),
+        phase: item.phase || null,
+        streaming: false,
+      }
+    case 'reasoning': {
+      const summary = Array.isArray(item.summary) ? item.summary.join('\n') : String(item.summary || '')
+      const content = Array.isArray(item.content) ? item.content.join('\n') : String(item.content || '')
+      return {
+        id,
+        type: 'reasoning',
+        summary,
+        text: content,
+        streaming: false,
+      }
+    }
+    case 'commandExecution':
+      return {
+        id,
+        type: 'command_execution',
+        command: String(item.command || ''),
+        cwd: item.cwd || '',
+        status: normalizeStatus(item.status),
+        exitCode: typeof item.exitCode === 'number' ? item.exitCode : null,
+        output: String(item.aggregatedOutput || ''),
+        durationMs: typeof item.durationMs === 'number' ? item.durationMs : null,
+      }
+    case 'fileChange': {
+      const changes = Array.isArray(item.changes)
+        ? item.changes.map((c) => {
+            const diff = String(c.diff || '')
+            const stats = countDiffLines(diff)
+            return {
+              path: String(c.path || ''),
+              kind: typeof c.kind === 'string' ? c.kind : c.kind?.type || 'modify',
+              diff,
+              additions: stats.additions,
+              deletions: stats.deletions,
+            }
+          })
+        : []
+      return {
+        id,
+        type: 'file_change',
+        status: normalizeStatus(item.status),
+        changes,
+      }
+    }
+    case 'mcpToolCall':
+      return {
+        id,
+        type: 'tool_call',
+        server: item.server || 'mcp',
+        name: item.tool || 'mcp_tool',
+        title: item.server ? `${item.server} · ${item.tool}` : item.tool || 'MCP Tool',
+        status: normalizeStatus(item.status),
+        arguments: item.arguments ?? null,
+        output: extractMcpOutput(item.result),
+        error: item.error ? (typeof item.error === 'string' ? item.error : JSON.stringify(item.error)) : null,
+        durationMs: typeof item.durationMs === 'number' ? item.durationMs : null,
+      }
+    case 'dynamicToolCall':
+      return {
+        id,
+        type: 'tool_call',
+        server: item.namespace || 'tool',
+        name: item.tool || 'tool',
+        title: item.tool || 'Tool',
+        status: item.status ? normalizeStatus(item.status) : item.success === false ? 'failed' : 'completed',
+        arguments: item.arguments ?? null,
+        output: Array.isArray(item.contentItems)
+          ? item.contentItems.map((c) => c.text || JSON.stringify(c)).join('\n')
+          : '',
+        durationMs: typeof item.durationMs === 'number' ? item.durationMs : null,
+      }
+    case 'webSearch':
+      return {
+        id,
+        type: 'web_search',
+        query: String(item.query || ''),
+        action: item.action || null,
+        status: 'completed',
+        results: Array.isArray(item.results) ? item.results : null,
+      }
+    case 'plan':
+      return {
+        id,
+        type: 'plan',
+        text: String(item.text || ''),
+      }
+    case 'imageView':
+      return {
+        id,
+        type: 'image_output',
+        path: item.path || '',
+        caption: item.path ? `查看图片: ${item.path}` : '查看图片',
+      }
+    case 'imageGeneration':
+      return {
+        id,
+        type: 'image_output',
+        path: item.savedPath || '',
+        prompt: item.revisedPrompt || '',
+        caption: item.revisedPrompt || item.savedPath || '生成图片',
+      }
+    case 'contextCompaction':
+      return {
+        id,
+        type: 'system_notice',
+        level: 'info',
+        title: '上下文已自动压缩',
+        text: 'Codex 运行时已对该线程执行上下文压缩以释放窗口空间。',
+      }
+    default:
+      return null
+  }
+}
+
+function normalizeStatus(raw) {
+  const s = String(raw || '').toLowerCase()
+  if (s === 'inprogress' || s === 'in_progress' || s === 'running' || s === 'pending') return 'running'
+  if (s === 'failed' || s === 'error' || s === 'declined') return 'failed'
+  if (s === 'interrupted' || s === 'cancelled' || s === 'canceled') return 'interrupted'
+  return 'completed'
+}
+
+function extractMcpOutput(result) {
+  if (!result) return ''
+  if (typeof result === 'string') return result
+  if (Array.isArray(result.content)) {
+    return result.content
+      .map((c) => (typeof c?.text === 'string' ? c.text : JSON.stringify(c)))
+      .join('\n')
+  }
+  return JSON.stringify(result, null, 2)
+}
+
+function normalizeCodexTurn(turn) {
+  const items = Array.isArray(turn?.items)
+    ? turn.items.map(normalizeCodexItem).filter(Boolean)
+    : []
+  return normalizeTurn({
+    id: turn?.id,
+    status: normalizeStatus(turn?.status),
+    startedAt: isoFromUnix(turn?.startedAt),
+    completedAt: isoFromUnix(turn?.completedAt),
+    durationMs: typeof turn?.durationMs === 'number' ? turn.durationMs : null,
+    error: turn?.error?.message || (typeof turn?.error === 'string' ? turn.error : null),
+    items,
+  })
+}
+
+function normalizeCodexRateLimits(res) {
+  const primaryLimits = res?.rateLimitsByLimitId && Object.keys(res.rateLimitsByLimitId).length
+    ? Object.values(res.rateLimitsByLimitId)
+    : res?.rateLimits
+      ? [res.rateLimits]
+      : []
+
+  const buckets = []
+  for (const rl of primaryLimits) {
+    const groupName = rl.limitName || (rl.limitId === 'codex' ? 'Codex 配额' : rl.limitId || 'Codex')
+    if (rl.primary) {
+      const mins = rl.primary.windowDurationMins
+      const windowLabel =
+        mins >= 1440 ? `${Math.round(mins / 1440)}d 窗口` : mins >= 60 ? `${Math.round(mins / 60)}h 窗口` : `${mins || '?'}m 窗口`
+      buckets.push(
+        normalizeQuotaBucket({
+          id: `${rl.limitId || 'codex'}-primary`,
+          group: groupName,
+          name: `主窗口 (${windowLabel})`,
+          window: windowLabel,
+          usedPercent: rl.primary.usedPercent,
+          resetsAt: isoFromUnix(rl.primary.resetsAt),
+        }),
+      )
+    }
+    if (rl.secondary) {
+      const mins = rl.secondary.windowDurationMins
+      const windowLabel =
+        mins >= 1440 ? `${Math.round(mins / 1440)}d 窗口` : mins >= 60 ? `${Math.round(mins / 60)}h 窗口` : `${mins || '?'}m 窗口`
+      buckets.push(
+        normalizeQuotaBucket({
+          id: `${rl.limitId || 'codex'}-secondary`,
+          group: groupName,
+          name: `次窗口 (${windowLabel})`,
+          window: windowLabel,
+          usedPercent: rl.secondary.usedPercent,
+          resetsAt: isoFromUnix(rl.secondary.resetsAt),
+        }),
+      )
+    }
+  }
+
+  return {
+    source: 'codex:account/rateLimits/read',
+    planType: res?.rateLimits?.planType || null,
+    ordinaryUsageAllowed: res?.ordinaryUsageAllowed !== false,
+    credits: res?.rateLimits?.credits || null,
+    buckets,
+    updatedAt: new Date().toISOString(),
+  }
+}
+
+export class CodexProvider {
+  constructor(config = {}) {
+    this.id = 'codex'
+    this.name = 'Codex CLI'
+    this.shortName = 'Codex'
+    this.badge = 'CDX'
+    this.accent = '#10a37f'
+    this.description = 'OpenAI 原生 Codex CLI (app-server JSON-RPC 2.0)，保留 ChatGPT/Codex 账号、订阅额度、历史线程与交互审批。'
+    this.protocol = 'codex-app-server/jsonrpc-2.0'
+    this.binaryOverride = config.binary || process.env.UAW_CODEX_BIN || ''
+    this.hostApi = null
+
+    this.capabilities = {
+      sessionList: true,
+      sessionResume: true,
+      sessionFork: true,
+      sessionRename: 'native',
+      sessionArchive: 'native',
+      sessionCompact: true,
+      streaming: true,
+      interrupt: true,
+      steerWhileRunning: true,
+      interactiveApproval: true,
+      userInputRequests: true,
+      reasoningStream: true,
+      toolCallStream: true,
+      diffView: true,
+      planView: true,
+      imageAttachments: true,
+      fileReferences: true,
+      modelSelection: true,
+      reasoningEffortSelection: true,
+      executionModeSelection: true,
+      sandboxSelection: true,
+      quotaTracking: true,
+      accountStatus: true,
+      slashCommands: false,
+      remoteSsh: true,
+      remoteWs: true,
+    }
+
+    this.syncContract = [
+      { field: 'account', label: '账号与订阅计划', mode: 'read_only', source: 'account/read' },
+      { field: 'quota', label: '订阅额度与重置窗口', mode: 'live_read', source: 'account/rateLimits/read + updated' },
+      { field: 'model', label: '模型选择', mode: 'bidirectional', source: 'model/list + config/value/write + turn/start' },
+      { field: 'effort', label: 'Reasoning Effort', mode: 'bidirectional', source: 'config/read + turn/start' },
+      { field: 'approvalPolicy', label: '权限审批策略', mode: 'bidirectional', source: 'config/read + thread/start' },
+      { field: 'sandbox', label: '沙箱模式', mode: 'bidirectional', source: 'config/read + thread/start' },
+      { field: 'sessions', label: '原生历史会话', mode: 'bidirectional', source: 'thread/list + thread/read + thread/resume' },
+    ]
+
+    /** @type {Map<string, object>} targetId -> connection state */
+    this.connections = new Map()
+    /** @type {Map<string, { targetId: string, threadId: string, resolve: Function, reject: Function, kind: string, rawMethod: string }>} */
+    this.pendingServerRequests = new Map()
+    /** @type {Map<string, object>} `${targetId}:${threadId}` -> active turn & session override state */
+    this.threadState = new Map()
+    this.resolvedLocalBinary = ''
+    this.localVersion = ''
+  }
+
+  async init(hostApi) {
+    this.hostApi = hostApi
+    this.resolvedLocalBinary = await discoverCodexBinary(this.binaryOverride)
+    if (this.resolvedLocalBinary) {
+      try {
+        const { stdout } = await execFileAsync(this.resolvedLocalBinary, ['--version'], {
+          env: enrichedEnv(),
+          timeout: 4000,
+        })
+        this.localVersion = stdout.trim()
+      } catch {
+        this.localVersion = ''
+      }
+    }
+  }
+
+  async dispose() {
+    for (const req of this.pendingServerRequests.values()) {
+      req.reject(new Error('Codex plugin disposed'))
+    }
+    this.pendingServerRequests.clear()
+    for (const conn of this.connections.values()) {
+      conn.rpc?.close()
+      conn.proc?.kill?.()
+    }
+    this.connections.clear()
+  }
+
+  async _ensureConnection(targetId = 'local') {
+    const existing = this.connections.get(targetId)
+    if (existing && existing.ready && !existing.rpc.closed) {
+      return existing
+    }
+    if (existing?.connecting) {
+      return existing.connecting
+    }
+
+    const target = this.hostApi?.getTarget?.(targetId) || { id: 'local', kind: 'local' }
+    const placeholder = { connecting: null, rpc: { closed: false }, proc: null, ready: false }
+    this.connections.set(targetId, placeholder)
+
+    const connecting = (async () => {
+      const rpc = new JsonRpcClient({ label: `codex:${targetId}` })
+      let proc = null
+      let binaryUsed = ''
+
+      if (target.kind === 'ws') {
+        const headers = {}
+        if (target.wsTokenEnv && process.env[target.wsTokenEnv]) {
+          headers.Authorization = `Bearer ${process.env[target.wsTokenEnv]}`
+        }
+        await rpc.connectWebSocket(target.wsUrl, { headers })
+        binaryUsed = target.wsUrl
+      } else {
+        if (target.kind === 'local') {
+          if (!this.resolvedLocalBinary) {
+            this.resolvedLocalBinary = await discoverCodexBinary(this.binaryOverride)
+          }
+          if (!this.resolvedLocalBinary) {
+            throw new Error('未在本机检测到 codex 可执行文件（已检查 PATH、VS Code 扩展目录与 ChatGPT.app）')
+          }
+          binaryUsed = this.resolvedLocalBinary
+          proc = spawnStdioProcess({
+            target,
+            command: this.resolvedLocalBinary,
+            args: ['app-server', '--stdio'],
+          })
+        } else {
+          binaryUsed = target.codexBin || 'codex'
+          proc = spawnStdioProcess({
+            target,
+            command: binaryUsed,
+            args: ['app-server', '--stdio'],
+          })
+        }
+        rpc.attachStreams(proc.stdout, proc.stdin, proc.stderr, () => proc?.kill())
+      }
+
+      const conn = {
+        targetId,
+        target,
+        rpc,
+        proc,
+        binaryUsed,
+        ready: false,
+        initResult: null,
+        loadedThreads: new Set(),
+      }
+      this.connections.set(targetId, conn)
+
+      rpc.on('notification', (method, params) => this._handleNotification(targetId, method, params))
+      rpc.onServerRequest((method, params, id) => this._handleServerRequest(targetId, method, params, id))
+      rpc.on('stderr', (line) => {
+        if (/error|warn|fail|panic/i.test(line)) {
+          this.hostApi?.logDiagnostic('warn', `[${targetId}] ${line}`)
+        }
+      })
+      rpc.on('close', (err) => {
+        if (this.connections.get(targetId) === conn) {
+          this.connections.delete(targetId)
+        }
+        // Reject pending requests tied to this connection
+        for (const [reqId, pending] of this.pendingServerRequests.entries()) {
+          if (pending.targetId === targetId) {
+            this.pendingServerRequests.delete(reqId)
+            this.hostApi?.resolvePendingRequest(reqId, { cancelled: true, reason: 'connection_closed' })
+            pending.reject(err)
+          }
+        }
+        this.hostApi?.logDiagnostic('info', `[${targetId}] codex app-server closed: ${err?.message || 'closed'}`)
+      })
+
+      const initResult = await rpc.request('initialize', {
+        clientInfo: { name: 'unified-agent-workspace', version: '0.1.0' },
+        capabilities: { experimentalApi: true },
+      })
+      rpc.notify('initialized')
+      conn.initResult = initResult
+      conn.ready = true
+      this.hostApi?.logDiagnostic('info', `[${targetId}] Connected to codex app-server (${initResult?.userAgent || binaryUsed})`)
+      return conn
+    })()
+
+    placeholder.connecting = connecting
+    try {
+      return await connecting
+    } catch (err) {
+      if (this.connections.get(targetId) === placeholder) this.connections.delete(targetId)
+      throw err
+    }
+  }
+
+  _threadKey(targetId, threadId) {
+    return `${targetId}:${threadId}`
+  }
+
+  _handleNotification(targetId, method, params = {}) {
+    if (method === 'account/rateLimits/updated') {
+      const quota = normalizeCodexRateLimits(params)
+      this.hostApi?.emitQuota(targetId, quota)
+      return
+    }
+    if (method === 'account/updated') {
+      void this.getRuntimeStatus(targetId)
+        .then((status) => this.hostApi?.emitRuntimeStatus(targetId, status))
+        .catch(() => {})
+      return
+    }
+
+    const threadId = params?.threadId || params?.thread?.id
+    if (!threadId) return
+    const tKey = this._threadKey(targetId, threadId)
+    const state = this.threadState.get(tKey) || {}
+    const turnId = params?.turnId || params?.turn?.id || state.activeTurnId || 'turn-live'
+
+    switch (method) {
+      case 'turn/started': {
+        const id = params?.turn?.id || turnId
+        this.threadState.set(tKey, { ...state, activeTurnId: id })
+        this.hostApi?.emitSessionEvent(targetId, threadId, {
+          type: 'turn.started',
+          turnId: id,
+        })
+        break
+      }
+      case 'item/started':
+      case 'item/completed': {
+        const item = normalizeCodexItem(params?.item)
+        if (!item) return
+        if (method === 'item/started') {
+          if (item.type === 'assistant_message' || item.type === 'reasoning') item.streaming = true
+          if (item.type === 'command_execution' || item.type === 'file_change' || item.type === 'tool_call') {
+            item.status = 'running'
+          }
+        }
+        this.hostApi?.emitSessionEvent(targetId, threadId, {
+          type: 'item.upsert',
+          turnId,
+          item,
+        })
+        break
+      }
+      case 'item/agentMessage/delta':
+        this.hostApi?.emitSessionEvent(targetId, threadId, {
+          type: 'item.delta',
+          turnId,
+          itemId: params.itemId,
+          itemType: 'assistant_message',
+          field: 'text',
+          delta: params.delta || '',
+        })
+        break
+      case 'item/reasoning/textDelta':
+        this.hostApi?.emitSessionEvent(targetId, threadId, {
+          type: 'item.delta',
+          turnId,
+          itemId: params.itemId,
+          itemType: 'reasoning',
+          field: 'text',
+          delta: params.delta || '',
+        })
+        break
+      case 'item/reasoning/summaryTextDelta':
+        this.hostApi?.emitSessionEvent(targetId, threadId, {
+          type: 'item.delta',
+          turnId,
+          itemId: params.itemId,
+          itemType: 'reasoning',
+          field: 'summary',
+          delta: params.delta || '',
+        })
+        break
+      case 'item/commandExecution/outputDelta':
+        this.hostApi?.emitSessionEvent(targetId, threadId, {
+          type: 'item.delta',
+          turnId,
+          itemId: params.itemId,
+          itemType: 'command_execution',
+          field: 'output',
+          delta: params.delta || '',
+        })
+        break
+      case 'item/plan/delta':
+        this.hostApi?.emitSessionEvent(targetId, threadId, {
+          type: 'item.delta',
+          turnId,
+          itemId: params.itemId,
+          itemType: 'plan',
+          field: 'text',
+          delta: params.delta || '',
+        })
+        break
+      case 'turn/diff/updated':
+        this.hostApi?.emitSessionEvent(targetId, threadId, {
+          type: 'session.meta',
+          diff: params.diff || '',
+        })
+        break
+      case 'turn/plan/updated':
+        this.hostApi?.emitSessionEvent(targetId, threadId, {
+          type: 'session.meta',
+          plan: params.plan || params.explanation || null,
+        })
+        break
+      case 'thread/tokenUsage/updated': {
+        const u = params?.tokenUsage || {}
+        const last = u.last || u.total || {}
+        this.hostApi?.emitSessionEvent(targetId, threadId, {
+          type: 'session.usage',
+          usage: {
+            inputTokens: last.inputTokens ?? last.input_tokens ?? 0,
+            outputTokens: last.outputTokens ?? last.output_tokens ?? 0,
+            cachedInputTokens: last.cachedInputTokens ?? last.cached_input_tokens ?? 0,
+            reasoningTokens: last.reasoningOutputTokens ?? last.reasoning_output_tokens ?? 0,
+            totalTokens: u.total?.totalTokens ?? u.total?.total_tokens ?? last.totalTokens ?? 0,
+            contextWindow: u.modelContextWindow ?? u.model_context_window ?? null,
+          },
+        })
+        break
+      }
+      case 'thread/name/updated':
+        if (params.threadName || params.name) {
+          this.hostApi?.emitSessionEvent(targetId, threadId, {
+            type: 'session.meta',
+            title: params.threadName || params.name,
+          })
+        }
+        break
+      case 'thread/status/changed': {
+        const st = params?.status?.type || params?.status
+        const mapped = st === 'active' || st === 'running' ? 'running' : st === 'systemError' ? 'error' : 'idle'
+        this.hostApi?.emitSessionEvent(targetId, threadId, { type: 'session.status', status: mapped })
+        break
+      }
+      case 'turn/completed': {
+        const id = params?.turn?.id || turnId
+        this.threadState.set(tKey, { ...state, activeTurnId: null })
+        const status = normalizeStatus(params?.turn?.status)
+        this.hostApi?.emitSessionEvent(targetId, threadId, {
+          type: 'turn.completed',
+          turnId: id,
+          status,
+          error: params?.turn?.error?.message || null,
+          durationMs: typeof params?.turn?.durationMs === 'number' ? params.turn.durationMs : null,
+        })
+        break
+      }
+      case 'error':
+        this.hostApi?.logDiagnostic('error', `[${targetId}] ${params?.message || JSON.stringify(params)}`)
+        break
+      default:
+        break
+    }
+  }
+
+  _handleServerRequest(targetId, method, params = {}, rpcId) {
+    const threadId = params?.threadId || 'unknown'
+    const requestId = `codex-${targetId}-${rpcId}-${Date.now()}`
+
+    if (
+      method === 'item/commandExecution/requestApproval' ||
+      method === 'item/fileChange/requestApproval' ||
+      method === 'item/permissions/requestApproval' ||
+      method === 'execCommandApproval' ||
+      method === 'applyPatchApproval'
+    ) {
+      const isCmd = method.includes('command') || method.includes('Command')
+      const isPerm = method.includes('permissions')
+      const options = isPerm
+        ? [
+            { id: 'accept', label: '授予本次权限', tone: 'primary' },
+            { id: 'acceptForSession', label: '本会话自动允许', tone: 'secondary' },
+            { id: 'decline', label: '拒绝', tone: 'danger' },
+          ]
+        : [
+            { id: 'accept', label: '允许本次', tone: 'primary' },
+            { id: 'acceptForSession', label: '本会话允许', tone: 'secondary' },
+            { id: 'decline', label: '拒绝并继续', tone: 'danger' },
+            { id: 'cancel', label: '拒绝并中断', tone: 'danger' },
+          ]
+      const summary = isCmd
+        ? params.command || (Array.isArray(params.argv) ? params.argv.join(' ') : '执行终端命令')
+        : isPerm
+          ? params.reason || '请求附加沙箱权限'
+          : params.reason || '修改工作区文件'
+
+      return new Promise((resolve, reject) => {
+        this.pendingServerRequests.set(requestId, {
+          targetId,
+          threadId,
+          kind: 'approval',
+          rawMethod: method,
+          params,
+          resolve,
+          reject,
+        })
+        this.hostApi?.registerPendingRequest({
+          requestId,
+          kind: 'approval',
+          targetId,
+          nativeSessionId: threadId,
+          title: isCmd ? 'Codex 请求执行命令' : isPerm ? 'Codex 请求额外权限' : 'Codex 请求修改文件',
+          summary,
+          command: params.command || '',
+          cwd: params.cwd || '',
+          reason: params.reason || '',
+          diff: params.diff || '',
+          details: params,
+          options,
+        })
+      })
+    }
+
+    if (method === 'item/tool/requestUserInput') {
+      const questions = Array.isArray(params.questions) ? params.questions : []
+      return new Promise((resolve, reject) => {
+        this.pendingServerRequests.set(requestId, {
+          targetId,
+          threadId,
+          kind: 'user_input',
+          rawMethod: method,
+          params,
+          resolve,
+          reject,
+        })
+        this.hostApi?.registerPendingRequest({
+          requestId,
+          kind: 'user_input',
+          targetId,
+          nativeSessionId: threadId,
+          title: 'Codex 需要你的决策',
+          questions: questions.map((q) => ({
+            id: q.id,
+            header: q.header || '',
+            question: q.question || '',
+            isOther: Boolean(q.isOther),
+            isSecret: Boolean(q.isSecret),
+            options: Array.isArray(q.options) ? q.options : [],
+          })),
+        })
+      })
+    }
+
+    if (method === 'mcpServer/elicitation/request') {
+      return { action: 'decline' }
+    }
+
+    throw new Error(`Unsupported Codex server request: ${method}`)
+  }
+
+  async respondApproval(requestId, decision) {
+    const pending = this.pendingServerRequests.get(requestId)
+    if (!pending) throw new Error(`Codex 审批请求不存在: ${requestId}`)
+    this.pendingServerRequests.delete(requestId)
+    const choice = typeof decision === 'string' ? decision : decision?.optionId || decision?.decision || 'decline'
+    let payload
+    if (pending.rawMethod === 'item/permissions/requestApproval') {
+      payload =
+        choice === 'accept' || choice === 'acceptForSession'
+          ? {
+              permissions: pending.params?.permissions || {},
+              scope: choice === 'acceptForSession' ? 'session' : 'turn',
+            }
+          : { permissions: {}, scope: 'turn' }
+    } else if (pending.rawMethod === 'execCommandApproval' || pending.rawMethod === 'applyPatchApproval') {
+      payload = { decision: choice === 'accept' ? 'approved' : choice === 'acceptForSession' ? 'approved_for_session' : 'denied' }
+    } else {
+      payload = { decision: choice }
+    }
+    this.hostApi?.resolvePendingRequest(requestId, { decision: choice })
+    pending.resolve(payload)
+  }
+
+  async respondUserInput(requestId, answers) {
+    const pending = this.pendingServerRequests.get(requestId)
+    if (!pending) throw new Error(`Codex 问答请求不存在: ${requestId}`)
+    this.pendingServerRequests.delete(requestId)
+    const formatted = {}
+    for (const [qid, val] of Object.entries(answers || {})) {
+      formatted[qid] = {
+        answers: Array.isArray(val) ? val.map(String) : val != null ? [String(val)] : [],
+      }
+    }
+    this.hostApi?.resolvePendingRequest(requestId, { answers: formatted })
+    pending.resolve({ answers: formatted })
+  }
+
+  async getRuntimeStatus(targetId = 'local') {
+    try {
+      const conn = await this._ensureConnection(targetId)
+      const acc = await conn.rpc.request('account/read', { refreshToken: false })
+      const account = acc?.account || null
+      return {
+        state: account ? 'ready' : 'auth_required',
+        available: true,
+        authenticated: Boolean(account),
+        version: this.localVersion || conn.initResult?.userAgent || 'codex app-server',
+        binary: conn.binaryUsed,
+        codexHome: conn.initResult?.codexHome || null,
+        account: account
+          ? {
+              type: account.type || 'chatgpt',
+              email: account.email || '',
+              planType: account.planType || '',
+              workspaceName: account.workspaceName || '',
+              userId: acc.userId || '',
+            }
+          : null,
+        transport: conn.target?.kind || 'local',
+        pid: conn.proc?.transportInfo?.pid || null,
+      }
+    } catch (err) {
+      return {
+        state: 'unavailable',
+        available: false,
+        authenticated: false,
+        version: this.localVersion || '',
+        binary: this.resolvedLocalBinary || '',
+        error: err?.message || String(err),
+      }
+    }
+  }
+
+  async refreshQuota(targetId = 'local') {
+    const conn = await this._ensureConnection(targetId)
+    const res = await conn.rpc.request('account/rateLimits/read', {})
+    return normalizeCodexRateLimits(res)
+  }
+
+  async getConfig(targetId = 'local', nativeSessionId = null) {
+    const conn = await this._ensureConnection(targetId)
+    const [modelsRes, cfgRes] = await Promise.all([
+      conn.rpc.request('model/list', { limit: 50 }),
+      conn.rpc.request('config/read', { includeLayers: false }),
+    ])
+    const cfg = cfgRes?.config || {}
+    const models = (modelsRes?.data || [])
+      .filter((m) => !m.hidden)
+      .map((m) => ({
+        id: m.model || m.id,
+        name: m.displayName || m.model || m.id,
+        description: m.description || '',
+        defaultEffort: m.defaultReasoningEffort || 'medium',
+        supportedEfforts: (m.supportedReasoningEfforts || []).map((e) => ({
+          id: e.reasoningEffort,
+          label: e.reasoningEffort,
+          description: e.description || '',
+        })),
+        modalities: m.inputModalities || ['text'],
+      }))
+
+    const override = nativeSessionId ? this.threadState.get(this._threadKey(targetId, nativeSessionId)) : null
+    const currentModel = override?.model || cfg.model || models[0]?.id || ''
+    const matchedModel = models.find((m) => m.id === currentModel) || models[0]
+    const efforts = matchedModel?.supportedEfforts?.length
+      ? matchedModel.supportedEfforts
+      : [
+          { id: 'low', label: 'low' },
+          { id: 'medium', label: 'medium' },
+          { id: 'high', label: 'high' },
+          { id: 'xhigh', label: 'xhigh' },
+        ]
+
+    return {
+      source: 'codex:config/read+model/list',
+      current: {
+        model: currentModel,
+        effort: override?.effort || cfg.model_reasoning_effort || matchedModel?.defaultEffort || 'medium',
+        mode: override?.approvalPolicy || cfg.approval_policy || 'on-request',
+        sandbox: override?.sandbox || cfg.sandbox_mode || 'workspace-write',
+      },
+      models,
+      efforts,
+      modes: [
+        { id: 'on-request', name: '按需审批 (on-request)', description: '写入/命令按策略询问用户审批' },
+        { id: 'untrusted', name: '严格审批 (untrusted)', description: '非白名单命令均需确认' },
+        { id: 'never', name: '自动执行 (never)', description: '不弹审批确认，受沙箱约束执行' },
+      ],
+      sandboxes: [
+        { id: 'read-only', name: '只读 (read-only)', description: '仅允许读取文件，禁止写入' },
+        { id: 'workspace-write', name: '工作区可写 (workspace-write)', description: '仅允许修改当前工作目录内文件' },
+        { id: 'danger-full-access', name: '完全访问 (full-access)', description: '无沙箱限制，谨慎使用' },
+      ],
+      syncContract: this.syncContract,
+    }
+  }
+
+  async updateConfig(patch = {}, targetId = 'local', nativeSessionId = null) {
+    const conn = await this._ensureConnection(targetId)
+    if (nativeSessionId) {
+      const tKey = this._threadKey(targetId, nativeSessionId)
+      const prev = this.threadState.get(tKey) || {}
+      this.threadState.set(tKey, {
+        ...prev,
+        ...(patch.model !== undefined ? { model: patch.model } : {}),
+        ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
+        ...(patch.mode !== undefined ? { approvalPolicy: patch.mode } : {}),
+        ...(patch.sandbox !== undefined ? { sandbox: patch.sandbox } : {}),
+      })
+    }
+
+    if (patch.persistGlobal || !nativeSessionId) {
+      const writes = []
+      if (patch.model) writes.push(['model', patch.model])
+      if (patch.effort) writes.push(['model_reasoning_effort', patch.effort])
+      if (patch.mode) writes.push(['approval_policy', patch.mode])
+      if (patch.sandbox) writes.push(['sandbox_mode', patch.sandbox])
+      for (const [keyPath, value] of writes) {
+        await conn.rpc.request('config/value/write', {
+          keyPath,
+          value,
+          mergeStrategy: 'replace',
+        })
+      }
+    }
+    return this.getConfig(targetId, nativeSessionId)
+  }
+
+  async listSessions({ targetId = 'local', includeArchived = false } = {}) {
+    const conn = await this._ensureConnection(targetId)
+    const fetchPaged = async (archived, maxPages, pageLimit) => {
+      const out = []
+      const seen = new Set()
+      let cursor
+      for (let page = 0; page < maxPages; page++) {
+        const res = await conn.rpc.request('thread/list', {
+          limit: pageLimit,
+          archived,
+          ...(cursor ? { cursor } : {}),
+        })
+        const batch = Array.isArray(res?.data) ? res.data : []
+        for (const t of batch) {
+          if (!t?.id || seen.has(t.id)) continue
+          seen.add(t.id)
+          out.push({ ...t, _archived: archived })
+        }
+        if (!res?.nextCursor || batch.length === 0) break
+        cursor = res.nextCursor
+      }
+      return out
+    }
+    const [activeRows, archivedRows] = await Promise.all([
+      fetchPaged(false, 2, 100),
+      includeArchived ? fetchPaged(true, 1, 50).catch(() => []) : Promise.resolve([]),
+    ])
+    const rows = [...activeRows, ...archivedRows]
+    return rows.map((t) => ({
+      nativeSessionId: t.id,
+      targetId,
+      title: t.name || (t.preview ? t.preview.split(/\r?\n/)[0].slice(0, 90) : 'Codex 会话'),
+      preview: t.preview || '',
+      cwd: t.cwd || '',
+      createdAt: isoFromUnix(t.createdAt),
+      updatedAt: isoFromUnix(t.updatedAt),
+      status: t.status?.type === 'active' ? 'running' : 'idle',
+      model: t.model || null,
+      effort: t.reasoningEffort || null,
+      source: t.source || 'codex',
+      archivedNative: Boolean(t._archived),
+      gitInfo: t.gitInfo || null,
+      ephemeral: Boolean(t.ephemeral),
+    }))
+  }
+
+  async createSession({ targetId = 'local', cwd, model, effort, mode, sandbox } = {}) {
+    const conn = await this._ensureConnection(targetId)
+    const params = {
+      cwd: cwd || process.cwd(),
+      ...(model ? { model } : {}),
+      ...(mode ? { approvalPolicy: mode } : {}),
+      ...(sandbox ? { sandbox } : {}),
+    }
+    const res = await conn.rpc.request('thread/start', params)
+    const thread = res?.thread || {}
+    const id = thread.id
+    conn.loadedThreads.add(id)
+    const tKey = this._threadKey(targetId, id)
+    this.threadState.set(tKey, {
+      model: res?.model || model || thread.model || null,
+      effort: res?.reasoningEffort || effort || thread.reasoningEffort || null,
+      approvalPolicy: res?.approvalPolicy || mode || null,
+      sandbox: res?.sandbox?.type || sandbox || null,
+      activeTurnId: null,
+    })
+    const config = await this.getConfig(targetId, id)
+    return {
+      nativeSessionId: id,
+      title: thread.name || '新 Codex 会话',
+      cwd: thread.cwd || params.cwd,
+      createdAt: isoFromUnix(thread.createdAt) || new Date().toISOString(),
+      updatedAt: isoFromUnix(thread.updatedAt) || new Date().toISOString(),
+      status: 'idle',
+      model: config.current.model,
+      effort: config.current.effort,
+      mode: config.current.mode,
+      gitInfo: thread.gitInfo || null,
+      turns: [],
+      config,
+      commands: [],
+    }
+  }
+
+  async loadSession(nativeSessionId, { targetId = 'local' } = {}) {
+    const conn = await this._ensureConnection(targetId)
+    const res = await conn.rpc.request('thread/read', { threadId: nativeSessionId, includeTurns: true })
+    const thread = res?.thread || {}
+    const tKey = this._threadKey(targetId, nativeSessionId)
+    const existing = this.threadState.get(tKey) || {}
+    this.threadState.set(tKey, {
+      ...existing,
+      model: existing.model || thread.model || null,
+      effort: existing.effort || thread.reasoningEffort || null,
+    })
+
+    // Ensure thread is resumed in live app-server memory if not already loaded
+    if (!conn.loadedThreads.has(nativeSessionId)) {
+      try {
+        await conn.rpc.request('thread/resume', { threadId: nativeSessionId, excludeTurns: true })
+        conn.loadedThreads.add(nativeSessionId)
+      } catch (err) {
+        this.hostApi?.logDiagnostic('warn', `[${targetId}] thread/resume warning for ${nativeSessionId}: ${err?.message}`)
+      }
+    }
+
+    const turns = Array.isArray(thread.turns) ? thread.turns.map(normalizeCodexTurn) : []
+    const config = await this.getConfig(targetId, nativeSessionId)
+    return {
+      nativeSessionId,
+      title: thread.name || (thread.preview ? thread.preview.split(/\r?\n/)[0].slice(0, 90) : 'Codex 会话'),
+      preview: thread.preview || '',
+      cwd: thread.cwd || '',
+      createdAt: isoFromUnix(thread.createdAt),
+      updatedAt: isoFromUnix(thread.updatedAt),
+      status: thread.status?.type === 'active' ? 'running' : 'idle',
+      model: config.current.model,
+      effort: config.current.effort,
+      mode: config.current.mode,
+      gitInfo: thread.gitInfo || null,
+      turns,
+      config,
+      commands: [],
+    }
+  }
+
+  async forkSession(nativeSessionId, { targetId = 'local' } = {}) {
+    const conn = await this._ensureConnection(targetId)
+    const res = await conn.rpc.request('thread/fork', { threadId: nativeSessionId })
+    const forkedId = res?.thread?.id
+    if (!forkedId) throw new Error('Codex 未返回 Fork 后的线程 ID')
+    conn.loadedThreads.add(forkedId)
+    return this.loadSession(forkedId, { targetId })
+  }
+
+  async renameSession(nativeSessionId, title, { targetId = 'local' } = {}) {
+    const conn = await this._ensureConnection(targetId)
+    await conn.rpc.request('thread/name/set', { threadId: nativeSessionId, name: title })
+  }
+
+  async archiveSession(nativeSessionId, archived, { targetId = 'local' } = {}) {
+    const conn = await this._ensureConnection(targetId)
+    await conn.rpc.request(archived ? 'thread/archive' : 'thread/unarchive', { threadId: nativeSessionId })
+  }
+
+  _buildUserInput(input = {}) {
+    const items = []
+    const refs = Array.isArray(input.references) ? input.references : []
+    let text = String(input.text || '')
+    if (refs.length) {
+      const refPrefix = refs.map((r) => `@${r.path || r}`).join(' ')
+      text = text ? `${refPrefix}\n\n${text}` : refPrefix
+    }
+    if (text) items.push({ type: 'text', text })
+    for (const att of Array.isArray(input.attachments) ? input.attachments : []) {
+      if (att.isImage && att.path) {
+        items.push({ type: 'localImage', path: att.path })
+      } else if (att.path) {
+        items.push({ type: 'text', text: `[Attached file: ${att.path}]` })
+      }
+    }
+    if (!items.length) throw new Error('消息内容不能为空')
+    return items
+  }
+
+  async sendPrompt(nativeSessionId, input, opts = {}) {
+    const targetId = opts.targetId || 'local'
+    const conn = await this._ensureConnection(targetId)
+    if (!conn.loadedThreads.has(nativeSessionId)) {
+      await conn.rpc.request('thread/resume', { threadId: nativeSessionId, excludeTurns: true })
+      conn.loadedThreads.add(nativeSessionId)
+    }
+
+    const tKey = this._threadKey(targetId, nativeSessionId)
+    const state = this.threadState.get(tKey) || {}
+    const model = opts.model || state.model || undefined
+    const effort = opts.effort || state.effort || undefined
+    const approvalPolicy = opts.mode || state.approvalPolicy || undefined
+
+    const userInput = this._buildUserInput(input)
+    const res = await conn.rpc.request('turn/start', {
+      threadId: nativeSessionId,
+      input: userInput,
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
+      ...(approvalPolicy ? { approvalPolicy } : {}),
+    })
+    const turnId = res?.turn?.id || `turn-${Date.now()}`
+    this.threadState.set(tKey, { ...state, activeTurnId: turnId })
+    return { turnId }
+  }
+
+  async interrupt(nativeSessionId, { targetId = 'local' } = {}) {
+    const conn = await this._ensureConnection(targetId)
+    const state = this.threadState.get(this._threadKey(targetId, nativeSessionId))
+    const turnId = state?.activeTurnId
+    if (!turnId) return
+    await conn.rpc.request('turn/interrupt', { threadId: nativeSessionId, turnId })
+  }
+
+  async steer(nativeSessionId, input, { targetId = 'local' } = {}) {
+    const conn = await this._ensureConnection(targetId)
+    const state = this.threadState.get(this._threadKey(targetId, nativeSessionId))
+    if (!state?.activeTurnId) throw new Error('当前没有运行中的 Turn，无法执行 Steer')
+    await conn.rpc.request('turn/steer', {
+      threadId: nativeSessionId,
+      expectedTurnId: state.activeTurnId,
+      input: this._buildUserInput(input),
+    })
+  }
+
+  getDiagnostics() {
+    const conns = {}
+    for (const [tid, c] of this.connections.entries()) {
+      conns[tid] = {
+        ready: Boolean(c.ready),
+        binary: c.binaryUsed || '',
+        pid: c.proc?.transportInfo?.pid || null,
+        loadedThreadCount: c.loadedThreads?.size || 0,
+        stderrTail: c.rpc?.stderrLines?.slice(-15) || [],
+      }
+    }
+    return {
+      resolvedLocalBinary: this.resolvedLocalBinary,
+      localVersion: this.localVersion,
+      connections: conns,
+      pendingServerRequests: this.pendingServerRequests.size,
+    }
+  }
+}
+
+export function apply(ctx, config = {}) {
+  const provider = new CodexProvider(config)
+  ctx.effect(() => ctx.agentHub.registerProvider(provider))
+}

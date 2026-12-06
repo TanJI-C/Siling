@@ -4,7 +4,27 @@
 
 在 macOS 上打开同目录的 `打开工作台.command`。也可以在此目录运行 `python3 launch.py`。启动器复用或启动本机 Library API（8787），从项目内已构建的 `code/deepseek-harness` 子模块启动专用 Web 实例（3081），并用 DSH 生成的入口打开默认浏览器。重开时使用同一启动器。DSH 源码在其他位置时，传入 `--dsh /path/to/deepseek-harness`。
 
-顶部导航栏左侧提供「普通对话 / Library」切换器，普通工作区与 Library 工作区可一键互切，并自动记住上次打开的工作区（跨刷新与新标签页生效）。进入 Library 工作区时自动隐藏 DSH 原生左侧栏以全宽展示研究内容，顶栏右侧提供「⚙ 设置」入口；切回「普通对话」即恢复完整 DSH 原生侧栏。点右下角的「研究助手」可打开论文库对话，窗口顶栏左侧内置「会话列表」抽屉按钮与「＋ 新建当前会话」快捷按钮，可在不离开 Library 的前提下浏览、搜索、置顶、重命名、归档和新建各模块（含单篇论文多讨论、论文库、日志、笔记、资讯、剪藏与自由对话）会话。可直接检索和勾选论文、阅读原文或进入比较。「研究动作」直接运行 DSH Agent，结果进入对应的主区视图。生成的阅读笔记和比较笔记均可先编辑、查看差异，再确认保存。Agent 使用 DSH 配置的提供商。
+顶部导航栏左侧提供「普通对话 / Library / Agent 工作台」切换器，普通工作区、Library 工作区与 Unified Agent Workspace 可一键互切，并自动记住上次打开的工作区（跨刷新与新标签页生效，也支持 `?workspace=agents` 直达）。进入 Library 或 Agent 工作台时自动隐藏 DSH 原生左侧栏以全宽展示内容，顶栏右侧提供「⚙ 设置」入口；切回「普通对话」即恢复完整 DSH 原生侧栏。点右下角的「研究助手」可打开论文库对话，窗口顶栏左侧内置「会话列表」抽屉按钮与「＋ 新建当前会话」快捷按钮，可在不离开 Library 的前提下浏览、搜索、置顶、重命名、归档和新建各模块（含单篇论文多讨论、论文库、日志、笔记、资讯、剪藏与自由对话）会话。可直接检索和勾选论文、阅读原文或进入比较。「研究动作」直接运行 DSH Agent，结果进入对应的主区视图。生成的阅读笔记和比较笔记均可先编辑、查看差异，再确认保存。Agent 使用 DSH 配置的提供商。
+
+## Unified Agent Workspace（统一多 Agent 工作台）
+
+「Agent 工作台」是独立的顶层工作区，将多个原生 Agent 产品作为独立的 Cordis 插件接入同一个前端入口（设计文档与 ADR 见 [UNIFIED_AGENT_WORKSPACE_DESIGN.md](../../docs/UNIFIED_AGENT_WORKSPACE_DESIGN.md)）：
+
+- **插件化架构（零侵入 `code/deepseek-harness` 子模块）**：
+  - `agent-hub/`（`unified-agent-hub` 插件）通过 Cordis `ctx.provide('agentHub', hub)` 提供统一服务与 `GET /api/uaw.events`（实时 SSE）、`POST /api/uaw.rpc`、`POST /api/uaw.upload`、`GET /api/uaw.asset` 路由。
+  - `agent-plugins/codex/`（`unified-agent-codex` 插件）对接原生 `codex app-server` JSON-RPC 2.0（自动发现 `PATH` / VS Code 扩展 / ChatGPT.app 中的 `codex`），保留原生 `~/.codex` 认证、订阅配额与重置窗口、模型与 Reasoning Effort、审批/沙箱配置、全部历史线程及运行中 `turn/steer`。
+  - `agent-plugins/antigravity/`（`unified-agent-antigravity` 插件）对接原生 `agy acp --stdio`（ACP JSON-RPC 2.0）与 `agy usage --json`，保留 Google 账号/订阅层级、多模型组实时配额、`model`/`thought_level`/`mode` 双向同步、原生 Slash 命令、图片附件及交互式权限审批。
+  - 未来接入新的 Agent 运行时，只需新建一个 `export const inject = ['agentHub']` 的 Cordis 插件并实现 `agent-hub/contract.mjs` 契约，无需修改核心枢纽或前端。
+- **统一会话管理与显式跨 Agent 迁移**：左侧栏聚合全部已接入 Agent 的运行时卡片、剩余额度条与历史会话，支持按 Agent/状态筛选、按时间/Agent/目录分组、置顶、重命名、归档与原生 Fork；严格区分「新建会话时切换默认 Agent」与「保留原会话不变、将上下文与血缘链接交接到目标 Agent 的新会话（Session Handoff）」。
+- **高质量交互与远程服务器 CLI**：支持流式 Markdown、KaTeX 公式、语法高亮代码块、点击 `file:line` / `file://` 芯片在右侧检视器直接定位源码行、终端输出与彩色文件 Diff 卡片、交互式审批与问答、Git Worktree 一键开新会话，以及通过 OpenSSH 隧道（Codex + Antigravity）或 Codex 原生 WebSocket 接入远程服务器 CLI。
+
+验证命令：
+
+```sh
+npm run build
+npm test
+node tests/uaw-browser.mjs
+```
 
 想在浏览时聊别的话题，可点研究助手顶部的「自由对话」。它使用独立会话，不附带当前论文、日志选区、资讯或任务指令。切换页面可以继续聊，点回页面或任务标签即可接着原来的对话。
 

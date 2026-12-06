@@ -20,6 +20,8 @@ export function WorkspaceIcon({ kind, size = 14 }) {
     >
       {kind === 'library' ? (
         <path d="M5 4.5h3.5v15H5zm5.2 0h3.6v15h-3.6zm5.3 1.4 3.4-.9 2.6 14.5-3.4.9z" />
+      ) : kind === 'agents' ? (
+        <path d="M4.5 6.5h6v5h-6zm9 0h6v5h-6zm-9 7.5h6v5h-6zm9 2.5h6M16.5 13.5v6" />
       ) : (
         <path d="M4.5 5.5h15v10.5H9.5l-5 3.5V5.5Z M8.5 9.5h7 M8.5 12.5h4.5" />
       )}
@@ -80,7 +82,7 @@ export function SettingsIcon({ size = 14 }) {
   )
 }
 
-export function WorkspaceSwitcher({ active, onOrdinary, onLibrary, compact = false }) {
+export function WorkspaceSwitcher({ active, onOrdinary, onLibrary, onAgents, compact = false }) {
   return (
     <div
       className={'lw-ws-switch' + (compact ? ' lw-ws-switch-compact' : '')}
@@ -107,6 +109,18 @@ export function WorkspaceSwitcher({ active, onOrdinary, onLibrary, compact = fal
         <WorkspaceIcon kind="library" size={13} />
         <span>Library</span>
       </button>
+      {onAgents && (
+        <button
+          type="button"
+          className="lw-ws-option"
+          aria-pressed={active === 'agents'}
+          title="切换到 Unified Agent Workspace（统一多 Agent 运行时工作台）"
+          onClick={active === 'agents' ? undefined : onAgents}
+        >
+          <WorkspaceIcon kind="agents" size={13} />
+          <span>Agent 工作台</span>
+        </button>
+      )}
     </div>
   )
 }
