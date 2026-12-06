@@ -8,6 +8,8 @@ import { PromptInspectorProvider } from './prompt-inspector.jsx'
 import { SettingsIcon, WorkspaceFrame, WorkspaceIcon, WorkspaceSwitcher, openDshSettings } from './workbench.jsx'
 import { UnifiedAgentWorkspace } from './uaw-workspace.jsx'
 import { prefetchUawBootstrap } from './uaw-api.mjs'
+import { MailWorkspace } from './mail-workspace.jsx'
+import { prefetchMailBootstrap } from './mail-api.mjs'
 import { diffLines } from 'diff'
 
 async function request(session, op, options = {}, signal) {
@@ -353,7 +355,7 @@ function Review({ state, act, busy, savedNote }) {
     </>
   )
 }
-function Workbench({ binding, ctx, insertQuestion, connect, chat, connected, modern, ordinary, onAgents }) {
+function Workbench({ binding, ctx, insertQuestion, connect, chat, connected, modern, ordinary, onAgents, onMail }) {
   const [data, setData] = useState(null),
     [extra, setExtra] = useState(null),
     [error, setError] = useState(''),
@@ -442,7 +444,7 @@ function Workbench({ binding, ctx, insertQuestion, connect, chat, connected, mod
     <>
       <header className="lw-top">
         <div className="lw-brand">
-          <WorkspaceSwitcher active="library" onOrdinary={ordinary} onLibrary={() => {}} onAgents={onAgents} compact />
+          <WorkspaceSwitcher active="library" onOrdinary={ordinary} onLibrary={() => {}} onAgents={onAgents} onMail={onMail} compact />
           <strong>Library Workspace</strong>
           <button onClick={modern}>返回论文库</button>
         </div>
@@ -654,11 +656,20 @@ const isAgentsWorkspaceRequest = () => {
     return false
   }
 }
+const isMailWorkspaceRequest = () => {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    return params.get('workspace') === 'mail' || window.location.hash === '#workspace=mail'
+  } catch {
+    return false
+  }
+}
 export const inject = ['slots', 'uiWorkspace', 'workspaces', 'layout', 'sessions', 'modelDirectories']
 export function apply(ctx) {
   const guest = browserId()
   const panel = 'library-workspace'
   const agentsPanel = 'unified-agent-workspace'
+  const mailPanel = 'mail-workspace'
   const resumeKey = 'library.workspace.resume'
   const lastModeKey = 'library.workspace.lastMode'
   const modeKey = (id) => 'library.workspace.mode.' + id
@@ -697,11 +708,13 @@ export function apply(ctx) {
       const nextHash =
         mode === 'agents'
           ? '#workspace=agents'
-          : mode === 'library'
-            ? '#workspace=library'
-            : curHash === '#workspace=agents' || curHash === '#workspace=library'
-              ? ''
-              : curHash
+          : mode === 'mail'
+            ? '#workspace=mail'
+            : mode === 'library'
+              ? '#workspace=library'
+              : curHash === '#workspace=agents' || curHash === '#workspace=library' || curHash === '#workspace=mail'
+                ? ''
+                : curHash
       if (curHash === nextHash) return
       window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}${nextHash}`)
     } catch {
@@ -716,8 +729,10 @@ export function apply(ctx) {
       ? 'library'
       : isAgentsWorkspaceRequest()
         ? 'agents'
-        : readLastMode()
-  const wantsInitialCustom = initialMode === 'library' || initialMode === 'agents'
+        : isMailWorkspaceRequest()
+          ? 'mail'
+          : readLastMode()
+  const wantsInitialCustom = initialMode === 'library' || initialMode === 'agents' || initialMode === 'mail'
   let autoRestored = !wantsInitialCustom
   const openDesk = (id, { restore = false, remember = true } = {}) => {
     resume = null
@@ -744,6 +759,14 @@ export function apply(ctx) {
     syncWorkspaceHash('agents')
     ctx.layout.selectPanel(agentsPanel)
   }
+  const openMail = ({ remember = true } = {}) => {
+    resume = null
+    autoRestored = true
+    if (remember) saveLastMode('mail')
+    syncShellChrome(true)
+    syncWorkspaceHash('mail')
+    ctx.layout.selectPanel(mailPanel)
+  }
   const ordinary = (id) => {
     resume = null
     autoRestored = true
@@ -756,13 +779,13 @@ export function apply(ctx) {
     ctx.layout.selectPanel(null)
   }
   let previousPanel = ctx.layout.panelInfo.getSnapshot().activePanelId
-  syncShellChrome(previousPanel === panel || previousPanel === agentsPanel || wantsInitialCustom)
+  syncShellChrome(previousPanel === panel || previousPanel === agentsPanel || previousPanel === mailPanel || wantsInitialCustom)
   ctx.effect(() => {
     const unsubscribe = ctx.layout.panelInfo.subscribe(() => {
       const current = ctx.layout.panelInfo.getSnapshot().activePanelId
-      const isCustom = current === panel || current === agentsPanel
+      const isCustom = current === panel || current === agentsPanel || current === mailPanel
       syncShellChrome(isCustom)
-      if ((previousPanel === panel || previousPanel === agentsPanel) && !isCustom) {
+      if ((previousPanel === panel || previousPanel === agentsPanel || previousPanel === mailPanel) && !isCustom) {
         resume = null
         sessionStorage.removeItem(resumeKey)
         if (current === null) {
@@ -777,6 +800,10 @@ export function apply(ctx) {
         autoRestored = true
         saveLastMode('agents')
         syncWorkspaceHash('agents')
+      } else if (current === mailPanel) {
+        autoRestored = true
+        saveLastMode('mail')
+        syncWorkspaceHash('mail')
       }
       previousPanel = current
     })
@@ -784,6 +811,8 @@ export function apply(ctx) {
       const current = ctx.layout.panelInfo.getSnapshot().activePanelId
       if (isAgentsWorkspaceRequest() && current !== agentsPanel) {
         openAgents()
+      } else if (isMailWorkspaceRequest() && current !== mailPanel) {
+        openMail()
       } else if (isLibraryWorkspaceRequest() && current !== panel) {
         openDesk(null, { restore: true })
       }
@@ -793,6 +822,7 @@ export function apply(ctx) {
       ? null
       : setTimeout(() => {
           void prefetchUawBootstrap().catch(() => {})
+          void prefetchMailBootstrap().catch(() => {})
         }, 80)
     return () => {
       if (prefetchTimer) clearTimeout(prefetchTimer)
@@ -809,7 +839,7 @@ export function apply(ctx) {
     } else if (isMeetingSectionRequest()) {
       sessionStorage.setItem('library.pendingSection', 'meeting')
     }
-    const targetPanel = initialMode === 'agents' ? agentsPanel : panel
+    const targetPanel = initialMode === 'agents' ? agentsPanel : initialMode === 'mail' ? mailPanel : panel
     const tryAutoOpen = () => {
       if (autoRestored) return true
       try {
@@ -844,6 +874,7 @@ export function apply(ctx) {
             onOrdinary={() => {}}
             onLibrary={() => openDesk(sessionId, { restore: true })}
             onAgents={() => openAgents()}
+            onMail={() => openMail()}
             compact
           />
         )
@@ -874,6 +905,19 @@ export function apply(ctx) {
       },
       function AgentsSidebarPanelIcon({ size = 16 }) {
         return <WorkspaceIcon kind="agents" size={size} />
+      },
+    ),
+  )
+  ctx.slots.inject('sidebar.panellist', () =>
+    ctx.slots.register(
+      {
+        name: 'sidebar.panellist',
+        id: mailPanel,
+        order: -8,
+        label: '邮件工作台',
+      },
+      function MailSidebarPanelIcon({ size = 16 }) {
+        return <WorkspaceIcon kind="mail" size={size} />
       },
     ),
   )
@@ -954,6 +998,7 @@ export function apply(ctx) {
           }
           if (!autoRestored) {
             if (initialMode === 'agents') openAgents()
+            else if (initialMode === 'mail') openMail()
             else openDesk(sessionId, { restore: true })
             return
           }
@@ -1038,6 +1083,7 @@ export function apply(ctx) {
                   ctx={ctx}
                   ordinary={() => ordinary(sessionId)}
                   onAgents={() => openAgents()}
+                  onMail={() => openMail()}
                   SessionProvider={props.SessionProvider}
                   renderSlot={props.renderSlot}
                 />
@@ -1103,13 +1149,77 @@ export function apply(ctx) {
               isActive={isActive}
               onOrdinary={() => ordinary(sessionId)}
               onLibrary={() => openDesk(sessionId, { restore: true })}
+              onMail={() => openMail()}
             />
           </div>
         )
       },
     ),
   )
-  for (const name of ['library.agent-chat', 'library.legacy-chat']) {
+  // Independent Top-Level Mail Workspace panel (keep-alive mounted in `shell.overlay` for instant switching).
+  ctx.slots.inject('main', () =>
+    ctx.slots.register(
+      {
+        name: 'main',
+        key: mailPanel,
+      },
+      function MailPanelPlaceholder() {
+        return null
+      },
+    ),
+  )
+  ctx.slots.inject('shell.overlay', () =>
+    ctx.slots.register(
+      {
+        name: 'shell.overlay',
+        id: 'mail-workspace-keepalive',
+        order: -99,
+        children: {
+          'mail.agent-chat': { kind: 'single', scope: 'session' },
+        },
+      },
+      function MailKeepAliveHost(props) {
+        const activePanelId = props.usePanelInfo((s) => s.activePanelId)
+        const sessionId = props.useSessions(
+          (s) => Object.values(s.byId).find((row) => row.retainedBy?.mainView > 0)?.id,
+        )
+        const isActive = activePanelId === mailPanel
+        const [everMounted, setEverMounted] = useState(isActive)
+        useEffect(() => {
+          if (isActive && !everMounted) setEverMounted(true)
+        }, [isActive, everMounted])
+        if (!everMounted) return null
+        return (
+          <div
+            className="mail-keepalive-layer"
+            data-mail-keepalive
+            data-mail-active={isActive ? 'true' : 'false'}
+            aria-hidden={!isActive || undefined}
+            style={{
+              position: 'absolute',
+              inset: 0,
+              display: isActive ? 'flex' : 'none',
+              flexDirection: 'column',
+              background: 'var(--dsw-alias-bg-base)',
+              zIndex: 1,
+              pointerEvents: isActive ? 'auto' : 'none',
+            }}
+          >
+            <MailWorkspace
+              ctx={ctx}
+              isActive={isActive}
+              SessionProvider={props.SessionProvider}
+              renderSlot={props.renderSlot}
+              onOrdinary={() => ordinary(sessionId)}
+              onLibrary={() => openDesk(sessionId, { restore: true })}
+              onAgents={() => openAgents()}
+            />
+          </div>
+        )
+      },
+    ),
+  )
+  for (const name of ['library.agent-chat', 'library.legacy-chat', 'mail.agent-chat']) {
     ctx.slots.inject(name, () =>
       ctx.slots.register({ name }, (props) =>
         props.renderFactorySlot('conversation.content', {
@@ -1160,6 +1270,7 @@ export function apply(ctx) {
             ctx={ctx}
             ordinary={() => ordinary(sessionId)}
             onAgents={() => openAgents()}
+            onMail={() => openMail()}
             modern={props.modern}
             key={connected ? sessionId : guest}
             binding={connected ? sessionId : guest}

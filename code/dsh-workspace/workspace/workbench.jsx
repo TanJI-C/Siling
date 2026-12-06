@@ -22,6 +22,8 @@ export function WorkspaceIcon({ kind, size = 14 }) {
         <path d="M5 4.5h3.5v15H5zm5.2 0h3.6v15h-3.6zm5.3 1.4 3.4-.9 2.6 14.5-3.4.9z" />
       ) : kind === 'agents' ? (
         <path d="M4.5 6.5h6v5h-6zm9 0h6v5h-6zm-9 7.5h6v5h-6zm9 2.5h6M16.5 13.5v6" />
+      ) : kind === 'mail' ? (
+        <path d="M3.5 6.5h17v11h-17z M4 7l8 5.8L20 7" />
       ) : (
         <path d="M4.5 5.5h15v10.5H9.5l-5 3.5V5.5Z M8.5 9.5h7 M8.5 12.5h4.5" />
       )}
@@ -82,7 +84,7 @@ export function SettingsIcon({ size = 14 }) {
   )
 }
 
-export function WorkspaceSwitcher({ active, onOrdinary, onLibrary, onAgents, compact = false }) {
+export function WorkspaceSwitcher({ active, onOrdinary, onLibrary, onAgents, onMail, mailUnread = 0, compact = false }) {
   return (
     <div
       className={'lw-ws-switch' + (compact ? ' lw-ws-switch-compact' : '')}
@@ -119,6 +121,18 @@ export function WorkspaceSwitcher({ active, onOrdinary, onLibrary, onAgents, com
         >
           <WorkspaceIcon kind="agents" size={13} />
           <span>Agent 工作台</span>
+        </button>
+      )}
+      {onMail && (
+        <button
+          type="button"
+          className="lw-ws-option"
+          aria-pressed={active === 'mail'}
+          title="切换到邮件工作台（多邮箱聚合 + Agent Chat Native）"
+          onClick={active === 'mail' ? undefined : onMail}
+        >
+          <WorkspaceIcon kind="mail" size={13} />
+          <span>邮件{mailUnread > 0 ? ` (${mailUnread > 99 ? '99+' : mailUnread})` : ''}</span>
         </button>
       )}
     </div>

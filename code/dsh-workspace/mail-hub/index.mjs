@@ -1,0 +1,405 @@
+/**
+ * Cordis Plugin: `library-mail-hub`
+ *
+ * Provides `ctx.mailHub`, mounts owner-authenticated Mail HTTP + SSE + Asset + OAuth routes
+ * on DeepSeek Harness, and registers the Agent Chat Native `library:mail` context &
+ * `library_mail` tool (strictly read + draft + triage-proposal only — zero direct send/delete).
+ */
+
+import { basename, join } from 'node:path'
+import { MailHub, renderOAuthCallbackHtml } from './hub.mjs'
+
+export const name = 'library-mail-hub'
+export const inject = ['connection', 'sessions', 'workingDirectory', 'tools', 'systemPrompt']
+
+export const MAIL_SESSION_RE = /^library-mail-(?:global|thread-[a-f0-9]+)-[a-f0-9-]{36}$/
+
+export function isMailSession(id) {
+  return typeof id === 'string' && (MAIL_SESSION_RE.test(id) || /^library-mail-[a-z0-9-]{12,}$/.test(id))
+}
+
+export async function apply(ctx, config = {}) {
+  const libraryRoot = config.libraryRoot || config.root || process.cwd()
+  const dataDir =
+    config.dataDir ||
+    join(libraryRoot, 'data/runtime/mail')
+
+  const hub = new MailHub({
+    dataDir,
+    libraryRoot,
+    credentialBackend: config.credentialBackend,
+    enableBackgroundSync: config.enableBackgroundSync !== false,
+  })
+  await hub.init()
+  ctx.provide('mailHub', hub)
+
+  ctx.effect(() => () => {
+    void hub.dispose()
+  })
+
+  // 1. Real-time Server-Sent Events stream (`/api/mail.events`)
+  ctx.connection.fetch.register({
+    path: '/api/mail.events',
+    methods: ['GET'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      const url = new URL(request.url)
+      const sinceParam = url.searchParams.get('since') || request.headers.get('last-event-id') || '0'
+      const sinceSeq = Number(sinceParam) || 0
+      const encoder = new TextEncoder()
+      let unsubscribe = null
+      let heartbeat = null
+
+      const stream = new ReadableStream({
+        start(controller) {
+          const write = (chunk) => {
+            try {
+              controller.enqueue(encoder.encode(chunk))
+            } catch {
+              // stream closed
+            }
+          }
+          const sendEvent = (ev) => {
+            write(`id: ${ev.seq}\nevent: mail\ndata: ${JSON.stringify(ev)}\n\n`)
+          }
+
+          write(`retry: 2500\n: connected seq=${hub.seq}\n\n`)
+          if (sinceSeq > 0) {
+            for (const ev of hub.replaySince(sinceSeq)) sendEvent(ev)
+          }
+
+          unsubscribe = hub.subscribe(sendEvent)
+          heartbeat = setInterval(() => {
+            write(`: ping ${Date.now()}\n\n`)
+          }, 15_000)
+          heartbeat.unref?.()
+
+          request.signal?.addEventListener(
+            'abort',
+            () => {
+              if (heartbeat) clearInterval(heartbeat)
+              unsubscribe?.()
+              try {
+                controller.close()
+              } catch {}
+            },
+            { once: true },
+          )
+        },
+        cancel() {
+          if (heartbeat) clearInterval(heartbeat)
+          unsubscribe?.()
+        },
+      })
+
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
+        },
+      })
+    },
+  })
+
+  // 2. Unified JSON RPC endpoint (`/api/mail.rpc`)
+  ctx.connection.fetch.register({
+    path: '/api/mail.rpc',
+    methods: ['POST'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      try {
+        const body = await request.json()
+        const origin = new URL(request.url).origin
+        const result = await dispatchMailRpc(hub, body?.op, body, origin)
+        return Response.json(result, { headers: { 'Cache-Control': 'no-store' } })
+      } catch (err) {
+        return Response.json(
+          { error: err?.message || String(err) },
+          { status: 400, headers: { 'Cache-Control': 'no-store' } },
+        )
+      }
+    },
+  })
+
+  // 3. Authenticated attachment download / preview (`/api/mail.asset?id=<attId>&download=1`)
+  ctx.connection.fetch.register({
+    path: '/api/mail.asset',
+    methods: ['GET'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      try {
+        const url = new URL(request.url)
+        const id = url.searchParams.get('id') || ''
+        const download = url.searchParams.get('download') === '1'
+        const att = hub.store.getAttachment(id)
+        if (!att) return new Response('Attachment not found', { status: 404 })
+        const content = await hub.store.readAttachmentContent(att)
+        if (!content) return new Response('Attachment blob missing', { status: 404 })
+        const safeName = basename(att.filename || 'attachment').replace(/["\r\n]/g, '_')
+        // Force download for active web content types like HTML/SVG to avoid XSS if opened directly
+        const forceDownload = download || /html|svg|javascript|xml/i.test(att.mimeType || '')
+        return new Response(content, {
+          status: 200,
+          headers: {
+            'Content-Type': forceDownload ? 'application/octet-stream' : att.mimeType || 'application/octet-stream',
+            'Content-Disposition': `${forceDownload ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(safeName)}`,
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'private, max-age=300',
+          },
+        })
+      } catch (err) {
+        return new Response(err?.message || 'Error', { status: 400 })
+      }
+    },
+  })
+
+  // 4. Draft attachment upload (`/api/mail.upload` — JSON base64 or multipart)
+  ctx.connection.fetch.register({
+    path: '/api/mail.upload',
+    methods: ['POST'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      try {
+        const ct = request.headers.get('content-type') || ''
+        let filename = 'attachment'
+        let mimeType = 'application/octet-stream'
+        let contentBuf = null
+
+        if (ct.includes('multipart/form-data')) {
+          const form = await request.formData()
+          const file = form.get('file')
+          if (!file || typeof file.arrayBuffer !== 'function') throw new Error('缺少上传文件')
+          filename = file.name || 'attachment'
+          mimeType = file.type || 'application/octet-stream'
+          contentBuf = Buffer.from(await file.arrayBuffer())
+        } else {
+          const body = await request.json()
+          filename = String(body.filename || 'attachment')
+          mimeType = String(body.mimeType || 'application/octet-stream')
+          const b64 = String(body.dataBase64 || '').replace(/^data:[^;]+;base64,/, '')
+          if (!b64) throw new Error('缺少文件内容')
+          contentBuf = Buffer.from(b64, 'base64')
+        }
+
+        if (contentBuf.length > 25 * 1024 * 1024) {
+          throw new Error('单个邮件附件不能超过 25 MB')
+        }
+
+        const saved = await hub.store.saveUploadFile({ filename, mimeType, content: contentBuf })
+        return Response.json({ attachment: saved }, { headers: { 'Cache-Control': 'no-store' } })
+      } catch (err) {
+        return Response.json(
+          { error: err?.message || String(err) },
+          { status: 400, headers: { 'Cache-Control': 'no-store' } },
+        )
+      }
+    },
+  })
+
+  // 5. OAuth 2.0 PKCE Callback (`/api/mail.oauth.callback`)
+  ctx.connection.fetch.register({
+    path: '/api/mail.oauth.callback',
+    methods: ['GET'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      const url = new URL(request.url)
+      try {
+        const result = await hub.finishOAuthCallback({
+          code: url.searchParams.get('code') || '',
+          state: url.searchParams.get('state') || '',
+          error: url.searchParams.get('error') || '',
+          errorDescription: url.searchParams.get('error_description') || '',
+        })
+        const html = renderOAuthCallbackHtml({
+          ok: true,
+          accountId: result.accountId,
+          message: '已完成 OAuth 授权并安全保存令牌，您可以返回邮件工作台继续同步。',
+        })
+        return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      } catch (err) {
+        const html = renderOAuthCallbackHtml({
+          ok: false,
+          message: err?.message || String(err),
+        })
+        return new Response(html, { status: 400, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      }
+    },
+  })
+
+  // 6. Agent Chat Native — System Prompt Context (`library:mail`)
+  ctx.systemPrompt.context({
+    name: 'library:mail',
+    order: 127,
+    required: true,
+    interpolate: false,
+    text: ({ agent }) => {
+      const session = agent?.session
+      if (!session || !isMailSession(session.id)) return ''
+      return hub.buildPromptContext(session.id)
+    },
+  })
+
+  // 7. Agent Chat Native — Safe Tool (`library_mail`)
+  const str = { type: 'string' }
+  ctx.tools.register({
+    name: 'library_mail',
+    description:
+      'Inspect and assist with the user’s multi-account Mail Workspace (Gmail, University email, QQ Mail, etc.). Supports reading workspace context, listing accounts, searching across all mailboxes, reading threads/messages (paginated with offset), summarizing inbox, creating/updating reply or new email drafts for human review (`create_draft`), proposing batch triage actions for human confirmation (`propose_triage`), and archiving a thread to Library notes (`extract_to_note`). NEVER sends or permanently deletes mail directly.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['action'],
+      properties: {
+        action: {
+          type: 'string',
+          enum: [
+            'context',
+            'accounts',
+            'search',
+            'summarize_inbox',
+            'read_thread',
+            'read_message',
+            'create_draft',
+            'propose_triage',
+            'extract_to_note',
+          ],
+        },
+        accountId: str,
+        folderRole: { type: 'string', enum: ['inbox', 'unread', 'starred', 'sent', 'archive', 'trash', 'junk', 'all'] },
+        query: str,
+        from: str,
+        unreadOnly: { type: 'boolean' },
+        starredOnly: { type: 'boolean' },
+        hasAttachments: { type: 'boolean' },
+        limit: { type: 'integer', minimum: 1, maximum: 30 },
+        offset: { type: 'integer', minimum: 0 },
+        threadId: str,
+        messageId: str,
+        draftId: str,
+        mode: { type: 'string', enum: ['new', 'reply', 'reply-all', 'forward'] },
+        replyToMessageId: str,
+        to: { type: 'array', items: str },
+        cc: { type: 'array', items: str },
+        subject: str,
+        bodyMarkdown: str,
+        body: str,
+        rationale: str,
+        summary: str,
+        title: str,
+        target: { type: 'string', enum: ['notes', 'journal'] },
+        group: { type: 'string', enum: ['每日日志', '专题笔记', '外部资料'] },
+        actions: {
+          type: 'array',
+          maxItems: 50,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['messageId', 'action'],
+            properties: {
+              messageId: str,
+              action: {
+                type: 'string',
+                enum: ['mark_read', 'mark_unread', 'star', 'unstar', 'archive', 'trash', 'add_label'],
+              },
+              label: str,
+              reason: str,
+            },
+          },
+        },
+      },
+    },
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+    async execute(args, exec) {
+      const sessionId = exec?.agent?.session?.id || ''
+      const result = await hub.executeAgentTool(args, { sessionId })
+      return JSON.stringify(result)
+    },
+  })
+}
+
+async function dispatchMailRpc(hub, op, body, origin) {
+  switch (op) {
+    case 'bootstrap':
+      return await hub.bootstrap()
+    case 'presets.suggest':
+      return { suggestion: hub.suggestPreset(body.email) }
+    case 'account.save':
+      return await hub.saveAccount(body.account || body)
+    case 'account.delete':
+      return await hub.deleteAccount(body.accountId)
+    case 'account.test':
+      return await hub.testAccount(body.account || body)
+    case 'account.oauth.start':
+      return await hub.startOAuth({
+        accountId: body.accountId,
+        authType: body.authType,
+        email: body.email,
+        clientId: body.clientId,
+        clientSecret: body.clientSecret,
+        origin,
+      })
+    case 'sync.account':
+      return await hub.syncAccount(body.accountId, { reason: 'manual', limitPerFolder: body.limitPerFolder })
+    case 'sync.all':
+      return await hub.syncAll({ reason: 'manual' })
+    case 'threads.list':
+      return hub.listThreads(body)
+    case 'thread.get':
+      return {
+        thread: await hub.getThread(body.threadId, {
+          allowRemoteImages: Boolean(body.allowRemoteImages),
+          markRead: Boolean(body.markRead),
+        }),
+      }
+    case 'messages.flags':
+      return await hub.setMessagesFlags(body.messageIds, {
+        isRead: body.isRead,
+        isStarred: body.isStarred,
+        addLabel: body.addLabel,
+        removeLabel: body.removeLabel,
+      })
+    case 'messages.move':
+      return await hub.moveMessages(body.messageIds, {
+        targetRole: body.targetRole,
+        targetFolderId: body.targetFolderId,
+      })
+    case 'drafts.list':
+      return { drafts: hub.store.listDrafts({ status: body.status || 'draft', accountId: body.accountId || '' }) }
+    case 'draft.save':
+      return hub.saveDraft(body.draft || body)
+    case 'draft.delete':
+      return hub.deleteDraft(body.draftId)
+    case 'draft.send':
+      return await hub.sendDraft(body.draftId, { humanConfirmed: body.humanConfirmed === true })
+    case 'triage.apply':
+      return await hub.applyTriageProposal(body.proposalId, {
+        selectedIndices: body.selectedIndices,
+        humanConfirmed: body.humanConfirmed === true,
+      })
+    case 'triage.dismiss':
+      return hub.dismissTriageProposal(body.proposalId)
+    case 'thread.exportNote':
+      return await hub.exportThreadToNote({
+        threadId: body.threadId,
+        target: body.target,
+        group: body.group,
+        title: body.title,
+        summary: body.summary,
+        extraMarkdown: body.extraMarkdown,
+      })
+    case 'contacts.search':
+      return { contacts: hub.store.searchContacts(body.query || '', body.limit || 15) }
+    case 'chat.context':
+      return { context: hub.setChatContext(body.sessionId, body.context || body) }
+    case 'ingest.demo':
+      if (process.env.MAIL_ENABLE_TEST_INGEST !== '1') {
+        throw new Error('仅测试模式支持本地样本导入')
+      }
+      return await hub.ingestRawMessage(body)
+    default:
+      throw new Error(`未知邮件操作：${op || '(empty)'}`)
+  }
+}

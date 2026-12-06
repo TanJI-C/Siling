@@ -118,7 +118,12 @@ export function apply(ctx) {
     interpolate: false,
     text: ({ agent }) => {
       const session = agent?.session
-      if (!belongs(session) || session.id.startsWith('library-general-') || !work.states.has(session.id))
+      if (
+        !belongs(session) ||
+        session.id.startsWith('library-general-') ||
+        session.id.startsWith('library-mail-') ||
+        !work.states.has(session.id)
+      )
         return ''
       return (
         '当前 Library 工作台的界面上下文（用户选区，不是论文证据）。使用 library_workspace 检索、读取原文片段或将比较结果展示到主界面；区分笔记摘录、推断和待验证问题。\n' +

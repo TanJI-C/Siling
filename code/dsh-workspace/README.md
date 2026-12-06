@@ -4,7 +4,7 @@
 
 在 macOS 上打开同目录的 `打开工作台.command`。也可以在此目录运行 `python3 launch.py`。启动器复用或启动本机 Library API（8787），从项目内已构建的 `code/deepseek-harness` 子模块启动专用 Web 实例（3081），并用 DSH 生成的入口打开默认浏览器。重开时使用同一启动器。DSH 源码在其他位置时，传入 `--dsh /path/to/deepseek-harness`。
 
-顶部导航栏左侧提供「普通对话 / Library / Agent 工作台」切换器，普通工作区、Library 工作区与 Unified Agent Workspace 可一键互切，并自动记住上次打开的工作区（跨刷新与新标签页生效，也支持 `?workspace=agents` 直达）。进入 Library 或 Agent 工作台时自动隐藏 DSH 原生左侧栏以全宽展示内容，顶栏右侧提供「⚙ 设置」入口；切回「普通对话」即恢复完整 DSH 原生侧栏。点右下角的「研究助手」可打开论文库对话，窗口顶栏左侧内置「会话列表」抽屉按钮与「＋ 新建当前会话」快捷按钮，可在不离开 Library 的前提下浏览、搜索、置顶、重命名、归档和新建各模块（含单篇论文多讨论、论文库、日志、笔记、资讯、剪藏与自由对话）会话。可直接检索和勾选论文、阅读原文或进入比较。「研究动作」直接运行 DSH Agent，结果进入对应的主区视图。生成的阅读笔记和比较笔记均可先编辑、查看差异，再确认保存。Agent 使用 DSH 配置的提供商。
+顶部导航栏左侧提供「普通对话 / Library / Agent 工作台 / 邮件」切换器，普通工作区、Library 工作区、Unified Agent Workspace 与邮件工作台可一键互切，并自动记住上次打开的工作区（跨刷新与新标签页生效，也支持 `?workspace=agents` / `?workspace=mail` 直达）。进入 Library、Agent 工作台或邮件工作台时自动隐藏 DSH 原生左侧栏以全宽展示内容，顶栏右侧提供「⚙ 设置」入口；切回「普通对话」即恢复完整 DSH 原生侧栏。点右下角的「研究助手」可打开论文库对话，窗口顶栏左侧内置「会话列表」抽屉按钮与「＋ 新建当前会话」快捷按钮，可在不离开 Library 的前提下浏览、搜索、置顶、重命名、归档和新建各模块（含单篇论文多讨论、论文库、日志、笔记、资讯、剪藏与自由对话）会话。可直接检索和勾选论文、阅读原文或进入比较。「研究动作」直接运行 DSH Agent，结果进入对应的主区视图。生成的阅读笔记和比较笔记均可先编辑、查看差异，再确认保存。Agent 使用 DSH 配置的提供商。
 
 ## Unified Agent Workspace（统一多 Agent 工作台）
 
@@ -24,7 +24,16 @@
 npm run build
 npm test
 node tests/uaw-browser.mjs
+node tests/mail-browser.mjs
 ```
+
+## 邮件工作台（多邮箱统一管理 + Agent Chat Native）
+
+「邮件」是独立的顶层工作区（`#workspace=mail` / `?workspace=mail`，`shell.overlay` keep-alive 瞬切），采用路线 1 嵌入式开源协议栈（`ImapFlow` + `postal-mime` + `Nodemailer` + `sanitize-html` + `DOMPurify` + `Turndown` + Node 内置 `SQLite FTS5`）：
+
+- **多邮箱聚合与预设（`mail-hub/`）**：独立 Cordis 插件 `library-mail-hub` 提供 `ctx.mailHub` 及 `GET /api/mail.events`（SSE 实时推送）、`POST /api/mail.rpc`、`GET /api/mail.asset`、`POST /api/mail.upload`、`GET /api/mail.oauth.callback`（内置 OAuth 2.0 PKCE 回调）。内置**谷歌邮箱（应用密码 / OAuth2 / `email-oauth2-proxy`）**、**学校邮箱（Coremail/通用 IMAP、Outlook O365 教育版 OAuth2、腾讯/网易/阿里企业邮与 `DavMail` 本地代理）**、**QQ 邮箱（16 位授权码 + RFC 2971 IMAP ID）**与自定义 IMAP/SMTP，支持按邮箱域名自动推荐配置；凭证在 macOS 上托管于系统 **Keychain**（测试/降级环境使用 `0o600` AES-256-GCM 本地加密库）。
+- **Foxmail 级本地优先体验与安全沙箱**：左侧统一收件箱（全部收件箱 / 未读 / 星标 / 草稿箱 / 已发送 / 已归档 / 废纸篓）+ 分账号文件夹树；本地 SQLite WAL + FTS5/中文跨邮箱检索与 RFC 5256 往来线程归组；后台增量同步 + IMAP IDLE 监听 + 双向状态写回。HTML 邮件经服务端 `sanitize-html` + 浏览器 `DOMPurify` 双重清洗后放入严格 `<iframe sandbox="allow-popups allow-popups-to-escape-sandbox">`，默认拦截外部追踪像素并支持按需加载；附件通过受限认证路由安全下载。
+- **Agent Chat Native 与安全边界**：右侧可折叠/拖拽原生 DSH Agent 对话栏支持「当前邮件对话」与「全邮箱助手」双模式、划词固定引用、快捷指令按钮，通过 `library:mail`（含不可信数据围栏防 Prompt Injection）与 `library_mail` 工具完成跨邮箱检索、往来阅读、未读汇总、起草回复草稿（`create_draft`）、提交批量整理提案（`propose_triage`）及一键归档到「普通笔记 / 具身学习日志」（统一 Layer 0 YAML Frontmatter）。**工具层硬约束绝不暴露直接发信或永久删信**：AI 草稿与整理提案必须由用户在界面显式确认后执行。
 
 想在浏览时聊别的话题，可点研究助手顶部的「自由对话」。它使用独立会话，不附带当前论文、日志选区、资讯或任务指令。切换页面可以继续聊，点回页面或任务标签即可接着原来的对话。
 
