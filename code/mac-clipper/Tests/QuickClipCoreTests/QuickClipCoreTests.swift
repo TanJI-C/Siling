@@ -73,6 +73,34 @@ runTest("detectPaths resolves linked git worktree to main Library root and saves
     check(cfg.isLinkedWorktree, "expected linked worktree")
 }
 
+runTest("detectPaths falls back to Info.plist defaults when installed in ~/Applications outside the repo") {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("quickclip-canonical-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let fakeApplications = tempDir.appendingPathComponent("Applications/LibraryQuickClip.app", isDirectory: true)
+    let fakeRepo = tempDir.appendingPathComponent("Library", isDirectory: true)
+    try FileManager.default.createDirectory(at: fakeApplications, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: fakeRepo.appendingPathComponent("code/backend"), withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: fakeRepo.appendingPathComponent("code/dsh-workspace"), withIntermediateDirectories: true)
+    try "#!/usr/bin/env python3\n".write(
+        to: fakeRepo.appendingPathComponent("code/dsh-workspace/launch.py"),
+        atomically: true,
+        encoding: .utf8
+    )
+
+    let detected = ClipperConfig.detectPaths(
+        from: fakeApplications.path,
+        bundleInfo: [
+            "LibraryDefaultCheckout": fakeRepo.path,
+            "LibraryDefaultRoot": fakeRepo.path,
+        ]
+    )
+    check(URL(fileURLWithPath: detected.checkout).standardizedFileURL.path == fakeRepo.standardizedFileURL.path, "fallback checkout mismatch")
+    check(URL(fileURLWithPath: detected.library).standardizedFileURL.path == fakeRepo.standardizedFileURL.path, "fallback library mismatch")
+}
+
 runTest("offline queue persists multiple rich clip payloads safely") {
     let tempDir = FileManager.default.temporaryDirectory
         .appendingPathComponent("quickclip-queue-\(UUID().uuidString)", isDirectory: true)

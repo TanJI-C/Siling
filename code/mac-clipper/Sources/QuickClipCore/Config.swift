@@ -196,7 +196,10 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         try data.write(to: url, options: .atomic)
     }
 
-    public static func detectPaths(from startPath: String) -> (checkout: String, library: String) {
+    public static func detectPaths(
+        from startPath: String,
+        bundleInfo: [String: Any]? = Bundle.main.infoDictionary
+    ) -> (checkout: String, library: String) {
         let fm = FileManager.default
         var cursor = URL(fileURLWithPath: startPath).standardizedFileURL
         if !cursor.hasDirectoryPath {
@@ -213,6 +216,30 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
             let parent = cursor.deletingLastPathComponent()
             if parent.path == cursor.path { break }
             cursor = parent
+        }
+
+        if foundCheckout == nil, let info = bundleInfo {
+            if let fallbackCheckout = info["LibraryDefaultCheckout"] as? String,
+               !fallbackCheckout.isEmpty,
+               fm.fileExists(atPath: URL(fileURLWithPath: fallbackCheckout).appendingPathComponent("code/dsh-workspace/launch.py").path) {
+                let fallbackLib = (info["LibraryDefaultRoot"] as? String).flatMap { path in
+                    !path.isEmpty && fm.fileExists(atPath: URL(fileURLWithPath: path).appendingPathComponent("code/backend").path)
+                        ? path
+                        : nil
+                }
+                if let fallbackLib {
+                    return (
+                        URL(fileURLWithPath: fallbackCheckout).standardizedFileURL.path,
+                        URL(fileURLWithPath: fallbackLib).standardizedFileURL.path
+                    )
+                }
+                foundCheckout = URL(fileURLWithPath: fallbackCheckout)
+            } else if let fallbackLib = info["LibraryDefaultRoot"] as? String,
+                      !fallbackLib.isEmpty,
+                      fm.fileExists(atPath: URL(fileURLWithPath: fallbackLib).appendingPathComponent("code/backend").path) {
+                let libPath = URL(fileURLWithPath: fallbackLib).standardizedFileURL.path
+                return (libPath, libPath)
+            }
         }
 
         let checkoutURL = foundCheckout ?? URL(fileURLWithPath: fm.currentDirectoryPath)

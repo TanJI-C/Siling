@@ -86,8 +86,23 @@ public struct ClipboardSnapshot {
 }
 
 public enum SelectionCapturer {
+    private static func conflictingModifiersHeld() -> Bool {
+        let flags = CGEventSource.flagsState(.combinedSessionState)
+        return !flags.intersection([.maskAlternate, .maskControl, .maskShift]).isEmpty
+    }
+
+    private static func waitForModifiersRelease(deadline: Date, completion: @escaping () -> Void) {
+        if !conflictingModifiersHeld() || Date() >= deadline {
+            completion()
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) {
+            waitForModifiersRelease(deadline: deadline, completion: completion)
+        }
+    }
+
     /// Posts a synthetic Cmd+C via a private CGEventSource so physically held Option/Shift keys
-    /// from the global shortcut (e.g. Option+Cmd+C) do not bleed into the copy shortcut.
+    /// from the global shortcut (e.g. Option+C) do not bleed into the copy shortcut.
     public static func simulateCommandC() {
         let source = CGEventSource(stateID: .privateState)
         let keyCodeC: CGKeyCode = 8 // kVK_ANSI_C
@@ -97,54 +112,59 @@ public enum SelectionCapturer {
         }
         keyDown.flags = .maskCommand
         keyUp.flags = .maskCommand
-        keyDown.post(tap: .cgAnnotatedSessionEventTap)
-        keyUp.post(tap: .cgAnnotatedSessionEventTap)
+        keyDown.post(tap: .cgSessionEventTap)
+        usleep(8_000)
+        keyUp.post(tap: .cgSessionEventTap)
     }
 
     /// Captures the currently selected text/HTML from the frontmost app without clobbering
     /// the user's clipboard. Returns `nil` if nothing changed (no active selection).
     public static func captureCurrentSelection(
         sourceMeta: SourceContext,
-        timeoutMs: Int = 320,
+        timeoutMs: Int = 550,
         completion: @escaping (CapturedClipPayload?) -> Void
     ) {
         let pasteboard = NSPasteboard.general
         let saved = ClipboardSnapshot.capture(from: pasteboard)
         let beforeCount = pasteboard.changeCount
 
-        // Brief delay lets the user release/settle Option+Cmd modifiers before synthetic Cmd+C
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
-            simulateCommandC()
+        // Wait briefly for physical Option/Control/Shift keys (from ⌥C) to be released before posting Cmd+C.
+        // When triggered from the floating dock button, no modifier is held and this proceeds after 20ms.
+        let modifierDeadline = Date().addingTimeInterval(0.28)
+        waitForModifiersRelease(deadline: modifierDeadline) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
+                simulateCommandC()
 
-            let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
-            func poll() {
-                if pasteboard.changeCount != beforeCount {
-                    let rich = ClipboardSnapshot.readRichContent(from: pasteboard)
-                    let payload = CapturedClipPayload(
-                        html: rich.html,
-                        text: rich.text,
-                        appName: sourceMeta.appName,
-                        bundleId: sourceMeta.bundleId,
-                        windowTitle: sourceMeta.windowTitle,
-                        url: sourceMeta.url
-                    )
-                    // Restore user's original clipboard shortly after reading
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                        saved.restore(to: pasteboard)
+                let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
+                func poll() {
+                    if pasteboard.changeCount != beforeCount {
+                        let rich = ClipboardSnapshot.readRichContent(from: pasteboard)
+                        let payload = CapturedClipPayload(
+                            html: rich.html,
+                            text: rich.text,
+                            appName: sourceMeta.appName,
+                            bundleId: sourceMeta.bundleId,
+                            windowTitle: sourceMeta.windowTitle,
+                            url: sourceMeta.url
+                        )
+                        // Restore user's original clipboard shortly after reading
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                            saved.restore(to: pasteboard)
+                        }
+                        completion(payload.isEmpty ? nil : payload)
+                        return
                     }
-                    completion(payload.isEmpty ? nil : payload)
-                    return
+                    if Date() >= deadline {
+                        completion(nil)
+                        return
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) {
+                        poll()
+                    }
                 }
-                if Date() >= deadline {
-                    completion(nil)
-                    return
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) {
                     poll()
                 }
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) {
-                poll()
             }
         }
     }

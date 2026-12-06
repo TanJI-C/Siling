@@ -28,6 +28,7 @@ final class HotKeyManager {
     private var runLoopSource: CFRunLoopSource?
     private var permissionRetryTimer: Timer?
     private var enabled = false
+    private var wasTrusted = false
 
     var isTapActive: Bool { eventTap != nil }
     var isCarbonActive: Bool { !carbonHotKeyRefs.isEmpty }
@@ -59,13 +60,29 @@ final class HotKeyManager {
 
     func start() {
         enabled = true
+        wasTrusted = AXIsProcessTrusted()
         detector.reset()
         registerCarbonDefaults()
         let ok = installTapIfPossible()
-        if !ok {
+        if !ok || !wasTrusted {
             schedulePermissionRetry()
         }
-        onStatusChange?(AXIsProcessTrusted(), statusDescription)
+        onStatusChange?(wasTrusted, statusDescription)
+    }
+
+    func ensurePermissionMonitoring() {
+        if AXIsProcessTrusted() {
+            if enabled { _ = installTapIfPossible() }
+            if !wasTrusted {
+                wasTrusted = true
+                onStatusChange?(true, statusDescription)
+            }
+            return
+        }
+        wasTrusted = false
+        if permissionRetryTimer == nil {
+            schedulePermissionRetry()
+        }
     }
 
     func stop() {
@@ -156,15 +173,24 @@ final class HotKeyManager {
 
     private func schedulePermissionRetry() {
         permissionRetryTimer?.invalidate()
-        permissionRetryTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] timer in
-            guard let self, self.enabled else {
+        permissionRetryTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] timer in
+            guard let self else {
                 timer.invalidate()
                 return
             }
-            if self.installTapIfPossible() {
-                timer.invalidate()
-                self.permissionRetryTimer = nil
-                self.onStatusChange?(true, self.statusDescription)
+            let trustedNow = AXIsProcessTrusted()
+            if trustedNow {
+                let tapReady = self.enabled ? self.installTapIfPossible() : true
+                if !self.wasTrusted || tapReady {
+                    self.wasTrusted = true
+                    if tapReady {
+                        timer.invalidate()
+                        self.permissionRetryTimer = nil
+                    }
+                    self.onStatusChange?(true, self.statusDescription)
+                }
+            } else {
+                self.wasTrusted = false
             }
         }
     }

@@ -3,11 +3,45 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_NAME="LibraryQuickClip"
+BUNDLE_ID="com.library.quickclip"
 BUILD_ROOT="$SCRIPT_DIR/build"
 OBJ_DIR="$BUILD_ROOT/obj"
 BUNDLE_DIR="$BUILD_ROOT/${APP_NAME}.app"
 CONTENTS_DIR="$BUNDLE_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
+
+INSTALL_CANONICAL=1
+for arg in "$@"; do
+  case "$arg" in
+    --no-install) INSTALL_CANONICAL=0 ;;
+  esac
+done
+if [[ "${LIBRARY_CLIPPER_NO_INSTALL:-0}" == "1" ]]; then
+  INSTALL_CANONICAL=0
+fi
+
+CHECKOUT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+LIBRARY_ROOT="$CHECKOUT_ROOT"
+if command -v git >/dev/null 2>&1; then
+  GIT_COMMON="$(git -C "$CHECKOUT_ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+  if [[ -n "$GIT_COMMON" ]]; then
+    CANDIDATE_ROOT="$(dirname "$GIT_COMMON")"
+    if [[ -d "$CANDIDATE_ROOT/code/backend" ]]; then
+      LIBRARY_ROOT="$CANDIDATE_ROOT"
+    fi
+  fi
+fi
+
+INSTALL_DIR="${LIBRARY_CLIPPER_INSTALL_DIR:-$HOME/Applications}"
+INSTALL_APP="$INSTALL_DIR/${APP_NAME}.app"
+
+read_cdhash() {
+  local target="$1"
+  if [[ ! -d "$target" ]] || ! command -v codesign >/dev/null 2>&1; then
+    return 0
+  fi
+  codesign -dvvv "$target" 2>&1 | awk -F= '/^CDHash=/{print $2; exit}' || true
+}
 
 echo "==> Preparing Swift compiler flags..."
 rm -rf "$OBJ_DIR"
@@ -147,9 +181,71 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - "$BUNDLE_DIR" >/dev/null 2>&1 || true
+if command -v plutil >/dev/null 2>&1; then
+  plutil -replace LibraryDefaultCheckout -string "$CHECKOUT_ROOT" "$CONTENTS_DIR/Info.plist"
+  plutil -replace LibraryDefaultRoot -string "$LIBRARY_ROOT" "$CONTENTS_DIR/Info.plist"
 fi
 
-echo "==> Built: ${BUNDLE_DIR}"
-echo "Launch with: open \"${BUNDLE_DIR}\""
+SIGN_IDENTITY="${LIBRARY_CODESIGN_IDENTITY:-}"
+if [[ -z "$SIGN_IDENTITY" ]] && command -v security >/dev/null 2>&1; then
+  for candidate in "LibraryQuickClip Local" "LibraryQuickClip"; do
+    if security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"$candidate\""; then
+      SIGN_IDENTITY="$candidate"
+      break
+    fi
+  done
+fi
+if [[ -z "$SIGN_IDENTITY" ]]; then
+  SIGN_IDENTITY="-"
+fi
+
+if command -v codesign >/dev/null 2>&1; then
+  echo "==> Signing ${APP_NAME}.app (identity: ${SIGN_IDENTITY})..."
+  codesign --force --deep --sign "$SIGN_IDENTITY" "$BUNDLE_DIR"
+  codesign --verify --deep --strict "$BUNDLE_DIR"
+fi
+
+NEW_CDHASH="$(read_cdhash "$BUNDLE_DIR")"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+if [[ "$INSTALL_CANONICAL" == "1" ]]; then
+  OLD_CDHASH="$(read_cdhash "$INSTALL_APP")"
+  mkdir -p "$INSTALL_DIR"
+  rm -rf "$INSTALL_APP"
+  ditto "$BUNDLE_DIR" "$INSTALL_APP"
+  if command -v codesign >/dev/null 2>&1; then
+    codesign --verify --deep --strict "$INSTALL_APP"
+  fi
+
+  if [[ -x "$LSREGISTER" ]]; then
+    "$LSREGISTER" -u "$BUNDLE_DIR" >/dev/null 2>&1 || true
+    if command -v git >/dev/null 2>&1; then
+      while IFS= read -r wt_line; do
+        case "$wt_line" in
+          "worktree "*)
+            wt_path="${wt_line#worktree }"
+            wt_app="$wt_path/code/mac-clipper/build/${APP_NAME}.app"
+            if [[ "$wt_app" != "$INSTALL_APP" ]]; then
+              "$LSREGISTER" -u "$wt_app" >/dev/null 2>&1 || true
+            fi
+            ;;
+        esac
+      done < <(git -C "$CHECKOUT_ROOT" worktree list --porcelain 2>/dev/null || true)
+    fi
+    "$LSREGISTER" -f "$INSTALL_APP" >/dev/null 2>&1 || true
+  fi
+
+  if [[ "$SIGN_IDENTITY" == "-" && "${LIBRARY_CLIPPER_NO_TCC_RESET:-0}" != "1" && -n "$NEW_CDHASH" && "$OLD_CDHASH" != "$NEW_CDHASH" ]]; then
+    if command -v tccutil >/dev/null 2>&1; then
+      echo "==> Resetting stale Accessibility entry for ${BUNDLE_ID} (ad-hoc CDHash changed)..."
+      tccutil reset Accessibility "$BUNDLE_ID" >/dev/null 2>&1 || true
+    fi
+  fi
+
+  echo "==> Built: ${BUNDLE_DIR}"
+  echo "==> Installed canonical app: ${INSTALL_APP} (CDHash: ${NEW_CDHASH:-unknown})"
+  echo "Launch with: open \"${INSTALL_APP}\""
+else
+  echo "==> Built: ${BUNDLE_DIR} (CDHash: ${NEW_CDHASH:-unknown})"
+  echo "Launch with: open \"${BUNDLE_DIR}\""
+fi
