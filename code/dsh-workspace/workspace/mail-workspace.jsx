@@ -77,21 +77,21 @@ const MAIL_THREAD_QUICK_ACTIONS = [
     label: '✦ 总结要点 & DDL',
     mode: 'send',
     prompt:
-      '请阅读当前打开的整串往来邮件，按「核心结论 / 待办与截止时间 (DDL) / 需要回复的问题」结构总结，明确区分邮件原文事实与你的推断。',
+      '读完整往来邮件，总结核心结论、待办与截止时间、需要回复的问题。',
   },
   {
     id: 'mail-draft-reply',
     label: '✦ AI 拟礼貌回复',
     mode: 'send',
     prompt:
-      '请结合当前邮件对话上下文，调用 `library_mail` 的 `create_draft` 为我起草一封得体、清晰的回复草稿（中文或匹配原邮件语言），并在对话框简述你的回复思路。不要假设未确认的承诺。',
+      '拟一封得体清晰的回复草稿（匹配原邮件语言），简述思路，不擅自承诺。',
   },
   {
     id: 'mail-extract-note',
     label: '✦ 转存研究笔记',
     mode: 'send',
     prompt:
-      '请提炼这串邮件的关键信息，先给出结构化摘要；如果合适，可调用 `library_mail` 的 `extract_to_note` 归档到「普通笔记 / 外部资料」。',
+      '提炼邮件要点，适合时用 extract_to_note 转存普通笔记/外部资料。',
   },
 ]
 
@@ -101,21 +101,21 @@ const MAIL_GLOBAL_QUICK_ACTIONS = [
     label: '✦ 汇总全部未读重点',
     mode: 'send',
     prompt:
-      '请调用 `library_mail` (`summarize_inbox`) 检查我所有已接入邮箱（谷歌邮箱、学校邮箱、QQ 邮箱等）的近期未读邮件，按「紧急/含 DDL」「学术/工作重点」「通知/可归档」分类输出简报。',
+      '汇总全部邮箱近期未读，按紧急/DDL、学术工作重点、通知/可归档分类。',
   },
   {
     id: 'mail-propose-triage',
     label: '✦ 给出批量整理建议',
     mode: 'send',
     prompt:
-      '请先检索收件箱里的近期未读通知与低优先级邮件，然后调用 `library_mail` 的 `propose_triage` 提交一份批量标为已读/归档的审阅提案供我一键确认。',
+      '为近期低优先级未读通知提出批量已读/归档提案。',
   },
   {
     id: 'mail-find-ddl',
     label: '✦ 查找 DDL 与会议',
     mode: 'send',
     prompt:
-      '请在所有邮箱中搜索最近包含 deadline、DDL、截止、审稿、会议、面试或邀请的邮件，列出时间表与对应邮箱。',
+      '跨邮箱查近期截止、审稿、会议、面试和邀请，列时间与对应邮箱。',
   },
 ]
 

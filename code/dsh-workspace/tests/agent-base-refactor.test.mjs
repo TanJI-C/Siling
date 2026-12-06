@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -819,4 +819,114 @@ test('DshProvider.listSessions skips unused blank library placeholder sessions w
   assert.equal(ids.includes('library-journal-11111111-2222-3333-4444-555555555555'), true)
   assert.equal(ids.includes(fresh.nativeSessionId), true)
   assert.equal(rows.find((r) => r.nativeSessionId === fresh.nativeSessionId)?.blank, true)
+})
+
+test('AgentHub injects core AGENTS.md rules once for non-file external hosts without duplicating for in-repo native runtimes', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'uaw-agents-rules-test-'))
+  try {
+    const repoDir = join(dir, 'repo')
+    await mkdir(repoDir, { recursive: true })
+    await writeFile(
+      join(repoDir, 'AGENTS.md'),
+      '# AGENTS.md\n\n## Evidence and trust\n- Cite verified sources.\n\n## Actions and verification\n- Respect approval boundaries.\n\n## Task routing\n- Routed skills.\n',
+    )
+    const hub = new AgentHub({ defaultCwd: repoDir, dataDir: join(dir, 'uaw'), autoWarmup: false })
+    await hub.init()
+
+    const webSent = []
+    const codexSent = []
+    hub.registerProvider({
+      id: 'chatgpt-web',
+      name: 'ChatGPT Web',
+      protocol: 'mock-web',
+      capabilities: { webCompanion: true, bidirectionalWebBridge: true },
+      async getRuntimeStatus() {
+        return { state: 'ready', connected: true, bridgeConnected: true }
+      },
+      async getConfig() {
+        return { models: [] }
+      },
+      async listSessions() {
+        return []
+      },
+      async createSession() {
+        return { nativeSessionId: 'web-1', title: 'Web Chat', cwd: '', turns: [] }
+      },
+      async loadSession(id) {
+        return { nativeSessionId: id, title: 'Web Chat', cwd: '', turns: [] }
+      },
+      async sendPrompt(_id, input) {
+        webSent.push(input.text)
+        return { accepted: true }
+      },
+    })
+    hub.registerProvider({
+      id: 'codex',
+      name: 'Codex CLI',
+      protocol: 'mock-codex',
+      capabilities: { sessionList: true, sessionResume: true },
+      async getRuntimeStatus() {
+        return { state: 'ready', connected: true }
+      },
+      async getConfig() {
+        return { models: [] }
+      },
+      async listSessions() {
+        return []
+      },
+      async createSession({ cwd }) {
+        return { nativeSessionId: 'cdx-repo-1', title: 'Codex Chat', cwd, turns: [] }
+      },
+      async loadSession(id) {
+        return { nativeSessionId: id, title: 'Codex Chat', cwd: repoDir, turns: [] }
+      },
+      async sendPrompt(_id, input) {
+        codexSent.push(input.text)
+        return { accepted: true }
+      },
+    })
+    hub.registerWorkspaceAdapter('personal', {
+      actions: ['snapshot'],
+      async getContext({ extra }) {
+        return {
+          promptGuide: extra?.noLocalFiles ? 'PERSONAL_WITH_INLINE_SKILL' : 'PERSONAL_SHORT_GUIDE',
+          summaryText: '{"today":"2026-12-07"}',
+        }
+      },
+    })
+
+    const webSess = await hub.createSession({
+      providerId: 'chatgpt-web',
+      workspaceOrigin: { workspace: 'personal', module: 'personal', label: '个人管家' },
+    })
+    await hub.sendPrompt(webSess.sessionKey, {
+      text: '晨间规划',
+      workspaceContext: { workspace: 'personal', module: 'personal', label: '个人管家' },
+    })
+    await hub.sendPrompt(webSess.sessionKey, {
+      text: '第二轮追问',
+      workspaceContext: { workspace: 'personal', module: 'personal', label: '个人管家' },
+    })
+    assert.match(webSent[0], /## Evidence and trust/)
+    assert.match(webSent[0], /## Actions and verification/)
+    assert.ok(!webSent[0].includes('## Task routing'))
+    assert.match(webSent[0], /PERSONAL_WITH_INLINE_SKILL/)
+    assert.ok(!webSent[1].includes('## Evidence and trust'), 'must not duplicate AGENTS rules on turn 2')
+
+    const codexSess = await hub.createSession({
+      providerId: 'codex',
+      cwd: repoDir,
+      workspaceOrigin: { workspace: 'personal', module: 'personal', label: '个人管家' },
+    })
+    await hub.sendPrompt(codexSess.sessionKey, {
+      text: '晨间规划',
+      workspaceContext: { workspace: 'personal', module: 'personal', label: '个人管家' },
+    })
+    assert.ok(!codexSent[0].includes('## Evidence and trust'), 'in-repo native runtime already loads AGENTS.md')
+    assert.match(codexSent[0], /PERSONAL_SHORT_GUIDE/)
+
+    await hub.dispose()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })

@@ -10,6 +10,7 @@ import { registerJournal } from '../workspace/journal-host.mjs'
 import { registerQueue } from '../workspace/queue.mjs'
 import { registerNews } from '../workspace/news.mjs'
 import { registerSurvey, surveySessionFor } from '../workspace/survey.mjs'
+import { prepareSearchCatalog, runStructuredSearch } from '../workspace/catalog-search-engine.mjs'
 import { hash } from '../workspace/paper-catalog.mjs'
 
 async function createPromptFixture(t) {
@@ -18,7 +19,6 @@ async function createPromptFixture(t) {
   const root = join(base, 'repo')
   const codexSkills = join(base, 'codex-skills')
   await mkdir(join(root, 'skills/paper-reading'), { recursive: true })
-  await mkdir(join(root, 'skills/paper-reading-note'), { recursive: true })
   await mkdir(join(root, 'skills/research-library'), { recursive: true })
   await mkdir(join(root, 'skills/source-to-markdown'), { recursive: true })
   await mkdir(join(root, 'docs'), { recursive: true })
@@ -26,11 +26,7 @@ async function createPromptFixture(t) {
 
   await writeFile(
     join(root, 'skills/paper-reading/SKILL.md'),
-    '---\nname: paper-reading\ndescription: 专职论文深度导读，指向 docs/PAPER_READING_GUIDE.md\n---\n# Paper Reading\n',
-  )
-  await writeFile(
-    join(root, 'skills/paper-reading-note/SKILL.md'),
-    '---\nname: paper-reading-note\ndescription: 专职分层论文精读笔记，指向 docs/PAPER_NOTE_GUIDE.md 与模板\n---\n# Paper Reading Note\n',
+    '---\nname: paper-reading\ndescription: 深入理解论文、生成分层精读笔记与跨论文比较\n---\n# Paper Reading\n',
   )
   await writeFile(
     join(root, 'skills/research-library/SKILL.md'),
@@ -46,11 +42,11 @@ async function createPromptFixture(t) {
   )
   await writeFile(
     join(root, 'docs/PAPER_NOTE_GUIDE.md'),
-    '# 论文精读笔记写作规范\n\n### Layer 1 — First Impression\n',
+    '# 论文精读与跨论文比较笔记规范\n\n## Layer 1 — First Impression\n',
   )
   await writeFile(
     join(root, 'docs/PAPER_NOTE_TEMPLATE.md'),
-    '---\ntype: paper\ntitle: null\n---\n',
+    '---\ntype: paper\ntitle: null\n---\n\n## 1. First Impression\n\n**Problem**\n\n**Research Takeaway**\n\n## 2. Key Insights\n',
   )
   await writeFile(
     join(root, 'docs/NOTE_METADATA_SPEC.md'),
@@ -58,13 +54,12 @@ async function createPromptFixture(t) {
   )
   await writeFile(
     join(root, 'docs/RESEARCH_SURVEY_GUIDE.md'),
-    '# Research Landscape & Open Problems Report（领域深度调研规范）\n',
+    '# Research Landscape & Open Problems Report\n',
   )
   await writeFile(join(root, 'AGENTS.md'), '# AGENTS.md\n')
 
   // Symlink repo skills into codex skills dir to test deduplication, plus add one unrelated external skill.
   await symlink(join(root, 'skills/paper-reading'), join(codexSkills, 'paper-reading'))
-  await symlink(join(root, 'skills/paper-reading-note'), join(codexSkills, 'paper-reading-note'))
   await symlink(join(root, 'skills/research-library'), join(codexSkills, 'research-library'))
   await symlink(join(root, 'skills/source-to-markdown'), join(codexSkills, 'source-to-markdown'))
   await writeFile(
@@ -75,7 +70,7 @@ async function createPromptFixture(t) {
   return { base, root, codexSkills }
 }
 
-test('PromptRegistry persists overrides, exposes injection maps, and discovers/reads skills safely', async (t) => {
+test('PromptRegistry persists overrides, exposes injection maps, handles legacy aliases, and discovers/reads skills safely', async (t) => {
   const { root, codexSkills } = await createPromptFixture(t)
   const registry = new PromptRegistry(root, { codexSkillsDir: codexSkills })
 
@@ -97,18 +92,19 @@ test('PromptRegistry persists overrides, exposes injection maps, and discovers/r
 
   const initial = await api('list')
   assert.equal(initial.status, 200)
-  assert.equal(initial.data.stats.totalSlots, 22)
-  assert.equal(initial.data.stats.editableSlots, 22)
+  assert.equal(initial.data.stats.totalSlots, 20)
+  assert.equal(initial.data.stats.editableSlots, 20)
   assert.equal(initial.data.stats.readonlySlots, 0)
   assert.equal(initial.data.stats.totalInjections, 22)
   assert.equal(initial.data.stats.customizedSlots, 0)
+  assert.deepEqual(initial.data.migrationWarnings, [])
 
   // Every Prompt slot must map cleanly onto one of the 8 visual workspace screens with full pipeline metadata.
   assert.equal(initial.data.screens.length, 8)
   const screenById = new Map(initial.data.screens.map((sc) => [sc.id, sc]))
   const coveredInScreens = initial.data.screens.flatMap((sc) => sc.slots)
-  assert.equal(coveredInScreens.length, 22)
-  assert.equal(new Set(coveredInScreens).size, 22)
+  assert.equal(coveredInScreens.length, 20)
+  assert.equal(new Set(coveredInScreens).size, 20)
   for (const slot of initial.data.slots) {
     assert.ok(slot.visual, `Missing visual metadata on ${slot.id}`)
     assert.ok(screenById.has(slot.visual.screen), `Unknown screen ${slot.visual.screen} on ${slot.id}`)
@@ -124,39 +120,27 @@ test('PromptRegistry persists overrides, exposes injection maps, and discovers/r
     assert.ok(!spec.path.startsWith('skills/'), `Spec ${spec.id} duplicates a skill file: ${spec.path}`)
   }
 
-  // Survey report default prompt must include all 7 Research Landscape sections.
+  // Survey report & First Impression slots delegate detailed structures to SSOT guides via tool skill loading.
   const surveySlot = initial.data.slots.find((s) => s.id === 'survey.report')
-  for (const section of [
-    '1. Executive Summary',
-    '2. Research Evolution',
-    '3. Research Landscape & Frontier',
-    '4. Fundamental Challenges & Open Problems',
-    '5. Established Knowledge & Research Lessons',
-    '6. Evaluation & Evidence',
-    '7. Research Opportunities',
-  ]) {
-    assert.ok(surveySlot.defaultPrompt.includes(section), `Missing ${section}`)
-  }
+  assert.match(surveySlot.defaultPrompt, /library_survey\(op: "skill"\)/)
+  assert.match(surveySlot.defaultPrompt, /docs\/RESEARCH_SURVEY_GUIDE\.md/)
 
-  // First Impression default must explicitly enforce all 8 standard fields.
   const impressionSlot = initial.data.slots.find((s) => s.id === 'paper.impression')
-  for (const field of ['Problem', 'Prior Paradigm & Bottleneck', 'Core Idea', 'Method in a Nutshell', 'Research Delta', 'Key Findings', 'Scope & Limitations', 'Research Takeaway']) {
-    assert.ok(impressionSlot.defaultPrompt.includes(field), `Missing ${field}`)
-  }
+  assert.match(impressionSlot.defaultPrompt, /library_research\(op: "skill", kind: "impression"\)/)
+  assert.match(impressionSlot.defaultPrompt, /docs\/PAPER_NOTE_GUIDE\.md/)
 
   // Repo skills linked into codexSkillsDir should be deduplicated and marked codexLinked=true;
-  // unrelated external skills are filtered out of Library UI by default.
-  assert.equal(initial.data.skills.length, 4)
-  assert.equal(initial.data.stats.repoSkills, 4)
+  // paper-reading absorbs former paper-reading-note references.
+  assert.equal(initial.data.skills.length, 3)
+  assert.equal(initial.data.stats.repoSkills, 3)
   assert.equal(initial.data.stats.externalSkills, 0)
   const pr = initial.data.skills.find((s) => s.name === 'paper-reading')
   assert.equal(pr.origin, 'repo')
   assert.equal(pr.codexLinked, true)
   assert.ok(pr.usedBy.some((u) => u.promptId === 'paper.deep'))
-  const prn = initial.data.skills.find((s) => s.name === 'paper-reading-note')
-  assert.equal(prn.origin, 'repo')
-  assert.equal(prn.codexLinked, true)
-  assert.ok(prn.usedBy.some((u) => u.promptId === 'paper.note'))
+  assert.ok(pr.usedBy.some((u) => u.promptId === 'paper.note'))
+  assert.ok(pr.usedBy.some((u) => u.promptId === 'paper.comparisonNote'))
+  assert.ok(pr.usedBy.some((u) => u.promptId === 'paper.impression'))
   const rl = initial.data.skills.find((s) => s.name === 'research-library')
   assert.equal(rl.origin, 'repo')
   assert.equal(rl.codexLinked, true)
@@ -166,7 +150,7 @@ test('PromptRegistry persists overrides, exposes injection maps, and discovers/r
   assert.equal(stm.origin, 'repo')
   assert.equal(stm.codexLinked, true)
   assert.ok(stm.usedBy.some((u) => u.promptId === 'journal.metadata'))
-  assert.ok(stm.usedBy.some((u) => u.promptId === 'journal.chat'))
+  assert.ok(stm.usedBy.some((u) => u.promptId === 'notes.chat'))
   assert.equal(initial.data.skills.find((s) => s.name === 'custom-external-skill'), undefined)
   const allSkills = await registry.discoverSkills({ includeUnrelatedExternal: true })
   assert.equal(allSkills.find((s) => s.name === 'custom-external-skill')?.origin, 'codex')
@@ -179,10 +163,49 @@ test('PromptRegistry persists overrides, exposes injection maps, and discovers/r
   assert.equal(disk.prompts['paper.impression'].text, '自定义 First Impression 指令')
   assert.equal(await registry.getText('paper.impression'), '自定义 First Impression 指令')
 
-  // Reject unknown/removed slots or empty prompt text.
+  // Reject unknown/removed legacy slots or empty prompt text on save.
   assert.equal((await api('save', { id: 'unknown.slot', text: 'hack' })).status, 400)
+  assert.equal((await api('save', { id: 'journal.chat', text: 'legacy' })).status, 400)
+  assert.equal((await api('save', { id: 'paper.chatRead', text: 'legacy' })).status, 400)
   assert.equal((await api('save', { id: 'backend.paper_analysis', text: 'hack' })).status, 400)
   assert.equal((await api('save', { id: 'paper.impression', text: '   ' })).status, 400)
+
+  // Legacy aliases resolve cleanly for read callers without duplicating default bodies.
+  assert.equal(await registry.getText('journal.chat'), await registry.getText('notes.chat'))
+  assert.equal(await registry.getText('paper.chatRead'), await registry.getText('paper.deep'))
+
+  // Existing user override under legacy key is preserved non-destructively and conflicts are reported.
+  await writeFile(
+    join(root, 'data/user/prompts/overrides.json'),
+    JSON.stringify({
+      schema: 'library.prompts.v1',
+      prompts: {
+        'journal.chat': { text: 'USER_LEGACY_JOURNAL_OVERRIDE', updatedAt: '2026-12-06T00:00:00.000Z' },
+      },
+    }),
+  )
+  registry.cacheStamp = ''
+  assert.equal(await registry.getText('notes.chat'), 'USER_LEGACY_JOURNAL_OVERRIDE')
+  assert.equal(await registry.getText('journal.chat'), 'USER_LEGACY_JOURNAL_OVERRIDE')
+  const migratedSnap = await api('list')
+  assert.equal(migratedSnap.data.slots.find((s) => s.id === 'notes.chat').migratedFrom, 'journal.chat')
+  assert.equal(migratedSnap.data.migrationWarnings.length, 0)
+
+  await writeFile(
+    join(root, 'data/user/prompts/overrides.json'),
+    JSON.stringify({
+      schema: 'library.prompts.v1',
+      prompts: {
+        'journal.chat': { text: 'LEGACY_CONFLICT_A', updatedAt: '2026-12-06T00:00:00.000Z' },
+        'notes.chat': { text: 'CANONICAL_CONFLICT_B', updatedAt: '2026-12-07T00:00:00.000Z' },
+      },
+    }),
+  )
+  registry.cacheStamp = ''
+  const conflictSnap = await api('list')
+  assert.equal(conflictSnap.data.slots.find((s) => s.id === 'notes.chat').activePrompt, 'CANONICAL_CONFLICT_B')
+  assert.equal(conflictSnap.data.migrationWarnings.length, 1)
+  assert.equal(conflictSnap.data.migrationWarnings[0].legacyId, 'journal.chat')
 
   // Read skill & spec files safely and refuse path traversal.
   const readingSkillDoc = await api('readFile', { kind: 'skill', skillId: pr.id, filePath: 'SKILL.md' })
@@ -205,14 +228,16 @@ test('PromptRegistry persists overrides, exposes injection maps, and discovers/r
   assert.match(surveySpecDoc.data.content, /Research Landscape & Open Problems Report/)
   assert.equal((await api('readFile', { kind: 'skill', skillId: rl.id, filePath: '../../AGENTS.md' })).status, 400)
 
-  // Reset returns slot to default.
-  const reset = await api('reset', { id: 'paper.impression' })
+  // Reset returns slot to default and clears legacy alias overrides for that slot.
+  const reset = await api('reset', { id: 'notes.chat' })
   assert.equal(reset.status, 200)
-  assert.equal(reset.data.stats.customizedSlots, 0)
+  assert.equal(reset.data.migrationWarnings.length, 0)
+  const resetImp = await api('reset', { id: 'paper.impression' })
+  assert.equal(resetImp.data.stats.customizedSlots, 0)
   assert.equal(await registry.getText('paper.impression'), impressionSlot.defaultPrompt)
 })
 
-test('Prompt overrides inject live into research, journal, queue, search, and news contexts', async (t) => {
+test('Prompt overrides inject live into research, shared journal/notes, queue, search, survey, and news contexts', async (t) => {
   const { root, codexSkills } = await createPromptFixture(t)
   await mkdir(join(root, '具身学习日志/专题笔记'), { recursive: true })
   await writeFile(join(root, '具身学习日志/专题笔记/测试专题.md'), '这是一篇用于测试动态系统提示注入的专题笔记。')
@@ -221,10 +246,10 @@ test('Prompt overrides inject live into research, journal, queue, search, and ne
 
   const registry = new PromptRegistry(root, { codexSkillsDir: codexSkills })
   await registry.saveOverride('paper.impression', 'LIVE_IMPRESSION_PROMPT')
+  await registry.saveOverride('paper.deep', 'LIVE_DEEP_PROMPT')
   await registry.saveOverride('paper.session', 'LIVE_PAPER_SESSION')
   await registry.saveOverride('journal.metadata', 'LIVE_JOURNAL_META_SYSTEM')
-  await registry.saveOverride('journal.chat', 'LIVE_JOURNAL_CHAT')
-  await registry.saveOverride('notes.chat', 'LIVE_NOTES_CHAT')
+  await registry.saveOverride('notes.chat', 'LIVE_SHARED_NOTES_CHAT')
   await registry.saveOverride('queue.organize', 'LIVE_QUEUE_ORGANIZE')
   await registry.saveOverride('catalog.search', 'LIVE_CATALOG_SEARCH')
   await registry.saveOverride('news.chat', 'LIVE_NEWS_CHAT')
@@ -280,46 +305,62 @@ test('Prompt overrides inject live into research, journal, queue, search, and ne
   registerNews(mockCtx, papers, belongs, scope, registry)
   registerSurvey(mockCtx, papers, belongs, scope, registry)
 
-  // 1. Research: live begin instruction + live session context + fixed skill loading
+  // 1. Research: live begin instruction + shared paper.deep chatPrompt + progressive skill loading
   const work = new Research(papers, mockCtx, registry)
   const pid = hash('arxiv:2611.99999')
   work.catalog.items.set(pid, {
     id: pid, title: 'Demo Paper', paperId: 'arxiv:2611.99999', urls: [], meta: {}, tags: [], managed: [], queue: [], archive: [],
   })
   work.catalog.expires = Infinity
+  const detail = await work.apply({ paper: pid, op: 'detail' })
+  assert.equal(detail.chatPrompts.read, 'LIVE_DEEP_PROMPT')
   const begun = await work.apply({ paper: pid, op: 'begin', kind: 'impression' })
   assert.match(begun.instruction, /^LIVE_IMPRESSION_PROMPT/)
 
   const noteSkill = await work.skill('note')
-  assert.equal(noteSkill.name, 'paper-reading-note')
-  assert.match(noteSkill.body, /# Paper Reading Note/)
+  assert.equal(noteSkill.name, 'paper-reading')
+  assert.match(noteSkill.body, /# Paper Reading/)
   assert.match(noteSkill.prompt, /Layer 1 — First Impression/)
+  assert.match(noteSkill.readingPrompt, /First Impression：快速建立直觉/)
   assert.match(noteSkill.template, /type: paper/)
   assert.match(noteSkill.spec, /统一 Markdown 笔记格式与元信息规范/)
 
   const deepSkill = await work.skill('deep')
   assert.equal(deepSkill.name, 'paper-reading')
-  assert.match(deepSkill.body, /# Paper Reading/)
   assert.match(deepSkill.prompt, /First Impression：快速建立直觉/)
+  assert.equal(deepSkill.template, '')
+  assert.equal(deepSkill.spec, '')
 
   const cmpSkill = await work.skill('comparisonNote')
-  assert.equal(cmpSkill.name, 'paper-reading-note')
+  assert.equal(cmpSkill.name, 'paper-reading')
   assert.match(cmpSkill.template, /type: synthesis/)
+  assert.match(cmpSkill.spec, /统一 Markdown 笔记格式与元信息规范/)
 
   const impSkill = await work.skill('impression')
-  assert.equal(impSkill.name, 'paper-reading-note')
+  assert.equal(impSkill.name, 'paper-reading')
   assert.match(impSkill.prompt, /Layer 1 — First Impression/)
+  assert.match(impSkill.template, /First Impression/)
+  assert.ok(!impSkill.template.includes('Key Insights'))
+  assert.equal(impSkill.spec, '')
+
+  const insightSkill = await work.skill('insight')
+  assert.equal(insightSkill.name, 'paper-reading')
+  assert.match(insightSkill.prompt, /Layer 1 — First Impression/)
+  assert.equal(insightSkill.template, '')
+  assert.equal(insightSkill.spec, '')
 
   const verifySkill = await work.skill('verify')
   assert.equal(verifySkill.name, 'research-library')
   assert.match(verifySkill.body, /Research Library/)
+  assert.equal(verifySkill.template, '')
+  assert.equal(verifySkill.spec, '')
 
   const paperSessionText = contexts['library:paper'].text({
     agent: { session: { id: 'library-paper-' + pid, cwd: root } },
   })
   assert.match(paperSessionText, /LIVE_PAPER_SESSION/)
 
-  // 2. Journal metadata LLM system prompt + journal chat context
+  // 2. Shared notes.chat prompt injects session-specific label & tool name for journal vs notes without mixing tools
   const jChat = 'library-journal-' + crypto.randomUUID()
   await routes['/api/library.journal'].fetch(
     new Request('http://local/api/library.journal', {
@@ -327,10 +368,11 @@ test('Prompt overrides inject live into research, journal, queue, search, and ne
       body: JSON.stringify({ session: 'b', chat: jChat, op: 'context', id: '专题笔记/测试专题.md' }),
     }),
   )
-  assert.match(
-    contexts['library:journal'].text({ agent: { session: { id: jChat, cwd: root } } }),
-    /^LIVE_JOURNAL_CHAT/,
-  )
+  const journalCtxText = contexts['library:journal'].text({ agent: { session: { id: jChat, cwd: root } } })
+  assert.match(journalCtxText, /当前文档类别：具身学习日志；当前笔记工具：library_journal/)
+  assert.match(journalCtxText, /LIVE_SHARED_NOTES_CHAT/)
+  assert.ok(!journalCtxText.includes('library_notes'))
+
   const genRes = await (
     await routes['/api/library.journal'].fetch(
       new Request('http://local/api/library.journal', {
@@ -342,7 +384,6 @@ test('Prompt overrides inject live into research, journal, queue, search, and ne
   assert.equal(genRes.fallback, false)
   assert.equal(capturedSystemPrompt, 'LIVE_JOURNAL_META_SYSTEM')
 
-  // 2b. General notes chat context override
   const nChat = 'library-notes-' + crypto.randomUUID()
   await routes['/api/library.notes'].fetch(
     new Request('http://local/api/library.notes', {
@@ -350,10 +391,10 @@ test('Prompt overrides inject live into research, journal, queue, search, and ne
       body: JSON.stringify({ session: 'b', chat: nChat, op: 'context', id: '专题笔记/测试笔记.md' }),
     }),
   )
-  assert.match(
-    contexts['library:notes'].text({ agent: { session: { id: nChat, cwd: root } } }),
-    /^LIVE_NOTES_CHAT/,
-  )
+  const notesCtxText = contexts['library:notes'].text({ agent: { session: { id: nChat, cwd: root } } })
+  assert.match(notesCtxText, /当前文档类别：普通笔记；当前笔记工具：library_notes/)
+  assert.match(notesCtxText, /LIVE_SHARED_NOTES_CHAT/)
+  assert.ok(!notesCtxText.includes('library_journal'))
 
   // 3. Queue organize context
   const qChat = 'library-organize-' + crypto.randomUUID()
@@ -384,4 +425,33 @@ test('Prompt overrides inject live into research, journal, queue, search, and ne
   const surveyContextText = contexts['library:survey'].text({ agent: { session: { id: sid, cwd: root } } })
   assert.match(surveyContextText, /LIVE_SURVEY_CHAT/)
   assert.match(surveyContextText, /LIVE_SURVEY_REPORT/)
+
+  // 5. Direct structured search always injects default or custom catalog.search criteria into compact/coarse/fine
+  const prepared = prepareSearchCatalog([
+    { id: 'p-1', title: 'Action Chunking', tags: ['VLA'], summary: 'Predict action chunks', status: '已读', noteCount: 1 },
+  ])
+  const seenSystems = []
+  await runStructuredSearch({
+    prepared,
+    query: 'action chunking',
+    strategy: 'compact',
+    callModel: async ({ system }) => {
+      seenSystems.push(system)
+      return { text: '{"matches":[{"id":"p1","reason":"直接讨论动作分块机制"}]}', model: 'mock' }
+    },
+  })
+  assert.match(seenSystems[0], /判断论文是否真正回答查询中的研究问题/)
+  await runStructuredSearch({
+    prepared,
+    query: 'action chunking',
+    strategy: 'hierarchical',
+    customPrompt: '优先选择有真机消融的论文',
+    callModel: async ({ system }) => {
+      seenSystems.push(system)
+      if (system.includes('shortlist')) return { text: '{"shortlist":["p1"]}', model: 'mock' }
+      return { text: '{"matches":[{"id":"p1","reason":"包含真机动作分块实验"}]}', model: 'mock' }
+    },
+  })
+  assert.match(seenSystems[1], /优先选择有真机消融的论文/)
+  assert.match(seenSystems[2], /优先选择有真机消融的论文/)
 })

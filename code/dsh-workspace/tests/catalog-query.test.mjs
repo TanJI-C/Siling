@@ -314,9 +314,10 @@ test('registerCatalogSearch runs direct ctx.llm search with telemetry, lazy foll
           })
           return
         }
-        const text = opts.system.includes('粗筛器')
-          ? '{"shortlist":["p1"]}'
-          : '{"matches":[{"id":"p1","reason":"纯仿真在线 RL 训练并零样本迁移到真机。"}]}'
+        const text =
+          opts.system.includes('粗筛') || opts.system.includes('"shortlist"')
+            ? '{"shortlist":["p1"]}'
+            : '{"matches":[{"id":"p1","reason":"纯仿真在线 RL 训练并零样本迁移到真机。"}]}'
         yield { type: 'text-delta', index: 0, text }
         yield { type: 'usage', usage: { inputTokens: 150, cacheReadTokens: 20, outputTokens: 30, totalTokens: 200 } }
         yield { type: 'finish', reason: { kind: 'stop' } }

@@ -90,43 +90,43 @@ const AI_RITUALS = [
     id: 'capture',
     label: '✦ 随手记/拆解',
     prompt:
-      '帮我随手记并拆解以下内容（单条可直接 personal_manager(action: "capture") 入库，多条或复杂聊天/会议纪要请用 personal_manager(action: "propose", source: "triage") 提交勾选提案并查重）：\n',
+      '帮我随手记并拆解以下内容：\n',
   },
   {
     id: 'morning',
     label: '✦ 晨间规划',
     prompt:
-      '请结合我今天的日程、逾期/到期承诺、即将续费订阅和活跃主线目标，帮我做一份克制的晨间规划：1）先简短指出今天最不能漏的硬节点；2）选出不超过 3 件最值得今日聚焦的主线事项；3）通过 personal_manager(action: "propose", source: "morning_plan") 提交勾选提案（标为今日聚焦或顺延低优项），等我一键确认。',
+      '帮我做今天的晨间规划（提案 source: morning_plan）。',
   },
   {
     id: 'evening',
     label: '✦ 晚间收尾',
     prompt:
-      '帮我做今天的 1 分钟晚间收尾：先看看今天已经完成和还未完成哪些事项、还有哪些未闭环承诺，问我今天精力状态和顺延意向，或先给出建议顺延到明天/放回收件箱的勾选提案（source: "evening_review"），省得我逐条改日期。',
+      '帮我做一分钟晚间收尾，核对进展、精力和顺延意向（source: evening_review）。',
   },
   {
     id: 'triage',
     label: '✦ 整理收件箱',
     prompt:
-      '请检查我的收件箱与未分类事项：自动判断类型（待办/日程/承诺/等待/生活事务）、建议合理截止日期与关联的主线目标，识别重复项，并把过大或模糊的任务拆出 15 分钟可启动的下一步；用 personal_manager(action: "propose", source: "triage") 提交批量整理提案供我一键勾选。',
+      '整理收件箱（source: triage）。',
   },
   {
     id: 'bills',
     label: '✦ 贴账单录入',
     prompt:
-      '我准备粘贴一段账单、扣费短信或订阅列表。请先对照我现有订阅列表防重复，把每条服务的名称、金额、币种、周期、下次扣费日、分类和付款方式拆解出来，通过 personal_manager(action: "propose", source: "bill_import") 提交批量入库提案：\n',
+      '核对已有订阅并录入以下账单（source: bill_import）：\n',
   },
   {
     id: 'sub_audit',
     label: '✦ 订阅体检',
     prompt:
-      '请帮我做一次账户与订阅体检：检查有没有功能重叠的会员、高额年付、标记为待取消但快续费的服务，给出精简或降级建议；如需更新状态可提交提案。',
+      '检查订阅是否有可精简、降级或待取消的服务。',
   },
   {
     id: 'drift',
     label: '✦ 防偏航体检',
     prompt:
-      '请基于我近 7/14 天的客观完成记录、各主线目标停滞天数、杂事占比、7 天精力节律以及 Library 底座的近期笔记活跃度，做一次冷静的防偏航体检：严格区分「客观事实」与「推断建议」，指出最需要纠偏的 1–2 个点，并用 personal_manager(action: "propose", source: "drift_check") 提交具体的顺延杂事或 15 分钟微行动提案。',
+      '帮我做目标防偏航体检（source: drift_check）。',
   },
 ]
 

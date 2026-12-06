@@ -162,7 +162,7 @@ function PaperScreen({ slotsById, activeId, compact, onSelect }) {
         ? '洞察'
         : activeId === 'paper.deep' || activeId === 'paper.verify'
           ? '原文'
-          : activeId === 'paper.chatRead' || activeId === 'paper.chatExplain'
+          : activeId === 'paper.chatExplain'
             ? 'PDF'
             : '速览'
   const tabs = ['PDF', '速览', '原文', '笔记', '洞察', '相关工作', '比较', '讨论', '历史']
@@ -233,7 +233,7 @@ function PaperScreen({ slotsById, activeId, compact, onSelect }) {
           <div className="pm-mock-selection-bar">
             <span>PDF 划词选区 · “该方法在长时域任务上提升 14%…”</span>
             <Hotspot
-              id="paper.chatRead"
+              id="paper.deep"
               activeId={activeId}
               compact={compact}
               slotsById={slotsById}
@@ -453,15 +453,15 @@ function JournalScreen({ slotsById, activeId, compact, onSelect }) {
         <aside className="pm-mock-assistant">
           <div className="pm-mock-assistant-head">浮动「研究助手」</div>
           <Hotspot
-            id="journal.chat"
+            id="notes.chat"
             activeId={activeId}
             compact={compact}
             slotsById={slotsById}
             onSelect={onSelect}
             className="pm-hotspot-block"
-            badge="对话自动注入"
+            badge="日志/笔记共用"
           >
-            日志对话 · 上下文指令
+            日志与笔记对话 · 共用指令
           </Hotspot>
           <div className="pm-mock-chatbox">
             <div className="pm-mock-ctx-pill">当前文档 + 自动/手动划词引用</div>

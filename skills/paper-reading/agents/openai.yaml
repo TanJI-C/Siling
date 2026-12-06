@@ -1,4 +1,4 @@
 interface:
-  display_name: "Paper Reading · 论文深度导读"
-  short_description: "从科研人员视角按 5 段式框架深入导读与剖析论文"
-  default_prompt: "Use $paper-reading to deeply read and explain this paper from a researcher's perspective following docs/PAPER_READING_GUIDE.md."
+  display_name: "Paper Reading · 论文导读与精读笔记"
+  short_description: "深入理解论文、提炼洞察、生成分层精读笔记与比较"
+  default_prompt: "使用 $paper-reading 深入理解这篇论文，或按我的要求生成研究笔记。"

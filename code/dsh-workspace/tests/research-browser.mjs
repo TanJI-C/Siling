@@ -11,7 +11,6 @@ export async function researchFixture(temp, library, dsh) {
   }
   await copy('papers/待读/事项/CUA-SEE')
   await copy('skills/paper-reading')
-  await copy('skills/paper-reading-note')
   await copy('skills/research-library')
   await copy('docs/PAPER_READING_GUIDE.md')
   await copy('docs/PAPER_NOTE_GUIDE.md')

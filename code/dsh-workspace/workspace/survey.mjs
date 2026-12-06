@@ -1040,8 +1040,8 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
           })
           const scopeDesc =
             started.meta.scope === 'local'
-              ? '仅基于本地 Library 论文库（优先通过 library_survey 的 catalog 与 readPaper 检索并读取已有精读笔记），缺口处明确说明未覆盖外部文献。'
-              : '优先通过 library_survey(op: "catalog" / "readPaper") 检索并吸收本地 Library 论文库已有精读与笔记，同时结合外部学术检索（如 arXiv、Web 搜索、引用追踪等可用工具）开展全面调研；如当前环境无外部网络检索能力，则如实说明调研覆盖边界。'
+              ? '仅本地馆藏：使用 catalog/readPaper，不检索外部；说明覆盖缺口。'
+              : '本地馆藏与外部学术来源；用 catalog/readPaper 优先召回馆藏，再补外部。'
           const modeNote =
             kind === 'supplement' && started.hasBody
               ? `本次为【局部补充与深化调研】：请先调用 library_survey(op: "readSurvey") 阅读当前已有报告，围绕用户的补充焦点「${extraFocus || '深化分析与补全关键文献'}」进行增补修订，并调用 library_survey(op: "publish", run: "${run}", ...) 发布更新后的完整报告与合并后的结构化 papers 清单。`
@@ -1053,9 +1053,9 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
             '## 工作台执行指引',
             `- ${modeNote}`,
             `- 调研范围：${scopeDesc}`,
-            '- 如需查看完整文档与统一元信息规范，可调用 library_survey(op: "skill")。',
+            '- 规范入口：library_survey(op: "skill")。',
             `- 完成后必须调用 library_survey(op: "publish", run: "${run}", title: "...", body: "<含 Layer 0 YAML Frontmatter 的完整 Markdown 报告>", papers: [...], scope: "...", cutoffDate: "${started.meta.cutoffDate || todayShanghai()}") 将结果提交到主界面。`,
-            '- papers 数组中每篇论文尽量提供：title、url（标准 arXiv/OpenReview/ACL/DOI 链接）、pdfUrl（如有）、arxivId（如有）、authors、year、venue、section、role（经典奠基/范式转折/近期前沿/Benchmark/反例反思）、whyMatters。严禁编造论文链接或 arXiv 编号。',
+            '- papers 数组中每篇论文尽量提供：title、url（标准 arXiv/OpenReview/ACL/DOI 链接）、pdfUrl（如有）、arxivId（如有）、authors、year、venue、section、role（经典奠基/范式转折/近期前沿/Benchmark/反例反思）、whyMatters。未知可选字段留空。',
           ].join('\n')
           const sid = surveySessionFor(id)
           planned.set(sid, { id: run, kind, instruction, override })
@@ -1223,7 +1223,7 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
   ctx.tools.register({
     name: 'library_survey',
     description:
-      'Operate the Library Research Survey workspace. Use context for current survey topic/focus/selection/run; skill for RESEARCH_SURVEY_GUIDE.md & NOTE_METADATA_SPEC.md; catalog & readPaper to search and inspect local Library papers and notes; listSurveys & readSurvey to read existing survey content; publish to submit the complete/updated Research Landscape & Open Problems Report Markdown and structured paper list; addPapers to append newly discovered papers.',
+      'Read survey context and skill (report/metadata guides); catalog/readPaper search local papers; listSurveys/readSurvey read reports. publish submits complete Markdown and paper list; addPapers appends papers.',
     parameters: {
       type: 'object',
       additionalProperties: false,

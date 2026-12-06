@@ -1,40 +1,34 @@
 ---
 name: personal-manager
-description: "个人管理（Personal Manager）工作区与 CLI 操作指南：负责自然语言随手记（待办、日程、我欠谁的承诺、谁欠我的等待、周期生活事务、账户订阅）、晨间规划与晚间收尾、账单拆解、以及结合 Library 活跃度的精力与目标防偏航体检。"
+description: "处理随手记、日程、待办、承诺、等待、周期生活事务、订阅与账单、晨晚规划、目标防偏航。"
 ---
 
-# Personal Manager（个人管理工作区与 CLI 指南）
+# Personal Manager
 
-本 Skill 服务于与 Library 共用同一 DSH 底座的「个人管理」工作区。设计规范与数据边界见 [docs/PERSONAL_MANAGER_DESIGN.md](../../docs/PERSONAL_MANAGER_DESIGN.md)。
+以减少录入、维护和遗漏为目标，基于 `personal_manager` 的 snapshot/search 核对当前状态，遵循 AGENTS.md 的证据及操作边界。
 
-## 一、日常使用原则
+## 行为规则
 
-1. **随手记零表单**：用户发来一句自然语言（如“下周三前把数据发给王老师”“Cursor Pro 每月 20 美元 15 号扣款”“周四下午 3 点牙医复诊”），直接调用 CLI 或 `personal_manager` 归类，不反问多余表单字段。
-2. **多行/复杂文本走提案确认**：当用户粘贴整段聊天记录、会议纪要、邮件或账单列表时：
-   - 先通过 `personal_manager(action: "search")` / `snapshot` 核对已有记录防重复；
-   - 拆出结构化的 `todo` / `event` / `commitment` / `waiting` / `life` / `subscription`；
-   - 在 DSH 工作区中调用 `personal_manager(action: "propose")` 提交可勾选提案卡片由用户一键确认，**不得静默覆盖或删除已有记录**。
-3. **晨间克制，晚间减负**：每日聚焦建议 **≤3 项主线任务**；晚间收尾优先把未完成事项建议顺延或放回收件箱，并记录当日精力（`high` / `medium` / `low`）。
-4. **防偏航严守证据边界**：输出目标防偏航体检时，明确区分：
-   - **Source facts**：真实完成数、各目标停滞天数、未归类杂事占比、近 7 天精力记录、Library 近 7 天笔记活跃度；
-   - **Model inferences**：偏航原因判断与下周 15 分钟微行动建议。
+- 单条明确要求记录的事项可用 `capture` 快速追加；多条、复杂材料及修改、规划、顺延、复盘建议用 `propose` 提交勾选提案。不要为缺失的非关键字段反复询问；对日期、金额或责任人等影响执行的歧义标注待确认。先查重，不静默覆盖或删除。
+- 拆解为 `todo / event / commitment / waiting / life / subscription`，订阅保留服务名、金额、币种、周期、下次扣费日、分类和付款方式（有依据时）。
+- 晨间：先提示今日日程硬节点、到期/逾期承诺和近期续费，再建议不超过 3 项主线聚焦。晚间：核对完成与未闭环承诺，建议顺延或放回收件箱，记录用户明确提供的精力（high / medium / low）。
+- 收件箱：查重、分类、建议截止日期和目标关联，将大任务拆为 15 分钟可启动的行动。
+- 订阅审计：识别重叠服务、高额年付、待取消但即将续费的服务，建议精简或降级。
+- 防偏航：依据近 7/14 天完成记录、目标停滞、杂事占比、近 7 天精力及 Library 日志/笔记活跃度；区别客观记录与推断，指出 1–2 个优先纠偏点及微行动。活跃度只是信号，不等同研究进展。
 
-## 二、常用入口
+## 操作入口
 
-### 1. DSH Web 工作区（推荐日常视觉交互）
-- 在顶栏三向工作区切换器中选择 **「个人管理」**（或访问 `#workspace=personal`）。
-- 遵循全站统一的 **单 Agent Chat 原则**：右下角常驻可浮动/停靠/最大化的共享 Agent Chat 窗口（切换工作区时保持窗口状态不重置，同时自动切换为当前工作区的预设按钮与严格隔离的会话列表）。在个人管理中点击右下角「个人管家」，即可使用「✦ 随手记/拆解」「✦ 晨间规划」「✦ 晚间收尾」「✦ 整理收件箱」「✦ 贴账单录入」「✦ 订阅体检」「✦ 防偏航体检」等预设；单条随手记由 `personal_manager(action: "capture")` 快速落库，多行文本/账单/规划由 `personal_manager(action: "propose")` 生成可勾选提案卡片。
-
-### 2. 命令行入口（与 Web 工作区同源共享 `data/user/personal-manager/state.json`）
+工作台使用 `personal_manager`（snapshot / search / capture / propose）。提案按任务使用已实现的 source：triage、morning_plan、evening_review、bill_import、drift_check。
+CLI 从仓库根目录调用：
 
 ```bash
-node code/dsh-workspace/workspace/personal-cli.mjs capture "下周三前把实验数据发给王老师"
+node code/dsh-workspace/workspace/personal-cli.mjs capture "下周三前发实验数据"
 node code/dsh-workspace/workspace/personal-cli.mjs today
 node code/dsh-workspace/workspace/personal-cli.mjs list --kind commitment
 node code/dsh-workspace/workspace/personal-cli.mjs subs
 node code/dsh-workspace/workspace/personal-cli.mjs drift
-node code/dsh-workspace/workspace/personal-cli.mjs checkin --energy high --note "上午完成实验脚本"
+node code/dsh-workspace/workspace/personal-cli.mjs checkin --energy high --note "完成实验脚本"
 node code/dsh-workspace/workspace/personal-cli.mjs proposals
 ```
 
-所有命令支持 `--json` 输出。权威数据文件位于 `data/user/personal-manager/state.json`，同时自动投影人类可读概览 `data/user/personal-manager/overview.md`。
+支持 `--json`。数据与 UI 契约见 [PERSONAL_MANAGER_DESIGN.md](../../docs/PERSONAL_MANAGER_DESIGN.md)（仅开发时读取）。

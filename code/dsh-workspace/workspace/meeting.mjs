@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, extname, join, resolve } from 'node:path'
+import { getDefaultPromptText } from './prompts.mjs'
 import {
   CLIP_GROUPS,
   RESEARCH_NOTE_TYPES,
@@ -1356,19 +1357,7 @@ export function registerMeeting(ctx, papers, belongs, scope, options = {}) {
       if (!belongs(session) || !MEETING_SESSION_RE.test(session.id)) return ''
       const meeting = store.findByChat(session.id) || (store.loaded ? store.get('') : null)
       if (!meeting) return ''
-      const fallbackGuide = [
-        '当前处于 Library「会议语音」工作窗，用户正在整理一场会议录音的逐字稿为高质量研究/工程会议纪要。',
-        '1. 先调用 library_meeting(action: "read_transcript") 完整分页阅读带时间戳的逐字稿，重点关注用户的会中时间标记（markers）。',
-        '2. 必要时调用 library_meeting(action: "search_notes") / read_note 检索已有历史会议或专题笔记，以便对齐术语与前序讨论。',
-        '3. 严禁写成按时间顺序的流水账！请严格遵循 docs/NOTE_METADATA_SPEC.md（type: meeting）：',
-        '   - 文件开头包含合法 snake_case Layer 0 YAML Frontmatter（type: meeting、date、participants、topics、tags、research_problems、entities、related_notes、sources、retrieval_summary、retrieval_keywords、retrieval_questions）；',
-        '   - 开头一段先点明「这次会要解决的核心问题、主要结论与近期决定」（Intuition First）；',
-        '   - 正文按核心研究/工程议题分节重组，每条关键论断后附带录音时间戳依据（如 `(00:01:16–00:03:47)`）；',
-        '   - 严格区分证据边界：明确标注「会中判断」「发言分歧」「建议实验」「整理者推论」「未决问题」与「来源中的待核项」（例如识别存疑的专有名词），禁止编造会中未提及的实验结果；',
-        '   - 文末附「推进与分工」表格（工作项 | 责任人与时间 | 发言时间戳依据）。',
-        '4. 整理完毕后务必调用 library_meeting(action: "propose") 提交草稿到界面供用户 Diff 审阅和确认落盘，不要声称已直接写入文件。',
-      ].join('\n')
-      const guide = prompts ? prompts.getTextSyncFallback('meeting.minutes') : fallbackGuide
+      const guide = prompts ? prompts.getTextSyncFallback('meeting.minutes') : getDefaultPromptText('meeting.minutes')
       const payload = {
         meetingId: meeting.id,
         title: meeting.title,

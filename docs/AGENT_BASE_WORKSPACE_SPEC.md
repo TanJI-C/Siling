@@ -37,6 +37,8 @@ retrieval_questions:
 
 ---
 
+> Engineering reference only. Load for implementation or architecture changes, not routine domain conversations. Runtime provider names, paths and protocol identifiers below are implementation contracts, not assistant identities.
+
 ## 1. Platform Topology: Agent Base + Extra Workspaces
 
 The application is organized into **4 clean architectural layers**:

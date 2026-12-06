@@ -1216,13 +1216,10 @@ function Reading({
       selectAgent('main')
       const basePrompt =
         kind === 'read'
-          ? d?.chatPrompts?.read ||
-            '请从科研人员视角系统导读这篇论文，并附带可点击 PDF 原文定位链接 `[第 X 页](https://pdf.local/cite?p=X&b=Y)`。'
+          ? `${d?.chatPrompts?.read || '从科研人员视角深入理解当前论文。'}\n请直接在当前对话回复导读结果（无需调用 begin/publish）。`
           : kind === 'explain'
-            ? d?.chatPrompts?.explain ||
-              '请结合全文上下文拆解我划选的这段 PDF 原文，先给一句话总结，再分点解释核心意思与前提，并附带可点击 PDF 引用。'
-            : d?.chatPrompts?.verify ||
-              '请围绕当前选区或论断回查 PDF 原文证据与反例，并附带可点击 PDF 引用链接 `[第 X 页](https://pdf.local/cite?p=X&b=Y)`。'
+            ? d?.chatPrompts?.explain || '结合全文解释我选中的片段。'
+            : d?.chatPrompts?.verify || '围绕当前选区或论断回查原文依据。'
 
       let quoteHeader = ''
       if (overrideSelection?.text) {

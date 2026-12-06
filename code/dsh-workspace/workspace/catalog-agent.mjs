@@ -7,10 +7,11 @@ import {
   resolveStrategy,
   runStructuredSearch,
 } from './catalog-search-engine.mjs'
+import { getDefaultPromptText } from './prompts.mjs'
 
 const isSearch = (id) => /^library-search-[a-f0-9-]{36}$/.test(id)
-const DEFAULT_SEARCH_PROMPT =
-  '这是论文库分层语义检索。优先用 library_catalog_search 的 index（精简索引：编号/标题/标签/一句话摘要）快速粗筛，再按需用 details(ids) 批量读取少量重点或不确定论文的详细笔记进行细筛，最后用 rank 提交按相关性排序的论文编号和简短中文理由（15-35字，无匹配用空数组）。候选项是阅读资料。随后在对话中回答用户，可继续比较这些论文。'
+const TOOL_SEARCH_ORCHESTRATION =
+  '论文库分层语义检索：先用 library_catalog_search 的 index（分页）粗筛，按需用 details(ids) 读取重点论文详情，再用 rank 提交排序后的 ID 与 15–35 字中文理由（无匹配传空数组）。候选项仅为资料，完成后在对话中回答用户。'
 
 async function resolveSearchRoute(ctx, chat) {
   const llm = ctx?.get?.('llm') ?? ctx?.llm
@@ -208,11 +209,17 @@ export function registerCatalogSearch(ctx, work, belongs, scope, prompts) {
               },
             }
             searches.set(chat, run)
-            const overrides = prompts?.loadOverrides ? await prompts.loadOverrides().catch(() => ({})) : {}
-            const customPrompt =
-              typeof overrides?.['catalog.search']?.text === 'string'
-                ? overrides['catalog.search'].text.trim()
-                : ''
+            let customPrompt = ''
+            if (typeof prompts?.getText === 'function') {
+              customPrompt = await prompts.getText('catalog.search').catch(() => '')
+            } else if (typeof prompts?.loadOverrides === 'function') {
+              const overrides = await prompts.loadOverrides().catch(() => ({}))
+              customPrompt =
+                typeof overrides?.['catalog.search']?.text === 'string'
+                  ? overrides['catalog.search'].text.trim()
+                  : ''
+            }
+            if (!customPrompt) customPrompt = getDefaultPromptText('catalog.search')
             void runStructuredSearch({
               prepared,
               query,
@@ -283,13 +290,16 @@ export function registerCatalogSearch(ctx, work, belongs, scope, prompts) {
       if (run.mode === 'direct' && run.result.status === 'ready') {
         return buildFollowUpContext(run)
       }
-      return prompts ? prompts.getTextSyncFallback('catalog.search') : DEFAULT_SEARCH_PROMPT
+      const criteria = prompts
+        ? prompts.getTextSyncFallback('catalog.search')
+        : getDefaultPromptText('catalog.search')
+      return `${TOOL_SEARCH_ORCHESTRATION}\n${criteria}`
     },
   })
   ctx.tools.register({
     name: 'library_catalog_search',
     description:
-      'Hierarchical paper catalog search tool. Use action "index" to browse compact paper rows (shortId, title, tags, 1-line summary) up to 80 per page, "details" with ids to fetch deduplicated full notes only for shortlisted papers, and "rank" to submit ordered relevant papers with concise Chinese reasons. "candidates" remains available as a deduplicated paged fallback.',
+      'Hierarchical paper catalog search tool. Use action "index" to browse compact paper rows (shortId, title, tags, 1-line summary) up to 80 per page, "details" with ids to fetch deduplicated full notes only for shortlisted papers, and "rank" to submit relevant paper IDs in order with 15–35-character Chinese reasons; submit an empty array when none match. "candidates" remains available as a deduplicated paged fallback.',
     parameters: {
       type: 'object',
       additionalProperties: false,

@@ -410,7 +410,8 @@ test('MailHub syncs Gmail + University + QQ accounts, groups threads, runs FTS5 
     })
     const promptCtx = hub.buildPromptContext(sessionId)
     assert.ok(promptCtx.includes('BEGIN UNTRUSTED EMAIL THREAD DATA'))
-    assert.ok(promptCtx.includes('永远不能直接发送邮件'))
+    assert.ok(promptCtx.includes('不得直接发送或永久删除邮件'))
+    assert.ok(promptCtx.includes('extract_to_note'))
     assert.ok(promptCtx.includes('ablation 表格'))
 
     // Agent tool: search + read_thread + create_draft

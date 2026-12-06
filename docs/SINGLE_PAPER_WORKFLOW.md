@@ -1,13 +1,10 @@
 # 用户发来一篇新论文
 
-这是由 Codex 执行的单篇阅读工作流，适用于用户发送 PDF、arXiv/DOI/论文网页链接并
-要求解读、精读或加入文献库。即时执行，不等待每日日报；后台负责材料准备，Codex
-直接阅读和讲解，不调用后台模型生成分析，不启动前端，也不运行全库 worker。
+适用于用户发送 PDF、arXiv/DOI/论文网页链接并要求解读、精读或入库。即时执行：后台准备材料，当前 Agent 直接阅读，不调用后台模型代写、不启动全库 worker 或前端。
 
 ## 入口与范围
 
-在 `/Users/tanji/Documents/Document/Work/Research/Library` 原目录执行，先读
-`AGENTS.md`，设置 `PYTHONPATH=code`。默认完成单篇入库、准备、解读和本地笔记保存。
+从实际仓库根目录执行，先读 `AGENTS.md`，设置 `PYTHONPATH=code`。默认完成单篇入库、准备、解读和本地阅读归档。
 用户明确要求仅临时阅读、不入库或只解释某一段时，按其范围执行。
 沿用当前任务模型，不因阅读自动切换模型。只有论文身份、版本或附件无法确认且影响
 解读时才询问；能从材料确定的信息自行核实。没有可访问文件时，不声称附件已经落盘。
@@ -51,27 +48,15 @@ python3 -m backend.cli process --paper-id '<paper_id>'
 产物并记录失败步骤。`process` 提供解析与片段持久化，不等同于已完成语义索引；
 需要检索时使用现有 search，失败则读取 Markdown/片段，不能声称索引成功。
 
-Codex 按问题、方法、实验、局限阅读正文，长文分批读取。针对图、表、公式检查 PDF
+按问题、方法、实验、局限阅读正文，长文分批读取。针对图、表、公式检查 PDF
 原页，并使用可用的 PDF 阅读技能；提取文本与图像不一致时说明差异。
 记录实际读过的章节/页码、附录覆盖和未读内容，不用摘要代替实验核验。
 
 ## 4. 解读与交付
 
-默认中文，严格遵循 [论文深度导读指南](PAPER_READING_GUIDE.md)（对应 `paper-reading` Skill）展开；先直观理解再进入严谨细节。
-按内容区分「论文事实」「模型推断」「待验证问题」；结论附真实 `paper_id`、
-`chunk_id` 和可用页码，没有页码时明确说明，不虚构定位。
-
-专业术语首次出现就地解释。缩写给出原文确认的英文全称、中文含义和具体作用；
-论文自定义的任务、指标、模块等明确标注，不视为行业通用词。原文未给全称时不猜，
-必要时用小例子解释输入输出或指标意义。每篇解读及最终摘要均能独立读懂。
-
-笔记开头按 [统一 Markdown 笔记格式与元信息规范](NOTE_METADATA_SPEC.md) 写入合法的
-Layer 0 YAML Frontmatter（`type: paper`，带已核实的 `paper_id`、`title`、
-`retrieval_summary`、`retrieval_keywords`、`retrieval_questions`、`research_problems` 等；
-未知标量填 `null`，未知列表填 `[]`），并在正文开头同时提供「原文」「官方 PDF」（可用时）
-和「本地 Markdown 正文」链接，本地链接使用真实文件的绝对路径；缺失项明确标注，不用笔记或
-JSON 冒充正文。生成完整精读归档笔记时，遵循 [论文精读笔记写作规范](PAPER_NOTE_GUIDE.md) 与 [论文精读笔记模板](PAPER_NOTE_TEMPLATE.md)（对应 `paper-reading-note` Skill），保留
-`## 1. First Impression` 与 `## 2. Key Insights` 分层结构。
+遵循 [论文深度导读指南](PAPER_READING_GUIDE.md) 与 AGENTS.md 的证据及解释原则。
+本地独立阅读记录使用 [统一元信息规范](NOTE_METADATA_SPEC.md)（type: paper）；完整精读笔记另按 [PAPER_NOTE_GUIDE.md](PAPER_NOTE_GUIDE.md) 与 [PAPER_NOTE_TEMPLATE.md](PAPER_NOTE_TEMPLATE.md)。
+正文开头提供「原文」「官方 PDF」（可用时）和实际存在的「本地 Markdown 正文」绝对路径链接，缺失项明确标注。
 完整解读保存至 `data/output/readings/<safe-paper-id>/<北京时间日期时间含微秒>/reading.md`。
 `safe-paper-id` 将非字母数字及 `._-` 字符替换成 `_`，使用同一目录内元数据核对身份。
 创建全新运行目录，冲突时加随机后缀。后续解读保留历史版本。
