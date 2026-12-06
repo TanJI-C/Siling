@@ -57,6 +57,24 @@ export class OAuthManager {
     this.credentials = credentials
     this.fetchImpl = fetchImpl
     this.pending = new Map() // state -> { accountId, authType, clientId, clientSecret, verifier, redirectUri, createdAt }
+    this._refreshLocks = new Map() // accountId -> Promise<string>
+  }
+
+  /**
+   * Inspect non-sensitive token expiry metadata for proactive keep-alive scheduling.
+   */
+  async getTokenStatus(accountId) {
+    const secrets = await this.credentials.get(accountId)
+    const expiresAt = Number(secrets.oauthExpiresAt || 0) || null
+    const now = Date.now()
+    const msRemaining = expiresAt ? expiresAt - now : null
+    return {
+      hasAccessToken: Boolean(secrets.oauthAccessToken),
+      hasRefreshToken: Boolean(secrets.oauthRefreshToken),
+      expiresAt,
+      msRemaining,
+      expiringSoon: Boolean(expiresAt && msRemaining !== null && msRemaining <= 300_000),
+    }
   }
 
   _gcPending() {
@@ -168,49 +186,80 @@ export class OAuthManager {
   }
 
   /**
-   * Return a valid access token for an account, refreshing automatically if expiring within 2 minutes.
+   * Return a valid access token for an account, refreshing automatically if expiring within `minTtlMs` (default 5 min)
+   * or when `forceRefresh` is requested. Deduplicates concurrent refresh calls per account to avoid
+   * invalidating rotating refresh tokens.
    */
-  async ensureAccessToken(account) {
+  async ensureAccessToken(account, { forceRefresh = false, minTtlMs = 300_000 } = {}) {
     const secrets = await this.credentials.get(account.id)
     const now = Date.now()
-    if (secrets.oauthAccessToken && Number(secrets.oauthExpiresAt || 0) > now + 120_000) {
+    const safeBuffer = Math.max(60_000, Number(minTtlMs) || 300_000)
+    if (!forceRefresh && secrets.oauthAccessToken && Number(secrets.oauthExpiresAt || 0) > now + safeBuffer) {
       return secrets.oauthAccessToken
     }
     if (!secrets.oauthRefreshToken) {
-      if (secrets.oauthAccessToken) return secrets.oauthAccessToken
+      if (!forceRefresh && secrets.oauthAccessToken) return secrets.oauthAccessToken
       throw new Error('OAuth 未完成授权或 Refresh Token 缺失，请重新在账号设置中点击「浏览器授权」')
     }
 
-    const spec = getOAuthProviderSpec(account.authType)
-    if (!spec) throw new Error(`账号认证类型不支持 OAuth 刷新：${account.authType}`)
-    if (!secrets.oauthClientId) throw new Error('缺少 OAuth Client ID，无法刷新令牌')
-
-    const body = new URLSearchParams({
-      grant_type: 'refresh_token',
-      refresh_token: secrets.oauthRefreshToken,
-      client_id: secrets.oauthClientId,
-    })
-    if (secrets.oauthClientSecret) {
-      body.set('client_secret', secrets.oauthClientSecret)
+    if (this._refreshLocks.has(account.id)) {
+      return await this._refreshLocks.get(account.id)
     }
 
-    const res = await this.fetchImpl(spec.tokenUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: body.toString(),
-    })
-    const data = await res.json().catch(() => ({}))
-    if (!res.ok || !data.access_token) {
-      throw new Error(`刷新 OAuth Token 失败：${data.error_description || data.error || res.status}`)
-    }
+    const refreshPromise = (async () => {
+      // Re-check inside lock in case a concurrent caller just refreshed the token
+      const latest = await this.credentials.get(account.id)
+      if (!forceRefresh && latest.oauthAccessToken && Number(latest.oauthExpiresAt || 0) > Date.now() + safeBuffer) {
+        return latest.oauthAccessToken
+      }
+      if (!latest.oauthRefreshToken) {
+        throw new Error('OAuth 未完成授权或 Refresh Token 缺失，请重新在账号设置中点击「浏览器授权」')
+      }
 
-    const expiresIn = Math.max(60, Number(data.expires_in) || 3600)
-    const expiresAt = Date.now() + expiresIn * 1000
-    await this.credentials.set(account.id, {
-      oauthAccessToken: data.access_token,
-      ...(data.refresh_token ? { oauthRefreshToken: data.refresh_token } : {}),
-      oauthExpiresAt: expiresAt,
+      const spec = getOAuthProviderSpec(account.authType)
+      if (!spec) throw new Error(`账号认证类型不支持 OAuth 刷新：${account.authType}`)
+      if (!latest.oauthClientId) throw new Error('缺少 OAuth Client ID，无法刷新令牌')
+
+      const body = new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: latest.oauthRefreshToken,
+        client_id: latest.oauthClientId,
+      })
+      if (latest.oauthClientSecret) {
+        body.set('client_secret', latest.oauthClientSecret)
+      }
+
+      const signal = typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(15_000) : undefined
+      const res = await this.fetchImpl(spec.tokenUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+        ...(signal ? { signal } : {}),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || !data.access_token) {
+        const errCode = data.error || ''
+        const errDesc = data.error_description || errCode || res.status
+        const err = new Error(`刷新 OAuth Token 失败：${errDesc}`)
+        if (/invalid_grant|unauthorized_client|access_denied/i.test(`${errCode} ${errDesc}`)) {
+          err.authenticationFailed = true
+        }
+        throw err
+      }
+
+      const expiresIn = Math.max(60, Number(data.expires_in) || 3600)
+      const expiresAt = Date.now() + expiresIn * 1000
+      await this.credentials.set(account.id, {
+        oauthAccessToken: data.access_token,
+        ...(data.refresh_token ? { oauthRefreshToken: data.refresh_token } : {}),
+        oauthExpiresAt: expiresAt,
+      })
+      return data.access_token
+    })().finally(() => {
+      this._refreshLocks.delete(account.id)
     })
-    return data.access_token
+
+    this._refreshLocks.set(account.id, refreshPromise)
+    return await refreshPromise
   }
 }

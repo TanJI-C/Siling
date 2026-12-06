@@ -3,12 +3,14 @@
  */
 
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { CredentialStore } from '../mail-hub/credentials.mjs'
 import { MailHub } from '../mail-hub/hub.mjs'
+import { classifyImapError, computeBackoffMs, ImapSmtpTransport } from '../mail-hub/imap-client.mjs'
 import { OAuthManager } from '../mail-hub/oauth.mjs'
 import { parseRawEmail, renderEmailHtmlForViewer, stripQuotedReply } from '../mail-hub/parser.mjs'
 import { normalizeFolderRole, suggestPresetForEmail } from '../mail-hub/presets.mjs'
@@ -490,6 +492,480 @@ test('MailHub syncs Gmail + University + QQ accounts, groups threads, runs FTS5 
     assert.equal(replayed.length, events.length - 1)
   } finally {
     unsub()
+    await hub.dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('classifyImapError distinguishes transient, rate-limit, auth, and config faults + backoff bounds', () => {
+  const closed = Object.assign(new Error('Unexpected close'), { code: 'ClosedAfterConnectTLS' })
+  const c1 = classifyImapError(closed)
+  assert.equal(c1.kind, 'transient')
+  assert.equal(c1.retryable, true)
+  assert.equal(c1.requiresReauth, false)
+
+  const limited = Object.assign(new Error('Unexpected close'), {
+    code: 'ClosedAfterConnectTLS',
+    reason: 'Too many simultaneous connections',
+  })
+  const c2 = classifyImapError(limited)
+  assert.equal(c2.kind, 'rate_limit')
+  assert.equal(c2.retryable, true)
+
+  const authErr = Object.assign(new Error('Invalid credentials'), { authenticationFailed: true })
+  const c3 = classifyImapError(authErr)
+  assert.equal(c3.kind, 'auth')
+  assert.equal(c3.retryable, false)
+  assert.equal(c3.requiresReauth, true)
+
+  const cfgErr = new Error('未配置 IMAP 服务器地址')
+  const c4 = classifyImapError(cfgErr)
+  assert.equal(c4.kind, 'config')
+  assert.equal(c4.retryable, false)
+
+  const b0 = computeBackoffMs(0, { baseMs: 1000, maxMs: 10_000, factor: 2, jitterRatio: 0 })
+  const b3 = computeBackoffMs(3, { baseMs: 1000, maxMs: 10_000, factor: 2, jitterRatio: 0 })
+  const b9 = computeBackoffMs(9, { baseMs: 1000, maxMs: 10_000, factor: 2, jitterRatio: 0 })
+  assert.equal(b0, 1000)
+  assert.equal(b3, 8000)
+  assert.equal(b9, 10_000)
+})
+
+test('OAuthManager deduplicates concurrent token refreshes and supports forceRefresh', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mail-oauth-lock-'))
+  try {
+    const credentials = new CredentialStore({ dataDir: dir, backend: 'file' })
+    await credentials.set('acc_o', {
+      oauthClientId: 'cid-lock',
+      oauthAccessToken: 'old-token',
+      oauthRefreshToken: 'rt-1',
+      oauthExpiresAt: Date.now() + 30_000, // expiring soon (< 5m)
+    })
+
+    let refreshCount = 0
+    const mockFetch = async () => {
+      refreshCount += 1
+      await new Promise((r) => setTimeout(r, 30))
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { access_token: `token-${refreshCount}`, expires_in: 3600 }
+        },
+      }
+    }
+
+    const oauth = new OAuthManager({ credentials, fetchImpl: mockFetch })
+    const statusBefore = await oauth.getTokenStatus('acc_o')
+    assert.equal(statusBefore.expiringSoon, true)
+
+    // Five parallel callers must collapse into ONE refresh HTTP request
+    const tokens = await Promise.all(
+      Array.from({ length: 5 }, () => oauth.ensureAccessToken({ id: 'acc_o', authType: 'oauth2-google' })),
+    )
+    assert.equal(refreshCount, 1)
+    assert.ok(tokens.every((t) => t === 'token-1'))
+
+    // forceRefresh triggers a fresh token even when TTL is healthy
+    const forced = await oauth.ensureAccessToken({ id: 'acc_o', authType: 'oauth2-google' }, { forceRefresh: true })
+    assert.equal(forced, 'token-2')
+    assert.equal(refreshCount, 2)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('ImapSmtpTransport pools a single connection for non-IDLE Coremail servers, checkpoints folders on Unexpected close, and runs NOOP+STATUS keep-alive', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mail-keepalive-coremail-'))
+  try {
+    const credentials = new CredentialStore({ dataDir: dir, backend: 'file' })
+    const oauth = new OAuthManager({ credentials })
+    const account = {
+      id: 'acc_coremail',
+      name: '学校邮',
+      email: 'student@std.uestc.edu.cn',
+      username: 'student@std.uestc.edu.cn',
+      authType: 'password',
+      imap: { host: 'edu.icoremail.net', port: 993, secure: true },
+      smtp: { host: 'edu.icoremail.net', port: 465, secure: true },
+      enabled: true,
+      initialSyncLimit: 50,
+    }
+    await credentials.set(account.id, { password: 'edu-app-password' })
+
+    let activeConns = 0
+    let maxConcurrentConns = 0
+    let connectAttempts = 0
+    let droppedSentOnce = false
+    let inboxUidNext = 10
+    let noopCalls = 0
+    const folderLockOrder = []
+    const flagWrites = []
+
+    const transport = new ImapSmtpTransport({
+      oauth,
+      credentials,
+      heartbeatIntervalMs: 60,
+      retryTransientBaseMs: 25,
+      retryRateLimitBaseMs: 30,
+      reconnectBaseMs: 40,
+      reconnectMaxMs: 200,
+      clientFactory: () => {
+        const client = new EventEmitter()
+        client.usable = false
+        client.capabilities = new Set(['IMAP4rev1', 'ID', 'UIDPLUS']) // No IDLE — just like edu.icoremail.net!
+        client.mailbox = null
+        let closed = false
+
+        const markClosed = () => {
+          if (closed) return
+          closed = true
+          if (client.usable) {
+            client.usable = false
+            activeConns = Math.max(0, activeConns - 1)
+          }
+        }
+
+        client.connect = async () => {
+          connectAttempts += 1
+          client.usable = true
+          activeConns += 1
+          maxConcurrentConns = Math.max(maxConcurrentConns, activeConns)
+        }
+        client.logout = async () => {
+          markClosed()
+        }
+        client.close = () => {
+          markClosed()
+        }
+        client.noop = async () => {
+          if (!client.usable) throw Object.assign(new Error('Connection not available'), { code: 'NoConnection' })
+          noopCalls += 1
+        }
+        client.status = async () => ({
+          uidValidity: 42,
+          uidNext: inboxUidNext,
+          messages: inboxUidNext - 1,
+          unseen: 1,
+        })
+        client.list = async () => [
+          { path: 'INBOX', name: 'INBOX', specialUse: '\\Inbox', flags: new Set() },
+          { path: 'Sent Items', name: 'Sent Items', specialUse: '\\Sent', flags: new Set() },
+        ]
+        client.getMailboxLock = async (path) => {
+          if (!client.usable) throw Object.assign(new Error('Unexpected close'), { code: 'ClosedAfterConnectTLS' })
+          folderLockOrder.push(path)
+          // Simulate Coremail dropping TCP mid-sync right when entering folder #2 on first attempt
+          if (path === 'Sent Items' && !droppedSentOnce) {
+            droppedSentOnce = true
+            markClosed()
+            throw Object.assign(new Error('Unexpected close'), { code: 'ClosedAfterConnectTLS' })
+          }
+          client.mailbox = { path, uidValidity: 42, uidNext: inboxUidNext, exists: 1 }
+          return { release() {} }
+        }
+        client.fetch = async function* (_range, query) {
+          if (query.source) {
+            yield {
+              uid: 1,
+              flags: new Set(),
+              internalDate: new Date('2026-12-06T10:00:00Z'),
+              source: makeSampleEml({ subject: 'Coremail 测试邮件' }),
+            }
+          } else {
+            yield { uid: 1, flags: new Set() }
+          }
+        }
+        client.messageFlagsAdd = async (range, flags) => {
+          flagWrites.push({ range, flags })
+        }
+        return client
+      },
+    })
+
+    const changes = []
+    const healthEvents = []
+    const stopWatch = transport.watchInbox(
+      account,
+      (kind) => changes.push(kind),
+      () => {},
+      (h) => healthEvents.push(h),
+    )
+
+    try {
+      // Wait for initial watcher connect, then run sync + batch flags concurrently over the SAME single session
+      await new Promise((r) => setTimeout(r, 40))
+
+      const fetched = []
+      const syncedFolders = []
+      const syncPromise = transport.syncAccount(account, {
+        limitPerFolder: 20,
+        getExistingUids: () => new Map(),
+        onFolder: async (info) => ({ id: `fld_${info.path}`, ...info }),
+        onFolderReset: () => {},
+        onFolderState: async (folderId) => syncedFolders.push(folderId),
+        onFlagUpdate: () => {},
+        onMessage: async (folder, msg) => fetched.push({ folder: folder.path, uid: msg.uid }),
+      })
+      const flagsPromise = transport.setFlagsBatch(account, 'INBOX', [1, 2, 3], { isRead: true })
+
+      const [stats] = await Promise.all([syncPromise, flagsPromise])
+
+      assert.equal(maxConcurrentConns, 1, 'must NEVER open more than 1 concurrent IMAP connection per account')
+      assert.equal(stats.foldersSynced, 2, 'must recover from mid-sync Unexpected close and complete all folders')
+      assert.equal(syncedFolders.length, 2)
+      assert.equal(
+        folderLockOrder.filter((p) => p === 'INBOX').length,
+        2, // 1 for syncAccount INBOX (not re-synced on retry!) + 1 for setFlagsBatch INBOX
+        'retry after mid-sync disconnect must checkpoint and skip already-synced INBOX',
+      )
+      assert.equal(flagWrites.length, 1)
+      assert.equal(flagWrites[0].range, '1,2,3')
+
+      // Simulate new mail arriving -> STATUS INBOX heartbeat detects uidNext change!
+      inboxUidNext = 11
+      await new Promise((r) => setTimeout(r, 160))
+
+      assert.ok(noopCalls >= 1, 'non-IDLE server must receive periodic NOOP heartbeats')
+      assert.ok(changes.includes('status-change'), 'STATUS INBOX heartbeat must detect new mail changes')
+      assert.ok(healthEvents.some((h) => h.mode === 'noop-heartbeat' && h.state === 'connected'))
+      assert.equal(maxConcurrentConns, 1)
+      assert.ok(connectAttempts >= 2, 'should have reconnected cleanly after mid-sync drop')
+    } finally {
+      await stopWatch()
+      await transport.dispose()
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('ImapSmtpTransport yields active IDLE cleanly on single connection when sync runs', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mail-keepalive-idle-'))
+  try {
+    const credentials = new CredentialStore({ dataDir: dir, backend: 'file' })
+    const oauth = new OAuthManager({ credentials })
+    const account = {
+      id: 'acc_gmail_idle',
+      name: 'Gmail',
+      email: 'me@gmail.com',
+      username: 'me@gmail.com',
+      authType: 'password',
+      imap: { host: 'imap.gmail.com', port: 993, secure: true },
+      smtp: { host: 'smtp.gmail.com', port: 465, secure: true },
+      enabled: true,
+    }
+    await credentials.set(account.id, { password: 'app-password' })
+
+    let activeConns = 0
+    let maxConcurrentConns = 0
+    let idleEntered = 0
+    let idleBrokenByPreCheck = 0
+
+    const transport = new ImapSmtpTransport({
+      oauth,
+      credentials,
+      maxIdleTimeMs: 5_000,
+      yieldTimeoutMs: 1_000,
+      clientFactory: () => {
+        const client = new EventEmitter()
+        client.usable = false
+        client.capabilities = new Set(['IMAP4rev1', 'IDLE'])
+        client.mailbox = null
+        client.preCheck = false
+
+        client.connect = async () => {
+          client.usable = true
+          activeConns += 1
+          maxConcurrentConns = Math.max(maxConcurrentConns, activeConns)
+        }
+        client.logout = async () => {
+          if (client.usable) {
+            client.usable = false
+            activeConns = Math.max(0, activeConns - 1)
+          }
+          if (typeof client.preCheck === 'function') await client.preCheck()
+        }
+        client.close = () => {
+          if (client.usable) {
+            client.usable = false
+            activeConns = Math.max(0, activeConns - 1)
+          }
+          if (typeof client.preCheck === 'function') void client.preCheck()
+        }
+        client.noop = async () => {}
+        client.list = async () => [{ path: 'INBOX', name: 'INBOX', specialUse: '\\Inbox', flags: new Set() }]
+        client.getMailboxLock = async (path) => {
+          client.mailbox = { path, uidValidity: 1, uidNext: 2, exists: 0 }
+          return { release() {} }
+        }
+        client.idle = () => {
+          idleEntered += 1
+          return new Promise((resolve) => {
+            client.preCheck = async () => {
+              idleBrokenByPreCheck += 1
+              client.preCheck = false
+              resolve()
+            }
+          })
+        }
+        return client
+      },
+    })
+
+    const stopWatch = transport.watchInbox(account, () => {}, () => {}, () => {})
+    try {
+      await new Promise((r) => setTimeout(r, 40))
+      assert.ok(idleEntered >= 1, 'should enter IDLE on IDLE-capable server')
+
+      const stats = await transport.syncAccount(account, {
+        getExistingUids: () => new Map(),
+        onFolder: async (info) => ({ id: `fld_${info.path}`, ...info }),
+        onFolderReset: () => {},
+        onFolderState: async () => {},
+        onFlagUpdate: () => {},
+        onMessage: async () => {},
+      })
+      assert.equal(stats.foldersSynced, 1)
+      assert.ok(idleBrokenByPreCheck >= 1, 'exclusive sync must cleanly yield active IDLE via preCheck')
+      assert.equal(maxConcurrentConns, 1, 'must reuse the single persistent connection')
+    } finally {
+      await stopWatch()
+      await transport.dispose()
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('MailHub keep-alive supervisor auto-recovers transient Unexpected close without premature deactivation, degrades after threshold, and isolates auth errors', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mail-hub-keepalive-'))
+  let mode = 'ok' // 'ok' | 'unexpected-close' | 'auth-fail'
+  let syncCalls = 0
+  let probeCalls = 0
+
+  const flakyTransport = {
+    async syncAccount(_account, hooks) {
+      syncCalls += 1
+      if (mode === 'unexpected-close') {
+        throw Object.assign(new Error('Unexpected close'), { code: 'ClosedAfterConnectTLS' })
+      }
+      if (mode === 'auth-fail') {
+        throw Object.assign(new Error('Invalid credentials'), { authenticationFailed: true })
+      }
+      const folder = await hooks.onFolder({ path: 'INBOX', name: 'INBOX', role: 'inbox' })
+      await hooks.onFolderState(folder.id, { uidValidity: 1, uidNext: 2, totalRemote: 0 })
+      return { foldersSynced: 1, messagesFetched: 0, flagsUpdated: 0 }
+    },
+    async probeAccount() {
+      probeCalls += 1
+      if (mode === 'unexpected-close') {
+        throw Object.assign(new Error('Unexpected close'), { code: 'ClosedAfterConnectTLS' })
+      }
+      if (mode === 'auth-fail') {
+        throw Object.assign(new Error('Invalid credentials'), { authenticationFailed: true })
+      }
+      return { ok: true, mode: 'noop-heartbeat', latencyMs: 12, inboxChanged: false }
+    },
+    async invalidateSession() {},
+    async dispose() {},
+  }
+
+  const hub = new MailHub({
+    dataDir: dir,
+    credentialBackend: 'file',
+    transport: flakyTransport,
+    enableBackgroundSync: true,
+    keepAliveOptions: {
+      degradeThreshold: 2,
+      recoveryBaseMs: 250,
+      recoveryRateLimitBaseMs: 300,
+      recoveryMaxMs: 600,
+      wakeCheckIntervalMs: 5_000,
+      wakeCooldownMs: 10,
+      startupSyncDelayMs: 60_000,
+      healthEmitThrottleMs: 0,
+      useWatcherLock: false,
+    },
+  })
+  await hub.init()
+
+  const waitUntil = async (fn, timeoutMs = 4000) => {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (await fn()) return true
+      await new Promise((r) => setTimeout(r, 40))
+    }
+    return false
+  }
+
+  try {
+    const { account } = await hub.saveAccount({
+      name: '学校邮',
+      email: 'student@std.uestc.edu.cn',
+      presetId: 'university-imap',
+      imap: { host: 'edu.icoremail.net', port: 993, secure: true },
+      smtp: { host: 'edu.icoremail.net', port: 465, secure: true },
+      password: 'edu-password',
+      enabled: true,
+    })
+
+    // 1. Initial activation succeeds
+    await hub.syncAccount(account.id, { reason: 'manual' })
+    let cur = await hub.enrichAccount(hub.store.getAccount(account.id))
+    assert.equal(cur.lastSyncStatus, 'ok')
+    assert.equal(cur.keepAlive.state, 'connected')
+
+    // 2. Transient Unexpected close on background poll -> enters calm 'reconnecting' (NOT red error!) and schedules auto-recovery
+    mode = 'unexpected-close'
+    await assert.rejects(() => hub.syncAccount(account.id, { reason: 'poll' }), /Unexpected close/)
+    const rawAfterFail1 = hub.store.getAccount(account.id)
+    const kaAfterFail1 = hub.getKeepAliveStatus().accounts.find((a) => a.id === account.id).keepAlive
+    assert.equal(rawAfterFail1.lastSyncStatus, 'reconnecting', '1st transient failure after activation should not immediately show fatal error')
+    assert.equal(kaAfterFail1.state, 'reconnecting')
+    assert.equal(kaAfterFail1.autoRecoveryActive, true)
+    assert.ok(kaAfterFail1.nextRetryAt > Date.now() - 1000)
+
+    // 3. Server comes back -> scheduled auto-recovery automatically heals back to 'connected' & 'ok'!
+    mode = 'ok'
+    const healed = await waitUntil(() => hub.store.getAccount(account.id)?.lastSyncStatus === 'ok', 4000)
+    assert.equal(healed, true, 'auto-recovery timer should heal the account back to ok')
+    cur = await hub.enrichAccount(hub.store.getAccount(account.id))
+    assert.equal(cur.lastSyncStatus, 'ok')
+    assert.equal(cur.lastError, '')
+    assert.equal(cur.keepAlive.state, 'connected')
+    assert.equal(cur.keepAlive.autoRecoveryActive, false)
+    assert.ok(cur.keepAlive.totalReconnects >= 1)
+    assert.ok(probeCalls >= 1)
+
+    // 4. Persistent failure past degradeThreshold (2) escalates to 'degraded' while STILL keeping auto-recovery active
+    mode = 'unexpected-close'
+    await assert.rejects(() => hub.syncAccount(account.id, { reason: 'poll' }), /Unexpected close/)
+    await assert.rejects(() => hub.syncAccount(account.id, { reason: 'poll' }), /Unexpected close/)
+    const rawDegraded = hub.store.getAccount(account.id)
+    const kaDegraded = hub.getKeepAliveStatus().accounts.find((a) => a.id === account.id).keepAlive
+    assert.equal(rawDegraded.lastSyncStatus, 'error')
+    assert.equal(kaDegraded.state, 'degraded')
+    assert.equal(kaDegraded.autoRecoveryActive, true)
+
+    // 5. Explicit reconnectAccount heals immediately once server is reachable
+    mode = 'ok'
+    const recon = await hub.reconnectAccount(account.id, { sync: true })
+    assert.equal(recon.ok, true)
+    assert.equal(recon.account.keepAlive.state, 'connected')
+    assert.equal(recon.account.lastSyncStatus, 'ok')
+
+    // 6. Auth failure enters 'auth_error' and halts auto-recovery retries (no account lockout spam)
+    mode = 'auth-fail'
+    const callsBeforeAuth = syncCalls
+    await assert.rejects(() => hub.syncAccount(account.id, { reason: 'poll' }), /Invalid credentials/)
+    const kaAuth = hub.getKeepAliveStatus().accounts.find((a) => a.id === account.id).keepAlive
+    assert.equal(kaAuth.state, 'auth_error')
+    assert.equal(kaAuth.autoRecoveryActive, false)
+    assert.equal(kaAuth.nextRetryAt, null)
+    await new Promise((r) => setTimeout(r, 350))
+    assert.equal(syncCalls, callsBeforeAuth + 1, 'auth_error must not spam background retries')
+  } finally {
     await hub.dispose()
     await rm(dir, { recursive: true, force: true })
   }

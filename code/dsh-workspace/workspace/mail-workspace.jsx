@@ -17,6 +17,7 @@ import { AccountModal, ExportNoteModal } from './mail-modals.jsx'
 import { MailComposer, MailThreadReader } from './mail-reader.jsx'
 import {
   connectMailStream,
+  formatAccountStatusTooltip,
   formatAddrShort,
   formatMailDate,
   getCachedMailBootstrap,
@@ -169,6 +170,8 @@ export function MailWorkspace({
   const [listW, setListW] = useState(() => readNum(LIST_W_KEY, 336, 250, 520))
   const [resizing, setResizing] = useState(false)
   const [syncingAll, setSyncingAll] = useState(false)
+  const [reconnectingIds, setReconnectingIds] = useState(() => new Set())
+  const [retryTick, setRetryTick] = useState(0)
   const [toast, setToast] = useState('')
 
   const activeThreadSessionId = useMemo(() => {
@@ -311,7 +314,17 @@ export function MailWorkspace({
         since: data.seq || 0,
         onEvent(ev) {
           if (!alive) return
-          if (ev.type === 'account.updated' || ev.type === 'account.oauth.completed' || ev.type === 'sync.completed' || ev.type === 'sync.error' || ev.type === 'sync.started') {
+          if (ev.type === 'account.health' && ev.account) {
+            setBootstrap((prev) => {
+              if (!prev?.accounts) return prev
+              const nextAccounts = prev.accounts.map((a) => (a.id === ev.account.id ? ev.account : a))
+              return { ...prev, accounts: nextAccounts }
+            })
+            patchCachedMailBootstrap((prev) => {
+              if (!prev?.accounts) return prev
+              return { ...prev, accounts: prev.accounts.map((a) => (a.id === ev.account.id ? ev.account : a)) }
+            })
+          } else if (ev.type === 'account.updated' || ev.type === 'account.oauth.completed' || ev.type === 'sync.completed' || ev.type === 'sync.error' || ev.type === 'sync.started') {
             void loadBootstrap(true)
             if (ev.type === 'sync.completed') {
               void loadThreads()
@@ -353,6 +366,46 @@ export function MailWorkspace({
       disconnect?.()
     }
   }, [loadBootstrap, loadThreads, showToast])
+
+  // Browser online / tab-visibility wake-up -> proactively verify & heal IMAP keep-alive sessions
+  useEffect(() => {
+    let hiddenAt = 0
+    const onOnline = () => {
+      void mailRpc('keepalive.wake', { reason: 'browser-online' })
+        .then(() => loadBootstrap(true))
+        .catch(() => {})
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        hiddenAt = Date.now()
+      } else if (document.visibilityState === 'visible') {
+        const awayMs = hiddenAt ? Date.now() - hiddenAt : 0
+        hiddenAt = 0
+        if (awayMs >= 45_000) {
+          void mailRpc('keepalive.wake', { reason: 'tab-visible' })
+            .then(() => loadBootstrap(true))
+            .catch(() => {})
+        }
+      }
+    }
+    window.addEventListener('online', onOnline)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      window.removeEventListener('online', onOnline)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [loadBootstrap])
+
+  // Keep retry countdown text fresh only while at least one account is actively auto-recovering
+  const hasScheduledRetry = useMemo(
+    () => (bootstrap?.accounts || []).some((a) => a.keepAlive?.nextRetryAt && a.keepAlive.nextRetryAt > Date.now()),
+    [bootstrap?.accounts, retryTick],
+  )
+  useEffect(() => {
+    if (!hasScheduledRetry) return
+    const timer = setInterval(() => setRetryTick((t) => t + 1), 3000)
+    return () => clearInterval(timer)
+  }, [hasScheduledRetry])
 
   // Reload thread list whenever nav/query/filter changes
   useEffect(() => {
@@ -430,6 +483,38 @@ export function MailWorkspace({
   function toggleChat() {
     if (chatLayout.open) chatWinRef.current?.close()
     else chatWinRef.current?.open()
+  }
+
+  async function handleReconnectAccount(accountId) {
+    if (!accountId || reconnectingIds.has(accountId)) return
+    setReconnectingIds((prev) => new Set(prev).add(accountId))
+    try {
+      const res = await mailRpc('account.reconnect', { accountId, sync: true })
+      if (res?.account) {
+        setBootstrap((prev) =>
+          prev?.accounts
+            ? { ...prev, accounts: prev.accounts.map((a) => (a.id === res.account.id ? res.account : a)) }
+            : prev,
+        )
+        patchCachedMailBootstrap((prev) =>
+          prev?.accounts
+            ? { ...prev, accounts: prev.accounts.map((a) => (a.id === res.account.id ? res.account : a)) }
+            : prev,
+        )
+      }
+      await loadBootstrap(true)
+      await loadThreads()
+      showToast('✓ 邮箱连接已恢复并重新激活保活')
+    } catch (err) {
+      await loadBootstrap(true)
+      showToast(`重连失败：${err?.message || err}`)
+    } finally {
+      setReconnectingIds((prev) => {
+        const next = new Set(prev)
+        next.delete(accountId)
+        return next
+      })
+    }
   }
 
   async function handleSyncAll() {
@@ -781,13 +866,31 @@ export function MailWorkspace({
 
               {accounts.map((acc) => {
                 const isOpen = expandedAccounts[acc.id] !== false
-                const statusClass = acc.syncing
+                const ka = acc.keepAlive || {}
+                const isManualReconnecting = reconnectingIds.has(acc.id)
+                const isBusy = acc.syncing || isManualReconnecting || ka.state === 'connecting'
+                const isReconnecting = !isBusy && (ka.state === 'reconnecting' || acc.lastSyncStatus === 'reconnecting')
+                const isAuthError = ka.state === 'auth_error'
+                const isError =
+                  !isBusy &&
+                  !isReconnecting &&
+                  (isAuthError || ka.state === 'degraded' || acc.lastSyncStatus === 'error')
+                const isOk = !isBusy && !isReconnecting && !isError && (ka.state === 'connected' || acc.lastSyncStatus === 'ok')
+                const statusClass = isBusy
                   ? 'is-syncing'
-                  : acc.lastSyncStatus === 'ok'
-                    ? 'is-ok'
-                    : acc.lastSyncStatus === 'error'
+                  : isReconnecting
+                    ? 'is-reconnecting'
+                    : isError
                       ? 'is-error'
-                      : 'is-idle'
+                      : isOk
+                        ? 'is-ok'
+                        : 'is-idle'
+                const statusTooltip = formatAccountStatusTooltip(acc)
+                const retryWaitSec =
+                  ka.nextRetryAt && ka.nextRetryAt > Date.now()
+                    ? Math.max(1, Math.ceil((ka.nextRetryAt - Date.now()) / 1000))
+                    : 0
+                const errorText = acc.lastError || ka.lastError || ''
                 return (
                   <div key={acc.id} className="mail-acc-block">
                     <div className="mail-acc-head">
@@ -797,12 +900,12 @@ export function MailWorkspace({
                         onClick={() =>
                           setExpandedAccounts((prev) => ({ ...prev, [acc.id]: !isOpen }))
                         }
-                        title={`${acc.name} <${acc.email}>`}
+                        title={`${acc.name} <${acc.email}>\n${statusTooltip}`}
                       >
                         <span aria-hidden="true">{isOpen ? '▾' : '▸'}</span>
                         <span className="mail-acc-dot" style={{ background: acc.color || '#2563eb' }} />
                         <span className="mail-acc-title">{acc.name}</span>
-                        <span className={`mail-acc-status ${statusClass}`} title={`同步状态：${acc.lastSyncStatus}`} />
+                        <span className={`mail-acc-status ${statusClass}`} title={statusTooltip} />
                         {acc.unreadCount > 0 && <span className="mail-nav-badge">{acc.unreadCount}</span>}
                       </button>
                       <button
@@ -816,7 +919,52 @@ export function MailWorkspace({
                       </button>
                     </div>
 
-                    {acc.lastError && <div className="mail-acc-err">{acc.lastError}</div>}
+                    {isReconnecting && (
+                      <div className="mail-acc-reconnecting" role="status">
+                        <span className="mail-acc-notice-text">
+                          自动重连保活中{retryWaitSec > 0 ? ` · ${retryWaitSec}s 后重试` : '…'}
+                        </span>
+                        <button
+                          type="button"
+                          className="mail-acc-inline-btn"
+                          disabled={isManualReconnecting}
+                          onClick={() => handleReconnectAccount(acc.id)}
+                        >
+                          立即重连
+                        </button>
+                      </div>
+                    )}
+
+                    {isError && errorText && (
+                      <div className="mail-acc-err" role="alert">
+                        <div className="mail-acc-err-body">
+                          <span>{errorText}</span>
+                          {ka.autoRecoveryActive && (
+                            <span className="mail-acc-err-sub">
+                              自动保活已开启{retryWaitSec > 0 ? ` · ${retryWaitSec}s 后自动重试` : ' · 持续自动重试中'}
+                            </span>
+                          )}
+                        </div>
+                        {isAuthError ? (
+                          <button
+                            type="button"
+                            className="mail-acc-inline-btn"
+                            onClick={() => setAccountModal({ open: true, account: acc, presetId: acc.presetId })}
+                          >
+                            检查设置
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="mail-acc-inline-btn"
+                            disabled={isManualReconnecting}
+                            onClick={() => handleReconnectAccount(acc.id)}
+                          >
+                            {isManualReconnecting ? '重连中…' : '立即重连'}
+                          </button>
+                        )}
+                      </div>
+                    )}
 
                     {isOpen && (
                       <div className="mail-acc-folders">
