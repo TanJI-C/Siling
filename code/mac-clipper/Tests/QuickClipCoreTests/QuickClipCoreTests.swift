@@ -430,5 +430,99 @@ runTest("RecorderBridgeServer enforces token auth and handles status/start/stop 
     check((stopResult["durationMs"] as? Int) == 1200, "stop RPC returned durationMs")
 }
 
+runTest("DockDragGestureTracker triggers action on short press with minor pointer jitter") {
+    var tracker = DockDragGestureTracker(policy: DockPressDragPolicy(longPressDuration: 0.24, dragDistanceThreshold: 5.0))
+    let start = tracker.beginPress(
+        at: CGPoint(x: 400, y: 300),
+        windowOrigin: CGPoint(x: 360, y: 280),
+        timestamp: 10.00,
+        hasActionTarget: true
+    )
+    check(start == .unchanged, "button press should start pending")
+    check(tracker.phase == .pendingAction, "phase should be pendingAction")
+    check(abs((tracker.remainingLongPressInterval(at: 10.10) ?? -1) - 0.14) < 0.0001, "remaining interval mismatch")
+
+    // Small 3pt hand jitter before threshold must stay pending
+    let jitter = tracker.handleDrag(to: CGPoint(x: 403, y: 300), timestamp: 10.08)
+    check(jitter == .unchanged, "minor jitter should not enter drag")
+    check(tracker.phase == .pendingAction, "phase should remain pendingAction after minor jitter")
+
+    let outcome = tracker.handleRelease(at: CGPoint(x: 403, y: 301), timestamp: 10.12)
+    check(outcome == .triggerShortPressAction, "short press must trigger button action")
+    check(tracker.phase == .idle, "tracker should reset to idle after release")
+    check(tracker.remainingLongPressInterval(at: 10.13) == nil, "idle tracker has no remaining interval")
+}
+
+runTest("DockDragGestureTracker prioritizes dragging after long-press even without moving") {
+    var tracker = DockDragGestureTracker(policy: DockPressDragPolicy(longPressDuration: 0.24, dragDistanceThreshold: 5.0))
+    tracker.beginPress(
+        at: CGPoint(x: 500, y: 400),
+        windowOrigin: CGPoint(x: 450, y: 380),
+        timestamp: 20.00,
+        hasActionTarget: true
+    )
+
+    check(tracker.handleTick(at: CGPoint(x: 500, y: 400), timestamp: 20.20) == .unchanged, "should stay pending before longPressDuration")
+
+    let promoted = tracker.handleTick(at: CGPoint(x: 500, y: 400), timestamp: 20.24)
+    check(promoted == .enteredDrag(windowOrigin: CGPoint(x: 450, y: 380)), "long-press must enter drag mode")
+    check(tracker.phase == .dragging, "phase should be dragging after long-press")
+    check(tracker.remainingLongPressInterval(at: 20.25) == nil, "dragging phase has no remaining interval")
+
+    let moved = tracker.handleDrag(to: CGPoint(x: 580, y: 340), timestamp: 20.30)
+    check(moved == .moved(windowOrigin: CGPoint(x: 530, y: 320)), "drag delta should move window origin 1:1")
+
+    let release = tracker.handleRelease(at: CGPoint(x: 580, y: 340), timestamp: 20.36)
+    check(release == .finishedDrag(windowOrigin: CGPoint(x: 530, y: 320)), "release after drag must finish drag, not click")
+
+    // Long-press released without moving and without an explicit tick must still avoid clicking
+    tracker.beginPress(
+        at: CGPoint(x: 100, y: 100),
+        windowOrigin: CGPoint(x: 80, y: 80),
+        timestamp: 30.00,
+        hasActionTarget: true
+    )
+    let holdOnlyRelease = tracker.handleRelease(at: CGPoint(x: 100, y: 100), timestamp: 30.30)
+    check(holdOnlyRelease == .finishedDrag(windowOrigin: CGPoint(x: 80, y: 80)), "long-press release must not trigger button action")
+}
+
+runTest("DockDragGestureTracker promotes fast drag beyond threshold and supports background drag and cancel") {
+    var tracker = DockDragGestureTracker(policy: DockPressDragPolicy(longPressDuration: 0.24, dragDistanceThreshold: 5.0))
+    tracker.beginPress(
+        at: CGPoint(x: 200, y: 200),
+        windowOrigin: CGPoint(x: 150, y: 170),
+        timestamp: 40.00,
+        hasActionTarget: true
+    )
+
+    // Fast movement exceeding 5pt within 40ms immediately enters drag
+    let fastDrag = tracker.handleDrag(to: CGPoint(x: 208, y: 200), timestamp: 40.04)
+    check(fastDrag == .enteredDrag(windowOrigin: CGPoint(x: 158, y: 170)), "fast movement >= threshold should immediately enter drag")
+    check(tracker.cancel() == CGPoint(x: 150, y: 170), "canceling active drag should return initial window origin")
+    check(tracker.phase == .idle, "cancel should reset phase to idle")
+
+    // Pressing non-interactive dock background enters drag immediately without waiting
+    let bgStart = tracker.beginPress(
+        at: CGPoint(x: 300, y: 300),
+        windowOrigin: CGPoint(x: 260, y: 280),
+        timestamp: 50.00,
+        hasActionTarget: false
+    )
+    check(bgStart == .enteredDrag(windowOrigin: CGPoint(x: 260, y: 280)), "background press should enter drag immediately")
+    let bgMove = tracker.handleDrag(to: CGPoint(x: 310, y: 325), timestamp: 50.02)
+    check(bgMove == .moved(windowOrigin: CGPoint(x: 270, y: 305)), "background drag should track immediately")
+    let bgEnd = tracker.handleRelease(at: CGPoint(x: 310, y: 325), timestamp: 50.05)
+    check(bgEnd == .finishedDrag(windowOrigin: CGPoint(x: 270, y: 305)), "background release should finish drag")
+
+    // Canceling a pending button press returns nil (window never moved)
+    tracker.beginPress(
+        at: CGPoint(x: 10, y: 10),
+        windowOrigin: CGPoint(x: 0, y: 0),
+        timestamp: 60.00,
+        hasActionTarget: true
+    )
+    check(tracker.cancel() == nil, "canceling pending press should not report a restored origin")
+}
+
 print("Swift QuickClipCore tests: \(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)
