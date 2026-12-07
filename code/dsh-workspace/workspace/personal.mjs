@@ -6,11 +6,14 @@ import {
   addDays,
   advanceCycleDate,
   computeDriftMetrics,
+  computeEventSpan,
   computeSubscriptionMetrics,
   CYCLE_LABELS,
   DEFAULT_FX_RATES,
+  detectTimeConflicts,
   diffDays,
   ENERGY_LEVELS,
+  expandCalendarWindow,
   findDuplicateHint,
   GOAL_HORIZONS,
   GOAL_STATUSES,
@@ -24,6 +27,8 @@ import {
   RECURRENCES,
   SUB_CYCLES,
   SUB_STATUSES,
+  timeInShanghai,
+  timeToMinutes,
   todayInShanghai,
 } from './personal-parser.mjs'
 
@@ -45,8 +50,10 @@ const MAX_PROPOSALS = 30
 const VALID_PROPOSAL_OPS = new Set([
   'add_item',
   'update_item',
+  'reschedule_item',
   'complete_item',
   'snooze_item',
+  'delete_item',
   'add_subscription',
   'update_subscription',
   'add_goal',
@@ -58,6 +65,7 @@ const VALID_PROPOSAL_SOURCES = new Set([
   'evening_review',
   'bill_import',
   'drift_check',
+  'calendar_plan',
   'chat',
 ])
 
@@ -145,6 +153,33 @@ async function readJsonOrNull(filePath) {
   }
 }
 
+function parseIsoDateTimeField(raw) {
+  const s = String(raw ?? '').trim()
+  if (!s) return { date: '', time: '' }
+  // If an explicit timezone offset (Z or ±HH:MM / ±HHMM) is present, convert into Asia/Shanghai.
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+    const dt = new Date(s)
+    if (!Number.isNaN(dt.getTime())) {
+      const date = todayInShanghai(dt)
+      const time = timeInShanghai(dt)
+      return { date: isValidDateStr(date) ? date : '', time: sanitizeTime(time) }
+    }
+  }
+  const m = s.match(/^(\d{4}-\d{2}-\d{2})(?:[T\s]([01]\d|2[0-3]):([0-5]\d))?/)
+  if (!m) return { date: '', time: '' }
+  const date = isValidDateStr(m[1]) ? m[1] : ''
+  const time = m[2] && m[3] ? `${m[2]}:${m[3]}` : ''
+  return { date, time }
+}
+
+function formatConflictHint(conflicts) {
+  if (!Array.isArray(conflicts) || !conflicts.length) return ''
+  return conflicts
+    .slice(0, 2)
+    .map((c) => `${c.dueTime}–${c.endTime}「${c.title}」`)
+    .join('、')
+}
+
 function normalizeItemInput(payload = {}, existing = null) {
   const ts = nowIso()
   const kind = ITEM_KINDS.includes(payload.kind) ? payload.kind : existing?.kind || 'todo'
@@ -152,14 +187,91 @@ function normalizeItemInput(payload = {}, existing = null) {
   if (!title) throw Error('事项标题不能为空')
   const status = ITEM_STATUSES.includes(payload.status) ? payload.status : existing?.status || 'open'
   const priority = PRIORITIES.includes(payload.priority) ? payload.priority : existing?.priority || 'normal'
-  const dueDate = payload.dueDate !== undefined ? sanitizeDate(payload.dueDate) : existing?.dueDate || ''
-  const dueTime = payload.dueTime !== undefined ? sanitizeTime(payload.dueTime) : existing?.dueTime || ''
-  const durationMin =
-    payload.durationMin !== undefined
-      ? payload.durationMin === null || payload.durationMin === ''
-        ? null
-        : Math.min(720, Math.max(5, Number(payload.durationMin) || 30))
-      : existing?.durationMin ?? null
+
+  const startParsed = payload.start !== undefined ? parseIsoDateTimeField(payload.start) : null
+  const endParsed = payload.end !== undefined ? parseIsoDateTimeField(payload.end) : null
+
+  const rawDueDate =
+    payload.dueDate !== undefined
+      ? payload.dueDate
+      : payload.date !== undefined
+        ? payload.date
+        : startParsed !== null
+          ? startParsed.date
+          : undefined
+  const dueDate = rawDueDate !== undefined ? sanitizeDate(rawDueDate) : existing?.dueDate || ''
+
+  const explicitAllDay = typeof payload.allDay === 'boolean' ? payload.allDay : null
+  const rawDueTime =
+    payload.dueTime !== undefined
+      ? payload.dueTime
+      : payload.startTime !== undefined
+        ? payload.startTime
+        : startParsed !== null
+          ? startParsed.time
+          : undefined
+  let dueTime =
+    explicitAllDay === true
+      ? ''
+      : rawDueTime !== undefined
+        ? sanitizeTime(rawDueTime)
+        : existing?.dueTime || ''
+  if (!dueDate) dueTime = ''
+
+  const rawEndTime =
+    payload.endTime !== undefined
+      ? sanitizeTime(payload.endTime)
+      : endParsed?.time
+        ? sanitizeTime(endParsed.time)
+        : ''
+
+  let durationMin
+  if (!dueTime) {
+    durationMin = null
+  } else if (payload.durationMin !== undefined) {
+    durationMin =
+      payload.durationMin === null || payload.durationMin === ''
+        ? kind === 'event'
+          ? 60
+          : null
+        : Math.min(720, Math.max(5, Math.round(Number(payload.durationMin) || 60)))
+  } else if (rawEndTime) {
+    const sMin = timeToMinutes(dueTime)
+    const eMin = timeToMinutes(rawEndTime)
+    const daySpan =
+      endParsed?.date && dueDate && endParsed.date > dueDate
+        ? Math.max(0, diffDays(dueDate, endParsed.date) || 0)
+        : 0
+    let diff = sMin !== null && eMin !== null ? daySpan * 1440 + eMin - sMin : 0
+    // Allow concise overnight endTime (e.g. 23:00 -> 01:00) when within 12h cap
+    if (diff <= 0 && daySpan === 0 && sMin !== null && eMin !== null) {
+      const overnight = eMin + 1440 - sMin
+      if (overnight >= 5 && overnight <= 720) diff = overnight
+    }
+    if (diff < 5) {
+      throw Error('结束时间必须晚于开始时间（或跨越午夜不超过 12 小时）')
+    }
+    durationMin = Math.min(720, diff)
+  } else {
+    durationMin = existing?.durationMin ?? (kind === 'event' ? 60 : null)
+  }
+
+  const rawEndDate =
+    payload.endDate !== undefined
+      ? payload.endDate
+      : endParsed !== null && !endParsed.time
+        ? endParsed.date
+        : undefined
+  let endDate =
+    rawEndDate !== undefined
+      ? sanitizeDate(rawEndDate)
+      : dueDate === existing?.dueDate
+        ? existing?.endDate || ''
+        : ''
+  if (!dueDate || !endDate || endDate <= dueDate || dueTime) endDate = ''
+
+  const allDay = !dueTime
+  const location = payload.location !== undefined ? clampStr(payload.location, 120) : existing?.location || ''
   const recurrence = RECURRENCES.includes(payload.recurrence) ? payload.recurrence : existing?.recurrence || 'none'
   const reminderDays =
     payload.reminderDays !== undefined
@@ -192,8 +304,11 @@ function normalizeItemInput(payload = {}, existing = null) {
     focusToday: status === 'done' || status === 'archived' ? false : focusToday,
     priority,
     dueDate,
+    endDate,
     dueTime,
     durationMin,
+    allDay,
+    location,
     person,
     direction,
     recurrence,
@@ -288,9 +403,27 @@ function buildTodayView(state, subMetrics, driftMetrics, today) {
   const openItems = state.items.filter((i) => i.status === 'open' || i.status === 'inbox')
   const inboxItems = state.items.filter((i) => i.status === 'inbox')
 
-  const todayEvents = openItems
-    .filter((i) => i.kind === 'event' && i.dueDate === today)
-    .sort((a, b) => (a.dueTime || '99:99').localeCompare(b.dueTime || '99:99'))
+  const todayCal = expandCalendarWindow({
+    items: state.items,
+    from: today,
+    to: today,
+    includeKinds: ['event'],
+    includeDone: false,
+    includeSubscriptions: false,
+    includeRecurringPreview: true,
+  })
+  const itemsById = new Map(state.items.map((i) => [i.id, i]))
+  const seenTodayEv = new Set()
+  const todayEvents = []
+  for (const ev of todayCal.events) {
+    if (seenTodayEv.has(ev.sourceItemId)) continue
+    seenTodayEv.add(ev.sourceItemId)
+    const raw = itemsById.get(ev.sourceItemId)
+    if (raw) {
+      todayEvents.push({ ...raw, endTime: ev.endTime || '' })
+    }
+  }
+  todayEvents.sort((a, b) => (a.dueTime || '00:00').localeCompare(b.dueTime || '00:00'))
 
   const focusItems = openItems
     .filter((i) => i.kind !== 'event' && (i.focusToday || i.dueDate === today || (i.dueDate && i.dueDate < today)))
@@ -684,6 +817,11 @@ export class PersonalStore {
       let spawned = null
       if (nextStatus === 'done' && current.recurrence && current.recurrence !== 'none' && !current.nextGeneratedId) {
         const nextDue = advanceCycleDate(current.dueDate, current.recurrence, this.today())
+        const spanDays =
+          current.dueDate && current.endDate && current.endDate > current.dueDate
+            ? Math.max(0, diffDays(current.dueDate, current.endDate) || 0)
+            : 0
+        const nextEndDate = spanDays > 0 && nextDue ? addDays(nextDue, spanDays) : ''
         spawned = normalizeItemInput(
           {
             kind: current.kind,
@@ -693,8 +831,11 @@ export class PersonalStore {
             focusToday: false,
             priority: current.priority,
             dueDate: nextDue,
+            endDate: nextEndDate,
             dueTime: current.dueTime,
             durationMin: current.durationMin,
+            allDay: current.allDay,
+            location: current.location,
             person: current.person,
             direction: current.direction,
             recurrence: current.recurrence,
@@ -736,9 +877,15 @@ export class PersonalStore {
       } else {
         throw Error('无效的顺延日期')
       }
+      const spanDays =
+        current.allDay && current.dueDate && current.endDate && current.endDate > current.dueDate
+          ? Math.max(0, diffDays(current.dueDate, current.endDate) || 0)
+          : 0
+      const nextEndDate = nextDate && spanDays > 0 ? addDays(nextDate, spanDays) : ''
       const updated = normalizeItemInput(
         {
           dueDate: nextDate,
+          endDate: nextEndDate,
           status: nextStatus,
           focusToday: nextDate === today ? current.focusToday : false,
         },
@@ -935,6 +1082,73 @@ export class PersonalStore {
     return { items, subscriptions, goals }
   }
 
+  async queryCalendar({
+    from,
+    to,
+    includeKinds = null,
+    includeAllKinds = true,
+    includeDone = false,
+    includeSubscriptions = true,
+    includeRecurringPreview = true,
+  } = {}) {
+    await this.ensureFresh()
+    const today = this.today()
+    const safeFrom = sanitizeDate(from) || addDays(today, -1)
+    const safeTo = sanitizeDate(to) && sanitizeDate(to) >= safeFrom ? sanitizeDate(to) : addDays(safeFrom, 14)
+    const kinds =
+      Array.isArray(includeKinds) && includeKinds.length
+        ? includeKinds.filter((k) => ITEM_KINDS.includes(k))
+        : includeAllKinds === false
+          ? ['event']
+          : null
+    const win = expandCalendarWindow({
+      items: this.state.items,
+      subscriptions: this.state.subscriptions,
+      from: safeFrom,
+      to: safeTo,
+      includeKinds: kinds,
+      includeDone: Boolean(includeDone),
+      includeSubscriptions: Boolean(includeSubscriptions),
+      includeRecurringPreview: includeRecurringPreview !== false,
+    })
+    return { today, ...win }
+  }
+
+  scheduleEvent(payload = {}) {
+    return this._serialize(async () => {
+      await this.ensureFresh()
+      if (this.state.items.length >= MAX_ITEMS) throw Error(`事项数量已达上限（${MAX_ITEMS}）`)
+      const today = this.today()
+      const merged = {
+        ...payload,
+        kind: ITEM_KINDS.includes(payload.kind) ? payload.kind : 'event',
+        status: ITEM_STATUSES.includes(payload.status) ? payload.status : 'open',
+      }
+      const startParsed = merged.start !== undefined ? parseIsoDateTimeField(merged.start) : null
+      const hasDate = sanitizeDate(merged.dueDate || merged.date || startParsed?.date || '')
+      const hasTime = sanitizeTime(merged.dueTime || merged.startTime || startParsed?.time || '')
+      if (!hasDate) {
+        if (hasTime) merged.dueDate = today
+        else throw Error('日程必须包含有效日期（YYYY-MM-DD）')
+      }
+      const event = normalizeItemInput(merged, null)
+      const openTitles = this.state.items
+        .filter((i) => i.status === 'open' || i.status === 'inbox')
+        .map((i) => i.title)
+      const duplicateHint = findDuplicateHint(event.title, openTitles)
+      const conflicts = detectTimeConflicts(event, this.state.items)
+      this.state.items.unshift(event)
+      await this._persist()
+      return {
+        event,
+        span: computeEventSpan(event),
+        conflicts,
+        duplicateHint,
+        snapshot: await this.snapshot(),
+      }
+    })
+  }
+
   addProposal({ title, summary = '', source = 'chat', actions = [] } = {}) {
     return this._serialize(async () => {
       await this.ensureFresh()
@@ -953,14 +1167,43 @@ export class PersonalStore {
         if (!raw || typeof raw !== 'object' || !VALID_PROPOSAL_OPS.has(raw.op)) continue
         const payload = raw.payload && typeof raw.payload === 'object' ? { ...raw.payload } : {}
         let duplicateHint = ''
+        let conflictHint = ''
         if (raw.op === 'add_item' && payload.title) {
           duplicateHint = findDuplicateHint(payload.title, existingItemTitles)
+          try {
+            const preview = normalizeItemInput(payload, null)
+            conflictHint = formatConflictHint(detectTimeConflicts(preview, this.state.items))
+          } catch {
+            // ignore validation preview issues until apply
+          }
+        } else if ((raw.op === 'update_item' || raw.op === 'reschedule_item') && payload.id) {
+          const target = this.state.items.find((x) => x.id === payload.id)
+          if (target) {
+            try {
+              const preview = normalizeItemInput(payload, target)
+              conflictHint = formatConflictHint(detectTimeConflicts(preview, this.state.items, target.id))
+            } catch {
+              // ignore preview errors
+            }
+          }
         } else if (raw.op === 'add_subscription' && payload.name) {
           duplicateHint = findDuplicateHint(payload.name, existingSubNames)
         }
-        const label =
-          clampStr(raw.label, 200) ||
-          clampStr(payload.title || payload.name || payload.note || raw.op, 200)
+
+        let fallbackLabel = payload.title || payload.name || payload.note || raw.op
+        if ((raw.op === 'reschedule_item' || raw.op === 'delete_item') && payload.id) {
+          const target = this.state.items.find((x) => x.id === payload.id)
+          if (target) {
+            if (raw.op === 'reschedule_item') {
+              const nextDate = sanitizeDate(payload.dueDate || payload.date || parseIsoDateTimeField(payload.start).date) || target.dueDate
+              const nextTime = payload.allDay ? '全天' : sanitizeTime(payload.dueTime || payload.startTime || parseIsoDateTimeField(payload.start).time) || target.dueTime || '全天'
+              fallbackLabel = `${target.title} → ${nextDate} ${nextTime}`.trim()
+            } else {
+              fallbackLabel = `删除「${target.title}」`
+            }
+          }
+        }
+        const label = clampStr(raw.label, 200) || clampStr(fallbackLabel, 200)
         normalizedActions.push({
           id: 'pm-act-' + randomUUID(),
           op: raw.op,
@@ -968,6 +1211,7 @@ export class PersonalStore {
           reason: clampStr(raw.reason, 240),
           payload,
           duplicateHint,
+          conflictHint,
           applied: false,
           createdId: '',
         })
@@ -1012,7 +1256,7 @@ export class PersonalStore {
             this.state.items.unshift(item)
             act.applied = true
             act.createdId = item.id
-            applied.push({ actionId: act.id, op: act.op, id: item.id, title: item.title })
+            applied.push({ actionId: act.id, op: act.op, id: item.id, title: item.title, dueDate: item.dueDate })
           } else if (act.op === 'update_item') {
             const idx = this.state.items.findIndex((x) => x.id === act.payload.id)
             if (idx < 0) throw Error('找不到要更新的事项 ' + act.payload.id)
@@ -1020,7 +1264,30 @@ export class PersonalStore {
             this.state.items[idx] = updated
             act.applied = true
             act.createdId = updated.id
-            applied.push({ actionId: act.id, op: act.op, id: updated.id, title: updated.title })
+            applied.push({ actionId: act.id, op: act.op, id: updated.id, title: updated.title, dueDate: updated.dueDate })
+          } else if (act.op === 'reschedule_item') {
+            const idx = this.state.items.findIndex((x) => x.id === act.payload.id)
+            if (idx < 0) throw Error('找不到要改期的事项 ' + act.payload.id)
+            const prev = this.state.items[idx]
+            const updated = normalizeItemInput(
+              {
+                ...act.payload,
+                status: prev.status === 'inbox' ? 'open' : prev.status,
+              },
+              prev,
+            )
+            this.state.items[idx] = updated
+            act.applied = true
+            act.createdId = updated.id
+            applied.push({ actionId: act.id, op: act.op, id: updated.id, title: updated.title, dueDate: updated.dueDate })
+          } else if (act.op === 'delete_item') {
+            const idx = this.state.items.findIndex((x) => x.id === act.payload.id)
+            if (idx < 0) throw Error('找不到要删除的事项 ' + act.payload.id)
+            const removed = this.state.items[idx]
+            this.state.items.splice(idx, 1)
+            act.applied = true
+            act.createdId = removed.id
+            applied.push({ actionId: act.id, op: act.op, id: removed.id, title: removed.title })
           } else if (act.op === 'complete_item') {
             const idx = this.state.items.findIndex((x) => x.id === act.payload.id)
             if (idx < 0) throw Error('找不到要完成的事项 ' + act.payload.id)
@@ -1032,16 +1299,22 @@ export class PersonalStore {
           } else if (act.op === 'snooze_item') {
             const idx = this.state.items.findIndex((x) => x.id === act.payload.id)
             if (idx < 0) throw Error('找不到要顺延的事项 ' + act.payload.id)
+            const prev = this.state.items[idx]
             const target = act.payload.dueDate || addDays(today, 1)
             const nextDate = target === 'tomorrow' ? addDays(today, 1) : target === 'next_week' ? addDays(today, 7) : target
+            const spanDays =
+              prev.allDay && prev.dueDate && prev.endDate && prev.endDate > prev.dueDate
+                ? Math.max(0, diffDays(prev.dueDate, prev.endDate) || 0)
+                : 0
+            const nextEndDate = nextDate && spanDays > 0 ? addDays(nextDate, spanDays) : ''
             const updated = normalizeItemInput(
-              { dueDate: nextDate, focusToday: nextDate === today ? this.state.items[idx].focusToday : false },
-              this.state.items[idx],
+              { dueDate: nextDate, endDate: nextEndDate, focusToday: nextDate === today ? prev.focusToday : false },
+              prev,
             )
             this.state.items[idx] = updated
             act.applied = true
             act.createdId = updated.id
-            applied.push({ actionId: act.id, op: act.op, id: updated.id, title: updated.title })
+            applied.push({ actionId: act.id, op: act.op, id: updated.id, title: updated.title, dueDate: updated.dueDate })
           } else if (act.op === 'add_subscription') {
             const sub = normalizeSubscriptionInput(act.payload, null, today)
             this.state.subscriptions.unshift(sub)
@@ -1082,8 +1355,13 @@ export class PersonalStore {
         }
       }
 
-      proposal.status = applied.length > 0 ? 'applied' : 'dismissed'
-      proposal.appliedAt = nowIso()
+      if (applied.length > 0) {
+        proposal.status = 'applied'
+        proposal.appliedAt = nowIso()
+      } else if (errors.length === 0) {
+        proposal.status = 'dismissed'
+        proposal.appliedAt = nowIso()
+      }
       await this._persist()
       return { applied, errors, snapshot: await this.snapshot() }
     })
@@ -1103,6 +1381,15 @@ export class PersonalStore {
 }
 
 function compactContextForAgent(snap) {
+  const calendarWin = expandCalendarWindow({
+    items: snap.items,
+    subscriptions: snap.subscriptions,
+    from: snap.today,
+    to: addDays(snap.today, 13),
+    includeDone: false,
+    includeSubscriptions: false,
+    includeRecurringPreview: true,
+  })
   return {
     today: snap.today,
     summary: {
@@ -1117,14 +1404,38 @@ function compactContextForAgent(snap) {
       focusRatio7d: `${snap.driftMetrics.focusRatio}%`,
       choreRatio7d: `${snap.driftMetrics.choreRatio}%`,
       driftingGoals: snap.driftMetrics.driftingCount,
+      upcomingCalendarCount14d: calendarWin.events.length,
+      calendarConflictCount14d: calendarWin.conflicts.length,
     },
     todayCheckin: snap.todayView.todayCheckin,
     todayEvents: snap.todayView.todayEvents.slice(0, 12).map((e) => ({
       id: e.id,
+      dueDate: e.dueDate,
+      endDate: e.endDate || '',
       time: e.dueTime,
+      endTime: e.endTime || '',
+      durationMin: e.durationMin ?? null,
+      allDay: Boolean(e.allDay || !e.dueTime),
+      location: e.location || '',
       title: e.title,
       goalId: e.goalId,
     })),
+    upcomingCalendar14d: calendarWin.events.slice(0, 36).map((e) => ({
+      id: e.sourceItemId,
+      kind: e.kind,
+      title: e.title,
+      dueDate: e.dueDate,
+      endDate: e.endDate || '',
+      dueTime: e.dueTime,
+      endTime: e.endTime,
+      durationMin: e.durationMin,
+      allDay: e.allDay,
+      location: e.location,
+      recurrence: e.recurrence,
+      isRecurringPreview: e.isRecurringPreview || undefined,
+      goalId: e.goalId,
+    })),
+    calendarConflicts14d: calendarWin.conflicts.slice(0, 12),
     focusAndDueToday: snap.todayView.focusItems.slice(0, 16).map((i) => ({
       id: i.id,
       kind: i.kind,
@@ -1223,6 +1534,8 @@ export function registerPersonal(ctx, papers, belongs, scope, options = {}) {
         if (q.op === 'quickCapture') {
           return json(await store.quickCapture(q.text || '', q.overrides || {}))
         }
+        if (q.op === 'calendar') return json(await store.queryCalendar(q))
+        if (q.op === 'scheduleEvent') return json(await store.scheduleEvent(q.event || q))
         if (q.op === 'addItem') return json(await store.addItem(q.item || q))
         if (q.op === 'updateItem') return json(await store.updateItem(q.id, q.patch || q))
         if (q.op === 'toggleDone') return json(await store.toggleDone(q.id))
@@ -1272,7 +1585,7 @@ export function registerPersonal(ctx, papers, belongs, scope, options = {}) {
       name: 'snapshot',
       module: 'personal',
       mutating: false,
-      description: '读取今日日程、聚焦待办、收件箱、承诺/等待雷达、近期续费、目标停滞天数与近 7 天精力节律',
+      description: '读取今日日程、聚焦待办、收件箱、承诺/等待雷达、近期续费、目标停滞天数、近 7 天精力节律与未来 14 天日历摘要',
       params: '{}',
     },
     {
@@ -1283,12 +1596,27 @@ export function registerPersonal(ctx, papers, belongs, scope, options = {}) {
       params: '{ query }',
     },
     {
+      name: 'calendar',
+      module: 'personal',
+      mutating: false,
+      description: '查询指定日期区间的日历排期、周期实例、时间冲突与每日空闲/忙碌时段',
+      params: '{ from?, to?, includeAllKinds?, includeDone?, includeSubscriptions? }',
+    },
+    {
+      name: 'schedule',
+      module: 'personal',
+      mutating: true,
+      humanGated: false,
+      description: '在个人管家日历表上直接新增一条明确要求安排的结构化日程（自动同步 UI 并返回冲突检测）',
+      params: '{ title, dueDate|date|start, endDate?, dueTime|startTime?, endTime|end?, durationMin?, allDay?, location?, person?, recurrence?, goalId?, kind?, priority?, notes? } | { event: {...} }',
+    },
+    {
       name: 'capture',
       module: 'personal',
       mutating: true,
       humanGated: false,
-      description: '单条明确要求记录的随手记/待办/日程/承诺/订阅直接快录',
-      params: '{ text, overrides?: { kind?, dueDate?, startDate?, priority?, person?, goalId? } }',
+      description: '单条明确要求记录的自然语言随手记/待办/日程/承诺/订阅直接快录',
+      params: '{ text, overrides?: { kind?, dueDate?, endDate?, dueTime?, durationMin?, allDay?, location?, startDate?, priority?, person?, goalId? } }',
     },
     {
       name: 'log_checkin',
@@ -1303,8 +1631,8 @@ export function registerPersonal(ctx, papers, belongs, scope, options = {}) {
       module: 'personal',
       mutating: true,
       humanGated: true,
-      description: '提交批量拆解、晨晚规划、收件箱整理、账单录入、顺延或防偏航调整提案卡片供界面勾选确认',
-      params: '{ title, summary?, source: "triage"|"morning_plan"|"evening_review"|"bill_import"|"drift_check"|"chat", actions: [{ op: "add_item"|"update_item"|"complete_item"|"snooze_item"|"add_subscription"|"update_subscription"|"add_goal"|"log_checkin", label?, reason?, payload: {} }] }',
+      description: '提交批量拆解、晨晚规划、日历改期/冲突重排/删除、收件箱整理、账单录入、顺延或防偏航调整提案卡片供界面勾选确认',
+      params: '{ title, summary?, source: "triage"|"morning_plan"|"evening_review"|"bill_import"|"drift_check"|"calendar_plan"|"chat", actions: [{ op: "add_item"|"update_item"|"reschedule_item"|"complete_item"|"snooze_item"|"delete_item"|"add_subscription"|"update_subscription"|"add_goal"|"log_checkin", label?, reason?, payload: {} }] }',
     },
   ])
 
@@ -1317,14 +1645,59 @@ export function registerPersonal(ctx, papers, belongs, scope, options = {}) {
       await store.ensureFresh()
       return store.search(args.query || '')
     }
+    if (args.action === 'calendar') {
+      return await store.queryCalendar({
+        from: args.from,
+        to: args.to,
+        includeAllKinds: args.includeAllKinds,
+        includeDone: args.includeDone,
+        includeSubscriptions: args.includeSubscriptions,
+      })
+    }
+    if (args.action === 'schedule') {
+      const payload = args.event && typeof args.event === 'object' ? { ...args.event } : { ...args }
+      delete payload.action
+      delete payload.event
+      const res = await store.scheduleEvent(payload)
+      notifyPersonalHub('schedule', res.event.id)
+      return {
+        status: '已加入日历',
+        id: res.event.id,
+        kind: res.event.kind,
+        title: res.event.title,
+        dueDate: res.event.dueDate,
+        endDate: res.event.endDate,
+        dueTime: res.event.dueTime,
+        endTime: res.span?.endTime || '',
+        durationMin: res.event.durationMin,
+        allDay: res.event.allDay,
+        location: res.event.location,
+        recurrence: res.event.recurrence,
+        duplicateHint: res.duplicateHint,
+        conflicts: res.conflicts,
+      }
+    }
     if (args.action === 'capture') {
       const res = await store.quickCapture(args.text || '', args.overrides || {})
       notifyPersonalHub('capture', res.created.id)
+      const span = res.recordType === 'item' ? computeEventSpan(res.created) : null
+      const conflicts =
+        res.recordType === 'item'
+          ? detectTimeConflicts(res.created, store.state.items, res.created.id)
+          : []
       return {
         status: '已记入',
         recordType: res.recordType,
         id: res.created.id,
         title: res.recordType === 'subscription' ? res.created.name : res.created.title,
+        dueDate: res.created.dueDate || '',
+        endDate: res.created.endDate || '',
+        dueTime: res.created.dueTime || '',
+        endTime: span?.endTime || '',
+        durationMin: res.created.durationMin ?? null,
+        allDay: res.created.allDay,
+        location: res.created.location || '',
+        conflicts,
         signals: res.parsed.signals,
       }
     }
@@ -1356,6 +1729,9 @@ export function registerPersonal(ctx, papers, belongs, scope, options = {}) {
         duplicates: res.proposal.actions
           .filter((a) => a.duplicateHint)
           .map((a) => ({ label: a.label, duplicateHint: a.duplicateHint })),
+        conflicts: res.proposal.actions
+          .filter((a) => a.conflictHint)
+          .map((a) => ({ label: a.label, conflictHint: a.conflictHint })),
       }
     }
     throw Error(`未知个人管家动作: ${String(args.action)}`)
@@ -1364,24 +1740,50 @@ export function registerPersonal(ctx, papers, belongs, scope, options = {}) {
   ctx.tools.register({
     name: 'personal_manager',
     description:
-      'Read personal records via snapshot/search; capture appends one explicitly requested item; log_checkin records explicitly provided daily energy level (high/medium/low). propose submits structured batch changes/edits/plans for GUI confirmation.',
+      'Operate the Personal Manager state and interactive schedule calendar. Use snapshot/search/calendar to inspect tasks, events, free slots, and time conflicts; use schedule to directly add one explicitly requested calendar event (with date/time/duration/location/recurrence), capture for one natural-language item, or log_checkin for explicitly provided daily energy; use propose (including add_item, update_item, reschedule_item, delete_item, etc.) for batches, modifications, rescheduling, or deletions requiring GUI confirmation.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['snapshot', 'search', 'capture', 'log_checkin', 'propose'] },
+        action: { type: 'string', enum: ['snapshot', 'search', 'calendar', 'schedule', 'capture', 'log_checkin', 'propose'] },
         query: { type: 'string' },
+        from: { type: 'string', description: 'Calendar query start date (YYYY-MM-DD)' },
+        to: { type: 'string', description: 'Calendar query end date (YYYY-MM-DD)' },
+        includeAllKinds: { type: 'boolean' },
+        includeDone: { type: 'boolean' },
+        includeSubscriptions: { type: 'boolean' },
         text: { type: 'string' },
         overrides: { type: 'object' },
-        date: { type: 'string' },
         energy: { type: 'string', enum: ['high', 'medium', 'low'] },
         note: { type: 'string' },
+        event: {
+          type: 'object',
+          description:
+            'Structured calendar event payload for action="schedule": { title, dueDate|date|start, endDate, dueTime|startTime, endTime|end, durationMin, allDay, location, person, recurrence, goalId, priority, notes, kind }',
+        },
         title: { type: 'string' },
+        dueDate: { type: 'string' },
+        date: { type: 'string' },
+        endDate: { type: 'string' },
+        dueTime: { type: 'string' },
+        startTime: { type: 'string' },
+        endTime: { type: 'string' },
+        start: { type: 'string' },
+        end: { type: 'string' },
+        durationMin: { type: 'number' },
+        allDay: { type: 'boolean' },
+        location: { type: 'string' },
+        person: { type: 'string' },
+        recurrence: { type: 'string', enum: RECURRENCES },
+        goalId: { type: 'string' },
+        kind: { type: 'string', enum: ITEM_KINDS },
+        priority: { type: 'string', enum: PRIORITIES },
+        notes: { type: 'string' },
         summary: { type: 'string' },
         source: {
           type: 'string',
-          enum: ['triage', 'morning_plan', 'evening_review', 'bill_import', 'drift_check', 'chat'],
+          enum: ['triage', 'morning_plan', 'evening_review', 'bill_import', 'drift_check', 'calendar_plan', 'chat'],
         },
         actions: {
           type: 'array',
@@ -1395,8 +1797,10 @@ export function registerPersonal(ctx, papers, belongs, scope, options = {}) {
                 enum: [
                   'add_item',
                   'update_item',
+                  'reschedule_item',
                   'complete_item',
                   'snooze_item',
+                  'delete_item',
                   'add_subscription',
                   'update_subscription',
                   'add_goal',

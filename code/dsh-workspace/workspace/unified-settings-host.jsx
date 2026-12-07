@@ -55,9 +55,19 @@ function readThemeSnapshot(ctx) {
   return null
 }
 
+function hasRemoteConnectionSection(ctx) {
+  try {
+    const entries = ctx?.slots?.entries?.('settings.section')
+    return Array.isArray(entries) && entries.some((e) => e?.options?.id === 'remote-connection')
+  } catch {
+    return false
+  }
+}
+
 export function UnifiedSettingsHost({
   ctx,
   guest,
+  renderFactorySlot,
   getCurrentWorkspace,
   onOpenAgents,
 }) {
@@ -80,6 +90,10 @@ export function UnifiedSettingsHost({
 
   // DSH native theme snapshot (`light` | `dark` | `system` + fontSizes)
   const [themeState, setThemeState] = useState(() => readThemeSnapshot(ctx))
+  // DSH native `remote-connection` settings section availability (Web Host mode)
+  const [remoteConnectionAvailable, setRemoteConnectionAvailable] = useState(() =>
+    hasRemoteConnectionSection(ctx),
+  )
 
   // macOS Desktop Floating Assistant (`LibraryQuickClip`) state
   const [clipperState, setClipperState] = useState({
@@ -111,6 +125,16 @@ export function UnifiedSettingsHost({
     const off = ctx?.on?.('theme/change', (snap) => {
       if (snap) setThemeState(snap)
     })
+    return () => {
+      if (typeof off === 'function') off()
+    }
+  }, [ctx])
+
+  // Track DSH native `remote-connection` section registration reactively
+  useEffect(() => {
+    const sync = () => setRemoteConnectionAvailable(hasRemoteConnectionSection(ctx))
+    sync()
+    const off = ctx?.slots?.subscribe?.('settings.section', sync)
     return () => {
       if (typeof off === 'function') off()
     }
@@ -536,6 +560,16 @@ export function UnifiedSettingsHost({
     }
   }, [])
 
+  const handleClose = useCallback(() => setOpen(false), [])
+
+  const renderRemoteConnection = useCallback(() => {
+    if (typeof renderFactorySlot !== 'function') return null
+    return renderFactorySlot('settings.section.view', {
+      id: 'remote-connection',
+      close: handleClose,
+    })
+  }, [renderFactorySlot, handleClose])
+
   if (!open) return null
 
   const portalNode = (
@@ -544,7 +578,7 @@ export function UnifiedSettingsHost({
       style={{
         position: 'fixed',
         inset: 0,
-        zIndex: 2000,
+        zIndex: 1000,
         pointerEvents: 'auto',
       }}
     >
@@ -573,6 +607,8 @@ export function UnifiedSettingsHost({
         onBuildClipper={(opts) =>
           runClipperOp({ op: 'build', restart: true, ...(opts || {}) }, '已重新构建并启动桌面悬浮助手')
         }
+        remoteConnectionAvailable={remoteConnectionAvailable}
+        renderRemoteConnection={renderRemoteConnection}
         workspaceSettingsState={wsState}
         onRefreshWorkspaceSettings={refreshWorkspaceSettings}
         onSaveClipConfig={handleSaveClipConfig}
@@ -612,7 +648,7 @@ export function UnifiedSettingsHost({
           openDshSettings(ctx)
         }}
         onRestoreWorkspace={handleRestoreWorkspace}
-        onClose={() => setOpen(false)}
+        onClose={handleClose}
       />
     </div>
   )

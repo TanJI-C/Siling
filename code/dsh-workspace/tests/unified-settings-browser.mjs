@@ -229,7 +229,7 @@ try {
   }
   await page.locator('[data-uaw-workspace]').waitFor({ timeout: 20_000 })
 
-  const GLOBAL_TAB_IDS = ['general', 'desktop', 'runtimes', 'capabilities', 'bridge', 'diag']
+  const GLOBAL_TAB_IDS = ['general', 'desktop', 'remote-connection', 'runtimes', 'capabilities', 'bridge', 'diag']
 
   async function verifyTopbarRightSettingsButton(wsId) {
     const trigger = page.locator(`[data-workspace-settings-trigger="${wsId}"]`)
@@ -298,6 +298,93 @@ try {
     { timeout: 6_000 },
   )
   assert.equal(mockState.showFloatingDock, true)
+
+  // Test native DSH Remote Connection tab (login link + real cross-browser device pairing approval)
+  await agentsModal.locator('[data-uaw-settings-tab="remote-connection"]').click()
+  const remoteHost = agentsModal.locator('[data-remote-connection-panel]')
+  await remoteHost.waitFor({ state: 'visible', timeout: 6_000 })
+  const remoteRegion = remoteHost.getByRole('region', { name: '远程连接', exact: true })
+  await remoteRegion.waitFor({ state: 'visible', timeout: 8_000 })
+  await page.waitForFunction(
+    () => {
+      const code = document.querySelector('[data-remote-connection-panel] code')
+      return Boolean(code && code.textContent && code.textContent.includes('?token='))
+    },
+    null,
+    { timeout: 8_000 },
+  )
+  const displayedLoginLink = (await remoteHost.locator('code').first().textContent())?.trim() || ''
+  assert.ok(displayedLoginLink.includes('?token='), `Expected tokenized login link, got: ${displayedLoginLink}`)
+  await remoteRegion.getByRole('button', { name: '复制链接', exact: true }).waitFor({ state: 'visible', timeout: 5_000 })
+  if (shotsDir) await page.screenshot({ path: join(shotsDir, '01b-remote-connection-light.png') })
+
+  // Spin up an unauthenticated second browser context to request pairing and verify live approval inside unified settings
+  const cleanRootUrl = new URL('/', loginUrl).toString()
+  const applicantCtx = await browser.newContext({ viewport: { width: 1180, height: 800 } })
+  try {
+    const applicantPage = await applicantCtx.newPage()
+    await applicantPage.goto(cleanRootUrl, { waitUntil: 'domcontentloaded' })
+    const pairBtn = applicantPage.getByRole('button', { name: '申请配对', exact: true })
+    await pairBtn.waitFor({ state: 'visible', timeout: 10_000 })
+    await pairBtn.click()
+    await applicantPage.waitForFunction(
+      () => {
+        const text = document.body.innerText || ''
+        return /\b[A-Z0-9]{4}\s+[A-Z0-9]{4}\b/.test(text)
+      },
+      null,
+      { timeout: 10_000 },
+    )
+    const applicantText = await applicantPage.evaluate(() => document.body.innerText || '')
+    const codeMatch = applicantText.match(/\b([A-Z0-9]{4}\s+[A-Z0-9]{4})\b/)
+    assert.ok(codeMatch, `Could not read pairing code from applicant page: ${applicantText}`)
+    const pairCode = codeMatch[1].replace(/\s+/g, ' ').trim()
+
+    // Wait for the exact pairing code to appear inside our Unified Settings -> 远程连接 tab
+    await page.waitForFunction(
+      (expectedCode) => {
+        const host = document.querySelector('[data-remote-connection-panel]')
+        return Boolean(host && (host.textContent || '').replace(/\s+/g, ' ').includes(expectedCode))
+      },
+      pairCode,
+      { timeout: 10_000 },
+    )
+    if (shotsDir) await page.screenshot({ path: join(shotsDir, '01c-remote-connection-pairing-request.png') })
+
+    // Approve pairing right from Unified Settings and verify applicant auto-logs in
+    const approveBtn = remoteRegion.getByRole('button', { name: '批准', exact: true })
+    await approveBtn.click()
+    await page.waitForFunction(
+      (expectedCode) => {
+        const host = document.querySelector('[data-remote-connection-panel]')
+        return Boolean(host && !(host.textContent || '').replace(/\s+/g, ' ').includes(expectedCode))
+      },
+      pairCode,
+      { timeout: 10_000 },
+    )
+    // Verify DSH toast renders cleanly above our settings modal (`z-index: 1100` > portal `1000`)
+    const toast = page.locator('[role="alert"]').filter({ hasText: /批准|已允许|已同意|approved/i }).first()
+    await toast.waitFor({ state: 'visible', timeout: 6_000 })
+    const toastZ = await toast.evaluate((el) => Number(getComputedStyle(el).zIndex || 0))
+    const portalZ = await page.locator('.unified-settings-portal').evaluate((el) => Number(getComputedStyle(el).zIndex || 0))
+    assert.ok(toastZ > portalZ, `DSH Toast z-index (${toastZ}) must sit above settings portal (${portalZ})`)
+
+    // Confirm applicant browser automatically transitioned into authenticated workspace
+    await applicantPage.locator('[data-uaw-workspace]').waitFor({ timeout: 15_000 })
+  } finally {
+    await applicantCtx.close().catch(() => {})
+  }
+
+  // Capture dark mode screenshot of 远程连接 tab too
+  await agentsModal.locator('[data-uaw-settings-tab="general"]').click()
+  await agentsModal.locator('[data-settings-theme="dark"]').click()
+  await page.waitForFunction(() => document.body.hasAttribute('data-ds-dark-theme') === true)
+  await agentsModal.locator('[data-uaw-settings-tab="remote-connection"]').click()
+  await remoteRegion.waitFor({ state: 'visible', timeout: 6_000 })
+  if (shotsDir) await page.screenshot({ path: join(shotsDir, '01d-remote-connection-dark.png') })
+  await agentsModal.locator('[data-uaw-settings-tab="general"]').click()
+  await agentsModal.locator('[data-settings-theme="light"]').click()
+  await page.waitForFunction(() => document.body.hasAttribute('data-ds-dark-theme') === false)
 
   // Check Agent workspace-specific tab
   await agentsModal.locator('[data-uaw-settings-tab="ws-agents"]').click()

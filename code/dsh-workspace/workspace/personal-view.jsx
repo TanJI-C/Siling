@@ -4,12 +4,14 @@ import { AgentConversation, PrimaryConversation, useAgentPage } from './agent-wo
 import { PromptInspectBanner, PromptPin, usePromptInspector } from './prompt-inspector.jsx'
 import { SearchField, WorkspaceFrame, WorkspaceSettingsButton, WorkspaceSwitcher } from './workbench.jsx'
 import {
+  computeEventSpan,
   CURRENCY_SYMBOLS,
   CYCLE_LABELS,
   diffDays,
   KIND_LABELS,
   weekdayLabel,
 } from './personal-parser.mjs'
+import { PersonalCalendar } from './personal-calendar.jsx'
 
 export async function personalApi(session, op, payload = {}, signal) {
   const res = await fetch('api/library.personal', {
@@ -25,6 +27,7 @@ export async function personalApi(session, op, payload = {}, signal) {
 
 const TABS = [
   { id: 'today', label: '今日' },
+  { id: 'calendar', label: '日程日历' },
   { id: 'tasks', label: '事项与承诺' },
   { id: 'subs', label: '订阅与生活' },
   { id: 'goals', label: '目标与防偏航' },
@@ -71,14 +74,17 @@ const PROPOSAL_SOURCE_LABELS = {
   evening_review: '晚间收尾',
   bill_import: '账单拆解',
   drift_check: '防偏航体检',
+  calendar_plan: '日程排期',
   chat: 'AI 提案',
 }
 
 const PROPOSAL_OP_LABELS = {
   add_item: '新增',
   update_item: '更新',
+  reschedule_item: '改期',
   complete_item: '完成',
   snooze_item: '顺延',
+  delete_item: '删除',
   add_subscription: '新增订阅',
   update_subscription: '更新订阅',
   add_goal: '新增目标',
@@ -86,6 +92,12 @@ const PROPOSAL_OP_LABELS = {
 }
 
 const AI_RITUALS = [
+  {
+    id: 'schedule',
+    label: '✦ 安排日程',
+    prompt:
+      '帮我查看日历空闲时间并安排日程：\n',
+  },
   {
     id: 'capture',
     label: '✦ 随手记/拆解',
@@ -172,6 +184,25 @@ function fillAgentComposer(text) {
   return false
 }
 
+function formatProposalScheduleBadge(act) {
+  const p = act?.payload
+  if (!p || typeof p !== 'object') return ''
+  const date = p.dueDate || p.date || (typeof p.start === 'string' ? p.start.slice(0, 10) : '')
+  const time =
+    p.allDay === true
+      ? '全天'
+      : p.dueTime ||
+        p.startTime ||
+        (typeof p.start === 'string' && p.start.length >= 16 ? p.start.slice(11, 16) : '')
+  const endTime =
+    p.endTime || (typeof p.end === 'string' && p.end.length >= 16 ? p.end.slice(11, 16) : '')
+  const loc = p.location ? ` · ${p.location}` : ''
+  if (!date && !time) return ''
+  const timePart = time ? (endTime ? ` ${time}–${endTime}` : ` ${time}`) : ''
+  const durPart = !endTime && p.durationMin && time && time !== '全天' ? ` (${p.durationMin}分)` : ''
+  return `${date}${timePart}${durPart}${loc}`.trim()
+}
+
 function ProposalBanner({ proposals, onApply, onDismiss, busy }) {
   const [selectedMap, setSelectedMap] = useState({})
   const pending = proposals.filter((p) => p.status === 'pending')
@@ -181,7 +212,11 @@ function ProposalBanner({ proposals, onApply, onDismiss, busy }) {
       const next = { ...prev }
       for (const p of pending) {
         if (!next[p.id]) {
-          next[p.id] = new Set(p.actions.filter((a) => !a.duplicateHint).map((a) => a.id))
+          next[p.id] = new Set(
+            p.actions
+              .filter((a) => !a.duplicateHint && a.op !== 'delete_item')
+              .map((a) => a.id),
+          )
         }
       }
       return next
@@ -227,23 +262,35 @@ function ProposalBanner({ proposals, onApply, onDismiss, busy }) {
               </div>
             </div>
             <ul className="pmw-proposal-list">
-              {prop.actions.map((act) => (
-                <li key={act.id} className={act.duplicateHint ? 'is-dup' : ''}>
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={checked.has(act.id)}
-                      onChange={() => toggle(act.id)}
-                    />
-                    <span className="pmw-op-tag">{PROPOSAL_OP_LABELS[act.op] || act.op}</span>
-                    <span className="pmw-act-label">{act.label}</span>
-                  </label>
-                  {act.duplicateHint && (
-                    <span className="pmw-dup-hint">疑似与「{act.duplicateHint}」重复（已默认取消勾选）</span>
-                  )}
-                  {act.reason && <span className="pmw-act-reason">{act.reason}</span>}
-                </li>
-              ))}
+              {prop.actions.map((act) => {
+                const sched = formatProposalScheduleBadge(act)
+                return (
+                  <li key={act.id} className={act.duplicateHint ? 'is-dup' : ''}>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={checked.has(act.id)}
+                        onChange={() => toggle(act.id)}
+                      />
+                      <span className={'pmw-op-tag' + (act.op === 'delete_item' ? ' is-danger' : '')}>
+                        {PROPOSAL_OP_LABELS[act.op] || act.op}
+                      </span>
+                      <span className="pmw-act-label">{act.label}</span>
+                    </label>
+                    {sched && <span className="pmw-chip pmw-chip-event">{sched}</span>}
+                    {act.conflictHint && (
+                      <span className="pmw-dup-hint">⚠ 时间冲突：{act.conflictHint}</span>
+                    )}
+                    {act.op === 'delete_item' && (
+                      <span className="pmw-dup-hint">删除操作默认不勾选，请确认后手动勾选</span>
+                    )}
+                    {act.duplicateHint && (
+                      <span className="pmw-dup-hint">疑似与「{act.duplicateHint}」重复（已默认取消勾选）</span>
+                    )}
+                    {act.reason && <span className="pmw-act-reason">{act.reason}</span>}
+                  </li>
+                )
+              })}
             </ul>
           </div>
         )
@@ -267,7 +314,10 @@ function ItemRow({ item, today, goalsById, goals, onToggleDone, onUpdate, onSnoo
         status: item.status,
         priority: item.priority,
         dueDate: item.dueDate || '',
+        endDate: item.endDate || '',
         dueTime: item.dueTime || '',
+        durationMin: item.durationMin || '',
+        location: item.location || '',
         person: item.person || '',
         recurrence: item.recurrence || 'none',
         goalId: item.goalId || '',
@@ -278,6 +328,7 @@ function ItemRow({ item, today, goalsById, goals, onToggleDone, onUpdate, onSnoo
   }
 
   const badge = formatDateBadge(item.dueDate, today)
+  const span = computeEventSpan(item)
   const goal = item.goalId ? goalsById.get(item.goalId) : null
   const isDone = item.status === 'done'
 
@@ -301,8 +352,16 @@ function ItemRow({ item, today, goalsById, goals, onToggleDone, onUpdate, onSnoo
             {item.kind !== 'todo' && (
               <span className={'pmw-chip pmw-chip-' + item.kind}>{KIND_LABELS[item.kind]}</span>
             )}
-            {item.dueTime && <span className="pmw-chip">{item.dueTime}</span>}
+            {item.dueTime && (
+              <span className="pmw-chip">
+                {span?.endTime ? `${item.dueTime}–${span.endTime}` : item.dueTime}
+              </span>
+            )}
             {badge && <span className={'pmw-chip pmw-tone-' + badge.tone}>{badge.text}</span>}
+            {item.endDate && item.endDate > item.dueDate && (
+              <span className="pmw-chip">至 {item.endDate.slice(5)}</span>
+            )}
+            {item.location && <span className="pmw-chip">地点:{item.location}</span>}
             {item.person && (
               <span className="pmw-chip">{item.kind === 'waiting' ? `等 ${item.person}` : `@${item.person}`}</span>
             )}
@@ -371,6 +430,26 @@ function ItemRow({ item, today, goalsById, goals, onToggleDone, onUpdate, onSnoo
                 type="time"
                 value={draft.dueTime}
                 onChange={(e) => setDraft({ ...draft, dueTime: e.target.value })}
+              />
+            </label>
+            <label>
+              时长（分钟）
+              <input
+                type="number"
+                min="5"
+                max="720"
+                step="15"
+                placeholder="60"
+                value={draft.durationMin}
+                onChange={(e) => setDraft({ ...draft, durationMin: e.target.value })}
+              />
+            </label>
+            <label>
+              地点
+              <input
+                placeholder="如：502会议室 / Zoom"
+                value={draft.location}
+                onChange={(e) => setDraft({ ...draft, location: e.target.value })}
               />
             </label>
             <label>
@@ -640,11 +719,15 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
     kind: 'todo',
     dueDate: '',
     dueTime: '',
+    durationMin: '',
+    location: '',
     person: '',
     priority: 'normal',
     recurrence: 'none',
     goalId: '',
   })
+  const [calendarFocus, setCalendarFocus] = useState(null)
+  const [agentCalendarNotice, setAgentCalendarNotice] = useState(null)
   const [showSubAdd, setShowSubAdd] = useState(false)
   const [showFxEdit, setShowFxEdit] = useState(false)
   const [subDraft, setSubDraft] = useState({
@@ -667,6 +750,30 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
 
   const revisionRef = useRef(null)
   const aliveRef = useRef(true)
+  const knownItemSigRef = useRef(null)
+  const focusSeqRef = useRef(0)
+  const inFlightOpsRef = useRef(0)
+  const clearCalendarFocus = useCallback(() => setCalendarFocus(null), [])
+
+  const focusCalendarItem = useCallback((itemOrDate, { openFullTab = false } = {}) => {
+    const date = typeof itemOrDate === 'string' ? itemOrDate : itemOrDate?.dueDate || ''
+    const time = typeof itemOrDate === 'string' ? '' : itemOrDate?.dueTime || ''
+    const itemId = typeof itemOrDate === 'string' ? '' : itemOrDate?.id || ''
+    focusSeqRef.current += 1
+    setCalendarFocus({ seq: focusSeqRef.current, date, time, itemId })
+    if (openFullTab) {
+      setTab('calendar')
+      sessionStorage.setItem('personal.tab', 'calendar')
+    }
+  }, [])
+
+  const recordKnownItems = useCallback((items = []) => {
+    const map = new Map()
+    for (const it of items) {
+      map.set(it.id, `${it.dueDate || ''}|${it.dueTime || ''}|${it.durationMin || ''}|${it.endDate || ''}`)
+    }
+    knownItemSigRef.current = map
+  }, [])
 
   const [activeChatOverride, setActiveChatOverrideState] = useState(
     () => sessionStorage.getItem('personal.activeChat') || '',
@@ -708,11 +815,36 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
         signal,
       )
       if (!aliveRef.current || res.unchanged) return
+      if (!force && revisionRef.current != null && Number.isSafeInteger(res.revision) && res.revision <= revisionRef.current) {
+        return
+      }
+      const prevMap = knownItemSigRef.current
+      if (prevMap && inFlightOpsRef.current === 0 && Array.isArray(res.items)) {
+        const changed = res.items.find((it) => {
+          if (!it.dueDate || it.status === 'archived') return false
+          const sig = `${it.dueDate || ''}|${it.dueTime || ''}|${it.durationMin || ''}|${it.endDate || ''}`
+          const prevSig = prevMap.get(it.id)
+          if (prevSig === undefined) return it.kind === 'event' || Boolean(it.dueTime)
+          return prevSig !== sig
+        })
+        if (changed) {
+          const span = computeEventSpan(changed)
+          setAgentCalendarNotice({
+            id: changed.id,
+            title: changed.title,
+            dueDate: changed.dueDate,
+            dueTime: changed.dueTime || '',
+            endTime: span?.endTime || '',
+            location: changed.location || '',
+          })
+        }
+      }
+      if (Array.isArray(res.items)) recordKnownItems(res.items)
       revisionRef.current = res.revision
       setData(res)
       setCheckinNote((prev) => (prev ? prev : res.todayView?.todayCheckin?.note || ''))
     },
-    [binding],
+    [binding, recordKnownItems],
   )
 
   useEffect(() => {
@@ -740,26 +872,35 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
     }
   }, [pull])
 
-  const applySnapshot = useCallback((res) => {
-    const snap = res?.snapshot || res
-    if (snap && snap.items) {
-      revisionRef.current = snap.revision
-      setData(snap)
-    }
-  }, [])
+  const applySnapshot = useCallback(
+    (res) => {
+      const snap = res?.snapshot || res
+      if (snap && snap.items) {
+        recordKnownItems(snap.items)
+        revisionRef.current = snap.revision
+        setData(snap)
+      }
+    },
+    [recordKnownItems],
+  )
 
   const runOp = useCallback(
     async (op, payload = {}) => {
+      inFlightOpsRef.current += 1
       setBusy(true)
       setError('')
       try {
         const res = await personalApi(binding, op, payload)
         applySnapshot(res)
+        if (op === 'applyProposal' || op === 'scheduleEvent' || op === 'updateItem' || op === 'deleteItem') {
+          setAgentCalendarNotice(null)
+        }
         return res
       } catch (e) {
         setError(e.message)
         throw e
       } finally {
+        inFlightOpsRef.current = Math.max(0, inFlightOpsRef.current - 1)
         if (aliveRef.current) setBusy(false)
       }
     },
@@ -871,6 +1012,7 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
             let count = 0
             let dot = false
             if (t.id === 'today' && tv) count = tv.pendingProposalCount || tv.overdueCount
+            if (t.id === 'calendar' && tv) count = tv.todayEvents.length
             if (t.id === 'tasks' && tv) count = tv.inboxCount || tv.openCount
             if (t.id === 'subs' && subM) count = subM.upcoming7Count
             if (t.id === 'goals' && drift) dot = drift.alerts.length > 0
@@ -896,7 +1038,7 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
 
       <WorkspaceFrame className="pmw-shell">
         <PromptInspectBanner />
-        <main className="lw-main pmw-main">
+        <main className={'lw-main pmw-main' + (tab === 'calendar' ? ' is-calendar-full' : '')}>
           {error && (
             <div role="alert" className="lw-error">
               {error}{' '}
@@ -912,6 +1054,40 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
             </div>
           )}
 
+          {agentCalendarNotice && (
+            <div className="pmw-cal-agent-toast" role="status">
+              <span>
+                日历已同步更新：<strong>{agentCalendarNotice.title}</strong>
+                {' · '}
+                {agentCalendarNotice.dueDate}
+                {agentCalendarNotice.dueTime
+                  ? ` ${agentCalendarNotice.dueTime}${agentCalendarNotice.endTime ? '–' + agentCalendarNotice.endTime : ''}`
+                  : ' 全天'}
+                {agentCalendarNotice.location ? ` · ${agentCalendarNotice.location}` : ''}
+              </span>
+              <div className="pmw-row-actions">
+                <button
+                  type="button"
+                  className="lw-primary pmw-mini-btn"
+                  onClick={() => {
+                    focusCalendarItem(agentCalendarNotice, { openFullTab: tab !== 'today' && tab !== 'calendar' })
+                    setAgentCalendarNotice(null)
+                  }}
+                >
+                  定位到日历
+                </button>
+                <button
+                  type="button"
+                  className="pmw-mini-btn"
+                  aria-label="关闭同步提示"
+                  onClick={() => setAgentCalendarNotice(null)}
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+          )}
+
           {!data ? (
             <p className="lw-loading" role="status">
               正在读取个人管理工作区…
@@ -921,7 +1097,19 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
               <ProposalBanner
                 proposals={data.proposals || []}
                 busy={busy}
-                onApply={(proposalId, actionIds) => runOp('applyProposal', { proposalId, actionIds })}
+                onApply={async (proposalId, actionIds) => {
+                  const res = await runOp('applyProposal', { proposalId, actionIds })
+                  if (Array.isArray(res?.errors) && res.errors.length > 0) {
+                    setError(
+                      `部分提案动作未能执行：${res.errors.map((e) => e.error).join('；')}`,
+                    )
+                  }
+                  const calAct = (res?.applied || []).find((a) => a.dueDate)
+                  if (calAct) {
+                    const updatedItem = (res?.snapshot?.items || []).find((it) => it.id === calAct.id)
+                    focusCalendarItem(updatedItem || calAct.dueDate)
+                  }
+                }}
                 onDismiss={(proposalId) => runOp('dismissProposal', { proposalId })}
               />
 
@@ -954,7 +1142,7 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
                           value={checkinNote}
                           onChange={(e) => setCheckinNote(e.target.value)}
                           onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
+                            if (e.key === 'Enter' && !(e.nativeEvent?.isComposing || e.isComposing)) {
                               e.preventDefault()
                               void runOp('setCheckin', {
                                 energy: todayEnergy || 'medium',
@@ -968,35 +1156,29 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
                   </section>
 
                   <div className="pmw-today-grid">
-                    <div className="pmw-col-main">
-                      <section className="pmw-card">
-                        <header className="pmw-card-head">
-                          <h2>今日日程</h2>
-                          <small>{tv.todayEvents.length} 项</small>
-                        </header>
-                        {tv.todayEvents.length ? (
-                          <div className="pmw-list">
-                            {tv.todayEvents.map((ev) => (
-                              <ItemRow
-                                key={ev.id}
-                                item={ev}
-                                today={today}
-                                goalsById={goalsById}
-                                goals={goals}
-                                busy={busy}
-                                onToggleDone={(id) => runOp('toggleDone', { id })}
-                                onUpdate={(id, patch) => runOp('updateItem', { id, patch })}
-                                onSnooze={(id, target) => runOp('snoozeItem', { id, target })}
-                                onDelete={(id) => runOp('deleteItem', { id })}
-                              />
-                            ))}
-                          </div>
-                        ) : (
-                          <p className="pmw-empty">今天没有固定日程。在右下角「个人管家」里随口说一句如「下午3点组会」即可记入。</p>
-                        )}
-                      </section>
+                    <section className="pmw-card pmw-today-cal-card" aria-label="今日日程日历表">
+                      <PersonalCalendar
+                        mode="compact"
+                        todayEventCount={tv.todayEvents.length}
+                        items={data.items || []}
+                        subscriptions={data.subscriptions || []}
+                        goals={goals}
+                        today={today}
+                        busy={busy}
+                        focusRequest={calendarFocus}
+                        onClearFocusRequest={clearCalendarFocus}
+                        onExpandFull={(date) => focusCalendarItem(date || today, { openFullTab: true })}
+                        onJumpSubs={() => switchTab('subs')}
+                        onScheduleEvent={(event) => runOp('scheduleEvent', { event })}
+                        onUpdateItem={(id, patch) => runOp('updateItem', { id, patch })}
+                        onToggleDone={(id) => runOp('toggleDone', { id })}
+                        onSnooze={(id, target) => runOp('snoozeItem', { id, target })}
+                        onDelete={(id) => runOp('deleteItem', { id })}
+                      />
+                    </section>
 
-                      <section className="pmw-card">
+                    <aside className="pmw-col-radar">
+                      <section className="pmw-card pmw-today-focus-card">
                         <header className="pmw-card-head">
                           <h2>今日聚焦与到期</h2>
                           <small>
@@ -1027,9 +1209,6 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
                           </p>
                         )}
                       </section>
-                    </div>
-
-                    <aside className="pmw-col-radar">
                       <section className="pmw-card">
                         <header className="pmw-card-head">
                           <h2>承诺与等待雷达</h2>
@@ -1134,6 +1313,27 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
                 </div>
               )}
 
+              {tab === 'calendar' && (
+                <section className="pmw-cal-page" aria-label="完整日程日历">
+                  <PersonalCalendar
+                    mode="full"
+                    items={data.items || []}
+                    subscriptions={data.subscriptions || []}
+                    goals={goals}
+                    today={today}
+                    busy={busy}
+                    focusRequest={calendarFocus}
+                    onClearFocusRequest={clearCalendarFocus}
+                    onJumpSubs={() => switchTab('subs')}
+                    onScheduleEvent={(event) => runOp('scheduleEvent', { event })}
+                    onUpdateItem={(id, patch) => runOp('updateItem', { id, patch })}
+                    onToggleDone={(id) => runOp('toggleDone', { id })}
+                    onSnooze={(id, target) => runOp('snoozeItem', { id, target })}
+                    onDelete={(id) => runOp('deleteItem', { id })}
+                  />
+                </section>
+              )}
+
               {tab === 'tasks' && (
                 <section className="pmw-section">
                   <div className="pmw-toolbar">
@@ -1197,6 +1397,8 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
                           kind: 'todo',
                           dueDate: '',
                           dueTime: '',
+                          durationMin: '',
+                          location: '',
                           person: '',
                           priority: 'normal',
                           recurrence: 'none',
@@ -1242,6 +1444,26 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
                             type="time"
                             value={taskDraft.dueTime}
                             onChange={(e) => setTaskDraft({ ...taskDraft, dueTime: e.target.value })}
+                          />
+                        </label>
+                        <label>
+                          时长（分钟）
+                          <input
+                            type="number"
+                            min="5"
+                            max="720"
+                            step="15"
+                            placeholder="60"
+                            value={taskDraft.durationMin}
+                            onChange={(e) => setTaskDraft({ ...taskDraft, durationMin: e.target.value })}
+                          />
+                        </label>
+                        <label>
+                          地点
+                          <input
+                            placeholder="如：502会议室 / Zoom"
+                            value={taskDraft.location}
+                            onChange={(e) => setTaskDraft({ ...taskDraft, location: e.target.value })}
                           />
                         </label>
                         <label>
@@ -1795,9 +2017,9 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
                   <span className="acw-ctx-tag">个人管家</span>
                   <span
                     className="acw-ctx-text"
-                    title="自动同步今日日程、承诺、订阅、目标停滞与 Library 活跃度"
+                    title="自动同步今日及未来 14 天日历、时间冲突、承诺、订阅、目标停滞与 Library 活跃度"
                   >
-                    自动同步今日日程、承诺、订阅、目标停滞与 Library 活跃度
+                    自动同步今日及未来 14 天日历、时间冲突、承诺、订阅、目标停滞与 Library 活跃度
                   </span>
                   <div className="acw-ctx-tools">
                     <PromptPin id="personal.chat" label="个人管家 Prompt" />
