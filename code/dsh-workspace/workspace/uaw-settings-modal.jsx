@@ -162,6 +162,29 @@ function DesktopDockIcon({ size = 15, className = '' }) {
   )
 }
 
+function RemoteConnectionIcon({ size = 15, className = '' }) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.65"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className || undefined}
+    >
+      <rect x="3" y="4.5" width="13" height="9.5" rx="2" />
+      <path d="M7 17.5h5" />
+      <path d="M9.5 14v3.5" />
+      <rect x="15.5" y="10" width="5.5" height="9.5" rx="1.4" />
+      <path d="M18.25 17h.01" />
+    </svg>
+  )
+}
+
 const WORKSPACE_META = {
   agents: {
     id: 'agents',
@@ -207,6 +230,12 @@ const GLOBAL_NAV_TABS = [
     Icon: DesktopDockIcon,
   },
   {
+    id: 'remote-connection',
+    label: '远程连接',
+    subtitle: '复制带令牌的跨设备登录链接、生成一次性二维码，以及核对并批准其他浏览器的配对申请',
+    Icon: RemoteConnectionIcon,
+  },
+  {
     id: 'runtimes',
     label: '运行时与额度',
     subtitle: '管理本地与远程 Agent 运行时、账号状态及订阅配额',
@@ -234,6 +263,7 @@ const GLOBAL_NAV_TABS = [
 
 function normalizeTabId(tab, workspaceTabId) {
   if (!tab || tab === 'display') return 'general'
+  if (tab === 'remote' || tab === 'pairing') return 'remote-connection'
   if (tab === 'workspace') return workspaceTabId || 'general'
   if (GLOBAL_NAV_TABS.some((t) => t.id === tab)) return tab
   if (tab === workspaceTabId) return tab
@@ -284,6 +314,8 @@ export function UawSettingsModal({
   onUpdateClipperConfig,
   onClipperAction,
   onBuildClipper,
+  remoteConnectionAvailable = false,
+  renderRemoteConnection,
   workspaceSettingsState = null,
   onRefreshWorkspaceSettings,
   onSaveClipConfig,
@@ -459,7 +491,14 @@ export function UawSettingsModal({
 
   if (!open) return null
 
+  const isDesktopCarrier = typeof globalThis !== 'undefined' && 'dshDesktop' in globalThis
+  const visibleGlobalTabs =
+    isDesktopCarrier && !remoteConnectionAvailable
+      ? GLOBAL_NAV_TABS.filter((t) => t.id !== 'remote-connection')
+      : GLOBAL_NAV_TABS
+
   const activeNavMeta =
+    visibleGlobalTabs.find((t) => t.id === activeTab) ||
     GLOBAL_NAV_TABS.find((t) => t.id === activeTab) ||
     (activeTab === workspaceTab.id ? workspaceTab : GLOBAL_NAV_TABS[0])
   const clipperStatus = clipperState?.status || null
@@ -625,7 +664,7 @@ export function UawSettingsModal({
 
           <nav className="uaw-settings-nav-list" role="tablist" aria-orientation="vertical">
             <div className="uaw-settings-nav-group-label">全局通用</div>
-            {GLOBAL_NAV_TABS.map(({ id, label, Icon }) => {
+            {visibleGlobalTabs.map(({ id, label, Icon }) => {
               const isActive = activeTab === id
               return (
                 <button
@@ -1017,6 +1056,37 @@ export function UawSettingsModal({
                 onAction={onClipperAction}
                 onBuild={onBuildClipper}
               />
+            )}
+
+            {/* TAB: DSH Native Remote Connection (Token Link, QR Login & Device Pairing Approvals) */}
+            {activeTab === 'remote-connection' && (
+              <div className="uaw-remote-connection-host" data-remote-connection-panel="">
+                {remoteConnectionAvailable && typeof renderRemoteConnection === 'function' ? (
+                  renderRemoteConnection()
+                ) : (
+                  <section className="uaw-settings-card">
+                    <div className="uaw-settings-sec-header">
+                      <div className="uaw-settings-sec-row">
+                        <strong>远程连接暂不可用</strong>
+                      </div>
+                      <p>
+                        DSH 远程连接模块仅在 Web Host 模式下提供登录链接、二维码和设备配对审批；如刚刚启动，请稍候片刻或检查宿主连接状态。
+                      </p>
+                    </div>
+                    {onOpenDshSettings && (
+                      <div>
+                        <button
+                          type="button"
+                          className="uaw-btn-secondary"
+                          onClick={onOpenDshSettings}
+                        >
+                          打开 DSH 原生设置 ↗
+                        </button>
+                      </div>
+                    )}
+                  </section>
+                )}
+              </div>
             )}
 
             {/* TAB: Workspace-Specific Extra Settings */}

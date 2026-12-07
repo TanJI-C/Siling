@@ -1405,11 +1405,12 @@ export function apply(ctx) {
         id: 'unified-settings-host',
         order: 500,
       },
-      function GlobalUnifiedSettingsSlot() {
+      function GlobalUnifiedSettingsSlot(props) {
         return (
           <UnifiedSettingsHost
             ctx={ctx}
             guest={guest}
+            renderFactorySlot={props.renderFactorySlot}
             getCurrentWorkspace={getCurrentWorkspace}
             onOpenAgents={(opts) => openAgents(opts)}
           />
