@@ -586,6 +586,31 @@ export class CompanionServer {
         return
       }
 
+      if (req.method === 'GET' && pathname === '/companion/workspaces') {
+        const workspaces = this.hub.listWorkspaceAdapters()
+        this._sendJson(res, 200, { ok: true, workspaces })
+        return
+      }
+
+      if (req.method === 'POST' && pathname === '/companion/workspaces/context') {
+        const body = await readJsonBody(req)
+        const context = await this.hub.resolveWorkspaceContext(body || {})
+        this._sendJson(res, 200, { ok: true, context })
+        return
+      }
+
+      if (req.method === 'POST' && pathname === '/companion/workspaces/action') {
+        const body = await readJsonBody(req)
+        const result = await this.hub.executeWorkspaceAction({
+          workspace: body?.workspace,
+          action: body?.action,
+          args: body?.args || {},
+          sessionId: body?.sessionId || '',
+        })
+        this._sendJson(res, 200, { ok: true, result })
+        return
+      }
+
       this._sendJson(res, 404, { error: `Unknown companion route: ${req.method} ${pathname}` })
     } catch (err) {
       const status = typeof err?.statusCode === 'number' ? err.statusCode : 400

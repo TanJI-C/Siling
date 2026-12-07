@@ -609,7 +609,7 @@ test('Cross-Agent MCP stdio server (newline-delimited JSON-RPC 2.0 via companion
     const pingRes = await client.request(2, 'ping')
     assert.deepEqual(pingRes.result, {})
 
-    // 4. tools/list -> all 4 tools
+    // 4. tools/list -> all 7 tools (4 cross-agent + 3 native workspace bridge)
     const listRes = await client.request(3, 'tools/list')
     const toolNames = listRes.result.tools.map((t) => t.name)
     assert.deepEqual(toolNames, [
@@ -617,6 +617,9 @@ test('Cross-Agent MCP stdio server (newline-delimited JSON-RPC 2.0 via companion
       'uaw_consult_agent',
       'uaw_search_chatgpt_sessions',
       'uaw_read_chatgpt_session',
+      'uaw_workspace_list',
+      'uaw_workspace_context',
+      'uaw_workspace_action',
     ])
 
     // 5. tools/call -> uaw_list_agents

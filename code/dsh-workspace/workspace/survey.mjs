@@ -1220,10 +1220,253 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
     },
   }
 
+  const notifyHub = (action, entityId = '', targetModule = '') => {
+    const hub = ctx.get?.('agentHub') || ctx.agentHub
+    hub?.notifyWorkspaceUpdated?.({ workspace: 'library', module: 'survey', action, entityId })
+    if (targetModule === 'notes' || targetModule === 'journal') {
+      hub?.notifyWorkspaceUpdated?.({ workspace: 'library', module: targetModule, action, entityId })
+    }
+  }
+
+  async function executeSurveyToolAction(args = {}, { sessionId = '' } = {}) {
+    const sid = sessionId || ''
+    const id =
+      (typeof args.surveyId === 'string' && args.surveyId.trim()) ||
+      (isSurveySession(sid) ? sid.slice('library-survey-'.length) : '')
+    if (args.op === 'skill') {
+      const docsDir = join(papers.root, 'docs')
+      const [guide, metadataSpec] = await Promise.all([
+        readFile(join(docsDir, 'RESEARCH_SURVEY_GUIDE.md'), 'utf8').catch(() => ''),
+        readFile(join(docsDir, 'NOTE_METADATA_SPEC.md'), 'utf8').catch(() => ''),
+      ])
+      return { guide, metadataSpec }
+    }
+    if (args.op === 'listSurveys') {
+      return { items: await store.list() }
+    }
+    if (args.op === 'catalog') {
+      if (!work?.catalog) return { total: 0, items: [], next: null }
+      await work.catalog.refresh().catch(() => {})
+      const allCards = await work.cards()
+      const qTerms = norm(args.query || '')
+        .split(/\s+/)
+        .filter(Boolean)
+      const matched = qTerms.length
+        ? allCards.filter((c) => {
+            const hay = norm(
+              [c.title, c.paperId, ...(c.tags || []), c.summary, c.queryHints, JSON.stringify(c.metadata || {})].join(
+                ' ',
+              ),
+            )
+            return qTerms.every((t) => hay.includes(t))
+          })
+        : allCards
+      const start = Math.max(0, Number(args.offset) || 0)
+      const slice = matched.slice(start, start + 10).map((c) => {
+        const item = work.catalog.items.get(c.id)
+        return {
+          id: c.id,
+          title: c.title,
+          paperId: c.paperId,
+          status: c.status,
+          tags: c.tags.slice(0, 12),
+          summary: c.summary,
+          highlights: c.highlights,
+          urls: item?.urls || [],
+        }
+      })
+      return {
+        total: matched.length,
+        items: slice,
+        next: start + 10 < matched.length ? start + 10 : null,
+      }
+    }
+    if (args.op === 'readPaper') {
+      if (!work?.catalog) throw Error('本地论文目录不可用')
+      await work.catalog.refresh().catch(() => {})
+      const target = work.catalog.get(args.paper)
+      const detail = await work.detail(target)
+      if (!detail.latest) {
+        return {
+          id: target.id,
+          title: target.title,
+          paperId: target.paperId,
+          urls: target.urls,
+          card: detail.card,
+          body: '',
+          total: 0,
+        }
+      }
+      const note = await work.catalog.note(target, detail.latest)
+      const start = Math.max(0, Number(args.offset) || 0)
+      return {
+        id: target.id,
+        title: target.title,
+        paperId: target.paperId,
+        urls: target.urls,
+        offset: start,
+        total: note.body.length,
+        text: note.body.slice(start, start + 12000),
+      }
+    }
+    if (!id) throw Error('请指定 surveyId 或在深度调研工作台会话中执行')
+    if (args.op === 'context') {
+      const d = await detailPayload(id)
+      return {
+        survey: d.survey,
+        view: viewContext.get(id) || {},
+        bodyLength: d.body.length,
+        stats: d.stats,
+        papers: d.papers.slice(0, 40).map((p) => ({
+          title: p.title,
+          url: p.url,
+          arxivId: p.arxivId,
+          section: p.section,
+          role: p.role,
+          inCatalog: p.inCatalog,
+          hasPdf: p.hasPdf,
+          hasNote: p.hasNote,
+        })),
+      }
+    }
+    if (args.op === 'readSurvey') {
+      const { meta, body } = await store.read(id)
+      const start = Math.max(0, Number(args.offset) || 0)
+      return {
+        id: meta.id,
+        title: meta.title,
+        offset: start,
+        total: body.length,
+        text: body.slice(start, start + 14000),
+      }
+    }
+    if (args.op === 'updateMeta') {
+      const res = await store.change(id, (s) => {
+        if (typeof args.title === 'string' && args.title.trim()) s.meta.title = bounded(args.title, 200)
+        if (typeof args.topic === 'string' && args.topic.trim()) s.meta.topic = bounded(args.topic, 300)
+        if (typeof args.focus === 'string') s.meta.focus = bounded(args.focus, 2000)
+        if (args.scope && ['hybrid', 'local'].includes(args.scope)) s.meta.scope = args.scope
+        if (typeof args.cutoffDate === 'string') s.meta.cutoffDate = bounded(args.cutoffDate, 32)
+        return { id: s.meta.id, title: s.meta.title, topic: s.meta.topic, scope: s.meta.scope, rev: s.meta.rev + 1 }
+      })
+      notifyHub('survey.updateMeta', id)
+      return { ok: true, ...res }
+    }
+    if (args.op === 'exportNote') {
+      const target = args.target === 'notes' ? 'notes' : 'journal'
+      const targetJournal = journals[target]
+      if (!targetJournal) throw Error(`未挂载${target === 'notes' ? '普通笔记' : '具身日志'}模块`)
+      const { meta, body } = await store.read(id)
+      if (!body.trim()) throw Error('当前调研报告为空，请先生成或填写报告内容')
+      const baseTitle = sanitizeFilename(args.title || meta.title, '领域调研报告')
+      let created = null
+      for (const candidate of [baseTitle, `${baseTitle} (${todayShanghai()})`, `${baseTitle} (${id.slice(0, 6)})`]) {
+        try {
+          created = await targetJournal.create('专题笔记', candidate, body)
+          break
+        } catch (e) {
+          if (!/已存在同名笔记/.test(e.message)) throw e
+        }
+      }
+      if (!created) throw Error('专题笔记目录中已存在同名文件，请修改报告标题后重试')
+      await store.change(id, (s) => {
+        s.meta.exported = {
+          ...(s.meta.exported || {}),
+          ...(target === 'notes' ? { notesDocId: created.id } : { journalId: created.id }),
+        }
+      })
+      notifyHub('survey.exportNote', created.id, target)
+      return { status: '已导出到工作区专题笔记', target, docId: created.id, title: created.title }
+    }
+    if (args.op === 'addPapers') {
+      if (!Array.isArray(args.papers) || !args.papers.length) throw Error('请提供至少一篇论文信息')
+      const res = await store.change(id, (s) => {
+        s.meta.papers = mergePaperEntries(s.meta.papers, args.papers)
+        return { count: s.meta.papers.length }
+      })
+      notifyHub('survey.addPapers', id)
+      return { ok: true, ...res }
+    }
+    if (args.op === 'publish') {
+      const body = bounded(args.body, 500000)
+      if (!body) throw Error('请提供完整的调研报告 Markdown 正文')
+      const result = await store.change(id, (s) => {
+        if (args.run && s.meta.task?.status === 'running' && s.meta.task.id !== args.run) {
+          throw Error('任务编号不匹配或已取消')
+        }
+        if (typeof args.title === 'string' && args.title.trim()) s.meta.title = bounded(args.title, 200)
+        if (args.scope && ['hybrid', 'local'].includes(args.scope)) s.meta.scope = args.scope
+        if (args.cutoffDate) s.meta.cutoffDate = bounded(args.cutoffDate, 32)
+        s.body = body
+        s.bodyChanged = true
+        if (Array.isArray(args.papers) && args.papers.length) {
+          s.meta.papers = mergePaperEntries(
+            s.meta.task?.kind === 'supplement' ? s.meta.papers : [],
+            args.papers,
+          )
+        }
+        if (s.meta.task && (!args.run || s.meta.task.id === args.run)) {
+          s.meta.task.status = 'done'
+          s.meta.task.error = ''
+        }
+        return {
+          ok: true,
+          rev: s.meta.rev + 1,
+          paperCount: Math.max(s.meta.papers.length, extractPapersFromMarkdown(body).length),
+        }
+      })
+      if (sid) {
+        planned.delete(sid)
+        activeRuns.delete(sid)
+      }
+      notifyHub('survey.publish', id)
+      return result
+    }
+    throw Error('未知 library_survey 操作')
+  }
+
+  async function getBridgeContext({ entityId = '', sessionId = '' } = {}) {
+    const id =
+      (entityId && String(entityId).trim()) ||
+      (isSurveySession(sessionId) ? sessionId.slice('library-survey-'.length) : '')
+    const guide = registry.getTextSyncFallback('survey.chat')
+    if (!id) {
+      const list = await store.list()
+      return {
+        promptGuide: guide,
+        summaryText: JSON.stringify({ activeSurvey: null, surveys: list.slice(0, 10) }),
+        bridgeSessionId: sessionId || '',
+      }
+    }
+    try {
+      const d = await detailPayload(id)
+      return {
+        promptGuide: guide,
+        summaryText: JSON.stringify({
+          survey: d.survey,
+          view: viewContext.get(id) || {},
+          bodyLength: d.body.length,
+          bodyPreview: d.body.slice(0, 3500),
+          stats: d.stats,
+          papers: d.papers.slice(0, 30).map((p) => ({
+            title: p.title,
+            url: p.url,
+            arxivId: p.arxivId,
+            section: p.section,
+            role: p.role,
+          })),
+        }),
+        bridgeSessionId: `library-survey-${id}`,
+      }
+    } catch {
+      return { promptGuide: guide, summaryText: JSON.stringify({ surveyId: id }), bridgeSessionId: sessionId || '' }
+    }
+  }
+
   ctx.tools.register({
     name: 'library_survey',
     description:
-      'Read survey context and skill (report/metadata guides); catalog/readPaper search local papers; listSurveys/readSurvey read reports. publish submits complete Markdown and paper list; addPapers appends papers.',
+      'Read survey context and skill (report/metadata guides); catalog/readPaper search local papers; listSurveys/readSurvey read reports. publish submits complete Markdown and paper list; addPapers appends papers; updateMeta updates survey metadata; exportNote exports the survey into 具身学习日志 or 普通笔记 专题笔记.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1231,14 +1474,18 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
       properties: {
         op: {
           type: 'string',
-          enum: ['context', 'skill', 'catalog', 'readPaper', 'listSurveys', 'readSurvey', 'publish', 'addPapers'],
+          enum: ['context', 'skill', 'catalog', 'readPaper', 'listSurveys', 'readSurvey', 'publish', 'addPapers', 'exportNote', 'updateMeta'],
         },
+        surveyId: str,
         query: str,
         paper: str,
         offset: num,
         run: str,
         title: str,
+        topic: str,
+        focus: str,
         body: str,
+        target: { type: 'string', enum: ['journal', 'notes'] },
         scope: { type: 'string', enum: ['hybrid', 'local'] },
         cutoffDate: str,
         papers: { type: 'array', items: paperSchema },
@@ -1247,157 +1494,11 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
     output: { schema: { type: 'string' }, render: (_args, v) => [{ type: 'text', text: v }] },
     async execute(args, { agent }) {
       const sid = agent?.session?.id || ''
-      if (!belongs(agent?.session) || !isSurveySession(sid)) {
+      if (!belongs(agent?.session) || (!isSurveySession(sid) && !args.surveyId && !['skill', 'listSurveys', 'catalog', 'readPaper'].includes(args.op))) {
         throw Error('请在深度调研工作台会话中使用 library_survey')
       }
-      const id = sid.slice('library-survey-'.length)
-      if (args.op === 'skill') {
-        const docsDir = join(papers.root, 'docs')
-        const [guide, metadataSpec] = await Promise.all([
-          readFile(join(docsDir, 'RESEARCH_SURVEY_GUIDE.md'), 'utf8').catch(() => ''),
-          readFile(join(docsDir, 'NOTE_METADATA_SPEC.md'), 'utf8').catch(() => ''),
-        ])
-        return JSON.stringify({ guide, metadataSpec })
-      }
-      if (args.op === 'listSurveys') {
-        return JSON.stringify({ items: await store.list() })
-      }
-      if (args.op === 'catalog') {
-        if (!work?.catalog) return JSON.stringify({ total: 0, items: [], next: null })
-        await work.catalog.refresh().catch(() => {})
-        const allCards = await work.cards()
-        const qTerms = norm(args.query || '')
-          .split(/\s+/)
-          .filter(Boolean)
-        const matched = qTerms.length
-          ? allCards.filter((c) => {
-              const hay = norm(
-                [c.title, c.paperId, ...(c.tags || []), c.summary, c.queryHints, JSON.stringify(c.metadata || {})].join(
-                  ' ',
-                ),
-              )
-              return qTerms.every((t) => hay.includes(t))
-            })
-          : allCards
-        const start = Math.max(0, Number(args.offset) || 0)
-        const slice = matched.slice(start, start + 10).map((c) => {
-          const item = work.catalog.items.get(c.id)
-          return {
-            id: c.id,
-            title: c.title,
-            paperId: c.paperId,
-            status: c.status,
-            tags: c.tags.slice(0, 12),
-            summary: c.summary,
-            highlights: c.highlights,
-            urls: item?.urls || [],
-          }
-        })
-        return JSON.stringify({
-          total: matched.length,
-          items: slice,
-          next: start + 10 < matched.length ? start + 10 : null,
-        })
-      }
-      if (args.op === 'readPaper') {
-        if (!work?.catalog) throw Error('本地论文目录不可用')
-        await work.catalog.refresh().catch(() => {})
-        const target = work.catalog.get(args.paper)
-        const detail = await work.detail(target)
-        if (!detail.latest) {
-          return JSON.stringify({
-            id: target.id,
-            title: target.title,
-            paperId: target.paperId,
-            urls: target.urls,
-            card: detail.card,
-            body: '',
-            total: 0,
-          })
-        }
-        const note = await work.catalog.note(target, detail.latest)
-        const start = Math.max(0, Number(args.offset) || 0)
-        return JSON.stringify({
-          id: target.id,
-          title: target.title,
-          paperId: target.paperId,
-          urls: target.urls,
-          offset: start,
-          total: note.body.length,
-          text: note.body.slice(start, start + 12000),
-        })
-      }
-      if (args.op === 'context') {
-        const d = await detailPayload(id)
-        return JSON.stringify({
-          survey: d.survey,
-          view: viewContext.get(id) || {},
-          bodyLength: d.body.length,
-          stats: d.stats,
-          papers: d.papers.slice(0, 40).map((p) => ({
-            title: p.title,
-            url: p.url,
-            arxivId: p.arxivId,
-            section: p.section,
-            role: p.role,
-            inCatalog: p.inCatalog,
-            hasPdf: p.hasPdf,
-            hasNote: p.hasNote,
-          })),
-        })
-      }
-      if (args.op === 'readSurvey') {
-        const { meta, body } = await store.read(id)
-        const start = Math.max(0, Number(args.offset) || 0)
-        return JSON.stringify({
-          id: meta.id,
-          title: meta.title,
-          offset: start,
-          total: body.length,
-          text: body.slice(start, start + 14000),
-        })
-      }
-      if (args.op === 'addPapers') {
-        if (!Array.isArray(args.papers) || !args.papers.length) throw Error('请提供至少一篇论文信息')
-        const res = await store.change(id, (s) => {
-          s.meta.papers = mergePaperEntries(s.meta.papers, args.papers)
-          return { count: s.meta.papers.length }
-        })
-        return JSON.stringify({ ok: true, ...res })
-      }
-      if (args.op === 'publish') {
-        const body = bounded(args.body, 500000)
-        if (!body) throw Error('请提供完整的调研报告 Markdown 正文')
-        const result = await store.change(id, (s) => {
-          if (args.run && s.meta.task?.status === 'running' && s.meta.task.id !== args.run) {
-            throw Error('任务编号不匹配或已取消')
-          }
-          if (typeof args.title === 'string' && args.title.trim()) s.meta.title = bounded(args.title, 200)
-          if (args.scope && ['hybrid', 'local'].includes(args.scope)) s.meta.scope = args.scope
-          if (args.cutoffDate) s.meta.cutoffDate = bounded(args.cutoffDate, 32)
-          s.body = body
-          s.bodyChanged = true
-          if (Array.isArray(args.papers) && args.papers.length) {
-            s.meta.papers = mergePaperEntries(
-              s.meta.task?.kind === 'supplement' ? s.meta.papers : [],
-              args.papers,
-            )
-          }
-          if (s.meta.task && (!args.run || s.meta.task.id === args.run)) {
-            s.meta.task.status = 'done'
-            s.meta.task.error = ''
-          }
-          return {
-            ok: true,
-            rev: s.meta.rev + 1,
-            paperCount: Math.max(s.meta.papers.length, extractPapersFromMarkdown(body).length),
-          }
-        })
-        planned.delete(sid)
-        activeRuns.delete(sid)
-        return JSON.stringify(result)
-      }
-      throw Error('未知 library_survey 操作')
+      const res = await executeSurveyToolAction(args, { sessionId: sid })
+      return JSON.stringify(res)
     },
   })
 
@@ -1454,5 +1555,5 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
     }
   })
 
-  return { store }
+  return { store, executeAction: executeSurveyToolAction, getBridgeContext }
 }

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { uawRpc } from './uaw-api.mjs'
+import { subscribeWorkspaceUpdates, uawRpc } from './uaw-api.mjs'
 import { AgentConversation, PrimaryConversation, useAgentPage } from './agent-workspace.jsx'
 import { PromptInspectBanner, PromptPin, usePromptInspector } from './prompt-inspector.jsx'
 import { SearchField, WorkspaceFrame, WorkspaceSettingsButton, WorkspaceSwitcher } from './workbench.jsx'
@@ -727,11 +727,15 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
     const onSettingsChanged = () => {
       pull(true).catch(() => {})
     }
+    const unsubWs = subscribeWorkspaceUpdates({ workspace: 'personal' }, () => {
+      pull(true).catch(() => {})
+    })
     window.addEventListener('library:personal-settings-changed', onSettingsChanged)
     return () => {
       aliveRef.current = false
       ac.abort()
       clearInterval(timer)
+      unsubWs()
       window.removeEventListener('library:personal-settings-changed', onSettingsChanged)
     }
   }, [pull])

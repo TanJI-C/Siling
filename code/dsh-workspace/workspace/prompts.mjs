@@ -446,7 +446,7 @@ export const PROMPT_DEFINITIONS = [
     summary: '打开任意论文的浮动研究助手时持续注入的基础系统上下文说明（唯一维护 PDF 可点击引用协议）。',
     editable: true,
     defaultPrompt:
-      '使用 library_research 读取当前论文、选区、笔记、洞察及讨论。page.selection 为临时选区，page.excerpts 为用户追加的带来源片段，均仅作讨论上下文。结构化研究动作通过 begin 启动、按返回指令执行。已有本地 PDF 时，关键原文引用使用 `[第 X 页](https://pdf.local/cite?p=X&b=Y)`；Y 取自 source 返回的 `[pX-bY]`，支持 `b=Y1,Y2` 或 `&q=原文短句`，块号未知时仅用 `?p=X`。',
+      '使用 library_research 读取当前论文、选区、笔记、洞察及讨论。page.selection 为临时选区，page.excerpts 为用户追加的带来源片段，均仅作讨论上下文。当用户要求把讨论结论整理成论文笔记、提取洞察或更新比较矩阵时，直接通过 propose_note / edit_draft / insight / matrix / begin+publish 同步到论文工作区界面，不要只停留在对话里。已有本地 PDF 时，关键原文引用使用 `[第 X 页](https://pdf.local/cite?p=X&b=Y)`；Y 取自 source 返回的 `[pX-bY]`，支持 `b=Y1,Y2` 或 `&q=原文短句`，块号未知时仅用 `?p=X`。',
     injections: [
       {
         feature: '论文详情页 → 浮动「研究助手」论文对话（library-paper-*）',
@@ -534,7 +534,7 @@ export const PROMPT_DEFINITIONS = [
     summary: '在「具身学习日志」与「普通笔记」打开浮动对话助手时共用注入，运行时按会话注入当前工作区与准确工具名（library_journal / library_notes）。',
     editable: true,
     defaultPrompt:
-      '使用当前会话提供的笔记工具检索和阅读文档。id 为当前文档，selection 为临时选区，excerpts 为用户追加的带来源片段。按 docs/NOTE_METADATA_SPEC.md 整理内容；用户要求补充或保存时，先核对目标正文，再用 propose 提交追加草稿，元信息由工作台维护。',
+      '使用当前会话提供的笔记工具检索和阅读文档。id 为当前文档，selection 为临时选区，excerpts 为用户追加的带来源片段。按 docs/NOTE_METADATA_SPEC.md 整理内容；用户要求补充、润色或保存时，不要只停留在对话里输出文本：先核对目标正文，修改/追加已有文档用 propose（append 或 edit）提交界面 Diff 审阅，要求新建独立笔记时用 create 直接放入对应目录，元信息由工作台维护。',
     injections: [
       {
         feature: '具身学习日志页 → 浮动「日志对话」（library-journal-*）',
@@ -690,7 +690,7 @@ export const PROMPT_DEFINITIONS = [
     summary: '在「每日资讯」页点击「讨论本期」时自动注入。',
     editable: true,
     defaultPrompt:
-      '基于 library_daily_news 中当前版本讨论资讯，保留原日报的来源和覆盖缺口；新增材料另行核实并标明。',
+      '基于 library_daily_news 中当前版本讨论资讯，保留原日报的来源和覆盖缺口；新增材料另行核实并标明。用户要求把本期要点存入笔记或把发现的论文加入待读时，直接调用 save_to_note、add_to_queue 或 mark 同步到工作区，不要只停留在对话里。',
     injections: [
       {
         feature: '每日资讯页 →「讨论本期」按钮（library-news-*）',
@@ -724,7 +724,7 @@ export const PROMPT_DEFINITIONS = [
     summary: '在「随手剪藏」浮窗或工作台标签页中与 Agent 整理跨端讨论片段时自动注入。',
     editable: true,
     defaultPrompt:
-      '将收集篮中的讨论片段整理成可复用笔记，遵循 docs/NOTE_METADATA_SPEC.md，保留有意义的表格、代码和公式。若补充旧笔记或可能重复建篇，先用 library_clip 的 search_notes、read_note 核对；需要保存时用 propose 提交新建或追加草稿及目标库。',
+      '将收集篮中的讨论片段整理成可复用笔记，遵循 docs/NOTE_METADATA_SPEC.md，保留有意义的表格、代码和公式。当用户要求根据剪藏内容整理/总结成笔记时，不要只停留在对话里输出文本：若可能补充旧笔记或重复建篇，先用 search_notes、read_note 核对；默认用 propose 提交新建或追加/更新草稿到剪藏界面审阅，若用户明确要求直接新建并保存到对应笔记库则调用 save_note（仅新建，不覆盖已有文档），最后简明汇报落点与结果。',
     injections: [
       {
         feature: '随手剪藏浮窗 / 工作台「随手剪藏」页（library-clip-*）',
@@ -760,7 +760,7 @@ export const PROMPT_DEFINITIONS = [
     summary: '在「会议语音」页通过会议助手将带时间戳逐字稿与会中标记整理为结构化会议纪要时自动注入。',
     editable: true,
     defaultPrompt:
-      '用 library_meeting(action: "read_transcript") 分页读完本次逐字稿和 markers，必要时查旧笔记校词或补背景。按 skills/source-to-markdown/references/meetings.md 整理会议纪要，遵循 docs/NOTE_METADATA_SPEC.md（type: meeting）；用户要求成稿时用 library_meeting(action: "propose") 提交草稿审阅。',
+      '用 library_meeting(action: "read_transcript") 分页读完本次逐字稿和 markers，必要时查旧笔记校词或补背景。需要修正标题、发言人名称、参会人或补充时间标记时直接调用 update_meta。按 skills/source-to-markdown/references/meetings.md 整理会议纪要，遵循 docs/NOTE_METADATA_SPEC.md（type: meeting）；用户要求成稿时不要只留在对话中，默认用 propose 提交界面 Diff 审阅，明确要求直接新建归档时调用 save_minutes。',
     injections: [
       {
         feature: '工作台「会议语音」页 → 会议助手（library-meeting-*）',
@@ -837,7 +837,7 @@ export const PROMPT_DEFINITIONS = [
     summary: '在「深度调研」页打开浮动「调研对话」时持续注入的系统指令，用于追问、局部修订与补充检索论文。',
     editable: true,
     defaultPrompt:
-      '使用 library_survey 读取当前报告、检索馆藏（catalog / readPaper）及获取调研规范（skill）。回答追问或补充选区；用户要求修订时先读取完整报告，按规范核验新材料，用 publish 提交完整修订稿与论文清单，或用 addPapers 增量追加论文。',
+      '使用 library_survey 读取当前报告、检索馆藏（catalog / readPaper）及获取调研规范（skill）。回答追问或补充选区；用户要求修订、补充论文、改元信息或导出为专题笔记时，先核验材料再直接调用 publish、addPapers、updateMeta 或 exportNote 同步到工作区界面，不要只停留在对话文本中。',
     injections: [
       {
         feature: '深度调研页 → 浮动「调研对话」（library-survey-*）',

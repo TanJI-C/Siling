@@ -28,6 +28,12 @@ export function registerJournal(ctx, papers, belongs, scope, options = {}) {
       ...(options.meta || {}),
     }),
     sessions = new Map()
+  const moduleKey = folder === '普通笔记' ? 'notes' : 'journal'
+  const lastViewSession = { chat: '', id: '' }
+  const notifyHub = (action, entityId = '') => {
+    const hub = ctx.get?.('agentHub') || ctx.agentHub
+    hub?.notifyWorkspaceUpdated?.({ workspace: 'library', module: moduleKey, action, entityId })
+  }
   ctx.effect?.(() => () => metaManager.dispose())
   function state(id) {
     if (!sessionRe.test(id)) throw Error('日志会话无效')
@@ -67,6 +73,8 @@ export function registerJournal(ctx, papers, belongs, scope, options = {}) {
             allRows[0]?.id ||
             journal.today()
           const doc = journal.detail(catalog, id)
+          lastViewSession.chat = q.chat
+          lastViewSession.id = doc.id
           const topics = allRows.filter((r) => r.group === '专题笔记')
           return json({
             rows,
@@ -101,6 +109,8 @@ export function registerJournal(ctx, papers, belongs, scope, options = {}) {
           s.id = id
           s.selection = selection
           s.excerpts = excerpts.map(({ id, text }) => ({ id, text }))
+          lastViewSession.chat = q.chat
+          lastViewSession.id = id
           return json({ ok: true })
         }
         if (q.op === 'save') {
@@ -218,6 +228,125 @@ export function registerJournal(ctx, papers, belongs, scope, options = {}) {
       }
     },
   })
+  async function executeJournalToolAction(args = {}, { sessionId = '', allowFallbackSession = false } = {}) {
+    const catalog = await journal.catalog()
+    if (args.action === 'search') {
+      let rows = journal.list(catalog, args.query)
+      if (args.group) rows = rows.filter((r) => r.group === args.group)
+      return rows.slice(0, 60)
+    }
+    if (args.action === 'create') {
+      const group = args.group || '专题笔记'
+      const title = String(args.title || '').trim()
+      const body = String(args.body ?? args.text ?? '').trim()
+      if (!title) throw Error('create 需要提供笔记标题 title')
+      if (!body || body.length > 200000) throw Error('笔记正文为空或超出长度限制')
+      const created = await journal.create(group, title, body)
+      const metaChat =
+        (args.chatSessionId && sessionRe.test(args.chatSessionId) ? args.chatSessionId : '') ||
+        (sessionId && sessionRe.test(sessionId) ? sessionId : '') ||
+        lastViewSession.chat
+      if (body.length >= metaManager.minAutoChars && metaChat) {
+        metaManager.scheduleAuto(created.id, metaChat, created.bodyRevision)
+      }
+      notifyHub(`${moduleKey}.create`, created.id)
+      return {
+        status: '已创建并放入工作区',
+        id: created.id,
+        group: created.group,
+        title: created.title,
+        revision: created.revision,
+      }
+    }
+    const targetChatId =
+      args.chatSessionId && sessionRe.test(args.chatSessionId)
+        ? args.chatSessionId
+        : sessionId && sessions.has(sessionId)
+          ? sessionId
+          : allowFallbackSession && lastViewSession.chat && sessions.has(lastViewSession.chat)
+            ? lastViewSession.chat
+            : ''
+    const s = targetChatId ? sessions.get(targetChatId) : null
+    if (args.action === 'read') {
+      const targetId = args.id === 'today' ? journal.today() : args.id || s?.id || (allowFallbackSession ? lastViewSession.id : '')
+      if (!targetId) throw Error(`请先在${label}中打开文档或指定 id`)
+      const doc = journal.detail(catalog, targetId)
+      const start = args.offset || 0
+      return {
+        id: doc.id,
+        title: doc.title,
+        group: doc.group,
+        metadata: doc.metadata,
+        revision: doc.revision,
+        bodyRevision: doc.bodyRevision,
+        total: doc.body.length,
+        offset: start,
+        text: doc.body.slice(start, start + 12000),
+        backlinks: doc.backlinks,
+      }
+    }
+    if (args.action !== 'propose') throw Error('追加草稿内容无效')
+    const proposalText = String(args.text ?? args.body ?? '').trim()
+    if (!proposalText || proposalText.length > 120000) throw Error('追加草稿内容无效')
+    const docId = args.id === 'today' ? journal.today() : args.id || s?.id || (allowFallbackSession ? lastViewSession.id : '')
+    if (!s || (!s.id && !args.id)) throw Error(`请先在${label}中打开文档`)
+    const doc = journal.detail(catalog, docId)
+    if (s.proposal && !args.replaceProposal) throw Error('已有草稿待审阅，请先处理')
+    const rawMode = String(args.mode || 'append').trim().toLowerCase()
+    const mode = rawMode === 'edit' || rawMode === 'replace' || rawMode === 'update' ? 'edit' : 'append'
+    s.proposal = {
+      key: randomUUID(),
+      id: doc.id,
+      revision: doc.revision,
+      mode,
+      text: proposalText,
+    }
+    notifyHub(`${moduleKey}.propose`, doc.id)
+    return { id: doc.id, mode, proposalId: s.proposal.key, status: '待界面审阅' }
+  }
+
+  async function getBridgeContext({ entityId = '', sessionId = '', extra = {} } = {}) {
+    const guide = prompts ? prompts.getTextSyncFallback(chatPromptId) : getDefaultPromptText(chatPromptId)
+    const chatId =
+      (extra?.chatSessionId && sessionRe.test(extra.chatSessionId) ? extra.chatSessionId : '') ||
+      (sessionId && sessions.has(sessionId) ? sessionId : '') ||
+      lastViewSession.chat
+    const s = chatId ? sessions.get(chatId) : null
+    const catalog = await journal.catalog()
+    const docId = entityId || s?.id || lastViewSession.id || ''
+    const doc = docId ? journal.detail(catalog, docId) : null
+    const recentDocs = journal
+      .list(catalog)
+      .slice(0, 15)
+      .map((r) => ({ id: r.id, group: r.group, title: r.title }))
+    const payload = {
+      space: label,
+      module: moduleKey,
+      chatSessionId: chatId || '',
+      activeDoc: doc
+        ? {
+            id: doc.id,
+            group: doc.group,
+            title: doc.title,
+            exists: doc.exists,
+            metadata: doc.metadata,
+            headings: doc.headings?.slice(0, 20) || [],
+            bodyLength: doc.body.length,
+            bodyPreview: doc.body.slice(0, 4000),
+          }
+        : null,
+      selection: extra?.selection ?? s?.selection ?? '',
+      excerpts: Array.isArray(extra?.excerpts) ? extra.excerpts : s?.excerpts || [],
+      pendingProposal: s?.proposal ? { id: s.proposal.id, mode: s.proposal.mode || 'append', key: s.proposal.key } : null,
+      recentDocs,
+    }
+    return {
+      promptGuide: `当前文档类别：${label}；当前工作区模块：${moduleKey}。\n${guide}`,
+      summaryText: JSON.stringify(payload),
+      bridgeSessionId: chatId || sessionId || '',
+    }
+  }
+
   ctx.systemPrompt.context({
     name: contextName,
     order: contextOrder,
@@ -238,44 +367,30 @@ export function registerJournal(ctx, papers, belongs, scope, options = {}) {
   ctx.tools.register({
     name: toolName,
     description:
-      `Search or read ${label} Markdown and retrieval metadata; use offset for pagination. propose submits an append to a document or today for GUI review.`,
+      `Search, read, create, or propose edits for ${label} Markdown documents. Use search/read (with offset for pagination) to inspect existing notes; use create to create a brand-new Markdown note directly in 每日日志/专题笔记/外部资料 (never overwrites existing files); use propose (mode: "append" or "edit") to submit an append or full-document revision draft for GUI Diff review.`,
     parameters: {
       type: 'object',
       additionalProperties: false,
       required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['search', 'read', 'propose'] },
+        action: { type: 'string', enum: ['search', 'read', 'propose', 'create'] },
         query: { type: 'string' },
+        group: { type: 'string', enum: ['每日日志', '专题笔记', '外部资料'] },
         id: { type: 'string' },
+        title: { type: 'string' },
+        body: { type: 'string' },
         text: { type: 'string' },
+        mode: { type: 'string', enum: ['append', 'edit', 'replace'] },
+        replaceProposal: { type: 'boolean' },
         offset: { type: 'integer', minimum: 0 },
       },
     },
     output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
     async execute(args, { agent }) {
       if (!belongs(agent?.session)) throw Error('请在 Library 会话中使用')
-      const catalog = await journal.catalog()
-      if (args.action === 'search') return JSON.stringify(journal.list(catalog, args.query).slice(0, 60))
-      const s = sessions.get(agent.session.id)
-      if (!s?.id && (!args.id || args.action === 'propose')) throw Error(`请先在${label}中打开文档`)
-      const doc = journal.detail(catalog, args.id === 'today' ? journal.today() : args.id || s.id)
-      if (args.action === 'read') {
-        const start = args.offset || 0
-        return JSON.stringify({
-          id: doc.id,
-          title: doc.title,
-          metadata: doc.metadata,
-          total: doc.body.length,
-          text: doc.body.slice(start, start + 12000),
-          backlinks: doc.backlinks,
-        })
-      }
-      if (args.action !== 'propose' || !args.text?.trim() || args.text.length > 120000)
-        throw Error('追加草稿内容无效')
-      if (s.proposal) throw Error('已有草稿待审阅，请先处理')
-      s.proposal = { key: randomUUID(), id: doc.id, revision: doc.revision, text: args.text.trim() }
-      return JSON.stringify({ id: doc.id, status: '待界面审阅' })
+      const res = await executeJournalToolAction(args, { sessionId: agent.session.id, allowFallbackSession: false })
+      return JSON.stringify(res)
     },
   })
-  return { journal, metaManager }
+  return { journal, metaManager, executeAction: executeJournalToolAction, getBridgeContext }
 }

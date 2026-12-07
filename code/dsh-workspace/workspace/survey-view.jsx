@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AgentConversation, PrimaryConversation } from './agent-workspace.jsx'
 import { Markdown } from './markdown.jsx'
 import { PromptPin } from './prompt-inspector.jsx'
+import { subscribeWorkspaceUpdates } from './uaw-api.mjs'
 import { SearchField } from './workbench.jsx'
 
 const pendingSessions = new Map()
@@ -370,7 +371,11 @@ export function SurveyView({
     const timer = setInterval(() => {
       if (!document.hidden) pullNow()
     }, 2200)
-    return () => clearInterval(timer)
+    const unsubWs = subscribeWorkspaceUpdates({ workspace: 'library', module: 'survey' }, pullNow)
+    return () => {
+      clearInterval(timer)
+      unsubWs()
+    }
   }, [activeId, creating, pullDetail])
 
   // Retain per-survey DSH session
@@ -1621,7 +1626,34 @@ export function SurveyView({
                 module: 'survey',
                 entityId: activeId,
                 entityTitle: detail?.survey?.title || '',
+                extra: { view: tab, selection },
               }}
+              quickActions={[
+                {
+                  id: 'survey-revise',
+                  label: '修订并更新报告',
+                  mode: 'prefill',
+                  prompt: '先通读当前调研报告，按我的要求修订后用 publish 同步更新报告正文与论文清单。',
+                },
+                {
+                  id: 'survey-add-papers',
+                  label: '补充关联论文',
+                  mode: 'prefill',
+                  prompt: '检索与本调研方向相关的最新论文或馆藏论文，并用 addPapers 追加到关联论文清单。',
+                },
+                {
+                  id: 'survey-export-journal',
+                  label: '导出至专题笔记',
+                  mode: 'send',
+                  prompt: '请将当前深度调研报告导出到「具身学习日志」的专题笔记目录。',
+                },
+                {
+                  id: 'survey-open-problems',
+                  label: '梳理开放问题',
+                  mode: 'prefill',
+                  prompt: '基于当前调研报告提炼最值得切入的 3 个开放研究问题与验证路径。',
+                },
+              ]}
               contextStrip={
                 <>
                   <div className="acw-ctx-row">

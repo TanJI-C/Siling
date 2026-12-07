@@ -3,6 +3,7 @@ import { AgentConversation, PrimaryConversation } from './agent-workspace.jsx'
 import { Markdown } from './markdown.jsx'
 import { SearchField } from './workbench.jsx'
 import { PromptPin } from './prompt-inspector.jsx'
+import { subscribeWorkspaceUpdates } from './uaw-api.mjs'
 
 const statusNames = { partial: '部分完成', completed: '已完成', succeeded: '已完成', failed: '失败', archived: '已归档', local: '本地文件' }
 const sourceNames = { github_trending: 'GitHub Trending', hf_weekly: 'Hugging Face', reddit: 'Reddit', hacker_news: 'Hacker News', arxiv_preparation: 'arXiv', chinese_media: '中文媒体' }
@@ -71,8 +72,9 @@ export function NewsView({ binding, chat, folder, ctx, SessionProvider, renderSl
     load()
     const check = () => { if (!document.hidden) load() }
     const timer = setInterval(check, 60000)
+    const unsubWs = subscribeWorkspaceUpdates({ workspace: 'library', module: 'news' }, () => load(true))
     window.addEventListener('focus', check)
-    return () => { serial.current++; clearInterval(timer); window.removeEventListener('focus', check) }
+    return () => { serial.current++; clearInterval(timer); unsubWs(); window.removeEventListener('focus', check) }
   }, [load])
   const rows = catalog?.rows || []
   const term = query.trim().toLowerCase()
@@ -169,6 +171,33 @@ export function NewsView({ binding, chat, folder, ctx, SessionProvider, renderSl
             entityId: date || '',
             entityTitle: date || '每日资讯',
           }}
+          workspaceContext={{
+            workspace: 'library',
+            module: 'news',
+            entityId: date || '',
+            entityTitle: date || '每日资讯',
+            extra: { version: requested, chatSessionId: chat },
+          }}
+          quickActions={[
+            {
+              id: 'news-save-note',
+              label: '提炼重点存笔记',
+              mode: 'prefill',
+              prompt: '提炼本期每日资讯中最有价值的研究与工程动态，直接保存到普通笔记「外部资料」。',
+            },
+            {
+              id: 'news-add-queue',
+              label: '论文加入待读',
+              mode: 'prefill',
+              prompt: '把本期日报里最值得精读的论文提取出来并直接加入待读清单。',
+            },
+            {
+              id: 'news-mark-read',
+              label: '标为已读/收藏',
+              mode: 'send',
+              prompt: '请将当前这期每日资讯标记为已读。',
+            },
+          ]}
           contextStrip={
             <div className="acw-ctx-row">
               <span className="acw-ctx-tag">每日资讯</span>

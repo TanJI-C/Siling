@@ -30,7 +30,7 @@ const WRITE_ACTIONS = new Set(['add', 'organize'])
 function materials(ctx, session) {
   const files = [],
     texts = []
-  for (const msg of session.deriveMessages()) {
+  for (const msg of session?.deriveMessages?.() || []) {
     if (msg.role !== 'user' || (msg.source && msg.source.kind !== 'user')) continue
     for (const part of msg.content) {
       if (part.type === 'text') texts.push(part.text)
@@ -102,16 +102,65 @@ export function registerQueue(ctx, papers, belongs, prompts) {
       return text + '\n读文件用可用读取工具；待读及笔记写入只走 library_reading_queue。'
     },
   })
+  const notifyHub = (action, entityId = '') => {
+    const hub = ctx.get?.('agentHub') || ctx.agentHub
+    hub?.notifyWorkspaceUpdated?.({ workspace: 'library', module: 'queue', action, entityId })
+  }
+
+  async function resolveIndexedPaperId(title, explicitPaperId) {
+    if (explicitPaperId) return undefined
+    await papers.refresh()
+    const ids = new Set(
+      [...papers.byId.values()]
+        .filter((r) => r.title.toLowerCase() === title?.toLowerCase())
+        .map((r) => r.paperId)
+        .filter(Boolean),
+    )
+    return ids.size === 1 ? [...ids][0] : undefined
+  }
+
+  async function executeQueueBridgeAction(args = {}) {
+    if (args.action === 'list') {
+      return { items: await queueCommand(papers.root, { op: 'list' }) }
+    }
+    if (args.action === 'mark') {
+      if (!args.id || typeof args.done !== 'boolean') throw new Error('mark 需要提供 id 和 done (boolean)')
+      const res = await queueCommand(papers.root, { op: 'mark', id: args.id, done: args.done })
+      notifyHub('queue.mark', args.id)
+      return res
+    }
+    if (args.action === 'add' || args.action === 'organize') {
+      const resolveLocalFile = (value) => {
+        if (typeof value !== 'string' || !value.trim()) throw new Error('请指定文件路径')
+        const path = resolve(papers.root, value.startsWith('~/') ? resolve(homedir(), value.slice(2)) : value)
+        return { path, name: basename(path) }
+      }
+      const files = (args.files || []).map(resolveLocalFile)
+      const related = args.related?.map((row) => ({
+        ...row,
+        files: (row.files || []).map(resolveLocalFile),
+      }))
+      const indexedPaperId = args.action === 'organize' ? await resolveIndexedPaperId(args.title, args.paperId) : undefined
+      const result = await queueCommand(papers.root, { ...args, op: args.action, files, related, indexedPaperId })
+      if (args.action === 'organize') result.formatMissing = parsePreview(args.body).missing
+      notifyHub(`queue.${args.action}`, result?.id || args.title || '')
+      return result
+    }
+    throw new Error(`未知待读清单动作: ${String(args.action)}`)
+  }
+
   ctx.tools.register({
     name: 'library_reading_queue',
     description:
-      'Operate the Library Markdown reading queue. list returns each primary source, related material and current session attachments. In an intake session add groups one primary work and its files; organize saves a paper note using the Library notes service and marks only a matching primary reading item as read. Call each write once per paper. Use files for uploaded names/paths or exact paths supplied by the user.',
+      'Operate the Library Markdown reading queue. list returns each primary source, related material and current session attachments. add groups one primary work (URL or user-supplied files) into papers/待读/待读清单.md; mark toggles read status (id, done); in an organize session organize saves a paper note using the Library notes service and marks only a matching primary reading item as read. Call each write once per paper.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['list', 'add', 'organize'] },
+        action: { type: 'string', enum: ['list', 'add', 'organize', 'mark'] },
+        id: { type: 'string' },
+        done: { type: 'boolean' },
         title: { type: 'string' },
         url: { type: 'string' },
         files: { type: 'array', items: { type: 'string' } },
@@ -141,27 +190,33 @@ export function registerQueue(ctx, papers, belongs, prompts) {
           items: await queueCommand(papers.root, { op: 'list' }),
           files: sources.files,
         })
-      if (!WRITE_ACTIONS.has(args.action) || taskKind(session.id) !== args.action)
+      if (args.action === 'mark') {
+        if (!args.id || typeof args.done !== 'boolean') throw new Error('mark 需要提供 id 和 done (boolean)')
+        const result = await queueCommand(papers.root, { op: 'mark', id: args.id, done: args.done })
+        notifyHub('queue.mark', args.id)
+        return JSON.stringify(result)
+      }
+      const hasLocalFiles =
+        (Array.isArray(args.files) && args.files.length > 0) ||
+        (Array.isArray(args.related) && args.related.some((r) => Array.isArray(r?.files) && r.files.length > 0))
+      if (
+        !WRITE_ACTIONS.has(args.action) ||
+        (args.action === 'organize' && taskKind(session.id) !== 'organize') ||
+        (args.action === 'add' && hasLocalFiles && taskKind(session.id) !== 'add')
+      )
         throw new Error('请打开对应的待读或笔记整理窗口')
       const files = (args.files || []).map((f) => inputFile(papers.root, f, sources))
       const related = args.related?.map((row) => ({
         ...row,
         files: (row.files || []).map((f) => inputFile(papers.root, f, sources)),
       }))
-      let indexedPaperId
-      if (args.action === 'organize' && !args.paperId) {
-        await papers.refresh()
-        const ids = new Set(
-          [...papers.byId.values()]
-            .filter((r) => r.title.toLowerCase() === args.title?.toLowerCase())
-            .map((r) => r.paperId)
-            .filter(Boolean),
-        )
-        if (ids.size === 1) indexedPaperId = [...ids][0]
-      }
+      const indexedPaperId = args.action === 'organize' ? await resolveIndexedPaperId(args.title, args.paperId) : undefined
       const result = await queueCommand(papers.root, { ...args, op: args.action, files, related, indexedPaperId })
       if (args.action === 'organize') result.formatMissing = parsePreview(args.body).missing
+      notifyHub(`queue.${args.action}`, result?.id || args.title || '')
       return JSON.stringify(result)
     },
   })
+
+  return { executeBridgeAction: executeQueueBridgeAction }
 }

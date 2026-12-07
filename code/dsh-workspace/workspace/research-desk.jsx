@@ -14,6 +14,7 @@ import { stages } from './catalog-query.mjs'
 import { WorkspaceFrame, DocumentDialog, WorkspaceSwitcher, WorkspaceSettingsButton } from './workbench.jsx'
 import { PdfBindDialog, PdfReader } from './pdf-reader.jsx'
 import { parseCitationHref } from './pdf-match.mjs'
+import { subscribeWorkspaceUpdates } from './uaw-api.mjs'
 const tabs = ['PDF', '速览', '原文', '笔记', '洞察', '相关工作', '比较', '讨论', '历史']
 const PAPER_EXCERPT_LIMIT = 4000
 const PAPER_EXCERPT_MAX = 24
@@ -1044,9 +1045,14 @@ function Reading({
     const interval = setInterval(() => {
       if (!document.hidden) read()
     }, 1900)
+    const unsubWs = subscribeWorkspaceUpdates({ workspace: 'library', module: ['paper', 'queue'] }, () => {
+      read()
+      refresh?.()
+    })
     return () => {
       isAlive.current = false
       clearInterval(interval)
+      unsubWs()
     }
   }, [pull])
   useEffect(() => {
@@ -1642,6 +1648,11 @@ function Reading({
               entityId: id,
               entityTitle: d?.card?.title || '',
               excerpts,
+              extra: {
+                view: tab,
+                page: pdfPage,
+                selection: followed?.text || '',
+              },
             }}
             contextStrip={
               <>

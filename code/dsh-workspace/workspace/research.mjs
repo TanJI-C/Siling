@@ -586,6 +586,41 @@ export class Research {
         delete s.draft
         return
       }
+      if (q.op === 'propose_note') {
+        const body = required(bounded(q.body ?? q.result?.body, 260000), '完整笔记')
+        const kind = q.kind === 'comparisonNote' ? 'comparisonNote' : 'note'
+        if (s.draft && !q.replaceDraft) throw Error('已有待审稿，请先审阅或传入 replaceDraft: true 替换')
+        if (
+          kind === 'note' &&
+          (!/^---\r?\n/.test(body) ||
+            !parsePreview(body).structured ||
+            !/^##\s+(?:\d+[.)、]\s*)?(?:Full Research Note|Key Insights|Research Problem & Motivation|Method — How & Why)/im.test(
+              body,
+            ))
+        ) {
+          throw Error('请按 Skill 写入 YAML Metadata、First Impression 和完整研究正文章节')
+        }
+        s.draft = await this.draft(p, s, body, kind)
+        focus(s, '笔记')
+        return { ok: true, status: '待界面审阅', draftId: s.draft.id, kind, view: s.focus }
+      }
+      if (q.op === 'edit_draft') {
+        if (!s.draft) throw Error('当前没有待审稿，请先使用 propose_note 或 begin/publish 创建待审稿')
+        const body = required(bounded(q.body ?? q.result?.body, 260000), '修订正文')
+        if (
+          s.draft.kind === 'note' &&
+          (!/^---\r?\n/.test(body) ||
+            !parsePreview(body).structured ||
+            !/^##\s+(?:\d+[.)、]\s*)?(?:Full Research Note|Key Insights|Research Problem & Motivation|Method — How & Why)/im.test(
+              body,
+            ))
+        ) {
+          throw Error('请保留完整 YAML Metadata、First Impression 与研究正文章节')
+        }
+        s.draft = { ...s.draft, id: randomUUID(), body }
+        focus(s, '笔记')
+        return { ok: true, status: '待界面审阅', draftId: s.draft.id, kind: s.draft.kind, view: s.focus }
+      }
       if (q.op === 'publish') {
         if (s.task?.id !== q.run || s.task.status !== 'running') throw Error('动作已结束或编号不匹配')
         const kind = s.task.kind,
@@ -940,13 +975,14 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
   ctx.tools.register({
     name: 'library_research',
     description:
-      'Read paper context, source by section/page or literal query ([pX-bY] block IDs), note by version/offset, related preview, discussion by offset, and skill by kind. related/matrix/insight update the GUI; begin starts a named action, publish submits the structured result for its run. Note drafts require human review.',
+      'Read paper context, source by section/page or literal query ([pX-bY] block IDs), note by version/offset, related preview, discussion by offset, and skill by kind. related/matrix/insight/mark_read update the GUI; propose_note / edit_draft submit or revise a paper note draft for human review in one step; begin + publish runs structured research actions (impression/deep/verify/insight/note/delta/comparisonNote). Note drafts always require human review.',
     parameters: {
       type: 'object',
       required: ['op'],
       additionalProperties: false,
       properties: {
-        op: { type: 'string', enum: [...shared, 'publish'] },
+        op: { type: 'string', enum: [...shared, 'publish', 'propose_note', 'edit_draft', 'mark_read'] },
+        paper: str,
         kind: { type: 'string', enum: Object.keys(actions) },
         format: { type: 'string', enum: ['pdf', 'markdown'] },
         target: str,
@@ -959,6 +995,9 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
         dimension: str,
         insight: insightSchema,
         run: str,
+        body: str,
+        done: { type: 'boolean' },
+        replaceDraft: { type: 'boolean' },
         result: {
           type: 'object',
           properties: {
@@ -973,19 +1012,24 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
     output: { schema: { type: 'string' }, render: (_args, v) => [{ type: 'text', text: v }] },
     async execute(q, { agent }) {
       const sid = agent?.session?.id || ''
-      const id = paperIdFromSession(sid)
+      const id = paperIdFromSession(sid) || (typeof q.paper === 'string' ? q.paper.trim() : '')
       if (
         !belongs(agent?.session) ||
         !id ||
-        ![...shared, 'publish'].includes(q.op)
+        ![...shared, 'publish', 'propose_note', 'edit_draft', 'mark_read'].includes(q.op)
       )
-        throw Error('请在论文工作区执行')
-      const result = await work.apply({ ...q, paper: id, chat: sid }, true)
-      if (q.op === 'begin') {
+        throw Error('请在论文工作区执行或指定有效的 paper 编号')
+      const mappedOp = q.op === 'mark_read' ? 'mark' : q.op
+      const result = await work.apply({ ...q, op: mappedOp, paper: id, chat: sid }, true)
+      if (mappedOp === 'begin') {
         activeRuns.set(sid, result.run)
         planned.set(sid, { id: result.run, kind: q.kind, instruction: result.instruction })
       }
-      if (q.op === 'publish') planned.delete(sid)
+      if (mappedOp === 'publish') planned.delete(sid)
+      if (['related', 'matrix', 'insight', 'publish', 'propose_note', 'edit_draft', 'mark'].includes(mappedOp)) {
+        const hub = ctx.get?.('agentHub') || ctx.agentHub
+        hub?.notifyWorkspaceUpdated?.({ workspace: 'library', module: 'paper', action: `paper.${q.op}`, entityId: id })
+      }
       return JSON.stringify(result)
     },
   })

@@ -921,6 +921,247 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
     },
   })
 
+  const notifyHub = (action, entityId = '', targetModule = '') => {
+    const hub = ctx.get?.('agentHub') || ctx.agentHub
+    hub?.notifyWorkspaceUpdated?.({ workspace: 'library', module: 'clip', action, entityId })
+    if (targetModule === 'notes' || targetModule === 'journal') {
+      hub?.notifyWorkspaceUpdated?.({ workspace: 'library', module: targetModule, action, entityId })
+    }
+  }
+
+  function buildBasketContextPayload(basket) {
+    return {
+      basketId: basket.id,
+      title: basket.title || '',
+      preferredTarget: basket.target,
+      preferredGroup: basket.group,
+      clipCount: basket.items.length,
+      clips: basket.items.map((item, index) => ({
+        index: index + 1,
+        id: item.id,
+        source: item.source,
+        features: item.features,
+        note: item.note,
+        createdAt: item.createdAt,
+        markdown: item.markdown,
+      })),
+      pendingProposal: basket.proposal
+        ? {
+            id: basket.proposal.id,
+            mode: basket.proposal.mode,
+            target: basket.proposal.target,
+            targetId: basket.proposal.targetId,
+            title: basket.proposal.title,
+          }
+        : null,
+      savedLinks: basket.savedLinks?.slice(0, 5) || [],
+    }
+  }
+
+  async function resolveBasketForAction(args = {}, sessionId = '') {
+    await store.ensureLoaded()
+    if (args.basketId) return store.findBasket(args.basketId)
+    return (sessionId ? store.findBasketByChat(sessionId) : null) || store.activeBasket()
+  }
+
+  async function executeClipToolAction(args = {}, { sessionId = '' } = {}) {
+    const basket = await resolveBasketForAction(args, sessionId)
+
+    if (args.action === 'context') {
+      return {
+        basketId: basket.id,
+        title: basket.title || '',
+        preferredTarget: basket.target,
+        preferredGroup: basket.group,
+        items: basket.items,
+        proposal: basket.proposal,
+        savedLinks: basket.savedLinks?.slice(0, 10) || [],
+        baskets: store.snapshot(basket.id).baskets,
+      }
+    }
+    if (args.action === 'search_notes') {
+      const target = args.target || (basket.target === 'auto' ? 'all' : basket.target)
+      const items = await searchDestinationNotes({
+        root: papers.root,
+        journals,
+        notesStorage,
+        target,
+        query: args.query || '',
+        limit: 25,
+      })
+      return { target, count: items.length, items }
+    }
+    if (args.action === 'read_note') {
+      if (!args.id) throw Error('read_note 需要指定目标笔记 id')
+      const target =
+        args.target && args.target !== 'all'
+          ? args.target
+          : basket.target === 'auto'
+            ? 'notes'
+            : basket.target
+      const note = await readDestinationNote({
+        root: papers.root,
+        journals,
+        notesStorage,
+        target,
+        id: args.id,
+        offset: args.offset || 0,
+      })
+      return {
+        target: note.target,
+        id: note.id,
+        title: note.title,
+        revision: note.revision,
+        total: note.total,
+        text: note.body,
+      }
+    }
+    if (args.action === 'manage_basket') {
+      let snap = null
+      if (args.itemId && typeof args.note === 'string') {
+        snap = await store.updateItem(basket.id, args.itemId, { note: args.note })
+      }
+      if (args.target || args.group || typeof args.title === 'string') {
+        snap = await store.setOptions(basket.id, {
+          ...(args.target ? { target: args.target } : {}),
+          ...(args.group ? { group: args.group } : {}),
+          ...(typeof args.title === 'string' ? { title: args.title } : {}),
+        })
+      }
+      if (!snap) throw Error('manage_basket 请指定 target / group / title 或 itemId + note')
+      notifyHub('clip.manage_basket', basket.id)
+      return {
+        status: '已更新收集篮设置',
+        basketId: snap.basket.id,
+        target: snap.basket.target,
+        group: snap.basket.group,
+        title: snap.basket.title,
+      }
+    }
+    if (args.action === 'save_note') {
+      const body = String(args.body || '').trim()
+      if (!body || body.length > 200_000) throw Error('笔记正文为空或超出长度限制')
+      if (args.mode && args.mode !== 'create') {
+        throw Error('修改或追加已有笔记必须使用 propose 提交界面 Diff 审阅，save_note 仅用于直接创建新笔记')
+      }
+      const target =
+        args.target && args.target !== 'all'
+          ? args.target
+          : basket.target === 'auto'
+            ? 'notes'
+            : basket.target
+      const group = CLIP_GROUPS.includes(args.group) ? args.group : basket.group || store.config.defaultGroup
+      const title = String(args.title || '').trim() || basket.title || `剪藏整理-${todayStr()}`
+      const receipt = await commitDestinationNote({
+        root: papers.root,
+        journals,
+        notesStorage,
+        chatSessionId: basket.chatSessionId,
+        basket,
+        target,
+        mode: 'create',
+        group,
+        title,
+        body,
+        noteType: RESEARCH_NOTE_TYPES.includes(args.noteType) ? args.noteType : 'discussion',
+        topics: Array.isArray(args.topics) ? args.topics.slice(0, 12) : [],
+        tags: Array.isArray(args.tags) ? args.tags.slice(0, 16) : [],
+        summary: String(args.summary || '').trim().slice(0, 400),
+        requestId: 'clip-save-' + randomUUID(),
+        addFrontmatterIfMissing: true,
+      })
+      await store._serialize(async () => {
+        await store.ensureLoaded()
+        const b = store.findBasket(basket.id)
+        b.savedLinks = [receipt, ...(b.savedLinks || [])].slice(0, 20)
+        b.updatedAt = nowIso()
+        if (args.archiveBasket === true && b.items.length > 0) {
+          b.status = 'archived'
+          const fresh = createEmptyBasket(store.config)
+          store.baskets.unshift(fresh)
+          if (store.baskets.length > MAX_BASKETS) store.baskets.length = MAX_BASKETS
+          store.activeBasketId = fresh.id
+        }
+        await store._persistState()
+      })
+      notifyHub('clip.save_note', receipt.id || basket.id, receipt.target)
+      return {
+        status: '已直接保存到工作区',
+        receipt,
+      }
+    }
+    if (args.action === 'propose') {
+      const body = String(args.body || '').trim()
+      if (!body || body.length > 200_000) throw Error('提案正文为空或超出长度限制')
+      const mode = args.mode || 'create'
+      const target =
+        args.target && args.target !== 'all'
+          ? args.target
+          : basket.target === 'auto'
+            ? 'notes'
+            : basket.target
+      let baseBody = ''
+      let baseRevision = null
+      let targetTitle = args.title?.trim() || ''
+      if (mode !== 'create') {
+        if (!args.targetId) throw Error('append/update 提案必须指定 targetId')
+        const existing = await readDestinationNote({
+          root: papers.root,
+          journals,
+          notesStorage,
+          target,
+          id: args.targetId,
+        })
+        baseBody = existing.fullBody
+        baseRevision = existing.revision
+        if (!targetTitle) targetTitle = existing.title
+      }
+      const proposal = {
+        id: 'clip-proposal-' + randomUUID(),
+        mode,
+        target,
+        group: CLIP_GROUPS.includes(args.group) ? args.group : basket.group || store.config.defaultGroup,
+        targetId: args.targetId || '',
+        title: targetTitle || `AI讨论整理-${todayStr()}`,
+        body,
+        baseBody,
+        baseRevision,
+        noteType: RESEARCH_NOTE_TYPES.includes(args.noteType) ? args.noteType : 'discussion',
+        topics: Array.isArray(args.topics) ? args.topics.slice(0, 12) : [],
+        tags: Array.isArray(args.tags) ? args.tags.slice(0, 16) : [],
+        summary: String(args.summary || '').trim().slice(0, 400),
+        reason: String(args.reason || '').trim().slice(0, 400),
+        createdAt: nowIso(),
+      }
+      await store.setProposal(basket.id, proposal)
+      notifyHub('clip.propose', basket.id)
+      return {
+        status: '待界面审阅',
+        proposalId: proposal.id,
+        target: proposal.target,
+        mode: proposal.mode,
+        title: proposal.title,
+        targetId: proposal.targetId,
+      }
+    }
+    throw Error('未知操作')
+  }
+
+  async function getBridgeContext({ entityId = '', sessionId = '' } = {}) {
+    await store.ensureLoaded()
+    const basket =
+      (entityId ? store.baskets.find((b) => b.id === entityId) : null) ||
+      (sessionId ? store.findBasketByChat(sessionId) : null) ||
+      store.activeBasket()
+    const guide = prompts ? prompts.getTextSyncFallback('clip.chat') : getDefaultPromptText('clip.chat')
+    const payload = buildBasketContextPayload(basket)
+    return {
+      promptGuide: guide,
+      summaryText: JSON.stringify(payload),
+      bridgeSessionId: basket.chatSessionId || sessionId || '',
+    }
+  }
+
   ctx.systemPrompt.context({
     name: 'library:clip',
     order: 129,
@@ -932,31 +1173,7 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
       const basket = store.findBasketByChat(session.id) || (store.loaded ? store.activeBasket() : null)
       if (!basket) return ''
       const guide = prompts ? prompts.getTextSyncFallback('clip.chat') : getDefaultPromptText('clip.chat')
-      const payload = {
-        basketId: basket.id,
-        preferredTarget: basket.target,
-        preferredGroup: basket.group,
-        clipCount: basket.items.length,
-        clips: basket.items.map((item, index) => ({
-          index: index + 1,
-          id: item.id,
-          source: item.source,
-          features: item.features,
-          note: item.note,
-          createdAt: item.createdAt,
-          markdown: item.markdown,
-        })),
-        pendingProposal: basket.proposal
-          ? {
-              id: basket.proposal.id,
-              mode: basket.proposal.mode,
-              target: basket.proposal.target,
-              targetId: basket.proposal.targetId,
-              title: basket.proposal.title,
-            }
-          : null,
-        savedLinks: basket.savedLinks?.slice(0, 5) || [],
-      }
+      const payload = buildBasketContextPayload(basket)
       return guide + '\n' + JSON.stringify(payload)
     },
   })
@@ -964,14 +1181,17 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
   ctx.tools.register({
     name: 'library_clip',
     description:
-      'Read the clip basket, search/read notes across notes, journal and research-notes, and propose a new or revised note for GUI review.',
+      'Read the clip basket, manage basket metadata, search/read notes across notes, journal and research-notes, propose a new or revised note for GUI Diff review (propose), or directly create and place a new note in the target notebook (save_note, create-only) when explicitly requested by the user.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['context', 'search_notes', 'read_note', 'propose'] },
-        target: { type: 'string', enum: ['notes', 'journal', 'research-notes', 'all'] },
+        action: { type: 'string', enum: ['context', 'search_notes', 'read_note', 'propose', 'save_note', 'manage_basket'] },
+        basketId: { type: 'string' },
+        itemId: { type: 'string' },
+        note: { type: 'string' },
+        target: { type: 'string', enum: ['notes', 'journal', 'research-notes', 'all', 'auto'] },
         query: { type: 'string' },
         id: { type: 'string' },
         offset: { type: 'integer', minimum: 0 },
@@ -985,116 +1205,16 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
         tags: { type: 'array', items: { type: 'string' } },
         summary: { type: 'string' },
         reason: { type: 'string' },
+        archiveBasket: { type: 'boolean' },
       },
     },
     output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
     async execute(args, { agent }) {
       if (!belongs(agent?.session)) throw Error('此工具仅供 Library 工作目录中的会话使用')
-      await store.ensureLoaded()
-      const basket = store.findBasketByChat(agent.session.id) || store.activeBasket()
-
-      if (args.action === 'context') {
-        return JSON.stringify({
-          basketId: basket.id,
-          preferredTarget: basket.target,
-          preferredGroup: basket.group,
-          items: basket.items,
-          proposal: basket.proposal,
-        })
-      }
-      if (args.action === 'search_notes') {
-        const target = args.target || (basket.target === 'auto' ? 'all' : basket.target)
-        const items = await searchDestinationNotes({
-          root: papers.root,
-          journals,
-          notesStorage,
-          target,
-          query: args.query || '',
-          limit: 25,
-        })
-        return JSON.stringify({ target, count: items.length, items })
-      }
-      if (args.action === 'read_note') {
-        if (!args.id) throw Error('read_note 需要指定目标笔记 id')
-        const target =
-          args.target && args.target !== 'all'
-            ? args.target
-            : basket.target === 'auto'
-              ? 'notes'
-              : basket.target
-        const note = await readDestinationNote({
-          root: papers.root,
-          journals,
-          notesStorage,
-          target,
-          id: args.id,
-          offset: args.offset || 0,
-        })
-        return JSON.stringify({
-          target: note.target,
-          id: note.id,
-          title: note.title,
-          revision: note.revision,
-          total: note.total,
-          text: note.body,
-        })
-      }
-      if (args.action === 'propose') {
-        const body = String(args.body || '').trim()
-        if (!body || body.length > 200_000) throw Error('提案正文为空或超出长度限制')
-        const mode = args.mode || 'create'
-        const target =
-          args.target && args.target !== 'all'
-            ? args.target
-            : basket.target === 'auto'
-              ? 'notes'
-              : basket.target
-        let baseBody = ''
-        let baseRevision = null
-        let targetTitle = args.title?.trim() || ''
-        if (mode !== 'create') {
-          if (!args.targetId) throw Error('append/update 提案必须指定 targetId')
-          const existing = await readDestinationNote({
-            root: papers.root,
-            journals,
-            notesStorage,
-            target,
-            id: args.targetId,
-          })
-          baseBody = existing.fullBody
-          baseRevision = existing.revision
-          if (!targetTitle) targetTitle = existing.title
-        }
-        const proposal = {
-          id: 'clip-proposal-' + randomUUID(),
-          mode,
-          target,
-          group: CLIP_GROUPS.includes(args.group) ? args.group : basket.group || store.config.defaultGroup,
-          targetId: args.targetId || '',
-          title: targetTitle || `AI讨论整理-${todayStr()}`,
-          body,
-          baseBody,
-          baseRevision,
-          noteType: RESEARCH_NOTE_TYPES.includes(args.noteType) ? args.noteType : 'discussion',
-          topics: Array.isArray(args.topics) ? args.topics.slice(0, 12) : [],
-          tags: Array.isArray(args.tags) ? args.tags.slice(0, 16) : [],
-          summary: String(args.summary || '').trim().slice(0, 400),
-          reason: String(args.reason || '').trim().slice(0, 400),
-          createdAt: nowIso(),
-        }
-        await store.setProposal(basket.id, proposal)
-        return JSON.stringify({
-          status: '待界面审阅',
-          proposalId: proposal.id,
-          target: proposal.target,
-          mode: proposal.mode,
-          title: proposal.title,
-          targetId: proposal.targetId,
-        })
-      }
-      throw Error('未知操作')
+      const res = await executeClipToolAction(args, { sessionId: agent.session.id })
+      return JSON.stringify(res)
     },
   })
 
-  return { store }
+  return { store, executeAction: executeClipToolAction, getBridgeContext }
 }

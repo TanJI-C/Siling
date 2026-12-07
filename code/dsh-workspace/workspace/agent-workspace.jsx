@@ -41,6 +41,45 @@ const InsidePrimaryContext = createContext(false)
 
 export const libraryChatKind = (id) => /^library-(catalog|general|add|organize|search)-[a-f0-9-]{36}$/.exec(id)?.[1]
 
+const TAB_QUICK_ACTIONS = {
+  catalog: [
+    {
+      id: 'catalog-search',
+      label: '检索相关论文',
+      mode: 'prefill',
+      prompt: '在论文库中检索与以下主题最相关的论文并对比核心思路：\n',
+    },
+    {
+      id: 'catalog-add-queue',
+      label: '加入待读清单',
+      mode: 'prefill',
+      prompt: '把以下论文/链接直接加入待读清单：\n',
+    },
+    {
+      id: 'catalog-create-note',
+      label: '总结并建新笔记',
+      mode: 'prefill',
+      prompt: '把刚才的讨论整理成一篇结构化笔记，直接新建保存到普通笔记「专题笔记」。',
+    },
+  ],
+  add: [
+    {
+      id: 'queue-add-list',
+      label: '查看待读清单',
+      mode: 'send',
+      prompt: '列出当前待读清单中的未读条目，帮我查重。',
+    },
+  ],
+  organize: [
+    {
+      id: 'queue-org-list',
+      label: '核对待读条目',
+      mode: 'send',
+      prompt: '先查看待读清单和当前会话上传的文件，列出待整理的论文。',
+    },
+  ],
+}
+
 const TAB_CONTEXT_META = {
   catalog: {
     tag: '论文库',
@@ -599,6 +638,13 @@ export function AgentWorkspace({
                   active={current === kind}
                   session={session}
                   workspaceOrigin={tabOrigin}
+                  workspaceContext={{
+                    workspace: tabOrigin?.workspace || workspaceKind,
+                    module: tabOrigin?.module || (kind === 'history' ? '' : kind),
+                    entityId: tabOrigin?.entityId || '',
+                    entityTitle: tabOrigin?.entityTitle || '',
+                  }}
+                  quickActions={TAB_QUICK_ACTIONS[kind] || []}
                   contextStrip={contextNode}
                   onNewSession={async ({ providerId: nextProv }) => {
                     if (nextProv === 'dsh') {

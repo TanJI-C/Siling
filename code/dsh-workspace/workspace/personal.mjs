@@ -1262,19 +1262,121 @@ export function registerPersonal(ctx, papers, belongs, scope, options = {}) {
     },
   })
 
+  const notifyPersonalHub = (action, entityId = '') => {
+    const hub = ctx.get?.('agentHub') || ctx.agentHub
+    hub?.notifyWorkspaceUpdated?.({ workspace: 'personal', module: 'personal', action, entityId })
+  }
+
+  const PERSONAL_ACTION_SPECS = Object.freeze([
+    {
+      name: 'snapshot',
+      module: 'personal',
+      mutating: false,
+      description: '读取今日日程、聚焦待办、收件箱、承诺/等待雷达、近期续费、目标停滞天数与近 7 天精力节律',
+      params: '{}',
+    },
+    {
+      name: 'search',
+      module: 'personal',
+      mutating: false,
+      description: '按关键词检索事项、承诺、等待、订阅与目标',
+      params: '{ query }',
+    },
+    {
+      name: 'capture',
+      module: 'personal',
+      mutating: true,
+      humanGated: false,
+      description: '单条明确要求记录的随手记/待办/日程/承诺/订阅直接快录',
+      params: '{ text, overrides?: { kind?, dueDate?, startDate?, priority?, person?, goalId? } }',
+    },
+    {
+      name: 'log_checkin',
+      module: 'personal',
+      mutating: true,
+      humanGated: false,
+      description: '记录用户明确提供的今日（或指定日期）精力状态与简短备注',
+      params: '{ energy: "high"|"medium"|"low", date?, note? }',
+    },
+    {
+      name: 'propose',
+      module: 'personal',
+      mutating: true,
+      humanGated: true,
+      description: '提交批量拆解、晨晚规划、收件箱整理、账单录入、顺延或防偏航调整提案卡片供界面勾选确认',
+      params: '{ title, summary?, source: "triage"|"morning_plan"|"evening_review"|"bill_import"|"drift_check"|"chat", actions: [{ op: "add_item"|"update_item"|"complete_item"|"snooze_item"|"add_subscription"|"update_subscription"|"add_goal"|"log_checkin", label?, reason?, payload: {} }] }',
+    },
+  ])
+
+  async function executePersonalAction(args = {}) {
+    if (args.action === 'snapshot') {
+      const snap = await store.snapshot()
+      return compactContextForAgent(snap)
+    }
+    if (args.action === 'search') {
+      await store.ensureFresh()
+      return store.search(args.query || '')
+    }
+    if (args.action === 'capture') {
+      const res = await store.quickCapture(args.text || '', args.overrides || {})
+      notifyPersonalHub('capture', res.created.id)
+      return {
+        status: '已记入',
+        recordType: res.recordType,
+        id: res.created.id,
+        title: res.recordType === 'subscription' ? res.created.name : res.created.title,
+        signals: res.parsed.signals,
+      }
+    }
+    if (args.action === 'log_checkin') {
+      const res = await store.setCheckin({
+        date: args.date,
+        energy: args.energy,
+        note: args.note || '',
+      })
+      notifyPersonalHub('log_checkin', res.checkin.date)
+      return {
+        status: '已记录精力打卡',
+        checkin: res.checkin,
+      }
+    }
+    if (args.action === 'propose') {
+      const res = await store.addProposal({
+        title: args.title,
+        summary: args.summary,
+        source: args.source,
+        actions: args.actions,
+      })
+      notifyPersonalHub('propose', res.proposal.id)
+      return {
+        status: '已推送至界面待确认',
+        proposalId: res.proposal.id,
+        title: res.proposal.title,
+        actionCount: res.proposal.actions.length,
+        duplicates: res.proposal.actions
+          .filter((a) => a.duplicateHint)
+          .map((a) => ({ label: a.label, duplicateHint: a.duplicateHint })),
+      }
+    }
+    throw Error(`未知个人管家动作: ${String(args.action)}`)
+  }
+
   ctx.tools.register({
     name: 'personal_manager',
     description:
-      'Read personal records via snapshot/search; capture appends one explicitly requested item. propose submits structured changes for GUI confirmation.',
+      'Read personal records via snapshot/search; capture appends one explicitly requested item; log_checkin records explicitly provided daily energy level (high/medium/low). propose submits structured batch changes/edits/plans for GUI confirmation.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['snapshot', 'search', 'capture', 'propose'] },
+        action: { type: 'string', enum: ['snapshot', 'search', 'capture', 'log_checkin', 'propose'] },
         query: { type: 'string' },
         text: { type: 'string' },
         overrides: { type: 'object' },
+        date: { type: 'string' },
+        energy: { type: 'string', enum: ['high', 'medium', 'low'] },
+        note: { type: 'string' },
         title: { type: 'string' },
         summary: { type: 'string' },
         source: {
@@ -1312,51 +1414,18 @@ export function registerPersonal(ctx, papers, belongs, scope, options = {}) {
     output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
     async execute(args, { agent }) {
       if (!belongs(agent?.session)) throw Error('此工具仅供 Library 工作目录中的会话使用')
-      if (args.action === 'snapshot') {
-        const snap = await store.snapshot()
-        return JSON.stringify(compactContextForAgent(snap))
-      }
-      if (args.action === 'search') {
-        await store.ensureFresh()
-        return JSON.stringify(store.search(args.query || ''))
-      }
-      if (args.action === 'capture') {
-        const res = await store.quickCapture(args.text || '', args.overrides || {})
-        return JSON.stringify({
-          status: '已记入',
-          recordType: res.recordType,
-          id: res.created.id,
-          title: res.recordType === 'subscription' ? res.created.name : res.created.title,
-          signals: res.parsed.signals,
-        })
-      }
-      if (args.action === 'propose') {
-        const res = await store.addProposal({
-          title: args.title,
-          summary: args.summary,
-          source: args.source,
-          actions: args.actions,
-        })
-        return JSON.stringify({
-          status: '已推送至界面待确认',
-          proposalId: res.proposal.id,
-          title: res.proposal.title,
-          actionCount: res.proposal.actions.length,
-          duplicates: res.proposal.actions
-            .filter((a) => a.duplicateHint)
-            .map((a) => ({ label: a.label, duplicateHint: a.duplicateHint })),
-        })
-      }
-      throw Error('未知操作')
+      const res = await executePersonalAction(args)
+      return JSON.stringify(res)
     },
   })
 
   // Register cross-runtime WorkspaceAdapter with AgentHub when available
   // so Codex / Antigravity sessions opened inside Personal Manager receive
-  // live state context and can submit human-confirmed proposals via bridge CLI.
+  // live state context and can submit human-confirmed proposals via MCP / bridge CLI.
   ctx.inject?.(['agentHub'], (hubCtx) => {
     const dispose = hubCtx.agentHub.registerWorkspaceAdapter('personal', {
-      actions: ['snapshot', 'search', 'capture', 'propose'],
+      actions: PERSONAL_ACTION_SPECS.map((s) => s.name),
+      actionSpecs: PERSONAL_ACTION_SPECS,
       async getContext({ module, extra }) {
         if (module === 'personal-general') return null
         const snap = await store.snapshot()
@@ -1368,46 +1437,15 @@ export function registerPersonal(ctx, papers, belongs, scope, options = {}) {
         return {
           promptGuide: skillBody ? `${baseGuide}\n\n${skillBody.trim()}` : baseGuide,
           summaryText: JSON.stringify(compactContextForAgent(snap)),
+          availableActions: PERSONAL_ACTION_SPECS,
         }
       },
       async executeAction({ action, args = {} }) {
-        if (action === 'snapshot') {
-          const snap = await store.snapshot()
-          return compactContextForAgent(snap)
-        }
-        if (action === 'search') {
-          await store.ensureFresh()
-          return store.search(args.query || '')
-        }
-        if (action === 'capture') {
-          const res = await store.quickCapture(args.text || '', args.overrides || {})
-          return {
-            status: '已记入',
-            recordType: res.recordType,
-            id: res.created.id,
-            title: res.recordType === 'subscription' ? res.created.name : res.created.title,
-            signals: res.parsed.signals,
-          }
-        }
-        if (action === 'propose') {
-          const res = await store.addProposal({
-            title: args.title,
-            summary: args.summary,
-            source: args.source,
-            actions: args.actions,
-          })
-          return {
-            status: '已推送至界面待确认',
-            proposalId: res.proposal.id,
-            title: res.proposal.title,
-            actionCount: res.proposal.actions.length,
-          }
-        }
-        throw new Error(`未知个人管家动作: ${String(action)}`)
+        return executePersonalAction({ ...args, action })
       },
     })
     hubCtx.effect?.(() => dispose)
   })
 
-  return { store }
+  return { store, executeAction: executePersonalAction }
 }
