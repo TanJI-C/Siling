@@ -19,6 +19,7 @@ public final class RecorderBridgeServer: @unchecked Sendable {
         public let onAssistantStatus: (() -> [String: Any])?
         public let onAssistantConfig: ((_ patch: [String: Any]) throws -> [String: Any])?
         public let onAssistantAction: ((_ action: String, _ payload: [String: Any]) throws -> [String: Any])?
+        public let onMailNotify: ((_ payload: [String: Any]) -> [String: Any])?
 
         public init(
             onStatus: @escaping () -> [String: Any],
@@ -28,7 +29,8 @@ public final class RecorderBridgeServer: @unchecked Sendable {
             onStop: @escaping () throws -> [String: Any],
             onAssistantStatus: (() -> [String: Any])? = nil,
             onAssistantConfig: ((_ patch: [String: Any]) throws -> [String: Any])? = nil,
-            onAssistantAction: ((_ action: String, _ payload: [String: Any]) throws -> [String: Any])? = nil
+            onAssistantAction: ((_ action: String, _ payload: [String: Any]) throws -> [String: Any])? = nil,
+            onMailNotify: ((_ payload: [String: Any]) -> [String: Any])? = nil
         ) {
             self.onStatus = onStatus
             self.onStart = onStart
@@ -38,6 +40,7 @@ public final class RecorderBridgeServer: @unchecked Sendable {
             self.onAssistantStatus = onAssistantStatus
             self.onAssistantConfig = onAssistantConfig
             self.onAssistantAction = onAssistantAction
+            self.onMailNotify = onMailNotify
         }
     }
 
@@ -247,6 +250,12 @@ public final class RecorderBridgeServer: @unchecked Sendable {
                     return
                 }
                 sendJSON(fd, status: 200, payload: try fn(action, jsonBody))
+            case ("POST", "/mail/notify"):
+                guard let fn = handlers.onMailNotify else {
+                    sendJSON(fd, status: 404, payload: ["error": "Mail notify not supported"])
+                    return
+                }
+                sendJSON(fd, status: 200, payload: fn(jsonBody))
             default:
                 sendJSON(fd, status: 404, payload: ["error": "Not found"])
             }

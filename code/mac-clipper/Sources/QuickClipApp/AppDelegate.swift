@@ -16,11 +16,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var watchdogTimer: Timer?
     private var dockRefreshTimer: Timer?
+    private var mailBadgeTimer: Timer?
     private var missedHealthChecks = 0
     private var everObservedWorkspaceAlive = false
     private let launchDate = Date()
     private var activeNativeMeetingId: String = ""
     private var warnedSystemSilent = false
+    private var mailUnreadCount: Int = 0
+    private var latestMailSender: String = ""
+    private var latestMailSubject: String = ""
+    private var latestMailThreadId: String = ""
     private var lastKnownAccessibilityTrusted = false
     private var hasPromptedAccessibilityThisSession = false
     private var isAccessibilityAlertShowing = false
@@ -28,6 +33,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusInfoItem: NSMenuItem!
     private var dockToggleItem: NSMenuItem!
     private var recordMenuItem: NSMenuItem!
+    private var mailMenuItem: NSMenuItem!
+    private var mailNotifyMenuItem: NSMenuItem!
     private var openWebModeItem: NSMenuItem!
     private var openPanelModeItem: NSMenuItem!
     private var hotkeysMenuItem: NSMenuItem!
@@ -82,6 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 onClipClipboard: { [weak self] in self?.captureClipboardNow() },
                 onOpenMeetingTab: { [weak self] in self?.summonMeetingTab() },
                 onOpenClipTab: { [weak self] in self?.summonWorkbench() },
+                onOpenMail: { [weak self] threadId in self?.summonMailWorkspace(threadId: threadId) },
                 onHideDock: { [weak self] in self?.toggleFloatingDockAction() }
             )
         )
@@ -104,9 +112,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshMenuStates()
         startLifecycleWatchdog()
         startDockRefreshTimer()
+        startMailBadgeSyncTimer()
 
         logDiagnostic("launched pid=\(ProcessInfo.processInfo.processIdentifier) port=\(config.port) bridgePort=\(bridgeServer?.boundPort ?? 0) dock=\(config.showFloatingDock) trusted=\(AXIsProcessTrusted()) tapActive=\(hotKeyManager.isTapActive) carbonActive=\(hotKeyManager.isCarbonActive) bundle=\(Bundle.main.bundlePath)")
-        toast.show("✓ Library 悬浮助手已就绪（支持会议双轨录音与一键划词收集）", duration: 2.8)
+        toast.show("✓ Library 悬浮助手已就绪（支持会议双轨录音、划词收集与新邮件提醒）", duration: 2.8)
 
         Task { [weak self] in
             guard let self else { return }
@@ -116,6 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if flushed > 0 {
                     self.toast.show("已同步 \(flushed) 条离线剪藏片段")
                 }
+                await self.refreshMailBadgeFromServer()
             }
         }
     }
@@ -123,6 +133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         watchdogTimer?.invalidate()
         dockRefreshTimer?.invalidate()
+        mailBadgeTimer?.invalidate()
         hotKeyManager?.stop()
         if recorder.snapshot().state != .idle {
             _ = try? recorder.stop()
@@ -202,6 +213,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         throw NSError(domain: "LibraryQuickClip", code: 1, userInfo: [NSLocalizedDescriptionKey: "悬浮助手未就绪"])
                     }
                     return try self.performAssistantActionOnMain(action, payload: payload)
+                },
+                onMailNotify: { [weak self] payload in
+                    guard let self else { return ["ok": false] }
+                    return self.handleMailNotifyOnMain(payload)
                 }
             )
         )
@@ -252,6 +267,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 "alwaysOnTop": config.alwaysOnTop,
                 "followDshLifecycle": config.followDshLifecycle,
                 "autoLaunchOnWorkspaceStart": config.autoLaunchOnWorkspaceStart,
+                "mailNotificationsEnabled": config.mailNotificationsEnabled,
+                "mailUnreadCount": mailUnreadCount,
                 "panelVisible": panelController.isVisible,
                 "accessibilityTrusted": AXIsProcessTrusted(),
                 "hotkeyStatus": hotKeyManager.statusDescription,
@@ -294,6 +311,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let autoLaunch = patch["autoLaunchOnWorkspaceStart"] as? Bool {
                 config.autoLaunchOnWorkspaceStart = autoLaunch
             }
+            if let mailNotify = patch["mailNotificationsEnabled"] as? Bool {
+                config.mailNotificationsEnabled = mailNotify
+                if !mailNotify {
+                    dockController.dismissMailAlert()
+                }
+            }
             persistConfig()
             refreshMenuStates()
             return assistantStatusDictOnMain()
@@ -322,6 +345,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     NSWorkspace.shared.open(url)
                 }
                 return assistantStatusDictOnMain()
+            case "testMailNotice":
+                let sample = FloatingDockController.MailNotice(
+                    unreadCount: max(1, mailUnreadCount),
+                    newCount: 1,
+                    accountName: "邮件工作台",
+                    sender: "Library 邮件助手",
+                    subject: "悬浮栏新邮件提醒已连通，点击可直达邮件",
+                    snippet: "有新邮件到达收件箱时，将在此处轻量提醒并更新未读角标。",
+                    threadId: latestMailThreadId
+                )
+                if dockController.isVisible {
+                    dockController.showNewMailAlert(sample, duration: 7.0)
+                } else {
+                    toast.show("✉ 新邮件（\(sample.accountName)）：\(sample.sender) — \(sample.subject)", duration: 4.0)
+                }
+                return assistantStatusDictOnMain()
             case "quit":
                 let force = payload["force"] as? Bool ?? false
                 if recorder.snapshot().state != .idle && !force {
@@ -344,6 +383,115 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     userInfo: [NSLocalizedDescriptionKey: "未知操作: \(action)"]
                 )
             }
+        }
+    }
+
+    private func handleMailNotifyOnMain(_ payload: [String: Any]) -> [String: Any] {
+        runOnMain {
+            let kind = (payload["kind"] as? String ?? "badge").lowercased()
+            let unreadCount = max(0, (payload["unreadCount"] as? Int) ?? (payload["inboxUnread"] as? Int) ?? mailUnreadCount)
+            let newCount = max(1, (payload["newCount"] as? Int) ?? 1)
+            let latest = payload["latest"] as? [String: Any]
+            let accountName = (payload["accountName"] as? String)
+                ?? (latest?["accountName"] as? String)
+                ?? ""
+            let fromName = (latest?["fromName"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let fromAddr = (latest?["fromAddress"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let sender = !fromName.isEmpty ? fromName : fromAddr
+            let subject = (latest?["subject"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let snippet = (latest?["snippet"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let threadId = (latest?["threadId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+            mailUnreadCount = unreadCount
+            if unreadCount == 0 {
+                latestMailSender = ""
+                latestMailSubject = ""
+                latestMailThreadId = ""
+            } else {
+                if !sender.isEmpty { latestMailSender = sender }
+                if !subject.isEmpty { latestMailSubject = subject }
+                if !threadId.isEmpty { latestMailThreadId = threadId }
+            }
+
+            if kind == "new_mail" && config.mailNotificationsEnabled {
+                let notice = FloatingDockController.MailNotice(
+                    unreadCount: unreadCount,
+                    newCount: newCount,
+                    accountName: accountName,
+                    sender: sender,
+                    subject: subject,
+                    snippet: snippet,
+                    threadId: threadId
+                )
+                if dockController.isVisible {
+                    dockController.showNewMailAlert(notice)
+                } else {
+                    let prefix = accountName.isEmpty ? "✉ 新邮件" : "✉ 新邮件（\(accountName)）"
+                    let body = [sender, subject].filter { !$0.isEmpty }.joined(separator: " — ")
+                    let more = newCount > 1 ? " 等\(newCount)封" : ""
+                    toast.show("\(prefix)：\(body.isEmpty ? "收到新邮件" : body)\(more)", duration: 4.5)
+                }
+            } else {
+                dockController.updateMailBadge(
+                    unreadCount: unreadCount,
+                    latestSender: sender,
+                    latestSubject: subject,
+                    latestThreadId: threadId
+                )
+            }
+
+            refreshMenuStates()
+            return ["ok": true, "unreadCount": mailUnreadCount, "notified": kind == "new_mail" && config.mailNotificationsEnabled]
+        }
+    }
+
+    private func startMailBadgeSyncTimer() {
+        mailBadgeTimer?.invalidate()
+        mailBadgeTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            Task { [weak self] in
+                await self?.refreshMailBadgeFromServer()
+            }
+        }
+    }
+
+    private func refreshMailBadgeFromServer() async {
+        guard let summary = try? await client.fetchMailBadge() else { return }
+        let latest = summary.latestUnread
+        let sender = latest.map { !$0.fromName.isEmpty ? $0.fromName : $0.fromAddress } ?? ""
+        let subject = latest?.subject ?? ""
+        let threadId = latest?.threadId ?? ""
+        await MainActor.run {
+            self.mailUnreadCount = max(0, summary.inboxUnread)
+            self.latestMailSender = sender
+            self.latestMailSubject = subject
+            self.latestMailThreadId = threadId
+            self.dockController.updateMailBadge(
+                unreadCount: self.mailUnreadCount,
+                latestSender: sender,
+                latestSubject: subject,
+                latestThreadId: threadId
+            )
+            self.refreshMenuStates()
+        }
+    }
+
+    private func summonMailWorkspace(threadId: String = "") {
+        let port = config.port
+        Task { [weak self] in
+            guard let self else { return }
+            await self.client.notifyFocusMailTab(threadId: threadId)
+            let focusedExisting = await Task.detached(priority: .userInitiated) {
+                SourceDetector.focusExistingWorkspaceTab(port: port)
+            }.value
+            if focusedExisting { return }
+
+            if let loginURL = self.config.discoverLoginURL() {
+                let targetURL = self.config.webMailWorkspaceURL(loginURL: loginURL, threadId: threadId)
+                _ = await MainActor.run { NSWorkspace.shared.open(targetURL) }
+                return
+            }
+            self.toast.show("未检测到运行中的工作台（127.0.0.1:\(port)）", duration: 2.4)
         }
     }
 
@@ -551,6 +699,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         openMeetingItem.target = self
         menu.addItem(openMeetingItem)
 
+        mailMenuItem = NSMenuItem(title: "打开工作台 · 邮件", action: #selector(openMailMenuAction), keyEquivalent: "")
+        mailMenuItem.target = self
+        menu.addItem(mailMenuItem)
+
         menu.addItem(.separator())
 
         let summonItem = NSMenuItem(title: "打开工作台 · 随手剪藏（⌥X）", action: #selector(summonWorkbenchAction), keyEquivalent: "")
@@ -582,6 +734,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotkeysMenuItem = NSMenuItem(title: "启用剪藏全局快捷键（⌥C / ⌥X / ⌥V）", action: #selector(toggleHotkeys), keyEquivalent: "")
         hotkeysMenuItem.target = self
         menu.addItem(hotkeysMenuItem)
+
+        mailNotifyMenuItem = NSMenuItem(title: "悬浮栏新邮件提醒", action: #selector(toggleMailNotifications), keyEquivalent: "")
+        mailNotifyMenuItem.target = self
+        menu.addItem(mailNotifyMenuItem)
 
         followDshMenuItem = NSMenuItem(title: "跟随 DeepSeek Harness 退出（关闭工作台自动退出）", action: #selector(toggleFollowDsh), keyEquivalent: "")
         followDshMenuItem.target = self
@@ -663,9 +819,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             : "已绑定 127.0.0.1:\(config.port) · \(modeDesc)"
         dockToggleItem.state = dockController.isVisible ? .on : .off
         recordMenuItem.title = isRec ? "■ 停止当前会议录音" : "● 开始会议双轨录音"
+        mailMenuItem?.title = mailUnreadCount > 0 ? "打开工作台 · 邮件（\(mailUnreadCount) 封未读）" : "打开工作台 · 邮件"
         openWebModeItem.state = config.openMode == "web" ? .on : .off
         openPanelModeItem.state = config.openMode == "panel" ? .on : .off
         hotkeysMenuItem.state = config.hotkeysEnabled ? .on : .off
+        mailNotifyMenuItem?.state = config.mailNotificationsEnabled ? .on : .off
         followDshMenuItem.state = config.followDshLifecycle ? .on : .off
         onTopMenuItem.state = config.alwaysOnTop ? .on : .off
         port3081Item.state = config.port == 3081 ? .on : .off
@@ -674,7 +832,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let trusted = AXIsProcessTrusted()
         lastKnownAccessibilityTrusted = trusted
         if let button = statusItem?.button {
-            button.title = isRec ? " ●" : ""
+            if isRec {
+                button.title = " ●"
+            } else if mailUnreadCount > 0 {
+                button.title = mailUnreadCount > 99 ? " 99+" : " \(mailUnreadCount)"
+            } else {
+                button.title = ""
+            }
         }
         permissionMenuItem.title = trusted
             ? "辅助功能权限：已授权 ✓（一键划词可用）"
@@ -934,6 +1098,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openMeetingTabMenuAction() { summonMeetingTab() }
+    @objc private func openMailMenuAction() { summonMailWorkspace(threadId: latestMailThreadId) }
     @objc private func summonWorkbenchAction() { summonWorkbench() }
     @objc private func clipSelectionAction() { captureSelectionAndSend() }
     @objc private func clipClipboardAction() { captureClipboardNow() }
@@ -967,6 +1132,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         persistConfig()
     }
 
+    @objc private func toggleMailNotifications() {
+        config.mailNotificationsEnabled.toggle()
+        if !config.mailNotificationsEnabled {
+            dockController.dismissMailAlert()
+            toast.show("已暂停桌面悬浮栏新邮件弹窗提醒（仍保留未读角标）")
+        } else {
+            toast.show("已开启桌面悬浮栏新邮件提醒")
+        }
+        persistConfig()
+    }
+
     @objc private func toggleFollowDsh() {
         config.followDshLifecycle.toggle()
         config.autoStartWorkspace = !config.followDshLifecycle
@@ -987,6 +1163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         missedHealthChecks = 0
         persistConfig()
         panelController.reload()
+        Task { [weak self] in await self?.refreshMailBadgeFromServer() }
         toast.show("已切换至主工作台端口 3081")
     }
 
@@ -996,6 +1173,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         missedHealthChecks = 0
         persistConfig()
         panelController.reload()
+        Task { [weak self] in await self?.refreshMailBadgeFromServer() }
         toast.show("已切换至工作树端口 3082")
     }
 

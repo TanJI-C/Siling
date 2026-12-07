@@ -43,7 +43,7 @@ export class CredentialStore {
   /**
    * @param {{ dataDir: string, backend?: 'auto' | 'keychain' | 'file', serviceName?: string }} options
    */
-  constructor({ dataDir, backend, serviceName = SERVICE_NAME }) {
+  constructor({ dataDir, backend, serviceName = SERVICE_NAME, cacheTtlMs = 60_000 }) {
     this.dataDir = dataDir
     this.serviceName = serviceName
     this.vaultPath = join(dataDir, 'credentials.vault.json')
@@ -51,8 +51,31 @@ export class CredentialStore {
     const envBackend = process.env.MAIL_CREDENTIAL_BACKEND
     this.requestedBackend = backend || envBackend || 'auto'
     this.activeBackend = this._resolveBackend()
+    this.cacheTtlMs = Math.max(0, Number(cacheTtlMs) || 0)
     this._keyCache = null
+    this._cache = new Map() // accountId -> { value, fetchedAt }
+    this._cacheVersions = new Map() // accountId -> monotonic write/invalidation version
+    this._inflight = new Map() // accountId -> Promise<object>
     this._writeQueue = Promise.resolve()
+  }
+
+  _bumpVersion(accountId) {
+    if (accountId) {
+      this._cacheVersions.set(accountId, (this._cacheVersions.get(accountId) || 0) + 1)
+    } else {
+      for (const k of new Set([...this._cache.keys(), ...this._cacheVersions.keys(), ...this._inflight.keys()])) {
+        this._cacheVersions.set(k, (this._cacheVersions.get(k) || 0) + 1)
+      }
+    }
+  }
+
+  invalidate(accountId = '') {
+    this._bumpVersion(accountId)
+    if (accountId) {
+      this._cache.delete(accountId)
+    } else {
+      this._cache.clear()
+    }
   }
 
   _resolveBackend() {
@@ -185,15 +208,11 @@ export class CredentialStore {
     }
   }
 
-  /**
-   * Read secret object `{ password, oauthClientSecret, oauthAccessToken, oauthRefreshToken, oauthExpiresAt }`.
-   */
-  async get(accountId) {
-    if (!accountId) return {}
+  async _loadUncached(accountId) {
     if (this.activeBackend === 'keychain') {
       try {
         const res = await this._keychainGet(accountId)
-        if (res) return res
+        if (res) return { ...res }
       } catch {
         this.activeBackend = 'file'
       }
@@ -203,12 +222,50 @@ export class CredentialStore {
   }
 
   /**
+   * Read secret object `{ password, oauthClientSecret, oauthAccessToken, oauthRefreshToken, oauthExpiresAt }`.
+   */
+  async get(accountId, { bypassCache = false } = {}) {
+    if (!accountId) return {}
+    if (!bypassCache && this.cacheTtlMs > 0) {
+      const cached = this._cache.get(accountId)
+      if (cached && Date.now() - cached.fetchedAt < this.cacheTtlMs) {
+        return { ...cached.value }
+      }
+      const inflight = this._inflight.get(accountId)
+      if (inflight) {
+        const val = await inflight
+        return { ...val }
+      }
+    }
+
+    const versionAtStart = this._cacheVersions.get(accountId) || 0
+    const loadPromise = this._loadUncached(accountId).then((val) => {
+      if (this.cacheTtlMs > 0 && (this._cacheVersions.get(accountId) || 0) === versionAtStart) {
+        this._cache.set(accountId, { value: { ...val }, fetchedAt: Date.now() })
+      }
+      return val
+    })
+
+    if (!bypassCache) {
+      this._inflight.set(accountId, loadPromise)
+      loadPromise.finally(() => {
+        if (this._inflight.get(accountId) === loadPromise) {
+          this._inflight.delete(accountId)
+        }
+      })
+    }
+
+    const loaded = await loadPromise
+    return { ...loaded }
+  }
+
+  /**
    * Merge and store secret fields for an account. Passing empty string for a field preserves existing value unless `clearFields` includes it.
    */
   async set(accountId, patch = {}, { clearFields = [] } = {}) {
     if (!accountId) throw new Error('缺少账号 ID')
     const run = async () => {
-      const existing = await this.get(accountId)
+      const existing = await this.get(accountId, { bypassCache: true })
       const next = { ...existing }
       const allowed = [
         'password',
@@ -235,6 +292,10 @@ export class CredentialStore {
       if (this.activeBackend === 'keychain') {
         try {
           await this._keychainSet(accountId, next)
+          this._bumpVersion(accountId)
+          if (this.cacheTtlMs > 0) {
+            this._cache.set(accountId, { value: { ...next }, fetchedAt: Date.now() })
+          }
           return { backend: 'keychain' }
         } catch {
           this.activeBackend = 'file'
@@ -243,6 +304,10 @@ export class CredentialStore {
       const map = await this._readFileVault()
       map[accountId] = next
       await this._writeFileVault(map)
+      this._bumpVersion(accountId)
+      if (this.cacheTtlMs > 0) {
+        this._cache.set(accountId, { value: { ...next }, fetchedAt: Date.now() })
+      }
       return { backend: 'file' }
     }
     this._writeQueue = this._writeQueue.then(run, run)
@@ -252,6 +317,8 @@ export class CredentialStore {
   async remove(accountId) {
     if (!accountId) return
     const run = async () => {
+      this._bumpVersion(accountId)
+      this._cache.delete(accountId)
       if (this.activeBackend === 'keychain') {
         try {
           await this._keychainDelete(accountId)
@@ -264,6 +331,8 @@ export class CredentialStore {
         delete map[accountId]
         await this._writeFileVault(map)
       }
+      this._bumpVersion(accountId)
+      this._cache.delete(accountId)
     }
     this._writeQueue = this._writeQueue.then(run, run)
     return this._writeQueue

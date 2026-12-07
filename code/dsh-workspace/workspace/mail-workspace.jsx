@@ -228,6 +228,34 @@ export function MailWorkspace({
 
   const searchRef = useRef(null)
   const toastTimer = useRef(null)
+  const listReqSeqRef = useRef(0)
+  const openReqRef = useRef({ seq: 0, abort: null })
+  const threadCacheRef = useRef(new Map()) // `${threadId}:${allowImages ? '1' : '0'}` -> thread
+
+  const cacheThread = useCallback((thread, allowImages = false) => {
+    if (!thread?.threadId) return
+    const key = `${thread.threadId}:${allowImages ? '1' : '0'}`
+    const map = threadCacheRef.current
+    if (map.has(key)) map.delete(key)
+    map.set(key, thread)
+    while (map.size > 24) {
+      const oldest = map.keys().next().value
+      if (oldest === undefined) break
+      map.delete(oldest)
+    }
+  }, [])
+
+  const invalidateThreadCache = useCallback((threadId = '') => {
+    const map = threadCacheRef.current
+    if (!threadId) {
+      map.clear()
+      return
+    }
+    map.delete(`${threadId}:0`)
+    map.delete(`${threadId}:1`)
+  }, [])
+
+  useEffect(() => () => openReqRef.current.abort?.abort(), [])
 
   const showToast = useCallback((msg) => {
     setToast(msg)
@@ -262,6 +290,7 @@ export function MailWorkspace({
         return
       }
 
+      const reqSeq = ++listReqSeqRef.current
       setLoadingList(true)
       try {
         const res = await mailRpc('threads.list', {
@@ -275,11 +304,16 @@ export function MailWorkspace({
           limit: 60,
           offset: 0,
         })
+        if (listReqSeqRef.current !== reqSeq) return
         setThreadPage(res)
       } catch (err) {
-        showToast(err?.message || '加载邮件列表失败')
+        if (listReqSeqRef.current === reqSeq) {
+          showToast(err?.message || '加载邮件列表失败')
+        }
       } finally {
-        setLoadingList(false)
+        if (listReqSeqRef.current === reqSeq) {
+          setLoadingList(false)
+        }
       }
     },
     [nav, query, quickFilter, showToast],
@@ -287,31 +321,116 @@ export function MailWorkspace({
 
   const openThread = useCallback(
     async (threadId, { allowImages = false, markRead = true } = {}) => {
+      openReqRef.current.abort?.abort()
+      const reqSeq = ++openReqRef.current.seq
+
       if (!threadId) {
+        openReqRef.current.abort = null
         setSelectedThreadId('')
         setActiveThread(null)
+        setLoadingThread(false)
         return
       }
+
+      const controller = typeof AbortController === 'function' ? new AbortController() : null
+      openReqRef.current.abort = controller
+
       setActiveDraft(null)
       setSelectedThreadId(threadId)
       setAllowRemoteImages(allowImages)
-      setLoadingThread(true)
+
+      const cacheKey = `${threadId}:${allowImages ? '1' : '0'}`
+      const cachedThread = threadCacheRef.current.get(cacheKey)
+      if (cachedThread) {
+        const optimistic =
+          markRead && cachedThread.unreadCount > 0
+            ? {
+                ...cachedThread,
+                unreadCount: 0,
+                messages: (cachedThread.messages || []).map((m) => (m.isRead ? m : { ...m, isRead: true })),
+              }
+            : cachedThread
+        setActiveThread(optimistic)
+        setLoadingThread(false)
+      } else {
+        setLoadingThread(true)
+      }
+
+      if (markRead) {
+        setThreadPage((prev) => {
+          const target = prev.items.find((it) => it.threadId === threadId)
+          if (!target || !target.isUnread) return prev
+          return {
+            ...prev,
+            items: prev.items.map((it) =>
+              it.threadId === threadId ? { ...it, isUnread: false, unreadCount: 0 } : it,
+            ),
+          }
+        })
+      }
+
       try {
-        const res = await mailRpc('thread.get', { threadId, allowRemoteImages: allowImages, markRead })
+        const res = await mailRpc(
+          'thread.get',
+          { threadId, allowRemoteImages: allowImages, markRead },
+          controller?.signal,
+        )
+        if (openReqRef.current.seq !== reqSeq) return
+        if (res.thread) {
+          cacheThread(res.thread, allowImages)
+        }
         setActiveThread(res.thread || null)
         if (res.thread && chatLayout.open && chatMode === 'global') {
           setChatMode('thread')
         }
       } catch (err) {
-        showToast(err?.message || '读取邮件失败')
+        if (err?.name === 'AbortError' || openReqRef.current.seq !== reqSeq) return
+        if (!cachedThread) {
+          showToast(err?.message || '读取邮件失败')
+        }
       } finally {
-        setLoadingThread(false)
+        if (openReqRef.current.seq === reqSeq) {
+          openReqRef.current.abort = null
+          setLoadingThread(false)
+        }
       }
     },
-    [chatLayout.open, chatMode, showToast],
+    [cacheThread, chatLayout.open, chatMode, showToast],
   )
 
-  // Initial bootstrap + SSE real-time subscription
+  const loadThreadsRef = useRef(loadThreads)
+  loadThreadsRef.current = loadThreads
+  const openThreadRef = useRef(openThread)
+  openThreadRef.current = openThread
+  const showToastRef = useRef(showToast)
+  showToastRef.current = showToast
+
+  // Honor deep-link / desktop floating-dock thread jump requests
+  useEffect(() => {
+    const consumePending = () => {
+      try {
+        const tid = sessionStorage.getItem('mail.pendingThread')
+        if (tid) {
+          sessionStorage.removeItem('mail.pendingThread')
+          void openThreadRef.current(tid)
+        }
+      } catch {}
+    }
+    if (bootstrap) consumePending()
+    const onFocusThread = (e) => {
+      const tid = e?.detail?.threadId
+      if (tid) {
+        try {
+          sessionStorage.removeItem('mail.pendingThread')
+        } catch {}
+        void openThreadRef.current(tid)
+      }
+    }
+    window.addEventListener('mail:focus-thread', onFocusThread)
+    return () => window.removeEventListener('mail:focus-thread', onFocusThread)
+  }, [Boolean(bootstrap)])
+
+  // Initial bootstrap + persistent SSE real-time subscription (stable across folder/filter switches)
   useEffect(() => {
     let alive = true
     let disconnect = null
@@ -334,36 +453,66 @@ export function MailWorkspace({
           } else if (ev.type === 'account.updated' || ev.type === 'account.oauth.completed' || ev.type === 'sync.completed' || ev.type === 'sync.error' || ev.type === 'sync.started') {
             void loadBootstrap(true)
             if (ev.type === 'sync.completed') {
-              void loadThreads()
+              invalidateThreadCache()
+              void loadThreadsRef.current()
               if (ev.stats?.messagesFetched > 0) {
-                showToast(`同步完成：新增 ${ev.stats.messagesFetched} 封邮件`)
+                showToastRef.current(`同步完成：新增 ${ev.stats.messagesFetched} 封邮件`)
               }
             }
-          } else if (ev.type === 'account.deleted') {
+          } else if (ev.type === 'mail.new') {
+            if (ev.counts) {
+              setBootstrap((prev) => (prev ? { ...prev, counts: ev.counts } : prev))
+              patchCachedMailBootstrap((prev) => ({ ...prev, counts: ev.counts }))
+            }
+            invalidateThreadCache()
             void loadBootstrap(true)
-            void loadThreads()
+            void loadThreadsRef.current()
+            const fromLabel = ev.latest?.fromName || ev.latest?.fromAddress || ''
+            const subj = ev.latest?.subject || ''
+            if (subj || fromLabel) {
+              const suffix = ev.newCount > 1 ? ` 等 ${ev.newCount} 封` : ''
+              showToastRef.current(`✉ 新邮件：${fromLabel ? `${fromLabel} — ` : ''}${subj}${suffix}`)
+            }
+          } else if (ev.type === 'mail.focus') {
+            try {
+              window.dispatchEvent(
+                new CustomEvent('mail:focus-workspace', { detail: { threadId: ev.threadId || '' } }),
+              )
+            } catch {}
+            if (ev.threadId) {
+              void openThreadRef.current(ev.threadId)
+            }
+          } else if (ev.type === 'account.deleted') {
+            invalidateThreadCache()
+            void loadBootstrap(true)
+            void loadThreadsRef.current()
           } else if (ev.type === 'messages.changed') {
             if (ev.counts) {
               setBootstrap((prev) => (prev ? { ...prev, counts: ev.counts } : prev))
               patchCachedMailBootstrap((prev) => ({ ...prev, counts: ev.counts }))
             }
+            if (ev.kind !== 'flags') {
+              invalidateThreadCache()
+            }
             void loadBootstrap(true)
-            void loadThreads()
+            void loadThreadsRef.current()
           } else if (ev.type === 'draft.updated') {
             void loadBootstrap(true)
             if (ev.openInUi && ev.draft) {
               setActiveDraft(ev.draft)
-              showToast(ev.draft.origin === 'agent' ? '✦ AI 已生成回复草稿，请审阅后发送' : '草稿已更新')
+              showToastRef.current(ev.draft.origin === 'agent' ? '✦ AI 已生成回复草稿，请审阅后发送' : '草稿已更新')
             }
           } else if (ev.type === 'draft.sent' || ev.type === 'draft.deleted') {
+            invalidateThreadCache()
             void loadBootstrap(true)
-            void loadThreads()
+            void loadThreadsRef.current()
           } else if (ev.type === 'triage.proposed') {
             void loadBootstrap(true)
-            showToast('✦ AI 提交了邮件批量整理提案，请审阅确认')
+            showToastRef.current('✦ AI 提交了邮件批量整理提案，请审阅确认')
           } else if (ev.type === 'triage.resolved') {
+            invalidateThreadCache()
             void loadBootstrap(true)
-            void loadThreads()
+            void loadThreadsRef.current()
           }
         },
       })
@@ -376,7 +525,7 @@ export function MailWorkspace({
       disconnect?.()
       unsubWs()
     }
-  }, [loadBootstrap, loadThreads, showToast])
+  }, [loadBootstrap, invalidateThreadCache])
 
   // Browser online / tab-visibility wake-up -> proactively verify & heal IMAP keep-alive sessions
   useEffect(() => {
@@ -557,10 +706,15 @@ export function MailWorkspace({
   async function handleToggleStar(threadOrItem) {
     const ids = threadOrItem.messages ? threadOrItem.messages.map((m) => m.id) : [threadOrItem.latestMessageId]
     const nextStar = !threadOrItem.isStarred
-    await mailRpc('messages.flags', { messageIds: ids, isStarred: nextStar })
+    invalidateThreadCache(threadOrItem.threadId)
+    setThreadPage((prev) => ({
+      ...prev,
+      items: prev.items.map((it) => (it.threadId === threadOrItem.threadId ? { ...it, isStarred: nextStar } : it)),
+    }))
     if (activeThread?.threadId === threadOrItem.threadId) {
       setActiveThread((prev) => (prev ? { ...prev, isStarred: nextStar } : prev))
     }
+    await mailRpc('messages.flags', { messageIds: ids, isStarred: nextStar, waitForRemote: false })
     void loadThreads()
     void loadBootstrap(true)
   }
@@ -568,14 +722,32 @@ export function MailWorkspace({
   async function handleToggleRead(thread) {
     const ids = thread.messages.map((m) => m.id)
     const markRead = thread.unreadCount > 0
-    await mailRpc('messages.flags', { messageIds: ids, isRead: markRead })
-    setActiveThread((prev) => (prev ? { ...prev, unreadCount: markRead ? 0 : prev.messages.length } : prev))
+    invalidateThreadCache(thread.threadId)
+    setThreadPage((prev) => ({
+      ...prev,
+      items: prev.items.map((it) =>
+        it.threadId === thread.threadId
+          ? { ...it, isUnread: !markRead, unreadCount: markRead ? 0 : thread.messages.length }
+          : it,
+      ),
+    }))
+    setActiveThread((prev) =>
+      prev
+        ? {
+            ...prev,
+            unreadCount: markRead ? 0 : prev.messages.length,
+            messages: prev.messages.map((m) => ({ ...m, isRead: markRead })),
+          }
+        : prev,
+    )
+    await mailRpc('messages.flags', { messageIds: ids, isRead: markRead, waitForRemote: false })
     void loadThreads()
     void loadBootstrap(true)
   }
 
   async function handleMoveThread(thread, targetRole) {
     const ids = thread.messages.map((m) => m.id)
+    invalidateThreadCache(thread.threadId)
     await mailRpc('messages.move', { messageIds: ids, targetRole })
     showToast(targetRole === 'archive' ? '已归档对话' : '已移至废纸篓')
     setActiveThread(null)
@@ -590,10 +762,11 @@ export function MailWorkspace({
       .map((t) => t.latestMessageId)
       .filter(Boolean)
     if (!ids.length) return
+    invalidateThreadCache()
     if (op === 'read' || op === 'unread') {
-      await mailRpc('messages.flags', { messageIds: ids, isRead: op === 'read' })
+      await mailRpc('messages.flags', { messageIds: ids, isRead: op === 'read', waitForRemote: false })
     } else if (op === 'star') {
-      await mailRpc('messages.flags', { messageIds: ids, isStarred: true })
+      await mailRpc('messages.flags', { messageIds: ids, isStarred: true, waitForRemote: false })
     } else if (op === 'archive' || op === 'trash') {
       await mailRpc('messages.move', { messageIds: ids, targetRole: op })
     }

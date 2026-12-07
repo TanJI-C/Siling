@@ -642,5 +642,88 @@ runTest("DockDragGestureTracker promotes fast drag beyond threshold and supports
     check(tracker.cancel() == nil, "canceling pending press should not report a restored origin")
 }
 
+runTest("ClipperConfig mailNotificationsEnabled and webMailWorkspaceURL support deep thread links") {
+    let base = ClipperConfig(workspaceCheckout: "/tmp/wt", libraryRoot: "/tmp/lib", port: 3081)
+    check(base.mailNotificationsEnabled == true, "mailNotificationsEnabled should default to true")
+
+    let login = URL(string: "http://127.0.0.1:3081/?token=XYZ")!
+    check(
+        base.webMailWorkspaceURL(loginURL: login).absoluteString == "http://127.0.0.1:3081/?token=XYZ#workspace=mail",
+        "plain mail workspace URL mismatch"
+    )
+    check(
+        base.webMailWorkspaceURL(loginURL: login, threadId: "thr_abc123").absoluteString == "http://127.0.0.1:3081/?token=XYZ#workspace=mail&thread=thr_abc123",
+        "thread deep-link mail URL mismatch"
+    )
+}
+
+runTest("RecorderBridgeServer handles POST /mail/notify with token auth") {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("quickclip-mail-bridge-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let bridgeFile = tempDir.appendingPathComponent("recorder-bridge.json")
+    var capturedKind = ""
+    var capturedUnread = -1
+    var capturedSubject = ""
+
+    let server = RecorderBridgeServer(
+        bridgeFileURL: bridgeFile,
+        handlers: RecorderBridgeServer.Handlers(
+            onStatus: { ["state": "idle"] },
+            onStart: { _, _, _ in ["state": "recording"] },
+            onPause: { ["state": "paused"] },
+            onResume: { ["state": "recording"] },
+            onStop: { ["state": "idle"] },
+            onMailNotify: { payload in
+                capturedKind = payload["kind"] as? String ?? ""
+                capturedUnread = payload["unreadCount"] as? Int ?? -1
+                if let latest = payload["latest"] as? [String: Any] {
+                    capturedSubject = latest["subject"] as? String ?? ""
+                }
+                return ["ok": true, "unreadCount": capturedUnread]
+            }
+        )
+    )
+    try server.start()
+    defer { server.stop() }
+
+    let info = try JSONDecoder().decode(RecorderBridgeInfo.self, from: Data(contentsOf: bridgeFile))
+    let sema = DispatchSemaphore(value: 0)
+    var respOk = false
+
+    Task {
+        let url = URL(string: "http://127.0.0.1:\(info.port)/mail/notify")!
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue(info.token, forHTTPHeaderField: "X-Recorder-Token")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "kind": "new_mail",
+            "unreadCount": 4,
+            "newCount": 1,
+            "latest": [
+                "threadId": "thr_99",
+                "subject": "ICML 审稿通知",
+                "fromName": "Chair",
+            ],
+        ])
+        if let (d, resp) = try? await URLSession.shared.data(for: req),
+           let http = resp as? HTTPURLResponse,
+           http.statusCode == 200,
+           let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            respOk = (json["ok"] as? Bool) == true
+        }
+        sema.signal()
+    }
+
+    check(sema.wait(timeout: .now() + 5) == .success, "mail notify RPC timed out")
+    check(respOk, "expected 200 ok response from /mail/notify")
+    check(capturedKind == "new_mail", "expected kind == new_mail, got \(capturedKind)")
+    check(capturedUnread == 4, "expected unreadCount == 4, got \(capturedUnread)")
+    check(capturedSubject == "ICML 审稿通知", "expected subject mismatch, got \(capturedSubject)")
+}
+
 print("Swift QuickClipCore tests: \(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)

@@ -11,6 +11,7 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
     public var followDshLifecycle: Bool
     public var autoStartWorkspace: Bool
     public var autoLaunchOnWorkspaceStart: Bool
+    public var mailNotificationsEnabled: Bool
     public var doubleTapThresholdMs: Int
 
     public init(
@@ -24,6 +25,7 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         followDshLifecycle: Bool = true,
         autoStartWorkspace: Bool = false,
         autoLaunchOnWorkspaceStart: Bool = true,
+        mailNotificationsEnabled: Bool = true,
         doubleTapThresholdMs: Int = 420
     ) {
         self.workspaceCheckout = workspaceCheckout
@@ -36,13 +38,14 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         self.followDshLifecycle = followDshLifecycle
         self.autoStartWorkspace = autoStartWorkspace
         self.autoLaunchOnWorkspaceStart = autoLaunchOnWorkspaceStart
+        self.mailNotificationsEnabled = mailNotificationsEnabled
         self.doubleTapThresholdMs = doubleTapThresholdMs
     }
 
     private enum CodingKeys: String, CodingKey {
         case workspaceCheckout, libraryRoot, port, hotkeysEnabled, openMode,
              alwaysOnTop, showFloatingDock, followDshLifecycle, autoStartWorkspace,
-             autoLaunchOnWorkspaceStart, doubleTapThresholdMs
+             autoLaunchOnWorkspaceStart, mailNotificationsEnabled, doubleTapThresholdMs
     }
 
     public init(from decoder: Decoder) throws {
@@ -57,6 +60,7 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         self.followDshLifecycle = try c.decodeIfPresent(Bool.self, forKey: .followDshLifecycle) ?? true
         self.autoStartWorkspace = try c.decodeIfPresent(Bool.self, forKey: .autoStartWorkspace) ?? false
         self.autoLaunchOnWorkspaceStart = try c.decodeIfPresent(Bool.self, forKey: .autoLaunchOnWorkspaceStart) ?? true
+        self.mailNotificationsEnabled = try c.decodeIfPresent(Bool.self, forKey: .mailNotificationsEnabled) ?? true
         self.doubleTapThresholdMs = try c.decodeIfPresent(Int.self, forKey: .doubleTapThresholdMs) ?? 420
     }
 
@@ -125,6 +129,18 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         let base = (loginURL ?? discoverLoginURL() ?? baseOriginURL).absoluteString
         let stripped = base.split(separator: "#", maxSplits: 1).first.map(String.init) ?? base
         return URL(string: stripped + "#section=meeting") ?? baseOriginURL
+    }
+
+    /// URL for opening the Web Mail Workspace (optionally jumping directly to a specific thread).
+    public func webMailWorkspaceURL(loginURL: URL? = nil, threadId: String = "") -> URL {
+        let base = (loginURL ?? discoverLoginURL() ?? baseOriginURL).absoluteString
+        let stripped = base.split(separator: "#", maxSplits: 1).first.map(String.init) ?? base
+        let trimmed = threadId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty,
+           let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            return URL(string: stripped + "#workspace=mail&thread=\(encoded)") ?? baseOriginURL
+        }
+        return URL(string: stripped + "#workspace=mail") ?? baseOriginURL
     }
 
     public static func discover(executablePath: String? = nil) -> ClipperConfig {

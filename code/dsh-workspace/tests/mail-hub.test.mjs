@@ -4,11 +4,13 @@
 
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { CredentialStore } from '../mail-hub/credentials.mjs'
+import { MailDesktopNotifier } from '../mail-hub/desktop-bridge.mjs'
 import { MailHub } from '../mail-hub/hub.mjs'
 import { classifyImapError, computeBackoffMs, ImapSmtpTransport } from '../mail-hub/imap-client.mjs'
 import { OAuthManager } from '../mail-hub/oauth.mjs'
@@ -968,6 +970,495 @@ test('MailHub keep-alive supervisor auto-recovers transient Unexpected close wit
     assert.equal(syncCalls, callsBeforeAuth + 1, 'auth_error must not spam background retries')
   } finally {
     await hub.dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('getThread markRead returns immediately without blocking on slow remote IMAP writeback, coalesces flag batches, and resists in-flight sync flag rollback', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mail-fast-open-'))
+  const remoteBatches = []
+  let releaseSync = null
+  const syncStarted = new Promise((resolve) => {
+    releaseSync = resolve
+  })
+  let resumeSync = null
+  const syncHold = new Promise((resolve) => {
+    resumeSync = resolve
+  })
+
+  const slowTransport = {
+    async syncAccount(_account, hooks) {
+      const folder = await hooks.onFolder({ path: 'INBOX', name: '收件箱', role: 'inbox' })
+      releaseSync()
+      await syncHold
+      // Simulate server still reporting UID 101 as unread while local background markRead is pending
+      hooks.onFlagUpdate(folder, 101, { isRead: false, isStarred: false })
+      await hooks.onFolderState(folder.id, { uidValidity: 1, uidNext: 105, totalRemote: 2 })
+      return { foldersSynced: 1, messagesFetched: 0, flagsUpdated: 1 }
+    },
+    async setFlagsBatch(account, folderPath, uids, flags) {
+      await new Promise((r) => setTimeout(r, 280))
+      remoteBatches.push({ email: account.email, folderPath, uids: [...uids].sort((a, b) => a - b), flags })
+    },
+    async setFlags(account, folderPath, uid, flags) {
+      await new Promise((r) => setTimeout(r, 280))
+      remoteBatches.push({ email: account.email, folderPath, uids: [uid], flags })
+    },
+    async dispose() {},
+  }
+
+  const hub = new MailHub({
+    dataDir: dir,
+    credentialBackend: 'file',
+    transport: slowTransport,
+    enableBackgroundSync: false,
+  })
+  await hub.init()
+
+  try {
+    const { account } = await hub.saveAccount({
+      name: '测试邮',
+      email: 'fast@example.edu.cn',
+      presetId: 'university-imap',
+      imap: { host: 'mail.example.edu.cn', port: 993, secure: true },
+      smtp: { host: 'mail.example.edu.cn', port: 465, secure: true },
+      password: 'secret',
+      enabled: true,
+    })
+
+    const m1 = await hub.ingestRawMessage({
+      accountId: account.id,
+      uid: 101,
+      isRead: false,
+      rawSource: makeSampleEml({
+        subject: '第一封未读邮件',
+        messageId: '<fast-101@example.edu.cn>',
+        html: '<p>内容 1</p>',
+      }),
+    })
+    const m2 = await hub.ingestRawMessage({
+      accountId: account.id,
+      uid: 102,
+      isRead: false,
+      rawSource: makeSampleEml({
+        subject: '第二封未读邮件',
+        messageId: '<fast-102@example.edu.cn>',
+        html: '<p>内容 2</p>',
+      }),
+    })
+
+    // Start an in-flight sync that will report stale server flags for UID 101
+    const syncPromise = hub.syncAccount(account.id, { reason: 'poll' })
+    await syncStarted
+
+    // Opening both unread threads must return almost instantaneously (< 100ms, NOT waiting 280ms+!)
+    const t0 = Date.now()
+    const thr1 = await hub.getThread(m1.threadId, { markRead: true })
+    const thr2 = await hub.getThread(m2.threadId, { markRead: true })
+    const elapsedMs = Date.now() - t0
+
+    assert.ok(elapsedMs < 150, `getThread(markRead: true) blocked for ${elapsedMs}ms; expected non-blocking local read`)
+    assert.equal(thr1.unreadCount, 0)
+    assert.equal(thr2.unreadCount, 0)
+    assert.equal(hub.store.getMessage(m1.id, { includeBody: false }).isRead, true)
+    assert.equal(hub.store.getMessage(m2.id, { includeBody: false }).isRead, true)
+
+    // Let in-flight sync finish reporting stale unread flag -> must NOT revert UID 101 back to unread!
+    resumeSync()
+    await syncPromise
+    assert.equal(
+      hub.store.getMessage(m1.id, { includeBody: false }).isRead,
+      true,
+      'in-flight sync must not revert pending local markRead state',
+    )
+
+    // Flush queued background writebacks -> both UIDs coalesce into ONE batched IMAP call!
+    await hub.flushPendingFlagWritebacks()
+    assert.equal(remoteBatches.length, 1, 'rapid markRead calls in same folder should coalesce into one batch')
+    assert.deepEqual(remoteBatches[0].uids, [101, 102])
+    assert.equal(remoteBatches[0].flags.isRead, true)
+  } finally {
+    await hub.dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('getThread reuses pre-sanitized htmlSafe without reading inline attachments on default open, and re-renders only when allowRemoteImages is enabled', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mail-htmlsafe-reuse-'))
+  const hub = new MailHub({
+    dataDir: dir,
+    credentialBackend: 'file',
+    transport: createMockTransport({}),
+    enableBackgroundSync: false,
+  })
+  await hub.init()
+
+  try {
+    const { account } = await hub.saveAccount({
+      name: '渲染测试',
+      email: 'render@example.com',
+      presetId: 'gmail',
+      password: 'pw',
+      enabled: false,
+    })
+
+    const ingested = await hub.ingestRawMessage({
+      accountId: account.id,
+      uid: 501,
+      isRead: true,
+      rawSource: makeSampleEml({
+        subject: '含内联图与外链图的 HTML 邮件',
+        messageId: '<cid-501@example.com>',
+        html: '<div><p>正文</p><img src="cid:lab-logo@edu" /><img src="https://cdn.example.com/pic.png" /></div>',
+        withInlineCid: true,
+      }),
+    })
+
+    let diskReads = 0
+    const origRead = hub.store.readAttachmentContent.bind(hub.store)
+    hub.store.readAttachmentContent = async (att) => {
+      diskReads += 1
+      return origRead(att)
+    }
+
+    // Default open (allowRemoteImages: false) must reuse DB html_safe with ZERO disk attachment reads
+    const thrDefault = await hub.getThread(ingested.threadId, { allowRemoteImages: false, markRead: false })
+    assert.equal(diskReads, 0, 'default getThread must not re-read inline attachments when htmlSafe is cached')
+    assert.equal(thrDefault.messages[0].rawHtml, undefined)
+    assert.equal(thrDefault.messages[0].blockedRemoteImages, 1)
+    assert.ok(thrDefault.messages[0].htmlSafe.includes('data:image/png;base64,'))
+    assert.ok(!thrDefault.messages[0].htmlSafe.includes('cdn.example.com/pic.png'))
+
+    // Explicit allowRemoteImages: true re-renders from rawHtml and resolves both CID & remote image
+    const thrRemote = await hub.getThread(ingested.threadId, { allowRemoteImages: true, markRead: false })
+    assert.equal(diskReads, 1)
+    assert.equal(thrRemote.messages[0].blockedRemoteImages, 0)
+    assert.ok(thrRemote.messages[0].htmlSafe.includes('data:image/png;base64,'))
+    assert.ok(thrRemote.messages[0].htmlSafe.includes('cdn.example.com/pic.png'))
+
+    // Metadata-only queries omit heavy body fields
+    const meta = hub.store.getMessage(ingested.id, { includeBody: false })
+    assert.equal(meta.plainText, undefined)
+    assert.equal(meta.htmlSafe, undefined)
+    assert.equal(meta.rawHtml, undefined)
+  } finally {
+    await hub.dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('ImapSmtpTransport setFlags enforces opTimeoutMs on hung sockets instead of waiting for socketTimeout', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mail-flags-timeout-'))
+  try {
+    const credentials = new CredentialStore({ dataDir: dir, backend: 'file' })
+    const oauth = new OAuthManager({ credentials })
+    const account = {
+      id: 'acc_hung_flags',
+      name: 'Hung IMAP',
+      email: 'hung@example.com',
+      username: 'hung@example.com',
+      authType: 'password',
+      imap: { host: 'imap.example.com', port: 993, secure: true },
+      smtp: { host: 'smtp.example.com', port: 465, secure: true },
+      enabled: true,
+    }
+    await credentials.set(account.id, { password: 'pw' })
+
+    const transport = new ImapSmtpTransport({
+      oauth,
+      credentials,
+      opTimeoutMs: 220,
+      logoutTimeoutMs: 100,
+      writeRetryAttempts: 1,
+      clientFactory: () => {
+        const client = new EventEmitter()
+        client.usable = false
+        client.capabilities = new Set(['IMAP4rev1'])
+        client.connect = async () => {
+          client.usable = true
+        }
+        client.logout = async () => {
+          client.usable = false
+        }
+        client.close = () => {
+          client.usable = false
+        }
+        client.getMailboxLock = async () => ({ release() {} })
+        // Never resolves -> simulates silently dead half-open TCP socket
+        client.messageFlagsAdd = () => new Promise(() => {})
+        return client
+      },
+    })
+
+    try {
+      const started = Date.now()
+      await assert.rejects(
+        () => transport.setFlags(account, 'INBOX', 42, { isRead: true }),
+        (err) => err?.code === 'KEEPALIVE_TIMEOUT',
+      )
+      const elapsed = Date.now() - started
+      assert.ok(elapsed < 1000, `hung setFlags should fail promptly via opTimeoutMs, took ${elapsed}ms`)
+    } finally {
+      await transport.dispose()
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('CredentialStore caches reads in memory, deduplicates concurrent loads, and stays coherent on set/invalidate/remove', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mail-cred-cache-'))
+  try {
+    const store = new CredentialStore({ dataDir: dir, backend: 'file', cacheTtlMs: 30_000 })
+    await store.set('acc_c1', { password: 'p1' })
+
+    let reads = 0
+    const origRead = store._readFileVault.bind(store)
+    store._readFileVault = async () => {
+      reads += 1
+      return origRead()
+    }
+
+    // Warm hit right after set() -> 0 vault reads
+    assert.equal((await store.get('acc_c1')).password, 'p1')
+    assert.equal(reads, 0)
+
+    // After invalidate, 4 concurrent get() calls collapse into 1 vault read
+    store.invalidate('acc_c1')
+    const results = await Promise.all([
+      store.get('acc_c1'),
+      store.get('acc_c1'),
+      store.get('acc_c1'),
+      store.get('acc_c1'),
+    ])
+    assert.ok(results.every((r) => r.password === 'p1'))
+    assert.equal(reads, 1)
+
+    // Subsequent read hits memory cache
+    assert.equal((await store.get('acc_c1')).password, 'p1')
+    assert.equal(reads, 1)
+
+    // set() updates cache immediately
+    await store.set('acc_c1', { password: 'p2' })
+    const readsAfterSet = reads
+    assert.equal((await store.get('acc_c1')).password, 'p2')
+    assert.equal(reads, readsAfterSet)
+
+    // remove() clears cache & storage
+    await store.remove('acc_c1')
+    assert.deepEqual(await store.get('acc_c1'), {})
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('MailHub emits mail.new only on incremental unread inbox arrivals, supports badge/focus RPCs, and MailDesktopNotifier bridges live updates to floating dock', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mail-dock-bridge-'))
+  const token = 'dock-bridge-secret-01'
+  const received = []
+  const server = createServer(async (req, res) => {
+    if (req.headers['x-recorder-token'] !== token) {
+      res.writeHead(401, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: 'Unauthorized' }))
+      return
+    }
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}
+    if (req.method === 'POST' && req.url === '/mail/notify') {
+      received.push(body)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  const bridgePort = server.address().port
+
+  const bridgeFile = join(dir, 'recorder-bridge.json')
+  const configFile = join(dir, 'clipper-config.json')
+  await writeFile(bridgeFile, JSON.stringify({ pid: process.pid, port: bridgePort, token }), 'utf8')
+  await writeFile(configFile, JSON.stringify({ mailNotificationsEnabled: true }), 'utf8')
+
+  const inboxMessages = [
+    {
+      uid: 1,
+      flags: [],
+      internalDate: Date.parse('2026-12-06T08:00:00Z'),
+      source: makeSampleEml({
+        from: 'History Sender <old@example.edu.cn>',
+        to: 'me@example.edu.cn',
+        subject: '历史未读邮件（首次同步不应弹新邮件提醒）',
+        messageId: '<hist-1@example.edu.cn>',
+        date: 'Sun, 06 Dec 2026 08:00:00 +0800',
+      }),
+    },
+  ]
+  const sentMessages = []
+  const transport = createMockTransport({
+    'me@example.edu.cn': [
+      { path: 'INBOX', specialUse: '\\Inbox', messages: inboxMessages },
+      { path: 'Sent', specialUse: '\\Sent', messages: sentMessages },
+    ],
+  })
+
+  const hub = new MailHub({
+    dataDir: join(dir, 'mail-data'),
+    credentialBackend: 'file',
+    transport,
+    enableBackgroundSync: false,
+  })
+  await hub.init()
+
+  const notifier = new MailDesktopNotifier({
+    libraryRoot: dir,
+    platform: 'darwin',
+    bridgeFile,
+    configFile,
+    badgeDebounceMs: 10,
+  })
+  notifier.attach(hub)
+
+  const mailNewEvents = []
+  const mailFocusEvents = []
+  const unsub = hub.subscribe((ev) => {
+    if (ev.type === 'mail.new') mailNewEvents.push(ev)
+    if (ev.type === 'mail.focus') mailFocusEvents.push(ev)
+  })
+
+  try {
+    const { account } = await hub.saveAccount({
+      name: '学校邮箱',
+      email: 'me@example.edu.cn',
+      presetId: 'university-imap',
+      imap: { host: 'mail.example.edu.cn', port: 993, secure: true },
+      smtp: { host: 'mail.example.edu.cn', port: 465, secure: true },
+      password: 'pw',
+      enabled: true,
+    })
+
+    // 1. Initial backfill sync -> must NOT emit mail.new, only update dock unread badge
+    await hub.syncAccount(account.id, { reason: 'startup' })
+    await notifier.flush()
+    assert.equal(mailNewEvents.length, 0, 'initial sync must not spam new_mail alerts')
+    assert.ok(received.some((p) => p.kind === 'badge' && p.unreadCount === 1))
+    assert.equal(received.some((p) => p.kind === 'new_mail'), false)
+
+    // 2. Incremental sync with 2 new unread inbox emails + 1 already-read inbox + 1 Sent email
+    inboxMessages.push(
+      {
+        uid: 2,
+        flags: [],
+        internalDate: Date.parse('2026-12-07T09:00:00Z'),
+        source: makeSampleEml({
+          from: '王老师 <wang@example.edu.cn>',
+          to: 'me@example.edu.cn',
+          subject: '论文修改意见',
+          messageId: '<inc-2@example.edu.cn>',
+          date: 'Mon, 07 Dec 2026 09:00:00 +0800',
+        }),
+      },
+      {
+        uid: 3,
+        flags: [],
+        internalDate: Date.parse('2026-12-07T10:30:00Z'),
+        source: makeSampleEml({
+          from: 'ICML Chair <chair@icml.cc>',
+          to: 'me@example.edu.cn',
+          subject: 'ICML Camera-Ready Reminder',
+          messageId: '<inc-3@icml.cc>',
+          date: 'Mon, 07 Dec 2026 10:30:00 +0800',
+        }),
+      },
+      {
+        uid: 4,
+        flags: ['\\Seen'],
+        internalDate: Date.parse('2026-12-07T10:40:00Z'),
+        source: makeSampleEml({
+          from: 'Read Bot <bot@example.edu.cn>',
+          to: 'me@example.edu.cn',
+          subject: 'Already Read Notice',
+          messageId: '<inc-4@example.edu.cn>',
+          date: 'Mon, 07 Dec 2026 10:40:00 +0800',
+        }),
+      },
+    )
+    sentMessages.push({
+      uid: 99,
+      flags: [],
+      internalDate: Date.parse('2026-12-07T10:50:00Z'),
+      source: makeSampleEml({
+        from: 'Me <me@example.edu.cn>',
+        to: 'wang@example.edu.cn',
+        subject: 'Sent copy',
+        messageId: '<sent-99@example.edu.cn>',
+        date: 'Mon, 07 Dec 2026 10:50:00 +0800',
+      }),
+    })
+
+    await hub.syncAccount(account.id, { reason: 'idle' })
+    await notifier.flush()
+
+    assert.equal(mailNewEvents.length, 1)
+    assert.equal(mailNewEvents[0].newCount, 2)
+    assert.equal(mailNewEvents[0].latest.subject, 'ICML Camera-Ready Reminder')
+
+    const pushedAlert = received.find((p) => p.kind === 'new_mail')
+    assert.ok(pushedAlert, 'MailDesktopNotifier must push new_mail payload to floating dock bridge')
+    assert.equal(pushedAlert.unreadCount, 3)
+    assert.equal(pushedAlert.newCount, 2)
+    assert.equal(pushedAlert.accountName, '学校邮箱')
+    assert.equal(pushedAlert.latest.subject, 'ICML Camera-Ready Reminder')
+    assert.equal(pushedAlert.latest.fromName, 'ICML Chair')
+
+    // 3. Reading the newest thread decrements badge and syncs updated count to dock
+    const latestThreadId = pushedAlert.latest.threadId
+    await hub.getThread(latestThreadId, { markRead: true })
+    await notifier.flush()
+    const lastPayload = received[received.length - 1]
+    assert.equal(lastPayload.kind, 'badge')
+    assert.equal(lastPayload.unreadCount, 2)
+
+    // 4. Disabling mailNotificationsEnabled downgrades new_mail push to silent badge update
+    await writeFile(configFile, JSON.stringify({ mailNotificationsEnabled: false }), 'utf8')
+    const countBeforeSilent = received.length
+    inboxMessages.push({
+      uid: 5,
+      flags: [],
+      internalDate: Date.parse('2026-12-07T11:00:00Z'),
+      source: makeSampleEml({
+        from: 'Silent Sender <silent@example.edu.cn>',
+        to: 'me@example.edu.cn',
+        subject: '静音模式新邮件',
+        messageId: '<inc-5@example.edu.cn>',
+        date: 'Mon, 07 Dec 2026 11:00:00 +0800',
+      }),
+    })
+    await hub.syncAccount(account.id, { reason: 'idle' })
+    await notifier.flush()
+    const afterSilent = received.slice(countBeforeSilent)
+    assert.equal(afterSilent.some((p) => p.kind === 'new_mail'), false, 'disabled setting must suppress new_mail banner')
+    assert.ok(afterSilent.some((p) => p.kind === 'badge' && p.unreadCount === 3))
+
+    // 5. Badge summary & focus RPC state
+    const focusRes = hub.requestFocus({ threadId: latestThreadId })
+    assert.equal(focusRes.focusSeq, 1)
+    assert.equal(focusRes.threadId, latestThreadId)
+    assert.equal(mailFocusEvents.length, 1)
+
+    const badge = hub.getBadgeSummary()
+    assert.equal(badge.inboxUnread, 3)
+    assert.equal(badge.focusSeq, 1)
+    assert.equal(badge.focusThreadId, latestThreadId)
+    assert.equal(badge.latestUnread.subject, '静音模式新邮件')
+  } finally {
+    unsub()
+    notifier.dispose()
+    await hub.dispose()
+    server.closeAllConnections?.()
+    await new Promise((r) => server.close(r))
     await rm(dir, { recursive: true, force: true })
   }
 })

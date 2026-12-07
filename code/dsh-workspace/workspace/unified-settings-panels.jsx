@@ -359,6 +359,19 @@ export function DesktopAssistantPanel({
             {st.panelVisible ? '隐藏独立剪藏浮窗' : '临时打开独立剪藏浮窗'}
           </button>
 
+          {st.running && st.supportsLiveControl && (
+            <button
+              type="button"
+              className="uaw-mini-btn"
+              disabled={busy}
+              data-clipper-test-mail-btn=""
+              title="在桌面悬浮栏立即预览一条新邮件提醒"
+              onClick={() => onAction?.('testMailNotice')}
+            >
+              测试新邮件提醒
+            </button>
+          )}
+
           {st.canBuild && st.appInstalled && (
             <button
               type="button"
@@ -382,12 +395,20 @@ export function DesktopAssistantPanel({
 
         <div className="uaw-switch-list">
           <SwitchControl
-            label="显示桌面悬浮栏（录音 + 划词）"
+            label="显示桌面悬浮栏（录音 + 划词 + 邮件提醒）"
             desc="开启后在桌面显示可拖动/可收起的悬浮胶囊；若助手未运行将自动启动并显示。"
             checked={st.running ? dockShown : Boolean(cfg.showFloatingDock)}
             disabled={busy}
             dataAttr="data-clipper-dock-toggle"
             onChange={(next) => onUpdateConfig?.({ showFloatingDock: next })}
+          />
+          <SwitchControl
+            label="悬浮栏新邮件提醒与未读角标"
+            desc="收到新邮件时在桌面悬浮栏实时弹出轻量提醒条并显示未读角标，点击直达对应邮件。"
+            checked={cfg.mailNotificationsEnabled !== false}
+            disabled={busy}
+            dataAttr="data-clipper-mail-notify-toggle"
+            onChange={(next) => onUpdateConfig?.({ mailNotificationsEnabled: next })}
           />
           <SwitchControl
             label="随工作台启动自动拉起桌面悬浮助手"

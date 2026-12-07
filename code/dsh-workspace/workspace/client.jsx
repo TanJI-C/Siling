@@ -672,10 +672,27 @@ const isAgentsWorkspaceRequest = () => {
     return false
   }
 }
+const getRequestedMailThreadId = () => {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('workspace') === 'mail' && params.get('thread')) {
+      return params.get('thread') || ''
+    }
+    const rawHash = String(window.location.hash || '').replace(/^#/, '')
+    if (rawHash.startsWith('workspace=mail&')) {
+      const hp = new URLSearchParams(rawHash)
+      return hp.get('thread') || ''
+    }
+  } catch {
+    // ignore
+  }
+  return ''
+}
 const isMailWorkspaceRequest = () => {
   try {
     const params = new URLSearchParams(window.location.search)
-    return params.get('workspace') === 'mail' || window.location.hash === '#workspace=mail'
+    const h = String(window.location.hash || '')
+    return params.get('workspace') === 'mail' || h === '#workspace=mail' || h.startsWith('#workspace=mail&')
   } catch {
     return false
   }
@@ -852,11 +869,27 @@ export function apply(ctx) {
     })
   }
 
-  const openMail = ({ remember = true } = {}) => {
+  const requestedMailThread = getRequestedMailThreadId()
+  if (requestedMailThread) {
+    try {
+      sessionStorage.setItem('mail.pendingThread', requestedMailThread)
+    } catch {}
+  }
+
+  const openMail = ({ remember = true, threadId = '' } = {}) => {
     resume = null
     autoRestored = true
     ordinaryClickedAt = 0
     pendingPanelWorkspace = null
+    const tid = String(threadId || '').trim()
+    if (tid) {
+      try {
+        sessionStorage.setItem('mail.pendingThread', tid)
+      } catch {}
+      try {
+        window.dispatchEvent(new CustomEvent('mail:focus-thread', { detail: { threadId: tid } }))
+      } catch {}
+    }
     if (remember) saveLastMode('mail')
     syncShellChrome(true)
     syncWorkspaceHash('mail')
@@ -1361,9 +1394,46 @@ export function apply(ctx) {
         )
         const isActive = activePanelId === mailPanel
         const [everMounted, setEverMounted] = useState(isActive)
+        const seenMailFocusRef = useRef(null)
         useEffect(() => {
           if (isActive && !everMounted) setEverMounted(true)
         }, [isActive, everMounted])
+        // Listen for desktop floating-dock "open mail" focus triggers without eagerly booting MailHub on cold start
+        useEffect(() => {
+          let alive = true
+          const onFocusWorkspace = (e) => {
+            openMail({ threadId: e?.detail?.threadId || '' })
+          }
+          const checkMailFocus = () => {
+            fetch('api/mail.rpc', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ op: 'badge' }),
+            })
+              .then((r) => (r.ok ? r.json() : null))
+              .then((res) => {
+                if (!alive || !res || typeof res.focusSeq !== 'number') return
+                const prev = seenMailFocusRef.current
+                const isFreshBootTrigger =
+                  prev === null &&
+                  res.focusSeq > 0 &&
+                  typeof res.focusAt === 'number' &&
+                  Date.now() - res.focusAt < 15_000
+                if ((prev !== null && res.focusSeq > prev) || isFreshBootTrigger) {
+                  openMail({ threadId: res.focusThreadId || '' })
+                }
+                seenMailFocusRef.current = res.focusSeq
+              })
+              .catch(() => {})
+          }
+          window.addEventListener('mail:focus-workspace', onFocusWorkspace)
+          window.addEventListener('focus', checkMailFocus)
+          return () => {
+            alive = false
+            window.removeEventListener('mail:focus-workspace', onFocusWorkspace)
+            window.removeEventListener('focus', checkMailFocus)
+          }
+        }, [])
         if (!everMounted) return null
         return (
           <div
