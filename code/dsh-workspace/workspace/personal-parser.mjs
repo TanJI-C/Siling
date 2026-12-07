@@ -156,6 +156,379 @@ export function weekdayLabel(dateStr) {
   return isValidDateStr(dateStr) ? names[weekdayOf(dateStr)] : ''
 }
 
+export function timeToMinutes(hhmm) {
+  if (typeof hhmm !== 'string') return null
+  const m = hhmm.trim().match(/^([01]\d|2[0-3]):([0-5]\d)$/)
+  if (!m) return null
+  return Number(m[1]) * 60 + Number(m[2])
+}
+
+export function minutesToTime(totalMinutes) {
+  const clamped = Math.min(1439, Math.max(0, Math.round(Number(totalMinutes) || 0)))
+  const h = Math.floor(clamped / 60)
+  const m = clamped % 60
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
+}
+
+export function computeEventSpan(item) {
+  if (!item || !isValidDateStr(item.dueDate)) return null
+  const startMin = !item.allDay ? timeToMinutes(item.dueTime || '') : null
+  const baseDayEpochMin = Math.round(toUtcDate(item.dueDate).getTime() / 60_000)
+  const inclusiveEndDate =
+    item.endDate && isValidDateStr(item.endDate) && item.endDate >= item.dueDate
+      ? item.endDate
+      : item.dueDate
+
+  if (startMin === null) {
+    return {
+      allDay: true,
+      dueDate: item.dueDate,
+      endDate: inclusiveEndDate === item.dueDate ? '' : inclusiveEndDate,
+      inclusiveEndDate,
+      dueTime: '',
+      endTime: '',
+      durationMin: null,
+      start: item.dueDate,
+      end: addDays(inclusiveEndDate, 1),
+      startMin: null,
+      endMin: null,
+      startAbsMin: null,
+      endAbsMin: null,
+    }
+  }
+
+  const durationMin = Math.min(720, Math.max(5, Number(item.durationMin) || 60))
+  const totalEndMin = startMin + durationMin
+  const dayOverflow = Math.floor(totalEndMin / 1440)
+  const endDay = dayOverflow > 0 ? addDays(item.dueDate, dayOverflow) : item.dueDate
+  const endTime = minutesToTime(totalEndMin % 1440)
+  // Exact-midnight end (e.g. 23:00 + 60m -> nextDayT00:00:00) is exclusive and ends on dueDate, not nextDay.
+  const timedInclusiveEnd =
+    totalEndMin % 1440 === 0
+      ? addDays(item.dueDate, Math.max(0, dayOverflow - 1))
+      : endDay
+  return {
+    allDay: false,
+    dueDate: item.dueDate,
+    endDate: timedInclusiveEnd > item.dueDate ? timedInclusiveEnd : '',
+    inclusiveEndDate: timedInclusiveEnd,
+    dueTime: item.dueTime,
+    endTime,
+    durationMin,
+    start: `${item.dueDate}T${item.dueTime}:00`,
+    end: `${endDay}T${endTime}:00`,
+    startMin,
+    endMin: totalEndMin,
+    startAbsMin: baseDayEpochMin + startMin,
+    endAbsMin: baseDayEpochMin + totalEndMin,
+  }
+}
+
+export function projectRecurringDates(baseDate, recurrence, fromDate, toDate, spanDays = 0) {
+  if (!isValidDateStr(baseDate) || !isValidDateStr(fromDate) || !isValidDateStr(toDate)) return []
+  if (!recurrence || recurrence === 'none' || baseDate >= toDate) return []
+  const minStart = spanDays > 0 ? addDays(fromDate, -spanDays) : fromDate
+  const out = []
+  const daySteps = { daily: 1, weekly: 7, biweekly: 14 }
+  const monthSteps = { monthly: 1, quarterly: 3, yearly: 12 }
+
+  if (daySteps[recurrence]) {
+    const step = daySteps[recurrence]
+    const delta = diffDays(baseDate, minStart) ?? 0
+    let k = delta > 0 ? Math.max(1, Math.floor(delta / step)) : 1
+    while (out.length < 200) {
+      const next = addDays(baseDate, k * step)
+      if (!next || next > toDate) break
+      if (next >= minStart && next > baseDate) out.push(next)
+      k += 1
+    }
+    return out
+  }
+
+  if (monthSteps[recurrence]) {
+    const step = monthSteps[recurrence]
+    const [by, bm] = baseDate.split('-').map(Number)
+    const [fy, fm] = minStart.split('-').map(Number)
+    const monthDiff = (fy - by) * 12 + (fm - bm)
+    let k = monthDiff > 0 ? Math.max(1, Math.floor(monthDiff / step) - 1) : 1
+    let safety = 0
+    while (out.length < 200 && safety < 400) {
+      safety += 1
+      const next = addMonthsClamped(baseDate, k * step)
+      if (!next || next > toDate) break
+      if (next >= minStart && next > baseDate) out.push(next)
+      k += 1
+    }
+    return out
+  }
+
+  return out
+}
+
+export function detectTimeConflicts(candidate, existingItems = [], excludeId = '') {
+  const candSpan = computeEventSpan(candidate)
+  if (!candSpan || candSpan.allDay || candSpan.startAbsMin === null) return []
+  const winFrom = addDays(candSpan.dueDate, -1)
+  const winTo = addDays(candSpan.inclusiveEndDate, 1)
+  const activeIds = new Set(existingItems.filter((i) => i && i.status !== 'archived').map((i) => i.id))
+  const conflicts = []
+  const seen = new Set()
+
+  const checkOccurrence = (item, span) => {
+    if (!span || span.allDay || span.startAbsMin === null) return
+    if (candSpan.startAbsMin < span.endAbsMin && span.startAbsMin < candSpan.endAbsMin) {
+      const key = `${item.id}::${span.dueDate}::${span.dueTime}`
+      if (seen.has(key)) return
+      seen.add(key)
+      conflicts.push({
+        id: item.id,
+        title: item.title,
+        kind: item.kind,
+        dueDate: span.dueDate,
+        dueTime: span.dueTime,
+        endTime: span.endTime,
+        durationMin: span.durationMin,
+        location: item.location || '',
+      })
+    }
+  }
+
+  for (const item of existingItems) {
+    if (!item || item.id === excludeId) continue
+    if (item.status === 'done' || item.status === 'archived') continue
+    const baseSpan = computeEventSpan(item)
+    if (!baseSpan || baseSpan.allDay) continue
+    if (baseSpan.inclusiveEndDate >= winFrom && baseSpan.dueDate <= winTo) {
+      checkOccurrence(item, baseSpan)
+    }
+    if (
+      item.recurrence &&
+      item.recurrence !== 'none' &&
+      !(item.nextGeneratedId && activeIds.has(item.nextGeneratedId))
+    ) {
+      const spanDays = Math.max(0, diffDays(baseSpan.dueDate, baseSpan.inclusiveEndDate) || 0)
+      const projected = projectRecurringDates(baseSpan.dueDate, item.recurrence, winFrom, winTo, spanDays)
+      for (const occDate of projected) {
+        const occSpan = computeEventSpan({ ...item, dueDate: occDate, endDate: '' })
+        checkOccurrence(item, occSpan)
+      }
+    }
+  }
+
+  return conflicts.sort((a, b) =>
+    a.dueDate !== b.dueDate ? a.dueDate.localeCompare(b.dueDate) : a.dueTime.localeCompare(b.dueTime),
+  )
+}
+
+export function expandCalendarWindow({
+  items = [],
+  subscriptions = [],
+  from,
+  to,
+  includeKinds = null,
+  includeDone = false,
+  includeSubscriptions = false,
+  includeRecurringPreview = true,
+} = {}) {
+  const safeFrom = isValidDateStr(from) ? from : todayInShanghai()
+  const safeTo = isValidDateStr(to) && to >= safeFrom ? to : addDays(safeFrom, 13)
+  const kindSet = Array.isArray(includeKinds) && includeKinds.length ? new Set(includeKinds) : null
+  const activeIds = new Set(items.filter((i) => i && i.status !== 'archived').map((i) => i.id))
+
+  const events = []
+  const timedForAnalysis = []
+  const analysisFrom = addDays(safeFrom, -1)
+
+  const pushEntry = (item, span, isRecurringPreview) => {
+    const entry = {
+      id: isRecurringPreview ? `${item.id}::rec::${span.dueDate}` : item.id,
+      sourceItemId: item.id,
+      isRecurringPreview,
+      kind: item.kind,
+      title: item.title,
+      status: isRecurringPreview ? 'open' : item.status,
+      priority: item.priority,
+      focusToday: isRecurringPreview ? false : Boolean(item.focusToday),
+      dueDate: span.dueDate,
+      endDate: span.endDate,
+      dueTime: span.dueTime,
+      endTime: span.endTime,
+      durationMin: span.durationMin,
+      allDay: span.allDay,
+      start: span.start,
+      end: span.end,
+      location: item.location || '',
+      person: item.person || '',
+      recurrence: item.recurrence || 'none',
+      goalId: item.goalId || '',
+      notes: item.notes || '',
+    }
+    if (span.inclusiveEndDate >= safeFrom && span.dueDate <= safeTo) {
+      events.push(entry)
+    }
+    if (!span.allDay && entry.status !== 'done' && span.startAbsMin !== null) {
+      timedForAnalysis.push({
+        ...entry,
+        startAbsMin: span.startAbsMin,
+        endAbsMin: span.endAbsMin,
+      })
+    }
+  }
+
+  for (const item of items) {
+    if (!item || item.status === 'archived') continue
+    if (!includeDone && item.status === 'done') continue
+    if (kindSet && !kindSet.has(item.kind)) continue
+    const baseSpan = computeEventSpan(item)
+    if (!baseSpan) continue
+
+    if (baseSpan.inclusiveEndDate >= analysisFrom && baseSpan.dueDate <= safeTo) {
+      pushEntry(item, baseSpan, false)
+    }
+
+    if (
+      includeRecurringPreview &&
+      item.status !== 'done' &&
+      item.recurrence &&
+      item.recurrence !== 'none' &&
+      !(item.nextGeneratedId && activeIds.has(item.nextGeneratedId))
+    ) {
+      const spanDays = Math.max(0, diffDays(baseSpan.dueDate, baseSpan.inclusiveEndDate) || 0)
+      const projected = projectRecurringDates(baseSpan.dueDate, item.recurrence, analysisFrom, safeTo, spanDays)
+      for (const occDate of projected) {
+        const occEndDate = baseSpan.allDay && spanDays > 0 ? addDays(occDate, spanDays) : ''
+        const occSpan = computeEventSpan({
+          ...item,
+          dueDate: occDate,
+          endDate: occEndDate,
+        })
+        if (occSpan) pushEntry(item, occSpan, true)
+      }
+    }
+  }
+
+  events.sort((a, b) => {
+    if (a.dueDate !== b.dueDate) return a.dueDate.localeCompare(b.dueDate)
+    if (a.allDay !== b.allDay) return a.allDay ? -1 : 1
+    return (a.dueTime || '').localeCompare(b.dueTime || '')
+  })
+
+  const subscriptionDates = []
+  if (includeSubscriptions) {
+    for (const sub of subscriptions) {
+      if (!sub || sub.status === 'canceled' || !isValidDateStr(sub.nextBillingDate)) continue
+      if (sub.nextBillingDate >= safeFrom && sub.nextBillingDate <= safeTo) {
+        subscriptionDates.push({
+          id: sub.id,
+          name: sub.name,
+          amount: sub.amount,
+          currency: sub.currency || 'CNY',
+          cycle: sub.cycle,
+          date: sub.nextBillingDate,
+          status: sub.status,
+          category: sub.category || '',
+        })
+      }
+    }
+    subscriptionDates.sort((a, b) => a.date.localeCompare(b.date))
+  }
+
+  // Detect pairwise timed conflicts across full window (including overnight overlaps)
+  const winStartAbs = Math.round(toUtcDate(safeFrom).getTime() / 60_000)
+  const winEndAbs = Math.round(toUtcDate(addDays(safeTo, 1)).getTime() / 60_000)
+  timedForAnalysis.sort((a, b) => a.startAbsMin - b.startAbsMin)
+  const conflicts = []
+  for (let i = 0; i < timedForAnalysis.length; i += 1) {
+    const a = timedForAnalysis[i]
+    for (let j = i + 1; j < timedForAnalysis.length; j += 1) {
+      const b = timedForAnalysis[j]
+      if (b.startAbsMin >= a.endAbsMin) break
+      const overlapStart = Math.max(a.startAbsMin, b.startAbsMin)
+      const overlapEnd = Math.min(a.endAbsMin, b.endAbsMin)
+      if (overlapEnd <= winStartAbs || overlapStart >= winEndAbs) continue
+      const conflictDate = formatUtcDate(new Date(overlapStart * 60_000))
+      conflicts.push({
+        date: conflictDate,
+        first: { id: a.sourceItemId, title: a.title, start: a.dueTime, end: a.endTime },
+        second: { id: b.sourceItemId, title: b.title, start: b.dueTime, end: b.endTime },
+      })
+    }
+  }
+
+  // Build free/busy day summary (up to 31 days, 08:00-22:00 reference window, properly handling overnight carryover)
+  const daySpan = Math.min(31, Math.max(1, (diffDays(safeFrom, safeTo) || 0) + 1))
+  const freeBusy = []
+  const DAY_START = 8 * 60
+  const DAY_END = 22 * 60
+  for (let i = 0; i < daySpan; i += 1) {
+    const d = addDays(safeFrom, i)
+    const dayBaseAbs = Math.round(toUtcDate(d).getTime() / 60_000)
+    const dayNextAbs = dayBaseAbs + 1440
+
+    const dayTimed = []
+    for (const ev of timedForAnalysis) {
+      const cs = Math.max(dayBaseAbs, ev.startAbsMin)
+      const ce = Math.min(dayNextAbs, ev.endAbsMin)
+      if (ce <= cs) continue
+      const s = cs - dayBaseAbs
+      const e = ce - dayBaseAbs
+      dayTimed.push({
+        id: ev.sourceItemId,
+        title: ev.title,
+        start: minutesToTime(s),
+        end: e === 1440 ? '24:00' : minutesToTime(e),
+        s,
+        e,
+      })
+    }
+    dayTimed.sort((a, b) => a.s - b.s)
+
+    const merged = []
+    for (const slot of dayTimed) {
+      const cs = Math.max(DAY_START, slot.s)
+      const ce = Math.min(DAY_END, slot.e)
+      if (ce <= cs) continue
+      if (!merged.length || cs > merged[merged.length - 1][1]) {
+        merged.push([cs, ce])
+      } else {
+        merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], ce)
+      }
+    }
+
+    const freeSlots = []
+    let cursor = DAY_START
+    let busyMinutes = 0
+    for (const [bs, be] of merged) {
+      busyMinutes += be - bs
+      if (bs > cursor && bs - cursor >= 30) {
+        freeSlots.push({ start: minutesToTime(cursor), end: minutesToTime(bs), minutes: bs - cursor })
+      }
+      cursor = Math.max(cursor, be)
+    }
+    if (DAY_END > cursor && DAY_END - cursor >= 30) {
+      freeSlots.push({ start: minutesToTime(cursor), end: minutesToTime(DAY_END), minutes: DAY_END - cursor })
+    }
+
+    freeBusy.push({
+      date: d,
+      weekday: weekdayLabel(d),
+      eventCount: events.filter((e) => e.dueDate <= d && (e.endDate || e.dueDate) >= d).length,
+      busyMinutes,
+      busySlots: dayTimed.map(({ id, title, start, end }) => ({ id, title, start, end })),
+      freeSlots,
+    })
+  }
+
+  return {
+    from: safeFrom,
+    to: safeTo,
+    events,
+    subscriptionDates,
+    conflicts,
+    freeBusy,
+  }
+}
+
 export function advanceCycleDate(dateStr, cycle, fallbackToday = todayInShanghai()) {
   const base = isValidDateStr(dateStr) ? dateStr : fallbackToday
   if (cycle === 'daily') return addDays(base, 1)
@@ -224,35 +597,113 @@ function extractTags(text) {
   return { tags, cleaned }
 }
 
+function parseZhClockToken(period, hourRaw, isHalf, minRaw, fallbackPeriod = '') {
+  const effectivePeriod = period || fallbackPeriod
+  let hour = Number(hourRaw)
+  const minute = isHalf ? 30 : minRaw ? Number(minRaw) : 0
+  if (!Number.isFinite(hour) || hour > 23 || !Number.isFinite(minute) || minute > 59) return ''
+  if (
+    (effectivePeriod === '下午' ||
+      effectivePeriod === '傍晚' ||
+      effectivePeriod === '晚上' ||
+      effectivePeriod === '今晚' ||
+      effectivePeriod === '明晚') &&
+    hour >= 1 &&
+    hour <= 11
+  ) {
+    hour += 12
+  } else if (effectivePeriod === '中午' && hour >= 1 && hour <= 5) {
+    hour += 12
+  }
+  return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`
+}
+
+function extractDurationMinutes(text) {
+  const hm = text.match(/(?:时长|持续|预计|约|共)?\s*(\d+(?:\.\d+)?)\s*(?:个?小时|h\b|hr\b|hrs\b)/i)
+  if (hm) {
+    const mins = Math.round(Number(hm[1]) * 60)
+    if (mins >= 5 && mins <= 720) return mins
+  }
+  if (/半个?小时/.test(text)) return 30
+  const mm = text.match(/(?:时长|持续|预计|约|共)?\s*(\d{1,3})\s*(?:分钟|min\b|mins\b)/i)
+  if (mm) {
+    const mins = Math.round(Number(mm[1]))
+    if (mins >= 5 && mins <= 720) return mins
+  }
+  return null
+}
+
 function extractTime(text) {
-  let dueTime = ''
-  // Explicit 24h HH:MM
+  const explicitDuration = extractDurationMinutes(text)
+
+  // 1. Explicit 24h range: 14:00-15:30 / 14:00~15:30 / 14:00到15:30 / 14:00至15:30
+  const hhmmRange = text.match(
+    /(?:^|[^\d:])([01]?\d|2[0-3]):([0-5]\d)\s*(?:[-~–—至到])\s*([01]?\d|2[0-3]):([0-5]\d)(?!\d)/,
+  )
+  if (hhmmRange) {
+    const dueTime = `${String(Number(hhmmRange[1])).padStart(2, '0')}:${hhmmRange[2]}`
+    const endTime = `${String(Number(hhmmRange[3])).padStart(2, '0')}:${hhmmRange[4]}`
+    const s = timeToMinutes(dueTime)
+    const e = timeToMinutes(endTime)
+    const durationMin = e > s ? Math.min(720, Math.max(5, e - s)) : explicitDuration
+    return { dueTime, endTime: e > s ? endTime : '', durationMin, matched: hhmmRange[0], period: '' }
+  }
+
+  // 2. Chinese range: 下午2点到3点半 / 上午9点至11点 / 晚上7点半-9点
+  const zhRange = text.match(
+    /(今早|明早|早上|上午|中午|下午|傍晚|晚上|今晚|明晚)?\s*([0-2]?\d)\s*点(?:(半)|([0-5]?\d)\s*分?)?\s*(?:[-~–—至到])\s*(今早|明早|早上|上午|中午|下午|傍晚|晚上|今晚|明晚)?\s*([0-2]?\d)\s*点(?:(半)|([0-5]?\d)\s*分?)?/,
+  )
+  if (zhRange) {
+    const period1 = zhRange[1] || ''
+    const dueTime = parseZhClockToken(period1, zhRange[2], zhRange[3], zhRange[4])
+    const period2 = zhRange[5] || period1
+    let endTime = parseZhClockToken(period2, zhRange[6], zhRange[7], zhRange[8])
+    const s = timeToMinutes(dueTime)
+    let e = timeToMinutes(endTime)
+    if (s !== null && e !== null && e <= s && Number(zhRange[6]) >= 1 && Number(zhRange[6]) <= 11 && !zhRange[5]) {
+      const shifted = parseZhClockToken('下午', zhRange[6], zhRange[7], zhRange[8])
+      const es = timeToMinutes(shifted)
+      if (es !== null && es > s) {
+        endTime = shifted
+        e = es
+      }
+    }
+    if (dueTime) {
+      const durationMin = s !== null && e !== null && e > s ? Math.min(720, Math.max(5, e - s)) : explicitDuration
+      return { dueTime, endTime: e > s ? endTime : '', durationMin, matched: zhRange[0], period: period1 }
+    }
+  }
+
+  // 3. Explicit 24h HH:MM
   const hhmm = text.match(/(?:^|[^\d:])([01]?\d|2[0-3]):([0-5]\d)(?!\d)/)
   if (hhmm) {
-    dueTime = `${String(Number(hhmm[1])).padStart(2, '0')}:${hhmm[2]}`
-    return { dueTime, matched: hhmm[0] }
+    const dueTime = `${String(Number(hhmm[1])).padStart(2, '0')}:${hhmm[2]}`
+    return { dueTime, endTime: '', durationMin: explicitDuration, matched: hhmm[0], period: '' }
   }
-  // Chinese clock expression: 下午3点半 / 上午10点15分 / 今晚8点 / 15点
+
+  // 4. Chinese clock expression: 下午3点半 / 上午10点15分 / 今晚8点 / 15点
   const zh = text.match(/(今早|明早|早上|上午|中午|下午|傍晚|晚上|今晚|明晚)?\s*([0-2]?\d)\s*点(?:(半)|([0-5]?\d)\s*分?)?/)
   if (zh) {
     const period = zh[1] || ''
-    let hour = Number(zh[2])
-    const minute = zh[3] ? 30 : zh[4] ? Number(zh[4]) : 0
-    if (hour <= 23 && minute <= 59) {
-      if ((period === '下午' || period === '傍晚' || period === '晚上' || period === '今晚' || period === '明晚') && hour >= 1 && hour <= 11) {
-        hour += 12
-      } else if (period === '中午' && hour >= 1 && hour <= 5) {
-        hour += 12
-      }
-      dueTime = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`
-      return { dueTime, matched: zh[0], period }
+    const dueTime = parseZhClockToken(period, zh[2], zh[3], zh[4])
+    if (dueTime) {
+      return { dueTime, endTime: '', durationMin: explicitDuration, matched: zh[0], period }
     }
   }
-  return { dueTime: '', matched: '', period: '' }
+  return { dueTime: '', endTime: '', durationMin: explicitDuration, matched: '', period: '' }
+}
+
+function extractLocation(text) {
+  const explicit = text.match(/(?:地点|位置|会议室)[:：]\s*([^\s，,。；;]{2,40})/)
+  if (explicit) return explicit[1].trim()
+  const atPlace = text.match(/(?:^|[\s，,])在\s*([A-Za-z0-9\u4e00-\u9fff\-]{2,24}(?:会议室|实验室|教室|办公室|医院|诊所|机场|火车站|高铁站|酒店|大厅|楼|室|馆|院|Zoom|Teams|腾讯会议|飞书会议|钉钉))/i)
+  if (atPlace) return atPlace[1].trim()
+  return ''
 }
 
 function extractDateAndRecurrence(text, today) {
   let dueDate = ''
+  let endDate = ''
   let recurrence = 'none'
   let reminderDays = 0
   const dateSignals = []
@@ -274,11 +725,42 @@ function extractDateAndRecurrence(text, today) {
   else if (/每年|年付|年费|\/年|yearly|annual/i.test(text)) recurrence = 'yearly'
   else if (/每月|月付|月费|\/月|monthly/i.test(text)) recurrence = 'monthly'
 
+  // 0. Explicit multi-day date ranges: 2026-12-10到2026-12-12 / 12月10日到12月12日 / 12月10日到12日
+  const isoRange = text.match(/\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\s*(?:[-~–—至到])\s*(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b/)
+  if (isoRange) {
+    const d1 = `${isoRange[1]}-${String(Number(isoRange[2])).padStart(2, '0')}-${String(Number(isoRange[3])).padStart(2, '0')}`
+    const d2 = `${isoRange[4]}-${String(Number(isoRange[5])).padStart(2, '0')}-${String(Number(isoRange[6])).padStart(2, '0')}`
+    if (isValidDateStr(d1) && isValidDateStr(d2) && d2 >= d1) {
+      dueDate = d1
+      if (d2 > d1) endDate = d2
+    }
+  }
+  if (!dueDate) {
+    const mdRange = text.match(/(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?\s*(?:[-~–—至到])\s*(?:(\d{1,2})\s*月\s*)?(\d{1,2})\s*[日号]/)
+    if (mdRange) {
+      const m1 = Number(mdRange[1])
+      const d1Num = Number(mdRange[2])
+      const m2 = mdRange[3] ? Number(mdRange[3]) : m1
+      const d2Num = Number(mdRange[4])
+      if (m1 >= 1 && m1 <= 12 && d1Num >= 1 && d1Num <= 31 && m2 >= 1 && m2 <= 12 && d2Num >= 1 && d2Num <= 31) {
+        const startCand = resolveMonthDay(null, m1, d1Num, today)
+        let endCand = resolveMonthDay(Number(startCand.slice(0, 4)), m2, d2Num, today)
+        if (endCand < startCand) {
+          endCand = resolveMonthDay(Number(startCand.slice(0, 4)) + 1, m2, d2Num, today)
+        }
+        dueDate = startCand
+        if (endCand > startCand) endDate = endCand
+      }
+    }
+  }
+
   // 1. ISO date
-  const iso = text.match(/\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b/)
-  if (iso) {
-    const cand = `${iso[1]}-${String(Number(iso[2])).padStart(2, '0')}-${String(Number(iso[3])).padStart(2, '0')}`
-    if (isValidDateStr(cand)) dueDate = cand
+  if (!dueDate) {
+    const iso = text.match(/\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b/)
+    if (iso) {
+      const cand = `${iso[1]}-${String(Number(iso[2])).padStart(2, '0')}-${String(Number(iso[3])).padStart(2, '0')}`
+      if (isValidDateStr(cand)) dueDate = cand
+    }
   }
 
   // 2. YYYY年M月D日/号
@@ -376,7 +858,7 @@ function extractDateAndRecurrence(text, today) {
     }
   }
 
-  return { dueDate, recurrence, reminderDays, dateSignals }
+  return { dueDate, endDate, recurrence, reminderDays, dateSignals }
 }
 
 function extractMoney(text) {
@@ -534,8 +1016,10 @@ export function parseQuickCapture(rawInput, options = {}) {
   const { tags, cleaned: noTags } = extractTags(singleLine)
   const complexity = looksComplexForAI(raw)
   const money = extractMoney(noTags)
-  const { dueDate, recurrence, reminderDays, dateSignals } = extractDateAndRecurrence(noTags, today)
-  const { dueTime } = extractTime(noTags)
+  const { dueDate, endDate, recurrence, reminderDays, dateSignals } = extractDateAndRecurrence(noTags, today)
+  const { dueTime, endTime, durationMin } = extractTime(noTags)
+  const location = extractLocation(noTags)
+  const allDay = /全天/.test(noTags) && !dueTime
   const rel = extractPersonAndRelation(noTags)
 
   let priority = 'normal'
@@ -602,7 +1086,7 @@ export function parseQuickCapture(rawInput, options = {}) {
   } else if (rel.kindHint === 'commitment') {
     kind = 'commitment'
     direction = 'mine'
-  } else if (dueTime || eventRe.test(noTags)) {
+  } else if (dueTime || endDate || allDay || eventRe.test(noTags)) {
     kind = 'event'
   } else if (lifeRe.test(noTags) || recurrence !== 'none' || reminderDays > 0) {
     kind = 'life'
@@ -617,8 +1101,16 @@ export function parseQuickCapture(rawInput, options = {}) {
     .slice(0, 180)
 
   signals.push(KIND_LABELS[kind] || '待办')
-  if (dueDate) signals.push(dueTime ? `${dueDate} ${dueTime}` : dueDate)
-  else if (dueTime) signals.push(dueTime)
+  if (dueDate) {
+    if (endDate) signals.push(`${dueDate}→${endDate}`)
+    else if (dueTime && endTime) signals.push(`${dueDate} ${dueTime}–${endTime}`)
+    else if (dueTime) signals.push(`${dueDate} ${dueTime}`)
+    else signals.push(dueDate)
+  } else if (dueTime) {
+    signals.push(endTime ? `${dueTime}–${endTime}` : dueTime)
+  }
+  if (durationMin) signals.push(`${durationMin}分钟`)
+  if (location) signals.push(`地点:${location}`)
   if (person) signals.push(kind === 'waiting' ? `等 ${person}` : `对象 ${person}`)
   if (recurrence !== 'none') signals.push(`周期:${CYCLE_LABELS[recurrence] || recurrence}`)
   if (priority === 'high') signals.push('高优')
@@ -627,6 +1119,7 @@ export function parseQuickCapture(rawInput, options = {}) {
   for (const t of tags) signals.push('#' + t)
 
   const status = dueDate || dueTime || focusToday || kind !== 'todo' ? 'open' : 'inbox'
+  const effectiveDurationMin = dueTime ? durationMin || (kind === 'event' ? 60 : null) : null
 
   return {
     empty: false,
@@ -640,7 +1133,12 @@ export function parseQuickCapture(rawInput, options = {}) {
       focusToday,
       priority,
       dueDate: dueDate || (dueTime ? today : ''),
+      endDate,
       dueTime,
+      endTime: dueTime ? endTime : '',
+      durationMin: effectiveDurationMin,
+      allDay: !dueTime,
+      location,
       person,
       direction,
       recurrence,

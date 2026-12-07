@@ -33,6 +33,8 @@ function usage() {
     '',
     'Commands:',
     '  capture "<text>"          自然语言随手记（自动识别待办/日程/承诺/等待/生活事务/订阅）',
+    '  calendar [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--events-only]  查看日历日程、冲突与空闲时段',
+    '  schedule "<title>" --date YYYY-MM-DD [--time HH:MM] [--end-time HH:MM] [--duration MIN] [--end-date YYYY-MM-DD] [--all-day] [--location "..."]  直接向日历添加日程',
     '  today                     查看今日简报（日程、聚焦、承诺雷达、近期续费、防偏航提醒）',
     '  list [--kind <k>]         查看未完成事项（支持 todo|event|commitment|waiting|life|inbox|done）',
     '  done <id>                 勾选完成事项（周期事务自动生成下一期）',
@@ -75,6 +77,91 @@ async function main() {
     console.log(`已记入 [${KIND_LABELS[res.recordType === 'subscription' ? 'subscription' : res.created.kind] || '事项'}] ${label}`)
     if (res.parsed.signals.length) console.log('解析标签：' + res.parsed.signals.join(' · '))
     console.log('ID：' + res.created.id)
+    return
+  }
+
+  if (cmd === 'calendar') {
+    const cal = await store.queryCalendar({
+      from: flags.from || '',
+      to: flags.to || '',
+      includeAllKinds: flags['events-only'] ? false : true,
+      includeDone: Boolean(flags['include-done']),
+      includeSubscriptions: true,
+    })
+    if (asJson) {
+      console.log(JSON.stringify(cal, null, 2))
+      return
+    }
+    console.log(`=== 个人管理 · 日程日历（${cal.from} ~ ${cal.to}）===`)
+    if (!cal.events.length) {
+      console.log('该时间范围内暂无日历日程。')
+    } else {
+      for (const ev of cal.events) {
+        const timeText = ev.allDay
+          ? ev.endDate
+            ? `全天至 ${ev.endDate}`
+            : '全天'
+          : `${ev.dueTime}–${ev.endTime}`
+        const loc = ev.location ? ` @${ev.location}` : ''
+        const rec = ev.isRecurringPreview ? ' [重复预览]' : ''
+        console.log(`- ${ev.dueDate} ${timeText} [${KIND_LABELS[ev.kind] || ev.kind}] ${ev.title}${loc}${rec} (${ev.sourceItemId})`)
+      }
+    }
+    if (cal.conflicts.length) {
+      console.log('\n[时间冲突提醒]')
+      for (const c of cal.conflicts) {
+        console.log(`! ${c.date}: ${c.first.start}–${c.first.end}「${c.first.title}」与 ${c.second.start}–${c.second.end}「${c.second.title}」重叠`)
+      }
+    }
+    return
+  }
+
+  if (cmd === 'schedule') {
+    const title = positionals.slice(1).join(' ').trim() || flags.title || ''
+    if (!title) throw Error('请提供日程标题')
+    const res = await store.scheduleEvent({
+      title,
+      kind: flags.kind || 'event',
+      dueDate: flags.date || flags['due-date'] || '',
+      endDate: flags['end-date'] || '',
+      dueTime: flags.time || flags['start-time'] || '',
+      endTime: flags['end-time'] || '',
+      durationMin: flags.duration ? Number(flags.duration) : undefined,
+      allDay: Boolean(flags['all-day']),
+      location: flags.location || '',
+      recurrence: flags.recurrence || 'none',
+      goalId: flags.goal || '',
+      notes: flags.notes || '',
+    })
+    if (asJson) {
+      console.log(
+        JSON.stringify(
+          {
+            event: res.event,
+            span: res.span,
+            conflicts: res.conflicts,
+            duplicateHint: res.duplicateHint,
+          },
+          null,
+          2,
+        ),
+      )
+      return
+    }
+    const timeLabel = res.event.allDay
+      ? res.event.endDate
+        ? `全天（至 ${res.event.endDate}）`
+        : '全天'
+      : `${res.event.dueTime}–${res.span?.endTime || ''}`
+    console.log(`已加入日历：${res.event.dueDate} ${timeLabel} ${res.event.title}${res.event.location ? ' @' + res.event.location : ''}`)
+    console.log('ID：' + res.event.id)
+    if (res.conflicts.length) {
+      console.log(
+        '时间冲突提醒：' +
+          res.conflicts.map((c) => `${c.dueTime}–${c.endTime}「${c.title}」`).join('、'),
+      )
+    }
+    if (res.duplicateHint) console.log('疑似重复：' + res.duplicateHint)
     return
   }
 

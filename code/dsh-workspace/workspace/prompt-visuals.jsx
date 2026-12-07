@@ -696,10 +696,11 @@ function PersonalScreen({ slotsById, activeId, compact, onSelect }) {
     <div className="pm-mock-window" aria-label="个人管理工作区界面示意图">
       <div className="pm-mock-topbar">
         <div className="pm-mock-nav">
-          <span className="pm-mock-navitem">普通对话</span>
+          <span className="pm-mock-navitem">Agent 工作台</span>
           <span className="pm-mock-navitem">Library</span>
-          <span className="pm-mock-navitem" data-active="true">个人管理</span>
+          <span className="pm-mock-navitem" data-active="true">个人管家</span>
           <span className="pm-mock-navitem" data-active="true">今日</span>
+          <span className="pm-mock-navitem">日程日历</span>
           <span className="pm-mock-navitem">事项与承诺</span>
           <span className="pm-mock-navitem">订阅与生活</span>
           <span className="pm-mock-navitem">目标与防偏航</span>
@@ -712,8 +713,8 @@ function PersonalScreen({ slotsById, activeId, compact, onSelect }) {
         <div className="pm-mock-main">
           <div className="pm-mock-list">
             <div className="pm-mock-cardline">
-              <b>今日日程 & 聚焦（≤3 项） · 承诺与等待雷达</b>
-              <small>所有 AI 随手记、晨晚规划与拆解提案统一经右下角「个人管家」进入</small>
+              <b>今日日程日历表 & 聚焦（≤3 项） · 承诺与等待雷达</b>
+              <small>所有 AI 日程排期、随手记、晨晚规划与拆解提案统一经右下角「个人管家」操作</small>
             </div>
             <div className="pm-mock-cardline">
               <b>账户订阅月均支出 & 主线目标防偏航</b>

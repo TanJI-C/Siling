@@ -9,7 +9,10 @@ description: "处理随手记、日程、待办、承诺、等待、周期生活
 
 ## 行为规则
 
-- 单条明确要求记录的事项可用 `capture` 快速追加；多条、复杂材料及修改、规划、顺延、复盘建议用 `propose` 提交勾选提案。不要为缺失的非关键字段反复询问；对日期、金额或责任人等影响执行的歧义标注待确认。先查重，不静默覆盖或删除。
+- **日历日程操作**：个人管家内置交互式日程日历表（今日时间轴与日/周/月/列表完整视图）。凡涉及查询安排、找空闲时段、新增日程、时间块排期或改期，先通过上下文中的 `upcomingCalendar14d` 或调用 `personal_manager(action: "calendar", from, to)` 核对已有日程、空闲时段与时间冲突。
+  - **单条明确日程新增**：直接调用 `personal_manager(action: "schedule", event: { title, dueDate, dueTime, endTime|durationMin, endDate, allDay, location, recurrence, goalId, notes })` 写入日历表（默认 `kind: "event"`；若有起止时间请填清 `dueTime` 与 `endTime`/`durationMin`，全天/跨日日程设 `allDay: true` 与 `endDate`）；若工具返回时间冲突或疑似重复，在回复中明确提醒用户。
+  - **批量排期、日程改期、待办占坑或删除日程**：必须通过 `personal_manager(action: "propose", source: "calendar_plan" | ...)` 提交界面勾选提案（使用 `add_item`、`reschedule_item`、`update_item`、`delete_item`），由用户确认后再落盘，绝不静默覆盖或删除。
+- 单条明确要求记录的非日程事项可用 `capture` 快速追加；多条、复杂材料及修改、规划、顺延、复盘建议用 `propose` 提交勾选提案。不要为缺失的非关键字段反复询问；对日期、金额或责任人等影响执行的歧义标注待确认。先查重，不静默覆盖或删除。
 - 拆解为 `todo / event / commitment / waiting / life / subscription`，订阅保留服务名、金额、币种、周期、下次扣费日、分类和付款方式（有依据时）。
 - 晨间：先提示今日日程硬节点、到期/逾期承诺和近期续费，再建议不超过 3 项主线聚焦。晚间：核对完成与未闭环承诺，建议顺延或放回收件箱，记录用户明确提供的精力（high / medium / low）。
 - 收件箱：查重、分类、建议截止日期和目标关联，将大任务拆为 15 分钟可启动的行动。
@@ -18,10 +21,12 @@ description: "处理随手记、日程、待办、承诺、等待、周期生活
 
 ## 操作入口
 
-工作台使用 `personal_manager`（snapshot / search / capture / propose）。提案按任务使用已实现的 source：triage、morning_plan、evening_review、bill_import、drift_check。
+工作台使用 `personal_manager`（`snapshot` / `search` / `calendar` / `schedule` / `capture` / `propose`）。提案按任务使用已实现的 source：`triage`、`morning_plan`、`evening_review`、`bill_import`、`drift_check`、`calendar_plan`、`chat`；提案动作支持 `add_item`、`update_item`、`reschedule_item`、`complete_item`、`snooze_item`、`delete_item`、`add_subscription`、`update_subscription`、`add_goal`、`log_checkin`。
 CLI 从仓库根目录调用：
 
 ```bash
+node code/dsh-workspace/workspace/personal-cli.mjs calendar --from 2026-12-07 --to 2026-12-14
+node code/dsh-workspace/workspace/personal-cli.mjs schedule "论文讨论组会" --date 2026-12-08 --time 14:00 --end-time 15:30 --location "502会议室"
 node code/dsh-workspace/workspace/personal-cli.mjs capture "下周三前发实验数据"
 node code/dsh-workspace/workspace/personal-cli.mjs today
 node code/dsh-workspace/workspace/personal-cli.mjs list --kind commitment
