@@ -78,6 +78,33 @@ export async function discoverCodexBinary(overridePath = '') {
   return ''
 }
 
+/**
+ * Build official `codex app-server -c mcp_servers.<name>.*=...` TOML override args
+ * so local UAW sessions auto-mount `uaw-bridge` MCP without mutating `~/.codex/config.toml`.
+ */
+export function buildCodexMcpArgs(spec) {
+  if (!spec || typeof spec !== 'object') return []
+  const serverName = String(spec.name || '').trim()
+  const command = String(spec.command || '').trim()
+  const serverArgs = Array.isArray(spec.args) ? spec.args.map((a) => String(a)) : null
+  if (!serverName || !command || !serverArgs) return []
+  const tomlKey = (k) => (/^[A-Za-z0-9_-]+$/.test(k) ? k : JSON.stringify(k))
+  const serverKey = tomlKey(serverName)
+  const out = [
+    '-c',
+    `mcp_servers.${serverKey}.command=${JSON.stringify(command)}`,
+    '-c',
+    `mcp_servers.${serverKey}.args=[${serverArgs.map((a) => JSON.stringify(a)).join(',')}]`,
+  ]
+  if (spec.env && typeof spec.env === 'object') {
+    for (const [k, v] of Object.entries(spec.env)) {
+      if (!k || v === undefined || v === null) continue
+      out.push('-c', `mcp_servers.${serverKey}.env.${tomlKey(String(k))}=${JSON.stringify(String(v))}`)
+    }
+  }
+  return out
+}
+
 function isoFromUnix(ts) {
   if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return null
   const ms = ts > 1e12 ? ts : ts * 1000
@@ -720,6 +747,7 @@ export class CodexProvider {
       const rpc = new JsonRpcClient({ label: `codex:${targetId}` })
       let proc = null
       let binaryUsed = ''
+      let mcpBridgeInjected = false
 
       if (target.kind === 'ws') {
         const headers = {}
@@ -737,10 +765,13 @@ export class CodexProvider {
             throw new Error('未在本机检测到 codex 可执行文件（已检查 PATH、VS Code 扩展目录与 ChatGPT.app）')
           }
           binaryUsed = this.resolvedLocalBinary
+          const mcpSpec = this.hostApi?.getMcpBridgeSpec?.() || null
+          const mcpArgs = buildCodexMcpArgs(mcpSpec)
+          mcpBridgeInjected = mcpArgs.length > 0
           proc = spawnStdioProcess({
             target,
             command: this.resolvedLocalBinary,
-            args: ['app-server', '--stdio'],
+            args: ['app-server', '--stdio', ...mcpArgs],
           })
         } else {
           binaryUsed = target.codexBin || 'codex'
@@ -759,6 +790,7 @@ export class CodexProvider {
         rpc,
         proc,
         binaryUsed,
+        mcpBridgeInjected,
         ready: false,
         initResult: null,
         loadedThreads: new Set(),
@@ -798,7 +830,10 @@ export class CodexProvider {
       conn.ready = true
       conn.lastActivityAt = Date.now()
       this._ensureIdleSweeper()
-      this.hostApi?.logDiagnostic('info', `[${targetId}] Connected to codex app-server (${initResult?.userAgent || binaryUsed})`)
+      this.hostApi?.logDiagnostic(
+        'info',
+        `[${targetId}] Connected to codex app-server (${initResult?.userAgent || binaryUsed})${mcpBridgeInjected ? ' [uaw-bridge MCP injected]' : ''}`,
+      )
       return conn
     })()
 
@@ -1075,7 +1110,54 @@ export class CodexProvider {
     }
 
     if (method === 'mcpServer/elicitation/request') {
-      return { action: 'decline' }
+      const meta = params?._meta && typeof params._meta === 'object' ? params._meta : {}
+      const schemaProps =
+        params?.requestedSchema && typeof params.requestedSchema === 'object' && params.requestedSchema.properties
+          ? Object.keys(params.requestedSchema.properties)
+          : []
+      const isToolApproval =
+        params?.mode === 'form' && (meta.codex_approval_kind === 'mcp_tool_call' || schemaProps.length === 0)
+      if (!isToolApproval) {
+        return { action: 'decline', content: null, _meta: null }
+      }
+      const serverName = String(params?.serverName || 'mcp')
+      const toolName = String(meta.tool_name || '').trim()
+      const toolParams = meta.tool_params && typeof meta.tool_params === 'object' ? meta.tool_params : null
+      const actionLabel =
+        toolParams?.workspace && toolParams?.action
+          ? `${toolName || 'mcp'} (${toolParams.workspace}.${toolParams.action})`
+          : toolName || params?.message || '调用 MCP 工具'
+      const persistScopes = Array.isArray(meta.persist) ? meta.persist : []
+      const options = [{ id: 'accept', label: '允许本次', tone: 'primary' }]
+      if (persistScopes.includes('session')) {
+        options.push({ id: 'acceptForSession', label: '本会话允许', tone: 'secondary' })
+      }
+      options.push(
+        { id: 'decline', label: '拒绝并继续', tone: 'danger' },
+        { id: 'cancel', label: '拒绝并中断', tone: 'danger' },
+      )
+      return new Promise((resolve, reject) => {
+        this.pendingServerRequests.set(requestId, {
+          targetId,
+          threadId,
+          kind: 'approval',
+          rawMethod: method,
+          params,
+          resolve,
+          reject,
+        })
+        this.hostApi?.registerPendingRequest({
+          requestId,
+          kind: 'approval',
+          targetId,
+          nativeSessionId: threadId,
+          title: `Codex 请求调用 MCP 工具 · ${serverName}`,
+          summary: actionLabel,
+          reason: String(params?.message || meta.tool_description || ''),
+          details: params,
+          options,
+        })
+      })
     }
 
     throw new Error(`Unsupported Codex server request: ${method}`)
@@ -1095,6 +1177,16 @@ export class CodexProvider {
               scope: choice === 'acceptForSession' ? 'session' : 'turn',
             }
           : { permissions: {}, scope: 'turn' }
+    } else if (pending.rawMethod === 'mcpServer/elicitation/request') {
+      if (choice === 'accept') {
+        payload = { action: 'accept', content: {}, _meta: null }
+      } else if (choice === 'acceptForSession') {
+        payload = { action: 'accept', content: {}, _meta: { persist: 'session' } }
+      } else if (choice === 'cancel') {
+        payload = { action: 'cancel', content: null, _meta: null }
+      } else {
+        payload = { action: 'decline', content: null, _meta: null }
+      }
     } else if (pending.rawMethod === 'execCommandApproval' || pending.rawMethod === 'applyPatchApproval') {
       payload = { decision: choice === 'accept' ? 'approved' : choice === 'acceptForSession' ? 'approved_for_session' : 'denied' }
     } else {
@@ -1582,6 +1674,7 @@ export class CodexProvider {
         ready: Boolean(c.ready),
         binary: c.binaryUsed || '',
         pid: c.proc?.transportInfo?.pid || null,
+        mcpBridgeInjected: Boolean(c.mcpBridgeInjected),
         loadedThreadCount: c.loadedThreads?.size || 0,
         stderrTail: c.rpc?.stderrLines?.slice(-15) || [],
       }

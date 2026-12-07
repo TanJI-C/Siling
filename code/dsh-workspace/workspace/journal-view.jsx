@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 
 import { DocumentDialog, SearchField } from './workbench.jsx'
 import { Markdown } from './markdown.jsx'
 import { AgentConversation, PrimaryConversation } from './agent-workspace.jsx'
+import { subscribeWorkspaceUpdates } from './uaw-api.mjs'
 import { PromptPin } from './prompt-inspector.jsx'
 import { JournalEditor } from './journal-editor.jsx'
 import { dropJournalBuffer, journalBuffer } from './journal-buffer.mjs'
@@ -802,11 +803,18 @@ export function JournalView({
       },
       metaActive ? 1500 : 5000,
     )
+    const unsubWs = subscribeWorkspaceUpdates(
+      { workspace: 'library', module: space.id === 'notes' ? 'notes' : 'journal' },
+      () => {
+        refresh()
+      },
+    )
     return () => {
       clearInterval(timer)
+      unsubWs()
       sequence.current++
     }
-  }, [refresh, metaActive])
+  }, [refresh, metaActive, space.id])
 
   const doc = view && (!id || view.doc.id === id) ? view.doc : null
   const docId = doc?.id
@@ -1173,7 +1181,7 @@ export function JournalView({
           view.buffer.proposalId !== view.proposal.key &&
           view.buffer.lastAcceptedProposal !== view.proposal.key && (
             <section className="jr-proposal jr-top-banner">
-              <b>助手有一份追加草稿</b> · {view.proposal.id}
+              <b>{view.proposal.mode === 'edit' ? '助手有一份修订草稿' : '助手有一份追加草稿'}</b> · {view.proposal.id}
               <button onClick={() => review({ ...view.proposal, proposalId: view.proposal.key })}>
                 审阅草稿
               </button>
@@ -1476,7 +1484,38 @@ export function JournalView({
               module: space.id === 'notes' ? 'notes' : 'journal',
               entityId: docId || '',
               entityTitle: doc?.title || space.shortLabel,
+              extra: {
+                chatSessionId: chat,
+                selection: followed,
+                excerpts,
+              },
             }}
+            quickActions={[
+              {
+                id: `${space.id}-append`,
+                label: '总结并追加到本文',
+                mode: 'prefill',
+                prompt: '整理我们刚才的讨论，用 propose (append) 提交追加草稿到当前文档。',
+              },
+              {
+                id: `${space.id}-revise`,
+                label: '润色重构本文',
+                mode: 'prefill',
+                prompt: '通读当前文档后进行结构化润色与精简，用 propose (mode: "edit") 提交全文修订草稿供 Diff 审阅。',
+              },
+              {
+                id: `${space.id}-create`,
+                label: '新建专题笔记',
+                mode: 'prefill',
+                prompt: '把刚才的要点整理成一篇新的专题笔记，直接创建放入「专题笔记」目录。',
+              },
+              {
+                id: `${space.id}-search`,
+                label: '检索相关旧笔记',
+                mode: 'prefill',
+                prompt: '在当前笔记库中检索与当前主题相关的历史笔记并对比异同。',
+              },
+            ]}
             contextStrip={
               <>
                 <div className="acw-ctx-row">

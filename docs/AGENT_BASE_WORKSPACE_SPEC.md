@@ -223,15 +223,22 @@ All Agent Chat surfaces (`Agent 工作台` + every `AgentChatWindowPlugin` insta
 
 ## 6. Cross-Runtime Workspace Context & Action Bridge
 
-When a user switches the Agent Chat Window inside `Library`, `个人管家`, or `邮件` to an external runtime (`codex` or `antigravity`):
+When a user operates the Agent Chat Window inside `Library` (any of its 10 modules), `个人管家`, or `邮件` — using either `dsh` or an external runtime (`codex` or `antigravity`):
 1. **`AgentHub` Workspace Adapter Registry** (`ctx.agentHub.registerWorkspaceAdapter(workspaceId, adapter)`):
-   - `getContext({ module, entityId, sessionId, extra })` returns `{ label, summaryText, promptGuide, cliHint }`.
-   - `executeAction({ action, args, sessionId })` executes a domain action (e.g. `personal.propose`, `personal.capture`, `mail.create_draft`, `mail.propose_triage`, `clip.propose`, `meeting.propose`, `journal.propose`) with full human-confirmation safety gates (never bypassing confirm/review!).
-2. **Automatic Context Envelope**:
-   - On `turns.send` for non-`dsh` providers, if `workspaceOrigin` or `workspaceContext` is present, `AgentHub` resolves the live adapter context and attaches a concise, structured `<workspace_context>` block (respecting untrusted-content fencing for Mail!) plus bridge CLI invocation instructions.
-   - For the `dsh` provider, `AgentHub` skips redundant text injection because DSH's native `ctx.systemPrompt.context` and in-process Cordis tools are already active on the exact `nativeSessionId`.
-3. **Loopback Bridge CLI (`agent-hub/workspace-bridge-cli.mjs`)**:
-   - `AgentHub` exposes a localhost-only loopback bridge endpoint (`POST /api/uaw.workspace-bridge` authenticated with a per-process ephemeral bearer token passed via env / bridge config file with `0o600` permissions) so Codex and Antigravity can invoke registered workspace adapters (`context`, `search`, `propose`, `create_draft`, etc.) and surface the exact same Proposal Cards and Draft Editors in the browser UI.
+   - Supports rich `actionSpecs` (`name`, `module`, `description`, `params`, `mutating`, `humanGated`) and runtime introspection via `hub.listWorkspaceAdapters()`.
+   - `getContext({ module, entityId, entityTitle, sessionId, extra })` returns live module state (`promptGuide`, `summaryText`, module-scoped `availableActions`, `bridgeSessionId`).
+   - `executeAction({ action, args, sessionId })` executes domain actions across **all** workspaces and Library modules (`clip.*`, `notes.*`, `journal.*`, `research_notes.*`, `meeting.*`, `paper.*`, `survey.*`, `news.*`, `queue.*`, `catalog`, `personal` [`snapshot`, `search`, `capture`, `log_checkin`, `propose`], and `mail` [`context`, `accounts`, `search`, `summarize_inbox`, `read_thread`, `read_message`, `create_draft`, `propose_triage`, `extract_to_note`, `propose_personal_task`]) with full human-confirmation safety gates (existing-doc edits, proposals, and email drafts always require human review; non-destructive new note creation proceeds when explicitly requested).
+2. **Automatic Module-Scoped Context Envelope**:
+   - On `turns.send` for non-`dsh` providers, `AgentHub` resolves the live module adapter context and attaches a structured `<workspace_context>` block containing the real active workspace state (clips, open note, paper PDF/selection, meeting metadata, news report, survey, personal snapshot, or fenced untrusted email thread), module-scoped action parameter docs, and explicit instructions to persist results natively into the workspace rather than leaving them only in chat.
+   - For the `dsh` provider, native in-process Cordis tools (`library_clip`, `library_journal`, `library_notes`, `library_meeting`, `library_research`, `library_survey`, `library_daily_news`, `library_reading_queue`, `library_catalog`, `personal_manager`, `library_mail`) share the exact same underlying action handlers as the bridge.
+3. **Dual Native Execution Transport (Zero-Config Auto-Mounted MCP + Shell-Safe Loopback Bridge CLI)**:
+   - **Auto-Mounted MCP (`agent-hub/cross-agent-mcp.mjs` → `CompanionServer`)**: Exposes `uaw_workspace_list`, `uaw_workspace_context`, and `uaw_workspace_action` (with standard MCP `annotations`: `readOnlyHint` for read tools; `destructiveHint: false, openWorldHint: false` for local workspace actions) so Codex/Antigravity can invoke workspace tools directly with typed JSON arguments and without hitting shell sandbox restrictions:
+     - `AgentHub.getMcpBridgeSpec(providerId)` supplies the live local stdio MCP descriptor (`command`, `args`, `env: { UAW_RUNTIME_FILE, UAW_SOURCE_PROVIDER }`) whenever `CompanionServer` is running (never mutating user global config files).
+     - **Codex (`agent-plugins/codex`)**: Automatically appends official `-c mcp_servers.uaw-bridge.*=...` TOML overrides on local `codex app-server --stdio` connections (`buildCodexMcpArgs`) and forwards `mcpServer/elicitation/request` (`codex_approval_kind: "mcp_tool_call"`) to UAW's interactive approval flow instead of silently declining.
+     - **Antigravity (`agent-plugins/antigravity`)**: Automatically attaches official ACP `McpServerStdio[]` (`env` as `{ name, value }[]`, `buildAcpMcpServers`) on local `session/new`, `session/load`, `session/resume`, and `session/fork`. Remote SSH/WS targets skip local loopback MCP injection cleanly.
+   - **Loopback Bridge CLI (`agent-hub/workspace-bridge-cli.mjs`)**: Fallback transport connecting strictly to `AgentHub`'s dedicated per-process Bearer-authenticated loopback bridge listener (`127.0.0.1:<ephemeralPort>`, descriptor persisted with `0o600` at `$DSH_HOME/uaw/bridge.json` and never overwritten by DSH main-server origins). Supports `list`, `describe <workspace>`, `--json`, `--json-file`, and shell-safe `--stdin` for long Markdown payloads.
+4. **Instant UI Sync (`workspace.updated` SSE)**:
+   - Mutating DSH tools and bridge actions emit `'workspace.updated'` on `/api/uaw.events`; every workspace view subscribes via `subscribeWorkspaceUpdates()` so new notes, proposals, drafts, insights, metadata changes, and queue updates appear immediately without waiting for polling intervals.
 
 ---
 

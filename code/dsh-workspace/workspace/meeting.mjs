@@ -1346,6 +1346,326 @@ export function registerMeeting(ctx, papers, belongs, scope, options = {}) {
     },
   })
 
+  async function commitMeetingMinutes(meeting, opts = {}) {
+    const proposal = opts.proposal || null
+    const target = opts.target || proposal?.target || meeting.target || 'journal'
+    const mode = opts.mode || proposal?.mode || 'create'
+    const group = opts.group || proposal?.group || meeting.group || '专题笔记'
+    const title = String(opts.title ?? proposal?.title ?? meeting.title ?? '').trim() || `会议纪要 ${meeting.date || todayStr()}`
+    const rawBody = String(opts.body ?? proposal?.body ?? '').trim()
+    if (!rawBody) throw Error('会议纪要正文不能为空')
+
+    const transcript = await store.readTranscript(meeting.id)
+    const { transcriptRelLink, transcriptPath } = transcript
+      ? await writeTranscriptAttachment(meeting, transcript, target, title)
+      : { transcriptRelLink: '', transcriptPath: '' }
+
+    let finalBody = rawBody
+    const hasFm = /^\uFEFF?---[ \t]*\r?\n/.test(finalBody)
+    if (mode === 'create' && !hasFm) {
+      const rec = meeting.audioFiles?.recording
+      const audioInfoText = rec?.externalPath || rec?.localPath || ''
+      finalBody = buildDefaultMeetingFrontmatter(meeting, { transcriptRelLink, audioInfoText }) + '\n\n' + finalBody
+    }
+    finalBody = injectSourceLinksIntoMinutes(finalBody, { transcriptRelLink, meeting })
+
+    const receipt = await commitDestinationNote({
+      root: papers.root,
+      journals,
+      notesStorage,
+      chatSessionId: meeting.chatSessionId,
+      basket: { items: [] },
+      target,
+      mode,
+      group,
+      targetId: opts.targetId ?? proposal?.targetId ?? '',
+      expectedRevision: opts.expectedRevision ?? proposal?.baseRevision ?? null,
+      title,
+      body: finalBody,
+      noteType: opts.noteType || proposal?.noteType || 'discussion',
+      topics: opts.topics || proposal?.topics || meeting.topics || [],
+      tags: opts.tags || proposal?.tags || ['会议纪要'],
+      summary: opts.summary || proposal?.summary || '',
+      requestId: proposal?.id || 'meeting-' + randomUUID(),
+      addFrontmatterIfMissing: false,
+    })
+
+    meeting.savedReceipt = {
+      ...receipt,
+      transcriptRelLink,
+      transcriptPath,
+    }
+    if (proposal) meeting.proposal = null
+    await store.persistMeeting(meeting)
+    return meeting.savedReceipt
+  }
+
+  const notifyHub = (action, entityId = '', targetModule = '') => {
+    const hub = ctx.get?.('agentHub') || ctx.agentHub
+    hub?.notifyWorkspaceUpdated?.({ workspace: 'library', module: 'meeting', action, entityId })
+    if (targetModule === 'notes' || targetModule === 'journal') {
+      hub?.notifyWorkspaceUpdated?.({ workspace: 'library', module: targetModule, action, entityId })
+    }
+  }
+
+  function buildMeetingContextPayload(meeting) {
+    return {
+      meetingId: meeting.id,
+      title: meeting.title,
+      date: meeting.date,
+      status: meeting.status,
+      duration: formatTimestampMs(meeting.durationMs),
+      participants: meeting.participants,
+      speakers: meeting.speakers,
+      topics: meeting.topics,
+      hotwords: meeting.hotwords,
+      notes: meeting.notes,
+      relatedNotes: meeting.relatedNotes,
+      preferredTarget: meeting.target,
+      preferredGroup: meeting.group,
+      markers: (meeting.markers || []).map((m) => ({
+        time: formatTimestampMs(m.timeMs),
+        timeMs: m.timeMs,
+        text: m.text,
+      })),
+      transcriptMeta: meeting.transcriptMeta,
+      pendingProposal: meeting.proposal
+        ? { id: meeting.proposal.id, mode: meeting.proposal.mode, target: meeting.proposal.target, title: meeting.proposal.title }
+        : null,
+      savedReceipt: meeting.savedReceipt || null,
+    }
+  }
+
+  async function executeMeetingToolAction(args = {}, { sessionId = '' } = {}) {
+    await store.ensureLoaded()
+    if (args.action === 'list') {
+      const meetings = await store.summaryList()
+      return { count: meetings.length, meetings }
+    }
+    const meeting =
+      (args.meetingId && store.meetings.has(args.meetingId) ? store.get(args.meetingId) : null) ||
+      (sessionId ? store.findByChat(sessionId) : null) ||
+      store.get('')
+    if (!meeting) throw Error('当前没有选中的会议记录')
+
+    if (args.action === 'context') {
+      return buildMeetingContextPayload(meeting)
+    }
+
+    if (args.action === 'read_transcript') {
+      const transcript = await store.readTranscript(meeting.id)
+      if (!transcript?.utterances?.length) {
+        return { total: 0, offset: 0, lines: [], note: '该会议尚未完成转写或无语音内容' }
+      }
+      const speakers = { ...(transcript.speakers || {}), ...(meeting.speakers || {}) }
+      let items = transcript.utterances
+      if (args.query && args.query.trim()) {
+        const qLower = args.query.trim().toLocaleLowerCase()
+        items = items.filter((u) => {
+          const spk = (speakers[u.speakerId] || u.speakerId || '').toLocaleLowerCase()
+          return u.text.toLocaleLowerCase().includes(qLower) || spk.includes(qLower)
+        })
+      }
+      const offset = args.offset || 0
+      const limit = args.limit || 80
+      const slice = items.slice(offset, offset + limit)
+      return {
+        total: items.length,
+        offset,
+        nextOffset: offset + slice.length < items.length ? offset + slice.length : null,
+        lines: slice.map((u) => ({
+          time: `${formatTimestampMs(u.startMs)}–${formatTimestampMs(u.endMs)}`,
+          speaker: speakers[u.speakerId] || u.speakerId || '发言人',
+          text: u.text,
+        })),
+      }
+    }
+
+    if (args.action === 'search_notes') {
+      const target = args.target || meeting.target || 'all'
+      const items = await searchDestinationNotes({
+        root: papers.root,
+        journals,
+        notesStorage,
+        target,
+        query: args.query || '',
+        limit: 25,
+      })
+      return { target, count: items.length, items }
+    }
+
+    if (args.action === 'read_note') {
+      if (!args.id) throw Error('read_note 需要指定目标笔记 id')
+      const target = args.target && args.target !== 'all' ? args.target : meeting.target || 'journal'
+      const note = await readDestinationNote({
+        root: papers.root,
+        journals,
+        notesStorage,
+        target,
+        id: args.id,
+        offset: args.offset || 0,
+      })
+      return {
+        target: note.target,
+        id: note.id,
+        title: note.title,
+        revision: note.revision,
+        total: note.total,
+        text: note.body,
+      }
+    }
+
+    if (args.action === 'update_meta') {
+      if (typeof args.title === 'string' && args.title.trim()) meeting.title = args.title.trim().slice(0, 160)
+      if (Array.isArray(args.participants)) {
+        meeting.participants = args.participants.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 40)
+      }
+      if (args.speakers && typeof args.speakers === 'object' && !Array.isArray(args.speakers)) {
+        const nextSpeakers = { ...(meeting.speakers || {}) }
+        for (const [k, v] of Object.entries(args.speakers)) {
+          const idKey = String(k || '').trim()
+          const labelVal = String(v || '').trim().slice(0, 60)
+          if (idKey && labelVal) {
+            nextSpeakers[idKey] = labelVal
+            if (!meeting.participants.includes(labelVal) && labelVal !== '我') {
+              meeting.participants = [...meeting.participants, labelVal]
+            }
+          }
+        }
+        meeting.speakers = nextSpeakers
+      }
+      if (Array.isArray(args.topics)) {
+        meeting.topics = args.topics.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 16)
+      }
+      if (Array.isArray(args.hotwords)) {
+        meeting.hotwords = args.hotwords.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 40)
+      }
+      if (typeof args.notes === 'string') meeting.notes = args.notes.slice(0, 20_000)
+      if (args.target && ['journal', 'notes', 'research-notes'].includes(args.target)) meeting.target = args.target
+      if (args.group && MEETING_GROUPS.includes(args.group)) meeting.group = args.group
+      if (Array.isArray(args.addMarkers) && args.addMarkers.length) {
+        const added = args.addMarkers
+          .filter((m) => m && String(m.text || '').trim())
+          .slice(0, 30)
+          .map((m) => ({
+            id: 'mk-' + randomUUID().slice(0, 8),
+            timeMs: Math.max(0, Number(m.timeMs) || 0),
+            text: String(m.text || '').trim().slice(0, 400),
+            createdAt: nowIso(),
+          }))
+        meeting.markers = [...(meeting.markers || []), ...added].sort((a, b) => a.timeMs - b.timeMs)
+      }
+      await store.persistMeeting(meeting)
+      notifyHub('meeting.update_meta', meeting.id)
+      return {
+        status: '已更新会议元信息',
+        meetingId: meeting.id,
+        title: meeting.title,
+        participants: meeting.participants,
+        speakers: meeting.speakers,
+        topics: meeting.topics,
+        markerCount: (meeting.markers || []).length,
+      }
+    }
+
+    if (args.action === 'save_minutes') {
+      if (args.mode && args.mode !== 'create') {
+        throw Error('修改或追加已有笔记必须使用 propose 提交界面 Diff 审阅，save_minutes 仅用于直接创建新会议纪要')
+      }
+      const receipt = await commitMeetingMinutes(meeting, {
+        target: args.target && args.target !== 'all' ? args.target : meeting.target || 'journal',
+        mode: 'create',
+        group: MEETING_GROUPS.includes(args.group) ? args.group : meeting.group || store.config.defaultGroup,
+        title: args.title?.trim() || meeting.title || `${meeting.date || todayStr()} 会议纪要`,
+        body: String(args.body || '').trim(),
+        noteType: RESEARCH_NOTE_TYPES.includes(args.noteType) ? args.noteType : 'discussion',
+        topics: Array.isArray(args.topics) ? args.topics.slice(0, 12) : meeting.topics || [],
+        tags: Array.isArray(args.tags) ? args.tags.slice(0, 16) : ['会议纪要'],
+        summary: String(args.summary || '').trim().slice(0, 400),
+      })
+      notifyHub('meeting.save_minutes', receipt.id || meeting.id, receipt.target)
+      return {
+        status: '会议纪要已归档保存',
+        receipt,
+      }
+    }
+
+    if (args.action === 'propose') {
+      const body = String(args.body || '').trim()
+      if (!body || body.length > 240_000) throw Error('提案正文为空或超出长度限制')
+      const mode = args.mode || 'create'
+      const target = args.target && args.target !== 'all' ? args.target : meeting.target || 'journal'
+      let baseBody = ''
+      let baseRevision = null
+      let targetTitle = args.title?.trim() || meeting.title || ''
+      if (mode !== 'create') {
+        if (!args.targetId) throw Error('append/update 提案必须指定 targetId')
+        const existing = await readDestinationNote({
+          root: papers.root,
+          journals,
+          notesStorage,
+          target,
+          id: args.targetId,
+        })
+        baseBody = existing.fullBody
+        baseRevision = existing.revision
+        if (!targetTitle) targetTitle = existing.title
+      }
+      const proposal = {
+        id: 'meeting-proposal-' + randomUUID(),
+        mode,
+        target,
+        group: MEETING_GROUPS.includes(args.group) ? args.group : meeting.group || store.config.defaultGroup,
+        targetId: args.targetId || '',
+        title: targetTitle || `${meeting.date || todayStr()} 会议纪要`,
+        body,
+        baseBody,
+        baseRevision,
+        noteType: RESEARCH_NOTE_TYPES.includes(args.noteType) ? args.noteType : 'discussion',
+        topics: Array.isArray(args.topics) ? args.topics.slice(0, 12) : meeting.topics || [],
+        tags: Array.isArray(args.tags) ? args.tags.slice(0, 16) : ['会议纪要'],
+        summary: String(args.summary || '').trim().slice(0, 400),
+        reason: String(args.reason || '').trim().slice(0, 400),
+        createdAt: nowIso(),
+      }
+      meeting.proposal = proposal
+      await store.persistMeeting(meeting)
+      notifyHub('meeting.propose', meeting.id)
+      return {
+        status: '待界面审阅',
+        proposalId: proposal.id,
+        target: proposal.target,
+        mode: proposal.mode,
+        title: proposal.title,
+        targetId: proposal.targetId,
+      }
+    }
+
+    throw Error('未知操作')
+  }
+
+  async function getBridgeContext({ entityId = '', sessionId = '' } = {}) {
+    await store.ensureLoaded()
+    const meeting =
+      (entityId && store.meetings.has(entityId) ? store.get(entityId) : null) ||
+      (sessionId ? store.findByChat(sessionId) : null) ||
+      store.get('')
+    const guide = prompts ? prompts.getTextSyncFallback('meeting.minutes') : getDefaultPromptText('meeting.minutes')
+    if (!meeting) {
+      const list = await store.summaryList()
+      return {
+        promptGuide: guide,
+        summaryText: JSON.stringify({ activeMeeting: null, meetings: list.slice(0, 10) }),
+        bridgeSessionId: sessionId || '',
+      }
+    }
+    return {
+      promptGuide: guide,
+      summaryText: JSON.stringify(buildMeetingContextPayload(meeting)),
+      bridgeSessionId: meeting.chatSessionId || sessionId || '',
+    }
+  }
+
   // DSH Agent system prompt context injection
   ctx.systemPrompt.context({
     name: 'library:meeting',
@@ -1358,28 +1678,7 @@ export function registerMeeting(ctx, papers, belongs, scope, options = {}) {
       const meeting = store.findByChat(session.id) || (store.loaded ? store.get('') : null)
       if (!meeting) return ''
       const guide = prompts ? prompts.getTextSyncFallback('meeting.minutes') : getDefaultPromptText('meeting.minutes')
-      const payload = {
-        meetingId: meeting.id,
-        title: meeting.title,
-        date: meeting.date,
-        status: meeting.status,
-        duration: formatTimestampMs(meeting.durationMs),
-        participants: meeting.participants,
-        speakers: meeting.speakers,
-        topics: meeting.topics,
-        hotwords: meeting.hotwords,
-        relatedNotes: meeting.relatedNotes,
-        preferredTarget: meeting.target,
-        preferredGroup: meeting.group,
-        markers: (meeting.markers || []).map((m) => ({
-          time: formatTimestampMs(m.timeMs),
-          text: m.text,
-        })),
-        transcriptMeta: meeting.transcriptMeta,
-        pendingProposal: meeting.proposal
-          ? { id: meeting.proposal.id, mode: meeting.proposal.mode, target: meeting.proposal.target, title: meeting.proposal.title }
-          : null,
-      }
+      const payload = buildMeetingContextPayload(meeting)
       return guide + '\n' + JSON.stringify(payload)
     },
   })
@@ -1388,13 +1687,14 @@ export function registerMeeting(ctx, papers, belongs, scope, options = {}) {
   ctx.tools.register({
     name: 'library_meeting',
     description:
-      'Inspect the active meeting recording, read its timestamped transcript in pages, search or read existing notes across journal (具身学习日志), notes (普通笔记), and research-notes, and propose structured meeting minutes (type: meeting) for human Diff review.',
+      'Inspect meetings, read timestamped transcripts in pages, update meeting metadata (title, speakers, participants, topics, markers, notes), search/read existing notes, propose structured meeting minutes (type: meeting) for GUI Diff review (propose), or directly archive new meeting minutes with transcript attachment (save_minutes, create-only) when explicitly requested.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['context', 'read_transcript', 'search_notes', 'read_note', 'propose'] },
+        action: { type: 'string', enum: ['list', 'context', 'read_transcript', 'search_notes', 'read_note', 'update_meta', 'propose', 'save_minutes'] },
+        meetingId: { type: 'string' },
         offset: { type: 'integer', minimum: 0 },
         limit: { type: 'integer', minimum: 1, maximum: 200 },
         query: { type: 'string' },
@@ -1405,6 +1705,18 @@ export function registerMeeting(ctx, papers, belongs, scope, options = {}) {
         targetId: { type: 'string' },
         title: { type: 'string' },
         body: { type: 'string' },
+        notes: { type: 'string' },
+        participants: { type: 'array', items: { type: 'string' } },
+        speakers: { type: 'object', additionalProperties: { type: 'string' } },
+        hotwords: { type: 'array', items: { type: 'string' } },
+        addMarkers: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['text'],
+            properties: { timeMs: { type: 'number', minimum: 0 }, text: { type: 'string' } },
+          },
+        },
         noteType: { type: 'string', enum: RESEARCH_NOTE_TYPES },
         topics: { type: 'array', items: { type: 'string' } },
         tags: { type: 'array', items: { type: 'string' } },
@@ -1415,143 +1727,10 @@ export function registerMeeting(ctx, papers, belongs, scope, options = {}) {
     output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
     async execute(args, { agent }) {
       if (!belongs(agent?.session)) throw Error('此工具仅供 Library 工作目录中的会话使用')
-      await store.ensureLoaded()
-      const meeting = store.findByChat(agent.session.id) || store.get('')
-      if (!meeting) throw Error('当前没有选中的会议记录')
-
-      if (args.action === 'context') {
-        return JSON.stringify({
-          meetingId: meeting.id,
-          title: meeting.title,
-          date: meeting.date,
-          duration: formatTimestampMs(meeting.durationMs),
-          participants: meeting.participants,
-          speakers: meeting.speakers,
-          markers: meeting.markers,
-          notes: meeting.notes,
-          transcriptMeta: meeting.transcriptMeta,
-          proposal: meeting.proposal
-            ? { id: meeting.proposal.id, mode: meeting.proposal.mode, title: meeting.proposal.title }
-            : null,
-        })
-      }
-
-      if (args.action === 'read_transcript') {
-        const transcript = await store.readTranscript(meeting.id)
-        if (!transcript?.utterances?.length) {
-          return JSON.stringify({ total: 0, offset: 0, lines: [], note: '该会议尚未完成转写或无语音内容' })
-        }
-        const speakers = { ...(transcript.speakers || {}), ...(meeting.speakers || {}) }
-        let items = transcript.utterances
-        if (args.query && args.query.trim()) {
-          const qLower = args.query.trim().toLocaleLowerCase()
-          items = items.filter((u) => {
-            const spk = (speakers[u.speakerId] || u.speakerId || '').toLocaleLowerCase()
-            return u.text.toLocaleLowerCase().includes(qLower) || spk.includes(qLower)
-          })
-        }
-        const offset = args.offset || 0
-        const limit = args.limit || 80
-        const slice = items.slice(offset, offset + limit)
-        return JSON.stringify({
-          total: items.length,
-          offset,
-          nextOffset: offset + slice.length < items.length ? offset + slice.length : null,
-          lines: slice.map((u) => ({
-            time: `${formatTimestampMs(u.startMs)}–${formatTimestampMs(u.endMs)}`,
-            speaker: speakers[u.speakerId] || u.speakerId || '发言人',
-            text: u.text,
-          })),
-        })
-      }
-
-      if (args.action === 'search_notes') {
-        const target = args.target || meeting.target || 'all'
-        const items = await searchDestinationNotes({
-          root: papers.root,
-          journals,
-          notesStorage,
-          target,
-          query: args.query || '',
-          limit: 25,
-        })
-        return JSON.stringify({ target, count: items.length, items })
-      }
-
-      if (args.action === 'read_note') {
-        if (!args.id) throw Error('read_note 需要指定目标笔记 id')
-        const target = args.target && args.target !== 'all' ? args.target : meeting.target || 'journal'
-        const note = await readDestinationNote({
-          root: papers.root,
-          journals,
-          notesStorage,
-          target,
-          id: args.id,
-          offset: args.offset || 0,
-        })
-        return JSON.stringify({
-          target: note.target,
-          id: note.id,
-          title: note.title,
-          revision: note.revision,
-          total: note.total,
-          text: note.body,
-        })
-      }
-
-      if (args.action === 'propose') {
-        const body = String(args.body || '').trim()
-        if (!body || body.length > 240_000) throw Error('提案正文为空或超出长度限制')
-        const mode = args.mode || 'create'
-        const target = args.target && args.target !== 'all' ? args.target : meeting.target || 'journal'
-        let baseBody = ''
-        let baseRevision = null
-        let targetTitle = args.title?.trim() || meeting.title || ''
-        if (mode !== 'create') {
-          if (!args.targetId) throw Error('append/update 提案必须指定 targetId')
-          const existing = await readDestinationNote({
-            root: papers.root,
-            journals,
-            notesStorage,
-            target,
-            id: args.targetId,
-          })
-          baseBody = existing.fullBody
-          baseRevision = existing.revision
-          if (!targetTitle) targetTitle = existing.title
-        }
-        const proposal = {
-          id: 'meeting-proposal-' + randomUUID(),
-          mode,
-          target,
-          group: MEETING_GROUPS.includes(args.group) ? args.group : meeting.group || store.config.defaultGroup,
-          targetId: args.targetId || '',
-          title: targetTitle || `${meeting.date || todayStr()} 会议纪要`,
-          body,
-          baseBody,
-          baseRevision,
-          noteType: RESEARCH_NOTE_TYPES.includes(args.noteType) ? args.noteType : 'discussion',
-          topics: Array.isArray(args.topics) ? args.topics.slice(0, 12) : meeting.topics || [],
-          tags: Array.isArray(args.tags) ? args.tags.slice(0, 16) : ['会议纪要'],
-          summary: String(args.summary || '').trim().slice(0, 400),
-          reason: String(args.reason || '').trim().slice(0, 400),
-          createdAt: nowIso(),
-        }
-        meeting.proposal = proposal
-        await store.persistMeeting(meeting)
-        return JSON.stringify({
-          status: '待界面审阅',
-          proposalId: proposal.id,
-          target: proposal.target,
-          mode: proposal.mode,
-          title: proposal.title,
-          targetId: proposal.targetId,
-        })
-      }
-
-      throw Error('未知操作')
+      const res = await executeMeetingToolAction(args, { sessionId: agent.session.id })
+      return JSON.stringify(res)
     },
   })
 
-  return { store, bridge }
+  return { store, bridge, executeAction: executeMeetingToolAction, getBridgeContext }
 }

@@ -407,12 +407,16 @@ export class AgentHub {
       let size = 0
       req.on('data', (chunk) => {
         size += chunk.length
-        if (size <= 2 * 1024 * 1024) chunks.push(chunk)
+        if (size <= 4 * 1024 * 1024) chunks.push(chunk)
       })
       req.on('end', () => {
         void (async () => {
           try {
             const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+            if (body?.op === 'list') {
+              sendJson(200, { workspaces: this.listWorkspaceAdapters() })
+              return
+            }
             if (body?.op === 'context') {
               const context = await this.resolveWorkspaceContext(body)
               sendJson(200, { context })
@@ -562,6 +566,7 @@ export class AgentHub {
       getDataDir: () => this.dataDir,
       getTarget: (targetId = 'local') => this.store.getTarget(targetId),
       getCompanionBridgeState: () => this.getCompanionBridgeState(),
+      getMcpBridgeSpec: () => this.getMcpBridgeSpec(providerId),
       enqueueChatGptCommand: (cmd) => this.enqueueChatGptCommand(cmd),
       subscribeChatGptEvents: (handler) => this.subscribeChatGptEvents(handler),
       emitSessionEvent: (targetId, nativeSessionId, event) => {
@@ -1609,22 +1614,93 @@ export class AgentHub {
   /**
    * Register a domain workspace adapter (e.g. `library`, `personal`, `mail`)
    * so external runtimes (`codex`, `antigravity`) receive live workspace context
-   * and can execute human-gated proposal/draft actions via the loopback bridge.
+   * and can execute native read/propose/create actions via MCP or loopback bridge.
    */
   registerWorkspaceAdapter(workspaceId, adapter = {}) {
     const id = String(workspaceId || '').trim().toLowerCase()
     if (!id) throw new Error('workspaceId is required')
+    const rawSpecs = Array.isArray(adapter.actionSpecs) ? adapter.actionSpecs : []
+    const rawNames = Array.isArray(adapter.actions) ? adapter.actions : []
+    const specMap = new Map()
+    for (const item of rawSpecs) {
+      if (!item || typeof item !== 'object' || !item.name) continue
+      const name = String(item.name).trim()
+      if (!name) continue
+      specMap.set(name, {
+        name,
+        module: item.module ? String(item.module).trim() : '',
+        description: item.description ? String(item.description).trim() : '',
+        params: item.params ? String(item.params).trim() : '',
+        mutating: typeof item.mutating === 'boolean' ? item.mutating : undefined,
+        humanGated: typeof item.humanGated === 'boolean' ? item.humanGated : undefined,
+      })
+    }
+    for (const raw of rawNames) {
+      if (typeof raw === 'string' && raw.trim()) {
+        const name = raw.trim()
+        if (!specMap.has(name)) specMap.set(name, { name, module: '', description: '', params: '' })
+      } else if (raw && typeof raw === 'object' && raw.name) {
+        const name = String(raw.name).trim()
+        if (name && !specMap.has(name)) {
+          specMap.set(name, {
+            name,
+            module: raw.module ? String(raw.module).trim() : '',
+            description: raw.description ? String(raw.description).trim() : '',
+            params: raw.params ? String(raw.params).trim() : '',
+            mutating: typeof raw.mutating === 'boolean' ? raw.mutating : undefined,
+            humanGated: typeof raw.humanGated === 'boolean' ? raw.humanGated : undefined,
+          })
+        }
+      }
+    }
+    const actionSpecs = [...specMap.values()]
+    const actions = actionSpecs.map((s) => s.name)
     this.workspaceAdapters.set(id, {
       id,
       getContext: typeof adapter.getContext === 'function' ? adapter.getContext : null,
       executeAction: typeof adapter.executeAction === 'function' ? adapter.executeAction : null,
-      actions: Array.isArray(adapter.actions) ? adapter.actions : [],
+      actions,
+      actionSpecs,
     })
     return () => {
       if (this.workspaceAdapters.get(id)?.getContext === adapter.getContext) {
         this.workspaceAdapters.delete(id)
       }
     }
+  }
+
+  listWorkspaceAdapters() {
+    const out = []
+    for (const adapter of this.workspaceAdapters.values()) {
+      out.push({
+        workspace: adapter.id,
+        hasContext: Boolean(adapter.getContext),
+        hasActions: Boolean(adapter.executeAction),
+        actions: adapter.actions || [],
+        actionSpecs: adapter.actionSpecs || [],
+      })
+    }
+    return out
+  }
+
+  notifyWorkspaceUpdated({ workspace = '', module = '', action = '', entityId = '', detail = null } = {}) {
+    const ws = String(workspace || '').trim().toLowerCase()
+    if (!ws) return null
+    return this.emitEvent('workspace.updated', {
+      workspace: ws,
+      module: String(module || '').trim(),
+      action: String(action || '').trim(),
+      entityId: String(entityId || '').trim(),
+      detail: detail && typeof detail === 'object' ? detail : null,
+    })
+  }
+
+  _isMutatingWorkspaceAction(adapter, actionName) {
+    const spec = adapter?.actionSpecs?.find((s) => s.name === actionName)
+    if (typeof spec?.mutating === 'boolean') return spec.mutating
+    return /(?:^|[._-])(propose|create|save|update|delete|remove|mark|capture|publish|add|organize|export|manage|edit|begin|insight|matrix|related|extract|checkin|dismiss|apply|set|rename)(?:$|[._-])/i.test(
+      String(actionName || ''),
+    )
   }
 
   async resolveWorkspaceContext({ workspace, module = '', entityId = '', entityTitle = '', sessionId = '', extra = null } = {}) {
@@ -1646,7 +1722,33 @@ export class AgentHub {
     if (!adapter?.executeAction) {
       throw new Error(`工作区 "${id || '(unknown)'}" 未注册可执行动作桥接`)
     }
-    return adapter.executeAction({ action, args, sessionId })
+    const result = await adapter.executeAction({ action, args, sessionId })
+    if (this._isMutatingWorkspaceAction(adapter, action)) {
+      const inferredModule =
+        String(action || '').includes('.')
+          ? String(action).split('.')[0]
+          : adapter.actionSpecs?.find((s) => s.name === action)?.module || ''
+      const entityId = String(
+        args?.entityId ||
+          args?.basketId ||
+          args?.meetingId ||
+          args?.paper ||
+          args?.paperId ||
+          args?.surveyId ||
+          args?.threadId ||
+          args?.id ||
+          result?.id ||
+          result?.receipt?.id ||
+          '',
+      )
+      this.notifyWorkspaceUpdated({
+        workspace: id,
+        module: inferredModule,
+        action: String(action || ''),
+        entityId,
+      })
+    }
+    return result
   }
 
   async _readCoreAgentsRules() {
@@ -1658,6 +1760,34 @@ export class AgentHub {
     }
   }
 
+  _formatWorkspaceActionDocs(adapter, moduleName = '', adapterCtx = null) {
+    const ctxSpecs = Array.isArray(adapterCtx?.availableActions) ? adapterCtx.availableActions : null
+    let specs = ctxSpecs
+    if (!specs) {
+      const allSpecs = Array.isArray(adapter?.actionSpecs) ? adapter.actionSpecs : []
+      if (moduleName && allSpecs.some((s) => s.module)) {
+        specs = allSpecs.filter((s) => !s.module || s.module === moduleName || s.module === '*')
+      } else {
+        specs = allSpecs
+      }
+    }
+    if (!specs.length && Array.isArray(adapter?.actions) && adapter.actions.length) {
+      specs = adapter.actions.map((name) => ({ name }))
+    }
+    const lines = []
+    for (const s of specs.slice(0, 24)) {
+      if (typeof s === 'string') {
+        lines.push(`- ${s}`)
+        continue
+      }
+      const tag = s.humanGated ? ' [需界面审阅]' : s.mutating ? ' [直接写入]' : ''
+      const desc = s.description ? ` — ${s.description}` : ''
+      const params = s.params ? ` | 参数: ${s.params}` : ''
+      lines.push(`- ${s.name}${tag}${desc}${params}`)
+    }
+    return lines
+  }
+
   async _buildExternalWorkspacePrompt({
     sessionKey,
     nativeSessionId,
@@ -1665,13 +1795,15 @@ export class AgentHub {
     workspaceOrigin,
     workspaceContext,
     providerId = '',
+    targetId = 'local',
     sessionCwd = '',
     noLocalFiles = false,
   }) {
     const origin = normalizeWorkspaceOrigin(workspaceOrigin) || normalizeWorkspaceOrigin(workspaceContext)
     if (!origin) return text
+    const effectiveModule = origin.module || workspaceContext?.module || ''
     const parts = []
-    parts.push(`<workspace_context workspace="${origin.workspace}"${origin.module ? ` module="${origin.module}"` : ''} label="${origin.label}">`)
+    parts.push(`<workspace_context workspace="${origin.workspace}"${effectiveModule ? ` module="${effectiveModule}"` : ''} label="${origin.label}">`)
     if (origin.entityTitle || origin.entityId) {
       parts.push(`当前对象：${[origin.entityTitle, origin.entityId ? `(${origin.entityId})` : ''].filter(Boolean).join(' ')}`)
     }
@@ -1685,7 +1817,7 @@ export class AgentHub {
     }
     const adapterCtx = await this.resolveWorkspaceContext({
       workspace: origin.workspace,
-      module: origin.module || workspaceContext?.module || '',
+      module: effectiveModule,
       entityId: origin.entityId || workspaceContext?.entityId || '',
       entityTitle: origin.entityTitle || workspaceContext?.entityTitle || '',
       sessionId: nativeSessionId,
@@ -1703,12 +1835,49 @@ export class AgentHub {
       }
     }
     const adapter = this.workspaceAdapters.get(origin.workspace)
-    if (adapter?.executeAction && this.bridgeFile && !noLocalFiles) {
-      const actionList = adapter.actions?.length ? `（支持动作：${adapter.actions.join(', ')}）` : ''
+    const isLocalTarget =
+      !targetId || targetId === 'local' || this.store.getTarget(targetId)?.kind === 'local'
+    const mcpSpec = isLocalTarget ? this.getMcpBridgeSpec(providerId) : null
+    const autoMountedMcp = Boolean(mcpSpec && (providerId === 'codex' || providerId === 'antigravity'))
+    if (adapter?.executeAction && !noLocalFiles && (this.bridgeFile || mcpSpec)) {
+      const actionLines = this._formatWorkspaceActionDocs(adapter, effectiveModule, adapterCtx)
+      const bridgeSession =
+        workspaceContext?.extra?.chatSessionId ||
+        adapterCtx?.bridgeSessionId ||
+        nativeSessionId
       parts.push(
-        `如需写入提案/草稿并即时同步到当前工作区界面${actionList}，可执行：\n` +
-          `UAW_BRIDGE_FILE="${this.bridgeFile}" node code/dsh-workspace/agent-hub/workspace-bridge-cli.mjs ${origin.workspace} <action> --session "${nativeSessionId}" --json '<JSON>'`,
+        '【工作区原生动作工具（替代 DSH 内置工具）】\n' +
+          '当前会话运行在外部 Agent 运行时中，请不要只停留在对话回复里输出笔记/纪要/草稿/待办；当用户要求总结入笔记、新建/补充文档、提交草稿、记录事项、起草邮件或加入待读时，请直接调用下方工作区动作，使结果即时落盘或呈现到当前工作区界面。\n' +
+          '注意保留审阅边界：修改/追加已有文档、批量整理提案、邮件草稿须走提案/草稿动作供人工审阅；明确要求直接新建笔记或快录单条事项时可调用对应创建/保存动作；绝不静默覆盖已有用户编辑、不自动发邮件或永久删除邮件。',
       )
+      if (actionLines.length) {
+        parts.push('当前可用动作：\n' + actionLines.join('\n'))
+      }
+      const invokeLines = []
+      if (autoMountedMcp) {
+        invokeLines.push('调用方式（当前会话已自动挂载 uaw-bridge MCP，优先直接调用 MCP 工具，无需经过 Shell 沙箱）：')
+        invokeLines.push(
+          `1) 首选 MCP 工具：调用 \`uaw_workspace_action\`，参数 \`{ "workspace": "${origin.workspace}", "action": "<action>", "session_id": "${bridgeSession}", "args": { ... } }\`（亦可用 \`uaw_workspace_context\` / \`uaw_workspace_list\` 读取最新状态）。`,
+        )
+        if (this.bridgeFile) {
+          invokeLines.push(
+            `2) 备用本地桥接 CLI（仅当 MCP 不可用时使用，长 Markdown 正文请优先用 --stdin 避免引号转义问题）：\n` +
+              `UAW_BRIDGE_FILE="${this.bridgeFile}" node code/dsh-workspace/agent-hub/workspace-bridge-cli.mjs ${origin.workspace} <action> --session "${bridgeSession}" --stdin <<'JSON'\n{ ... }\nJSON`,
+          )
+        }
+      } else {
+        invokeLines.push('调用方式（二选一，优先 MCP）：')
+        invokeLines.push(
+          `1) 若已加载 uaw-bridge MCP：调用 \`uaw_workspace_action\`，参数 \`{ "workspace": "${origin.workspace}", "action": "<action>", "session_id": "${bridgeSession}", "args": { ... } }\`。`,
+        )
+        if (this.bridgeFile) {
+          invokeLines.push(
+            `2) 或执行本地桥接 CLI（长 Markdown 正文请优先用 --stdin 避免引号转义问题）：\n` +
+              `UAW_BRIDGE_FILE="${this.bridgeFile}" node code/dsh-workspace/agent-hub/workspace-bridge-cli.mjs ${origin.workspace} <action> --session "${bridgeSession}" --stdin <<'JSON'\n{ ... }\nJSON`,
+          )
+        }
+      }
+      parts.push(invokeLines.join('\n'))
     }
     parts.push('</workspace_context>')
     return `${parts.join('\n')}\n\n${text}`
@@ -1979,6 +2148,7 @@ export class AgentHub {
         workspaceOrigin: normOrigin || this.store.getSessionMeta(sessionKey)?.workspaceOrigin || null,
         workspaceContext,
         providerId,
+        targetId,
         sessionCwd: liveSession?.cwd || this.store.getSessionMeta(sessionKey)?.cwd || '',
         noLocalFiles: Boolean(providerMeta?.capabilities?.webCompanion || providerId === 'chatgpt-web'),
       })
@@ -3788,6 +3958,23 @@ export class AgentHub {
       openTabCount: 0,
       lastPollAt: null,
       extensionVersion: '',
+    }
+  }
+
+  getMcpBridgeSpec(providerId = '') {
+    const info = this.companionServer?.getInfo?.() || null
+    if (!info?.running || !info?.runtimeFile || !info?.mcpScriptPath) return null
+    const env = {
+      UAW_RUNTIME_FILE: String(info.runtimeFile),
+    }
+    if (providerId) {
+      env.UAW_SOURCE_PROVIDER = String(providerId)
+    }
+    return {
+      name: 'uaw-bridge',
+      command: process.execPath,
+      args: [String(info.mcpScriptPath)],
+      env,
     }
   }
 

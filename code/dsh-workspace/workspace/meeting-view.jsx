@@ -3,6 +3,7 @@ import { diffLines } from 'diff'
 import { AgentConversation, PrimaryConversation } from './agent-workspace.jsx'
 import { Markdown } from './markdown.jsx'
 import { PromptPin } from './prompt-inspector.jsx'
+import { subscribeWorkspaceUpdates } from './uaw-api.mjs'
 import { openWorkspaceSettings } from './workbench.jsx'
 
 const TARGET_OPTIONS = [
@@ -32,7 +33,11 @@ const LOCAL_MODELS = ['tiny', 'base', 'small', 'medium', 'large-v3-turbo', 'larg
 const QUICK_PROMPTS = [
   {
     label: '生成完整会议纪要',
-    text: '按会议整理规范生成完整纪要并提交草稿。',
+    text: '按会议整理规范生成完整纪要并提交草稿供审阅。',
+  },
+  {
+    label: '直接归档会议纪要',
+    text: '通读逐字稿后生成结构化会议纪要，并直接新建归档保存到对应笔记空间。',
   },
   {
     label: '仅提炼决策与分工',
@@ -661,10 +666,12 @@ export function MeetingView({
       }
     }, interval)
     const onUpdated = () => load(selectedId)
+    const unsubWs = subscribeWorkspaceUpdates({ workspace: 'library', module: 'meeting' }, onUpdated)
     window.addEventListener('library:meeting-updated', onUpdated)
     window.addEventListener('focus', onUpdated)
     return () => {
       clearInterval(timer)
+      unsubWs()
       window.removeEventListener('library:meeting-updated', onUpdated)
       window.removeEventListener('focus', onUpdated)
     }
@@ -1564,6 +1571,13 @@ export function MeetingView({
                   label: 'Library · 会议',
                   entityId: meeting?.id || '',
                   entityTitle: meeting?.title || '会议语音',
+                }}
+                workspaceContext={{
+                  workspace: 'library',
+                  module: 'meeting',
+                  entityId: meeting?.id || '',
+                  entityTitle: meeting?.title || '会议语音',
+                  extra: { chatSessionId: chatSession.id },
                 }}
                 contextStrip={
                   <div className="acw-ctx-row">

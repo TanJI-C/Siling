@@ -58,8 +58,13 @@ export async function apply(ctx, config = {}) {
     hub.recordDiagnostic('companion', 'warn', `CompanionServer failed to start: ${err?.message || err}`)
   })
 
-  const initialOrigin = detectInitialOriginFromArgv()
-  if (initialOrigin) void writeBridgeDescriptor(hub, initialOrigin)
+  // Keep the dedicated loopback bridge server (`hub._bridgeServer`) authoritative
+  // because DSH's main webserver protects `/api/*` with cookie/session auth while
+  // the dedicated bridge listener validates the per-process Bearer token directly.
+  if (!hub._bridgeServer) {
+    const initialOrigin = detectInitialOriginFromArgv()
+    if (initialOrigin) void writeBridgeDescriptor(hub, initialOrigin)
+  }
   ctx.provide('agentHub', hub)
 
   // Only warm heavy agent runtimes eagerly on boot when explicitly requested;
@@ -151,8 +156,10 @@ export async function apply(ctx, config = {}) {
     requestBody: 'buffered',
     async fetch(request) {
       try {
-        const origin = new URL(request.url).origin
-        if (origin && origin !== hub.bridgeBaseUrl) void writeBridgeDescriptor(hub, origin)
+        if (!hub._bridgeServer) {
+          const origin = new URL(request.url).origin
+          if (origin && origin !== hub.bridgeBaseUrl) void writeBridgeDescriptor(hub, origin)
+        }
         const body = await request.json()
         const op = body?.op
         const result = await dispatchRpc(hub, op, body)
@@ -180,6 +187,9 @@ export async function apply(ctx, config = {}) {
           return Response.json({ error: 'Invalid bridge token' }, { status: 403 })
         }
         const body = await request.json()
+        if (body?.op === 'list') {
+          return Response.json({ workspaces: hub.listWorkspaceAdapters() }, { headers: { 'Cache-Control': 'no-store' } })
+        }
         if (body?.op === 'context') {
           const context = await hub.resolveWorkspaceContext(body)
           return Response.json({ context }, { headers: { 'Cache-Control': 'no-store' } })

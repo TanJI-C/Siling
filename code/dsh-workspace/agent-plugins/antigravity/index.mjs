@@ -74,6 +74,33 @@ export async function discoverAgyBinary(overridePath = '') {
   return ''
 }
 
+/**
+ * Build official ACP `McpServerStdio[]` entries (`env` as `{ name, value }[]`)
+ * for local `session/new`, `session/load`, `session/resume`, and `session/fork`.
+ */
+export function buildAcpMcpServers(spec) {
+  if (!spec || typeof spec !== 'object') return []
+  const serverName = String(spec.name || '').trim()
+  const command = String(spec.command || '').trim()
+  const serverArgs = Array.isArray(spec.args) ? spec.args.map((a) => String(a)) : null
+  if (!serverName || !command || !serverArgs) return []
+  const env = []
+  if (spec.env && typeof spec.env === 'object') {
+    for (const [k, v] of Object.entries(spec.env)) {
+      if (!k || v === undefined || v === null) continue
+      env.push({ name: String(k), value: String(v) })
+    }
+  }
+  return [
+    {
+      name: serverName,
+      command,
+      args: serverArgs,
+      env,
+    },
+  ]
+}
+
 function parseAgyUsageJson(raw) {
   let obj
   try {
@@ -1211,12 +1238,19 @@ export class AntigravityProvider {
     })
   }
 
+  _localMcpServers(targetId = 'local') {
+    const target = this.hostApi?.getTarget?.(targetId) || { id: targetId, kind: targetId === 'local' ? 'local' : 'ssh' }
+    if (target.kind !== 'local') return []
+    return buildAcpMcpServers(this.hostApi?.getMcpBridgeSpec?.() || null)
+  }
+
   async createSession({ targetId = 'local', cwd, model, effort, mode, permissionProfile } = {}) {
     const conn = await this._ensureConnection(targetId)
     const effectiveCwd = cwd || process.cwd()
+    const mcpServers = this._localMcpServers(targetId)
     const res = await conn.rpc.request('session/new', {
       cwd: effectiveCwd,
-      mcpServers: [],
+      mcpServers,
     })
     const sessionId = res?.sessionId
     if (!sessionId) throw new Error('Antigravity ACP 未返回 sessionId')
@@ -1319,10 +1353,11 @@ export class AntigravityProvider {
     this.sessions.set(sKey, prev)
 
     let loadRes = null
+    const mcpServers = this._localMcpServers(targetId)
     try {
       loadRes = await conn.rpc.request(
         'session/load',
-        { sessionId: nativeSessionId, cwd: effectiveCwd, mcpServers: [] },
+        { sessionId: nativeSessionId, cwd: effectiveCwd, mcpServers },
         { timeoutMs: 25_000 },
       )
     } catch (err) {
@@ -1330,7 +1365,7 @@ export class AntigravityProvider {
       try {
         loadRes = await conn.rpc.request(
           'session/resume',
-          { sessionId: nativeSessionId, cwd: effectiveCwd, mcpServers: [] },
+          { sessionId: nativeSessionId, cwd: effectiveCwd, mcpServers },
           { timeoutMs: 15_000 },
         )
       } catch {
@@ -1380,7 +1415,7 @@ export class AntigravityProvider {
     const res = await conn.rpc.request('session/fork', {
       sessionId: nativeSessionId,
       cwd,
-      mcpServers: [],
+      mcpServers: this._localMcpServers(targetId),
     })
     const newId = res?.sessionId
     if (!newId) throw new Error('Antigravity ACP 未返回 Fork 后的 sessionId')

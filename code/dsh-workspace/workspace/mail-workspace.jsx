@@ -11,7 +11,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AgentChatWindow } from '../agent-chat-window/index.mjs'
-import { uawRpc } from './uaw-api.mjs'
+import { subscribeWorkspaceUpdates, uawRpc } from './uaw-api.mjs'
 import { WorkspaceSwitcher, WorkspaceSettingsButton, openWorkspaceSettings } from './workbench.jsx'
 import { AccountModal, ExportNoteModal } from './mail-modals.jsx'
 import { MailComposer, MailThreadReader } from './mail-reader.jsx'
@@ -92,6 +92,13 @@ const MAIL_THREAD_QUICK_ACTIONS = [
     mode: 'send',
     prompt:
       '提炼邮件要点，适合时用 extract_to_note 转存普通笔记/外部资料。',
+  },
+  {
+    id: 'mail-extract-personal',
+    label: '✦ 提取 DDL 至个人管家',
+    mode: 'send',
+    prompt:
+      '从这封邮件中提取明确的截止日期、会议安排或需要跟进的承诺，用 propose_personal_task 推送提案到个人管家供我确认。',
   },
 ]
 
@@ -361,9 +368,13 @@ export function MailWorkspace({
         },
       })
     })
+    const unsubWs = subscribeWorkspaceUpdates({ workspace: 'mail' }, () => {
+      void loadBootstrap(true)
+    })
     return () => {
       alive = false
       disconnect?.()
+      unsubWs()
     }
   }, [loadBootstrap, loadThreads, showToast])
 

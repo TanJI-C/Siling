@@ -309,6 +309,32 @@ export function subscribeUawStream({ onEvent, onStatus } = {}) {
 }
 
 /**
+ * Subscribe to real-time `workspace.updated` SSE notifications emitted whenever
+ * a native DSH tool or external runtime bridge action mutates workspace state.
+ */
+export function subscribeWorkspaceUpdates({ workspace = '', module = '' } = {}, handler) {
+  if (typeof handler !== 'function') return () => {}
+  const targetWs = String(workspace || '').trim().toLowerCase()
+  const modules = Array.isArray(module)
+    ? new Set(module.map((m) => String(m || '').trim().toLowerCase()).filter(Boolean))
+    : module
+      ? new Set([String(module).trim().toLowerCase()])
+      : null
+  return subscribeUawStream({
+    onEvent(ev) {
+      if (!ev || ev.type !== 'workspace.updated' || !ev.payload) return
+      const p = ev.payload
+      if (targetWs && String(p.workspace || '').toLowerCase() !== targetWs) return
+      if (modules && modules.size > 0) {
+        const mod = String(p.module || '').toLowerCase()
+        if (mod && !modules.has(mod)) return
+      }
+      handler(p)
+    },
+  })
+}
+
+/**
  * Shared live session event reducer used identically by both `UnifiedAgentWorkspace`
  * and `AgentChatWindowPlugin`.
  */

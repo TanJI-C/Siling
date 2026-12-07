@@ -126,10 +126,12 @@ export function apply(ctx) {
         ensureNotes(),
         import('./clip.mjs'),
       ])
-      return registerClip(proxyCtx, papers, belongs, scope, {
+      const mod = registerClip(proxyCtx, papers, belongs, scope, {
         prompts,
         journals: { journal, notes },
       })
+      await mod.store.ensureLoaded().catch(() => {})
+      return mod
     })
 
   const ensureClipperControl = () =>
@@ -146,10 +148,12 @@ export function apply(ctx) {
         ensureNotes(),
         import('./meeting.mjs'),
       ])
-      return registerMeeting(proxyCtx, papers, belongs, scope, {
+      const mod = registerMeeting(proxyCtx, papers, belongs, scope, {
         prompts,
         journals: { journal, notes },
       })
+      await mod.store.ensureLoaded().catch(() => {})
+      return mod
     })
 
   const ensurePersonal = () =>
@@ -160,8 +164,15 @@ export function apply(ctx) {
 
   const ensureNews = () =>
     once('news', async () => {
-      const [prompts, { registerNews }] = await Promise.all([ensurePrompts(), import('./news.mjs')])
-      return registerNews(proxyCtx, papers, belongs, scope, prompts)
+      const [prompts, journal, notes, { registerNews }] = await Promise.all([
+        ensurePrompts(),
+        ensureEmbodied(),
+        ensureNotes(),
+        import('./news.mjs'),
+      ])
+      return registerNews(proxyCtx, papers, belongs, scope, prompts, {
+        journals: { journal, notes },
+      })
     })
 
   const ensureResearch = () =>
@@ -188,8 +199,74 @@ export function apply(ctx) {
   const ensureQueue = () =>
     once('queue', async () => {
       const [prompts, mod] = await Promise.all([ensurePrompts(), import('./queue.mjs')])
-      mod.registerQueue(proxyCtx, papers, belongs, prompts)
-      return mod
+      const api = mod.registerQueue(proxyCtx, papers, belongs, prompts)
+      return { ...mod, ...(api || {}) }
+    })
+
+  const ensureLibraryBridge = () =>
+    once('libraryBridge', async () => {
+      const { createLibraryWorkspaceAdapter } = await import('./library-bridge.mjs')
+      const adapter = createLibraryWorkspaceAdapter({
+        papers,
+        ensurePrompts,
+        ensureEmbodied,
+        ensureNotes,
+        ensureClip,
+        ensureMeeting,
+        ensureNews,
+        ensureResearch,
+        ensureSurvey,
+        ensureQueue,
+      })
+      ctx.tools.register({
+        name: 'library_catalog',
+        description:
+          'Search the modern Library paper catalog (search_papers), inspect any paper card/note (paper_preview), or search/read/create structured notes in the SQLite research-notes database across any Library conversation.',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['action'],
+          properties: {
+            action: {
+              type: 'string',
+              enum: [
+                'search_papers',
+                'paper_preview',
+                'search_research_notes',
+                'read_research_note',
+                'create_research_note',
+              ],
+            },
+            query: string,
+            id: string,
+            paperId: string,
+            limit: { type: 'integer', minimum: 1, maximum: 50 },
+            offset: { type: 'integer', minimum: 0 },
+            title: string,
+            body: string,
+            noteType: { type: 'string', enum: ['idea', 'discussion', 'knowledge', 'paper', 'synthesis'] },
+            topics: { type: 'array', items: string },
+            tags: { type: 'array', items: string },
+            summary: string,
+          },
+        },
+        output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+        async execute(args, { agent }) {
+          if (!belongs(agent?.session)) throw new Error('此工具仅供 Library 工作目录中的会话使用')
+          const map = {
+            search_papers: 'catalog',
+            paper_preview: 'paper_preview',
+            search_research_notes: 'research_notes.search',
+            read_research_note: 'research_notes.read',
+            create_research_note: 'research_notes.create',
+          }
+          const mapped = map[args.action]
+          if (!mapped) throw new Error('不支持此操作')
+          const res = await adapter.executeAction({ action: mapped, args, sessionId: agent.session.id })
+          return JSON.stringify(res)
+        },
+      })
+      return adapter
     })
 
   const ensureAllFeatures = () =>
@@ -204,50 +281,99 @@ export function apply(ctx) {
       ensureResearch(),
       ensureSurvey(),
       ensureQueue(),
+      ensureLibraryBridge(),
     ])
 
   // Register cross-runtime WorkspaceAdapters lazily with AgentHub so Codex /
   // Antigravity / DSH sessions inside Library or Personal Manager always receive
-  // context & actions without forcing eager boot imports of prompts/personal.
+  // rich live workspace context & native actions without eager boot imports.
   ctx.inject?.(['agentHub'], (hubCtx) => {
+    const lazyLibraryGetContext = async (params) => {
+      const adapter = await ensureLibraryBridge()
+      return adapter.getContext(params)
+    }
+    const lazyLibraryExecute = async (params) => {
+      const adapter = await ensureLibraryBridge()
+      return adapter.executeAction(params)
+    }
     const disposeLibrary = hubCtx.agentHub.registerWorkspaceAdapter('library', {
-      actions: ['catalog', 'paper_preview'],
-      async getContext({ module, entityId, entityTitle }) {
-        const promptMap = {
-          paper: 'paper.session',
-          journal: 'notes.chat',
-          notes: 'notes.chat',
-          clip: 'clip.chat',
-          meeting: 'meeting.minutes',
-          news: 'news.chat',
-          survey: 'survey.chat',
-          add: 'queue.add',
-          organize: 'queue.organize',
-        }
-        const promptId = promptMap[module]
-        let promptGuide = ''
-        if (promptId) {
-          const prompts = await ensurePrompts()
-          promptGuide = prompts.getTextSyncFallback?.(promptId) || ''
-        }
-        const summaryLines = [`Library 根目录：${papers.root}`]
-        if (module === 'journal') summaryLines.push('当前文档类别：具身学习日志；当前笔记工具：library_journal')
-        else if (module === 'notes') summaryLines.push('当前文档类别：普通笔记；当前笔记工具：library_notes')
-        if (module) summaryLines.push(`当前模块：${module}`)
-        if (entityTitle || entityId) summaryLines.push(`当前对象：${entityTitle || entityId}`)
-        return { promptGuide, summaryText: summaryLines.join('\n') }
-      },
-      async executeAction({ action, args = {} }) {
-        if (action === 'catalog') {
-          await papers.refresh()
-          return papers.catalog(args.query || '')
-        }
-        if (action === 'paper_preview' && args.paperId) {
-          return papers.preview(args.paperId)
-        }
-        throw new Error(`未知 Library 动作: ${String(action)}`)
-      },
+      actions: [
+        'catalog',
+        'paper_preview',
+        'clip.context',
+        'clip.search_notes',
+        'clip.read_note',
+        'clip.propose',
+        'clip.save_note',
+        'clip.manage_basket',
+        'notes.search',
+        'notes.read',
+        'notes.propose',
+        'notes.create',
+        'journal.search',
+        'journal.read',
+        'journal.propose',
+        'journal.create',
+        'meeting.list',
+        'meeting.context',
+        'meeting.read_transcript',
+        'meeting.search_notes',
+        'meeting.read_note',
+        'meeting.update_meta',
+        'meeting.propose',
+        'meeting.save_minutes',
+        'paper.context',
+        'paper.source',
+        'paper.note',
+        'paper.preview',
+        'paper.skill',
+        'paper.related',
+        'paper.matrix',
+        'paper.insight',
+        'paper.propose_note',
+        'paper.edit_draft',
+        'paper.begin',
+        'paper.publish',
+        'paper.mark_read',
+        'paper.save_to_notes',
+        'survey.list',
+        'survey.context',
+        'survey.skill',
+        'survey.read',
+        'survey.catalog',
+        'survey.read_paper',
+        'survey.publish',
+        'survey.add_papers',
+        'survey.update_meta',
+        'survey.export_note',
+        'news.list',
+        'news.read',
+        'news.mark',
+        'news.save_to_note',
+        'news.add_to_queue',
+        'queue.list',
+        'queue.add',
+        'queue.organize',
+        'queue.mark',
+        'research_notes.search',
+        'research_notes.read',
+        'research_notes.create',
+        'research_notes.append',
+      ],
+      getContext: lazyLibraryGetContext,
+      executeAction: lazyLibraryExecute,
     })
+
+    // Replace actionSpecs lazily once library-bridge loads (or immediately via non-blocking import)
+    void import('./library-bridge.mjs')
+      .then(({ LIBRARY_ACTION_SPECS }) => {
+        const reg = hubCtx.agentHub.workspaceAdapters?.get('library')
+        if (reg && reg.getContext === lazyLibraryGetContext) {
+          reg.actionSpecs = LIBRARY_ACTION_SPECS
+          reg.actions = LIBRARY_ACTION_SPECS.map((s) => s.name)
+        }
+      })
+      .catch(() => {})
 
     // Lazy shim for Personal Manager adapter; once `personal.mjs` mounts, its
     // own `registerWorkspaceAdapter('personal', ...)` replaces this shim directly.
@@ -269,7 +395,7 @@ export function apply(ctx) {
       throw new Error(`未知个人管家动作: ${String(params?.action)}`)
     }
     const disposePersonal = hubCtx.agentHub.registerWorkspaceAdapter('personal', {
-      actions: ['snapshot', 'search', 'capture', 'propose'],
+      actions: ['snapshot', 'search', 'capture', 'log_checkin', 'propose'],
       getContext: lazyPersonalGetContext,
       executeAction: lazyPersonalExecute,
     })

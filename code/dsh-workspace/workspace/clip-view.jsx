@@ -3,6 +3,7 @@ import { diffLines } from 'diff'
 import { AgentConversation, PrimaryConversation } from './agent-workspace.jsx'
 import { Markdown } from './markdown.jsx'
 import { PromptPin } from './prompt-inspector.jsx'
+import { subscribeWorkspaceUpdates } from './uaw-api.mjs'
 
 const TARGET_OPTIONS = [
   { id: 'notes', label: '普通笔记', short: '普通笔记' },
@@ -32,20 +33,24 @@ const FEATURE_LABELS = {
 
 const QUICK_PROMPTS = [
   {
-    label: '整理成新笔记',
-    text: '将收集篮整理为一篇新笔记，提交草稿。',
+    label: '整理成新笔记草稿',
+    text: '将收集篮整理为一篇结构化新笔记，提交草稿供我审阅。',
+  },
+  {
+    label: '直接总结并存笔记',
+    text: '根据收集篮内容整理总结成一篇结构化新笔记，并直接保存到对应的笔记空间。',
   },
   {
     label: '查旧笔记并补充',
-    text: '找相关旧笔记，优先提出追加草稿；没有合适的再新建。',
+    text: '先检索相关旧笔记，有合适的优先提出追加草稿；没有合适的再新建。',
   },
   {
     label: '保留表格提炼要点',
-    text: '保留对比表格，提炼核心论点与取舍，提交精炼知识点草稿。',
+    text: '保留对比表格、代码和公式，提炼核心论点与取舍，提交精炼知识点草稿。',
   },
   {
     label: '先对比分歧',
-    text: '先梳理共识、分歧和待验证假设，不提交草稿。',
+    text: '先梳理共识、分歧和待验证假设，暂不保存。',
   },
 ]
 
@@ -649,6 +654,9 @@ export function ClipView({
         input?.focus()
       }, 60)
     }
+    const unsubWs = subscribeWorkspaceUpdates({ workspace: 'library', module: 'clip' }, () => {
+      sync(true)
+    })
     window.addEventListener('library:clip-updated', onUpdated)
     window.addEventListener('library:clip-config-changed', onUpdated)
     window.addEventListener('library:clip-focus-input', onFocusInput)
@@ -656,6 +664,7 @@ export function ClipView({
     return () => {
       ac.abort()
       clearInterval(timer)
+      unsubWs()
       window.removeEventListener('library:clip-updated', onUpdated)
       window.removeEventListener('library:clip-config-changed', onUpdated)
       window.removeEventListener('library:clip-focus-input', onFocusInput)
@@ -1130,9 +1139,20 @@ export function ClipView({
                     <AgentConversation
                       key={chatSession.id}
                       session={chatSession}
-                      ctx={ctx}
-                      SessionProvider={SessionProvider}
-                      renderSlot={renderSlot}
+                      workspaceOrigin={{
+                        workspace: 'library',
+                        module: 'clip',
+                        label: 'Library · 剪藏',
+                        entityId: basket?.id || '',
+                        entityTitle: basket ? `${basket.items.length} 条片段` : '随手剪藏',
+                      }}
+                      workspaceContext={{
+                        workspace: 'library',
+                        module: 'clip',
+                        entityId: basket?.id || '',
+                        entityTitle: basket?.title || (basket ? `${basket.items.length} 条片段` : '随手剪藏'),
+                        extra: { chatSessionId: resolvedChatId },
+                      }}
                     />
                   ) : (
                     <p className="lw-loading" role="status">
@@ -1160,6 +1180,13 @@ export function ClipView({
                     label: 'Library · 剪藏',
                     entityId: basket?.id || '',
                     entityTitle: basket ? `${basket.items.length} 条片段` : '随手剪藏',
+                  }}
+                  workspaceContext={{
+                    workspace: 'library',
+                    module: 'clip',
+                    entityId: basket?.id || '',
+                    entityTitle: basket?.title || (basket ? `${basket.items.length} 条片段` : '随手剪藏'),
+                    extra: { chatSessionId: resolvedChatId },
                   }}
                   contextStrip={
                     <div className="acw-ctx-row">

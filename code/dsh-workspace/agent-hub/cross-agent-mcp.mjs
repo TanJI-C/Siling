@@ -33,6 +33,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
     name: 'uaw_list_agents',
     description:
       'List connected Unified Agent Workspace providers (codex, antigravity, chatgpt-web), including live availability status, models, and capabilities.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {},
@@ -43,6 +44,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
     name: 'uaw_consult_agent',
     description:
       'Consult another UAW agent provider (antigravity, codex, or chatgpt-web) for prompt optimization, second opinion, code review, or architecture feedback. Passing target_provider: "chatgpt-web" sends the prompt directly through the user\'s open Chrome ChatGPT Web tab via the bidirectional companion extension bridge. Enforces single-hop recursion depth (depth=1) so the target agent cannot recurse. Can optionally attach synced ChatGPT Web conversations as reference context.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -89,6 +91,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
     name: 'uaw_search_chatgpt_sessions',
     description:
       'Search synced ChatGPT Web conversations stored in Unified Agent Workspace by keyword, or list the most recent synced conversations when query is omitted.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -111,6 +114,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
     name: 'uaw_read_chatgpt_session',
     description:
       'Read the Markdown conversation transcript of a synced ChatGPT Web session by conversation ID or sessionKey so you can inspect its refined prompt/plan and continue execution.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -127,6 +131,80 @@ export const TOOL_DEFINITIONS = Object.freeze([
         },
       },
       required: ['session_id'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'uaw_workspace_list',
+    description:
+      'List all active UAW domain workspaces (library, personal, mail) and their native actions/parameter schemas so you can interact directly with the workspace UI instead of only replying in chat.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspace: {
+          type: 'string',
+          description: 'Optional workspace filter ("library", "personal", or "mail").',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'uaw_workspace_context',
+    description:
+      'Fetch live structured workspace context (e.g. current clip basket items, active journal/notes document, paper metadata, meeting transcript stats, daily news report, survey, personal snapshot, or active mail thread).',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspace: {
+          type: 'string',
+          description: 'Target workspace id ("library", "personal", or "mail").',
+        },
+        module: {
+          type: 'string',
+          description: 'Optional workspace module (e.g. "clip", "journal", "notes", "meeting", "paper", "survey", "news", "add", "organize", "catalog", "personal", "mail-thread", "mail-global").',
+        },
+        entity_id: {
+          type: 'string',
+          description: 'Optional active entity ID (basketId, docId, paperId, meetingId, surveyId, threadId, etc.).',
+        },
+        session_id: {
+          type: 'string',
+          description: 'Optional workspace chat session ID.',
+        },
+      },
+      required: ['workspace'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'uaw_workspace_action',
+    description:
+      'Execute a native workspace action (e.g. clip.propose, clip.save_note, notes.create, notes.propose, journal.create, journal.propose, meeting.propose, meeting.update_meta, paper.propose_note, paper.insight, survey.publish, survey.export_note, news.save_to_note, news.add_to_queue, queue.add, personal capture/propose, mail create_draft/propose_triage/extract_to_note) so results sync immediately into the workspace GUI.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspace: {
+          type: 'string',
+          description: 'Target workspace id ("library", "personal", or "mail").',
+        },
+        action: {
+          type: 'string',
+          description: 'Action name listed in workspace context or uaw_workspace_list.',
+        },
+        args: {
+          type: 'object',
+          description: 'JSON argument object for the action.',
+        },
+        session_id: {
+          type: 'string',
+          description: 'Optional workspace chat session ID (from <workspace_context> when available).',
+        },
+      },
+      required: ['workspace', 'action'],
       additionalProperties: false,
     },
   },
@@ -555,6 +633,66 @@ async function executeToolCall(name, args = {}, env = process.env, discoveryOpti
       return { content: [{ type: 'text', text: renderSessionTranscript(session, maxChars) }] }
     }
 
+    case 'uaw_workspace_list': {
+      const data = await companionRequest('/companion/workspaces', { method: 'GET', discoveryOptions }, env)
+      const filter = String(args.workspace || '').trim().toLowerCase()
+      const all = Array.isArray(data.workspaces) ? data.workspaces : []
+      const rows = filter ? all.filter((w) => w.workspace === filter) : all
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ workspaces: rows }, null, 2) }],
+      }
+    }
+
+    case 'uaw_workspace_context': {
+      const workspace = String(args.workspace || '').trim().toLowerCase()
+      if (!workspace) {
+        throw Object.assign(new Error('Missing required parameter: workspace'), { rpcCode: -32602 })
+      }
+      const data = await companionRequest(
+        '/companion/workspaces/context',
+        {
+          method: 'POST',
+          body: {
+            workspace,
+            module: String(args.module || '').trim(),
+            entityId: String(args.entity_id || '').trim(),
+            sessionId: String(args.session_id || '').trim(),
+          },
+          discoveryOptions,
+        },
+        env,
+      )
+      return {
+        content: [{ type: 'text', text: JSON.stringify(data.context ?? null, null, 2) }],
+      }
+    }
+
+    case 'uaw_workspace_action': {
+      const workspace = String(args.workspace || '').trim().toLowerCase()
+      const action = String(args.action || '').trim()
+      if (!workspace || !action) {
+        throw Object.assign(new Error('Missing required parameters: workspace and action'), { rpcCode: -32602 })
+      }
+      const data = await companionRequest(
+        '/companion/workspaces/action',
+        {
+          method: 'POST',
+          body: {
+            workspace,
+            action,
+            args: args.args && typeof args.args === 'object' ? args.args : {},
+            sessionId: String(args.session_id || '').trim(),
+          },
+          timeoutMs: 60_000,
+          discoveryOptions,
+        },
+        env,
+      )
+      return {
+        content: [{ type: 'text', text: JSON.stringify(data.result ?? data, null, 2) }],
+      }
+    }
+
     default:
       throw Object.assign(new Error(`Unknown tool: ${name}`), { rpcCode: -32602 })
   }
@@ -602,7 +740,7 @@ export async function handleJsonRpcMessage(message, options = {}) {
             },
             serverInfo: SERVER_INFO,
             instructions:
-              'Unified Agent Workspace Cross-Agent Bridge. Inspect providers via uaw_list_agents, search/read synced ChatGPT Web conversations via uaw_search_chatgpt_sessions and uaw_read_chatgpt_session, and consult another provider (single-hop max depth 1) via uaw_consult_agent.',
+              'Unified Agent Workspace Cross-Agent & Workspace Bridge. Inspect providers via uaw_list_agents, interact natively with Library / Personal Manager / Mail workspaces via uaw_workspace_list, uaw_workspace_context, and uaw_workspace_action, search/read synced ChatGPT Web conversations via uaw_search_chatgpt_sessions and uaw_read_chatgpt_session, and consult another provider (single-hop max depth 1) via uaw_consult_agent.',
           },
         }
       }
