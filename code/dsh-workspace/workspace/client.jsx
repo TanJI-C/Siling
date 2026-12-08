@@ -19,6 +19,7 @@ import { UnifiedAgentWorkspace } from './uaw-workspace.jsx'
 import { prefetchUawBootstrap } from './uaw-api.mjs'
 import { MailWorkspace } from './mail-workspace.jsx'
 import { prefetchMailBootstrap } from './mail-api.mjs'
+import { applySilingAccent, installSilingFavicon, readSilingAccent } from './siling-brand.jsx'
 import { diffLines } from 'diff'
 
 async function request(session, op, options = {}, signal) {
@@ -726,6 +727,8 @@ const isMailWorkspaceRequest = () => {
 }
 export const inject = ['slots', 'uiWorkspace', 'workspaces', 'layout', 'sessions', 'modelDirectories']
 export function apply(ctx) {
+  applySilingAccent(readSilingAccent())
+  installSilingFavicon()
   const guest = browserId()
   const panel = 'library-workspace'
   const agentsPanel = 'unified-agent-workspace'

@@ -225,7 +225,10 @@ else
   mkdir -p "$CONTENTS_DIR/Resources"
 fi
 
-ICON_GEN_SRC="$CHECKOUT_ROOT/code/dsh-workspace/macos-launcher/Sources/generate_icon.swift"
+ICON_GEN_SRC="$SCRIPT_DIR/Sources/IconGenerator/generate_icon.swift"
+if [[ ! -f "$ICON_GEN_SRC" ]]; then
+  ICON_GEN_SRC="$CHECKOUT_ROOT/code/dsh-workspace/macos-launcher/Sources/generate_icon.swift"
+fi
 if [[ ! -f "$ICON_GEN_SRC" ]]; then
   ICON_GEN_SRC="$SILING_ROOT/code/dsh-workspace/macos-launcher/Sources/generate_icon.swift"
 fi

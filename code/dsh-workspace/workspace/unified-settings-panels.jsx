@@ -15,6 +15,12 @@ import {
   SparkleIcon,
   RuntimeMark,
 } from './uaw-icons.jsx'
+import { applySilingAccent, readSilingAccent, SILING_ACCENT_EVENT } from './siling-brand.jsx'
+
+const ACCENT_OPTIONS = [
+  { id: 'crimson', label: '司灵绯红（默认）', desc: 'Logo 同源 #E02424 点缀 · 45° 菱钻呼吸' },
+  { id: 'blue', label: '原生科技蓝', desc: '恢复 DeepSeek Harness 默认强调色' },
+]
 
 const THEME_OPTIONS = [
   { id: 'light', label: '浅色', desc: '明亮清晰的工作台配色' },
@@ -84,6 +90,17 @@ export function AppearanceSection({
   const preference = themeState?.preference || 'system'
   const fontSizes = themeState?.fontSizes || {}
   const canTheme = Boolean(onThemeChange)
+  const [accent, setAccent] = useState(() => readSilingAccent())
+
+  useEffect(() => {
+    const onAccent = (e) => {
+      const next = e?.detail?.accent
+      if (next) setAccent(next)
+      else setAccent(readSilingAccent())
+    }
+    window.addEventListener(SILING_ACCENT_EVENT, onAccent)
+    return () => window.removeEventListener(SILING_ACCENT_EVENT, onAccent)
+  }, [])
 
   const dockActive = Boolean(clipperStatus?.running && clipperStatus?.dockVisible)
   const dockDesired = Boolean(clipperStatus?.config?.showFloatingDock)
@@ -220,6 +237,37 @@ export function AppearanceSection({
               </button>
             )
           })}
+        </div>
+
+        <div className="siling-accent-block">
+          <div className="siling-accent-head">
+            <strong>主题点缀色</strong>
+            <small>与 Siling 图标保持同源视觉语言</small>
+          </div>
+          <div className="siling-accent-grid" role="group" aria-label="主题点缀色">
+            {ACCENT_OPTIONS.map((opt) => {
+              const active = accent === opt.id
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={active}
+                  data-settings-accent={opt.id}
+                  className={'siling-accent-card' + (active ? ' is-active' : '')}
+                  onClick={() => setAccent(applySilingAccent(opt.id))}
+                >
+                  <span className={`siling-accent-dot is-${opt.id}`} aria-hidden="true" />
+                  <span className="siling-accent-copy">
+                    <strong>
+                      {opt.label}
+                      {active && <CheckIcon size={12} strokeWidth={2.5} />}
+                    </strong>
+                    <small>{opt.desc}</small>
+                  </span>
+                </button>
+              )
+            })}
+          </div>
         </div>
 
         {onFontSizeChange && (

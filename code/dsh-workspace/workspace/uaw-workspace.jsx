@@ -12,6 +12,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { WorkspaceSwitcher, WorkspaceSettingsButton, openWorkspaceSettings } from './workbench.jsx'
+import { SilingMark } from './siling-brand.jsx'
 import {
   applyLiveEventToSession,
   formatTokens,
@@ -1572,7 +1573,11 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
             <div className="uaw-hero">
               <div className="uaw-hero-inner">
                 <div className="uaw-hero-heading">
-                  <RuntimeMark providerId={launchProviderId} size={30} className="uaw-hero-mark" />
+                  {launchProviderId === 'dsh' ? (
+                    <SilingMark size={30} className="uaw-hero-mark is-siling" />
+                  ) : (
+                    <RuntimeMark providerId={launchProviderId} size={30} className="uaw-hero-mark" />
+                  )}
                   <h1 className="uaw-hero-title">{activeProviderMeta?.name || 'Unified Agent'}</h1>
                   <span className="uaw-hero-badge">{heroBadgeText}</span>
                 </div>
