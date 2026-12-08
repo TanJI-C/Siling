@@ -11,6 +11,7 @@ import {
   registerClipperControl,
   sanitizeClipperPatch,
 } from '../workspace/clipper-control.mjs'
+import { AgentDesktopNotifier } from '../agent-hub/desktop-bridge.mjs'
 
 async function startMockBridge(handlers = {}) {
   const token = 'test-bridge-token-abc'
@@ -443,6 +444,175 @@ test('DesktopAssistantController detects stale installed and running bundles via
     assert.equal(stFresh.runningOutdated, false)
     assert.equal(stFresh.needsRebuild, false)
     assert.equal(stFresh.outdatedReason, '')
+  } finally {
+    await bridge.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('sanitizeClipperPatch and DesktopAssistantController support Codex V2 pet settings, discovery, and reactions', async () => {
+  const clean = sanitizeClipperPatch({
+    petEnabled: true,
+    petId: 'yuezheng-ling',
+    petSize: 'large',
+    petFollowCursor: false,
+    petRoamEnabled: true,
+    evil: 123,
+  })
+  assert.deepEqual(clean, {
+    petEnabled: true,
+    petId: 'yuezheng-ling',
+    petSize: 'large',
+    petFollowCursor: false,
+    petRoamEnabled: true,
+  })
+  assert.deepEqual(sanitizeClipperPatch({ petSize: 'giant' }), {})
+
+  const dir = await mkdtemp(join(tmpdir(), 'clipper-pet-'))
+  try {
+    // Seed a custom Codex pet in ~/.codex/pets/demo-fox and a bundled pet in Resources/pets/yuezheng-ling
+    const codexPetDir = join(dir, '.codex/pets/demo-fox')
+    await mkdir(codexPetDir, { recursive: true })
+    await writeFile(
+      join(codexPetDir, 'pet.json'),
+      JSON.stringify({
+        id: 'demo-fox',
+        displayName: 'Demo Fox',
+        description: 'A custom Codex pet',
+        spriteVersionNumber: 2,
+        spritesheetPath: 'spritesheet.webp',
+      }),
+      'utf8',
+    )
+    await writeFile(join(codexPetDir, 'spritesheet.webp'), Buffer.from('RIFF....WEBP'))
+
+    const bundledPetDir = join(dir, 'code/mac-clipper/Resources/pets/yuezheng-ling')
+    await mkdir(bundledPetDir, { recursive: true })
+    await writeFile(join(dir, 'code/mac-clipper/build_app.sh'), '#!/bin/sh\n', 'utf8')
+    await writeFile(
+      join(bundledPetDir, 'pet.json'),
+      JSON.stringify({
+        id: 'yuezheng-ling',
+        displayName: '乐正绫',
+        spriteVersionNumber: 2,
+        spritesheetPath: 'spritesheet.webp',
+      }),
+      'utf8',
+    )
+    await writeFile(join(bundledPetDir, 'spritesheet.webp'), Buffer.from('RIFF....WEBP2'))
+
+    const fpBefore = await computeMacClipperSourceFingerprint(join(dir, 'code/mac-clipper'))
+    await writeFile(join(bundledPetDir, 'spritesheet.webp'), Buffer.from('RIFF....WEBP3'))
+    const fpAfter = await computeMacClipperSourceFingerprint(join(dir, 'code/mac-clipper'))
+    assert.notEqual(fpBefore, fpAfter, 'Resources asset changes must invalidate source fingerprint')
+
+    const ctrl = new DesktopAssistantController(dir, {
+      platform: 'darwin',
+      checkoutRoot: dir,
+      homeDir: dir,
+      configFile: join(dir, '.library-quick-clip.json'),
+      bridgeFile: join(dir, 'missing-bridge.json'),
+    })
+    const st = await ctrl.status()
+    assert.equal(st.config.petEnabled, true)
+    assert.equal(st.config.petId, 'yuezheng-ling')
+    assert.equal(st.config.petSize, 'medium')
+    assert.ok(st.availablePets.some((p) => p.id === 'demo-fox' && p.source === 'codex'))
+    assert.ok(st.availablePets.some((p) => p.id === 'yuezheng-ling' && p.source === 'bundled'))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('AgentDesktopNotifier bridges running, waiting, review, and failed AgentHub states to POST /agent/status', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-pet-bridge-'))
+  const received = []
+  const bridge = await startMockBridge({
+    'POST /agent/status': (body) => {
+      received.push(body)
+      return { ok: true, state: body.state }
+    },
+  })
+
+  try {
+    const bridgeFile = join(dir, 'data/runtime/meetings/recorder-bridge.json')
+    await mkdir(join(dir, 'data/runtime/meetings'), { recursive: true })
+    await writeFile(bridgeFile, JSON.stringify({ pid: process.pid, port: bridge.port, token: bridge.token }))
+
+    // Minimal in-memory AgentHub mock
+    const listeners = new Set()
+    const fakeHub = {
+      disposed: false,
+      activeRuns: new Map(),
+      pendingRequests: new Map(),
+      subscribe(fn) {
+        listeners.add(fn)
+        return () => listeners.delete(fn)
+      },
+      emit(type, payload) {
+        for (const fn of listeners) fn({ type, payload })
+      },
+    }
+
+    const notifier = new AgentDesktopNotifier({
+      libraryRoot: dir,
+      platform: 'darwin',
+      bridgeFile,
+      debounceMs: 0,
+    })
+    notifier.attach(fakeHub)
+
+    // 1. Turn started -> running
+    fakeHub.activeRuns.set('codex:local:s1', {
+      sessionKey: 'codex:local:s1',
+      providerId: 'codex',
+      status: 'running',
+    })
+    fakeHub.emit('session.event', {
+      sessionKey: 'codex:local:s1',
+      providerId: 'codex',
+      event: { type: 'turn.started' },
+    })
+    await notifier.flush()
+    assert.equal(received.at(-1)?.state, 'running')
+    assert.equal(received.at(-1)?.label, 'Codex 工作中…')
+
+    // 2. Approval requested -> waiting overrides running
+    fakeHub.pendingRequests.set('req-1', {
+      requestId: 'req-1',
+      sessionKey: 'codex:local:s1',
+      providerId: 'codex',
+      kind: 'approval',
+      title: 'Run tests',
+    })
+    fakeHub.emit('interaction.requested', { request: { requestId: 'req-1' } })
+    await notifier.flush()
+    assert.equal(received.at(-1)?.state, 'waiting')
+    assert.equal(received.at(-1)?.label, 'Codex 待审批')
+
+    // 3. Turn completed -> review
+    fakeHub.pendingRequests.clear()
+    fakeHub.activeRuns.clear()
+    fakeHub.emit('session.event', {
+      sessionKey: 'codex:local:s1',
+      providerId: 'codex',
+      event: { type: 'turn.completed', status: 'completed' },
+    })
+    await notifier.flush()
+    assert.equal(received.at(-1)?.state, 'review')
+    assert.equal(notifier.getSnapshot().state, 'review')
+
+    // 4. Turn failed -> failed
+    fakeHub.emit('session.event', {
+      sessionKey: 'dsh:local:s2',
+      providerId: 'dsh',
+      event: { type: 'turn.completed', status: 'failed', error: 'boom' },
+    })
+    await notifier.flush()
+    assert.equal(received.at(-1)?.state, 'failed')
+    assert.equal(received.at(-1)?.label, 'DSH 任务出错')
+
+    notifier.dispose()
   } finally {
     await bridge.close()
     await rm(dir, { recursive: true, force: true })

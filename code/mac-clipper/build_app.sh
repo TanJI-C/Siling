@@ -55,6 +55,9 @@ compute_source_fingerprint() {
       if [[ -d "Sources" ]]; then
         find Sources -type f -name '*.swift' | sed 's|^\./||'
       fi
+      if [[ -d "Resources" ]]; then
+        find Resources -type f \( -name '*.json' -o -name '*.webp' -o -name '*.png' \) | sed 's|^\./||'
+      fi
     } | LC_ALL=C sort
   )"
   if [[ -z "$rel_list" ]]; then
@@ -119,6 +122,7 @@ CORE_SOURCES=(
   "$SCRIPT_DIR/Sources/QuickClipCore/DshClient.swift"
   "$SCRIPT_DIR/Sources/QuickClipCore/MeetingRecorder.swift"
   "$SCRIPT_DIR/Sources/QuickClipCore/RecorderBridgeServer.swift"
+  "$SCRIPT_DIR/Sources/QuickClipCore/PetSpriteEngine.swift"
 )
 
 APP_SOURCES=(
@@ -126,6 +130,7 @@ APP_SOURCES=(
   "$SCRIPT_DIR/Sources/QuickClipApp/ToastHUD.swift"
   "$SCRIPT_DIR/Sources/QuickClipApp/FloatingPanel.swift"
   "$SCRIPT_DIR/Sources/QuickClipApp/QuickChatPanel.swift"
+  "$SCRIPT_DIR/Sources/QuickClipApp/PetSpriteView.swift"
   "$SCRIPT_DIR/Sources/QuickClipApp/FloatingDock.swift"
   "$SCRIPT_DIR/Sources/QuickClipApp/AppDelegate.swift"
   "$SCRIPT_DIR/Sources/QuickClipApp/main.swift"
@@ -162,9 +167,17 @@ swiftc \
   -framework AVFoundation \
   -framework CoreAudio \
   -framework AudioToolbox \
+  -framework ImageIO \
   -o "$MACOS_DIR/${APP_NAME}"
 
 chmod +x "$MACOS_DIR/${APP_NAME}"
+
+if [[ -d "$SCRIPT_DIR/Resources" ]]; then
+  echo "==> Bundling Resources (pets & assets)..."
+  rm -rf "$CONTENTS_DIR/Resources"
+  mkdir -p "$CONTENTS_DIR/Resources"
+  ditto "$SCRIPT_DIR/Resources" "$CONTENTS_DIR/Resources"
+fi
 
 echo "==> Writing Info.plist..."
 cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'

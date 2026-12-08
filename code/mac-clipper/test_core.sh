@@ -49,6 +49,7 @@ CORE_SOURCES=(
   "$SCRIPT_DIR/Sources/QuickClipCore/DshClient.swift"
   "$SCRIPT_DIR/Sources/QuickClipCore/MeetingRecorder.swift"
   "$SCRIPT_DIR/Sources/QuickClipCore/RecorderBridgeServer.swift"
+  "$SCRIPT_DIR/Sources/QuickClipCore/PetSpriteEngine.swift"
 )
 
 swiftc \
@@ -76,6 +77,7 @@ swiftc \
   -framework AVFoundation \
   -framework CoreAudio \
   -framework AudioToolbox \
+  -framework ImageIO \
   -o "$OUT_DIR/QuickClipCoreTests"
 
 "$OUT_DIR/QuickClipCoreTests"

@@ -33,6 +33,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var statusInfoItem: NSMenuItem!
     private var dockToggleItem: NSMenuItem!
+    private var petEnabledMenuItem: NSMenuItem!
+    private var petFollowCursorMenuItem: NSMenuItem!
+    private var petRoamMenuItem: NSMenuItem!
     private var recordMenuItem: NSMenuItem!
     private var mailMenuItem: NSMenuItem!
     private var mailNotifyMenuItem: NSMenuItem!
@@ -93,8 +96,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         )
 
+        let initialPetPref = currentPetPreferenceFromConfig()
+        let initialPets = discoverPetCatalog()
         dockController = FloatingDockController(
             initialSnapshot: recorder.snapshot(),
+            petPreference: initialPetPref,
+            petCatalog: initialPets,
             callbacks: FloatingDockController.Callbacks(
                 onStartRecording: { [weak self] mode in self?.startRecordingFromDock(mode: mode) },
                 onPauseToggle: { [weak self] in self?.togglePauseRecording() },
@@ -109,6 +116,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 onOpenMail: { [weak self] threadId in self?.summonMailWorkspace(threadId: threadId) },
                 onRequestMailPreview: { [weak self] in self?.showLatestUnreadPreviewFromDock() },
                 onMarkMailRead: { [weak self] notice in self?.markMailReadFromDock(notice) },
+                onOpenAgentSession: { [weak self] sessionKey in self?.summonAgentsWorkspace(sessionKey: sessionKey) },
+                onPetPreferenceChanged: { [weak self] pref in self?.applyPetPreferenceFromDock(pref) },
+                onOpenCustomPetsFolder: { [weak self] in self?.openCustomPetsFolder() },
                 onHideDock: { [weak self] in self?.toggleFloatingDockAction() }
             )
         )
@@ -146,6 +156,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.toast.show("已同步 \(flushed) 条离线剪藏片段")
                 }
                 await self.refreshMailBadgeFromServer()
+                await self.refreshAgentActivityFromServer()
             }
         }
     }
@@ -237,6 +248,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 onMailNotify: { [weak self] payload in
                     guard let self else { return ["ok": false] }
                     return self.handleMailNotifyOnMain(payload)
+                },
+                onAgentStatus: { [weak self] payload in
+                    guard let self else { return ["ok": false] }
+                    return self.handleAgentStatusOnMain(payload)
                 }
             )
         )
@@ -290,12 +305,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 "autoLaunchOnWorkspaceStart": config.autoLaunchOnWorkspaceStart,
                 "mailNotificationsEnabled": config.mailNotificationsEnabled,
                 "mailUnreadCount": mailUnreadCount,
+                "petEnabled": config.petEnabled,
+                "petId": config.petId,
+                "petSize": config.petSize,
+                "petFollowCursor": config.petFollowCursor,
+                "petRoamEnabled": config.petRoamEnabled,
+                "availablePets": dockController.availablePets.map { $0.toSummaryDict() },
+                "activePet": dockController.activePet?.toSummaryDict() ?? [:],
+                "agentState": dockController.currentAgentActivity.state,
+                "agentLabel": dockController.currentAgentActivity.label,
                 "panelVisible": panelController.isVisible,
                 "accessibilityTrusted": AXIsProcessTrusted(),
                 "hotkeyStatus": hotKeyManager.statusDescription,
                 "recordingState": rec.state.rawValue,
                 "recordingMode": rec.mode.rawValue,
             ]
+        }
+    }
+
+    private func discoverPetCatalog() -> [PetPackage] {
+        PetCatalog.discoverPets(
+            searchRoots: PetCatalog.defaultSearchRoots(
+                bundleResourceURL: Bundle.main.resourceURL,
+                workspaceCheckout: config.workspaceCheckout
+            )
+        )
+    }
+
+    private func currentPetPreferenceFromConfig() -> FloatingDockController.PetPreference {
+        FloatingDockController.PetPreference(
+            enabled: config.petEnabled,
+            petId: config.petId,
+            size: PetSizePreset.parse(config.petSize),
+            followCursor: config.petFollowCursor,
+            roamEnabled: config.petRoamEnabled
+        )
+    }
+
+    private func applyPetPreferenceFromDock(_ pref: FloatingDockController.PetPreference) {
+        config.petEnabled = pref.enabled
+        config.petId = pref.petId
+        config.petSize = pref.size.rawValue
+        config.petFollowCursor = pref.followCursor
+        config.petRoamEnabled = pref.roamEnabled
+        persistConfig()
+    }
+
+    private func openCustomPetsFolder() {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".library-pets", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(dir)
+    }
+
+    private func handleAgentStatusOnMain(_ payload: [String: Any]) -> [String: Any] {
+        runOnMain {
+            let activity = PetAgentActivity.fromDictionary(payload)
+            dockController.updateAgentActivity(activity)
+            return [
+                "ok": true,
+                "state": activity.state,
+                "petEnabled": config.petEnabled,
+            ]
+        }
+    }
+
+    private func refreshAgentActivityFromServer() async {
+        guard let activity = try? await client.fetchAgentActivitySummary() else { return }
+        await MainActor.run {
+            self.dockController.updateAgentActivity(activity)
         }
     }
 
@@ -337,6 +415,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if !mailNotify {
                     dockController.dismissMailAlert()
                 }
+            }
+            var petChanged = false
+            if let petOn = patch["petEnabled"] as? Bool {
+                config.petEnabled = petOn
+                petChanged = true
+            }
+            if let petId = patch["petId"] as? String {
+                let clean = petId.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty {
+                    config.petId = clean
+                    petChanged = true
+                }
+            }
+            if let petSize = patch["petSize"] as? String, ["small", "medium", "large"].contains(petSize) {
+                config.petSize = petSize
+                petChanged = true
+            }
+            if let followCursor = patch["petFollowCursor"] as? Bool {
+                config.petFollowCursor = followCursor
+                petChanged = true
+            }
+            if let roam = patch["petRoamEnabled"] as? Bool {
+                config.petRoamEnabled = roam
+                petChanged = true
+            }
+            if petChanged {
+                let catalog = discoverPetCatalog()
+                dockController.updatePetPreference(currentPetPreferenceFromConfig(), catalog: catalog)
             }
             persistConfig()
             refreshMenuStates()
@@ -384,6 +490,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 } else {
                     toast.show("✉ 新邮件（\(sample.accountName)）：\(sample.sender) — \(sample.subject)", duration: 4.0)
                 }
+                return assistantStatusDictOnMain()
+            case "petReaction":
+                let raw = (payload["reaction"] as? String ?? "waving").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let state = PetAnimationState(rawValue: raw) ?? .waving
+                let cycles = (state == .running || state == .waiting || state == .review) ? 3 : 2
+                let statusText: String
+                let statusTone: PetStatusTone
+                switch state {
+                case .running: statusText = "预览：工作中…"; statusTone = .running
+                case .waiting: statusText = "预览：等待确认"; statusTone = .waiting
+                case .review: statusText = "预览：待查看"; statusTone = .review
+                case .failed: statusText = "预览：出错提示"; statusTone = .failed
+                default: statusText = ""; statusTone = .neutral
+                }
+                if !dockController.isVisible {
+                    dockController.show()
+                }
+                dockController.triggerPetReaction(state, cycles: cycles, statusText: statusText, statusTone: statusTone)
+                return assistantStatusDictOnMain()
+            case "refreshPets":
+                let catalog = discoverPetCatalog()
+                dockController.updatePetPreference(currentPetPreferenceFromConfig(), catalog: catalog)
+                return assistantStatusDictOnMain()
+            case "openPetsFolder":
+                openCustomPetsFolder()
                 return assistantStatusDictOnMain()
             case "quit":
                 let force = payload["force"] as? Bool ?? false
@@ -606,6 +737,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
                     if nextUnread == 0 || res.badge.latestUnread == nil {
                         self.dockController.dismissMailAlert()
+                        self.dockController.triggerPetReaction(.jumping)
                         self.toast.show("✓ 已设为已读", duration: 2.0)
                     } else if let nextMail = res.badge.latestUnread, (notice.isManualPreview || notice.newCount > 1) {
                         let nextNotice = self.makeMailNotice(
@@ -628,6 +760,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 await MainActor.run {
                     self.isMarkingMailRead = false
                     self.dockController.setMailMarkReadBusy(false)
+                    self.dockController.triggerPetReaction(.failed)
                     self.toast.show("设为已读失败：\(error.localizedDescription)", duration: 3.2)
                 }
             }
@@ -686,6 +819,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             } catch {
                 await MainActor.run {
+                    self.dockController.triggerPetReaction(.failed)
                     self.toast.show("无法开始录音：\(error.localizedDescription)", duration: 3.6)
                 }
             }
@@ -845,9 +979,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
-        dockToggleItem = NSMenuItem(title: "显示桌面悬浮栏（录音 + 划词）", action: #selector(toggleFloatingDockAction), keyEquivalent: "")
+        dockToggleItem = NSMenuItem(title: "显示桌面悬浮栏（宠物 + 录音 + 划词）", action: #selector(toggleFloatingDockAction), keyEquivalent: "")
         dockToggleItem.target = self
         menu.addItem(dockToggleItem)
+
+        let petSubmenu = NSMenu(title: "桌面宠物")
+        petEnabledMenuItem = NSMenuItem(title: "启用桌面宠物（乐正绫 / Codex 规范）", action: #selector(togglePetEnabledFromMenu), keyEquivalent: "")
+        petEnabledMenuItem.target = self
+        petSubmenu.addItem(petEnabledMenuItem)
+
+        petFollowCursorMenuItem = NSMenuItem(title: "视线跟随鼠标（16 方向）", action: #selector(togglePetFollowCursorFromMenu), keyEquivalent: "")
+        petFollowCursorMenuItem.target = self
+        petSubmenu.addItem(petFollowCursorMenuItem)
+
+        petRoamMenuItem = NSMenuItem(title: "桌面自由巡逻", action: #selector(togglePetRoamFromMenu), keyEquivalent: "")
+        petRoamMenuItem.target = self
+        petSubmenu.addItem(petRoamMenuItem)
+
+        petSubmenu.addItem(.separator())
+        let waveItem = NSMenuItem(title: "挥手打招呼", action: #selector(triggerPetWaveFromMenu), keyEquivalent: "")
+        waveItem.target = self
+        petSubmenu.addItem(waveItem)
+        let jumpItem = NSMenuItem(title: "开心跳一下", action: #selector(triggerPetJumpFromMenu), keyEquivalent: "")
+        jumpItem.target = self
+        petSubmenu.addItem(jumpItem)
+        let openPetsDirItem = NSMenuItem(title: "打开自定义宠物目录（~/.library-pets）…", action: #selector(openCustomPetsFolderFromMenu), keyEquivalent: "")
+        openPetsDirItem.target = self
+        petSubmenu.addItem(openPetsDirItem)
+
+        let petRootItem = NSMenuItem(title: "桌面宠物", action: nil, keyEquivalent: "")
+        petRootItem.submenu = petSubmenu
+        menu.addItem(petRootItem)
 
         recordMenuItem = NSMenuItem(title: "开始会议双轨录音", action: #selector(toggleRecordMenuAction), keyEquivalent: "")
         recordMenuItem.target = self
@@ -984,6 +1146,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ? "● 正在会议录音 · 127.0.0.1:\(config.port)"
             : "已绑定 127.0.0.1:\(config.port) · \(modeDesc)"
         dockToggleItem.state = dockController.isVisible ? .on : .off
+        petEnabledMenuItem?.state = config.petEnabled ? .on : .off
+        petFollowCursorMenuItem?.state = config.petFollowCursor ? .on : .off
+        petRoamMenuItem?.state = config.petRoamEnabled ? .on : .off
         recordMenuItem.title = isRec ? "■ 停止当前会议录音" : "● 开始会议双轨录音"
         mailMenuItem?.title = mailUnreadCount > 0 ? "打开工作台 · 邮件（\(mailUnreadCount) 封未读）" : "打开工作台 · 邮件"
         openWebModeItem.state = config.openMode == "web" ? .on : .off
@@ -1204,6 +1369,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     return
                 }
                 await MainActor.run {
+                    self.dockController.triggerPetReaction(.failed)
                     self.toast.show("文档剪藏失败：\(apiMsg)", duration: 2.8)
                 }
             } catch {
@@ -1459,6 +1625,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             config.showFloatingDock = true
         }
         persistConfig()
+    }
+
+    @objc private func togglePetEnabledFromMenu() {
+        config.petEnabled.toggle()
+        dockController.updatePetPreference(currentPetPreferenceFromConfig(), catalog: discoverPetCatalog())
+        persistConfig()
+        toast.show(config.petEnabled ? "✓ 已开启桌面宠物" : "已切换为极简悬浮胶囊")
+    }
+
+    @objc private func togglePetFollowCursorFromMenu() {
+        config.petFollowCursor.toggle()
+        dockController.updatePetPreference(currentPetPreferenceFromConfig())
+        persistConfig()
+    }
+
+    @objc private func togglePetRoamFromMenu() {
+        config.petRoamEnabled.toggle()
+        dockController.updatePetPreference(currentPetPreferenceFromConfig())
+        persistConfig()
+    }
+
+    @objc private func triggerPetWaveFromMenu() {
+        dockController.triggerPetReaction(.waving, cycles: 2)
+    }
+
+    @objc private func triggerPetJumpFromMenu() {
+        dockController.triggerPetReaction(.jumping, cycles: 2)
+    }
+
+    @objc private func openCustomPetsFolderFromMenu() {
+        openCustomPetsFolder()
     }
 
     @objc private func toggleRecordMenuAction() {

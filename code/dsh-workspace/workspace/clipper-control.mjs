@@ -19,6 +19,11 @@ export const DEFAULT_CLIPPER_CONFIG = Object.freeze({
   autoLaunchOnWorkspaceStart: true,
   mailNotificationsEnabled: true,
   doubleTapThresholdMs: 420,
+  petEnabled: true,
+  petId: 'yuezheng-ling',
+  petSize: 'medium',
+  petFollowCursor: true,
+  petRoamEnabled: false,
 })
 
 const ALLOWED_ACTIONS = new Set([
@@ -27,7 +32,12 @@ const ALLOWED_ACTIONS = new Set([
   'openAccessibilitySettings',
   'openAudioSettings',
   'testMailNotice',
+  'petReaction',
+  'refreshPets',
+  'openPetsFolder',
 ])
+
+const ALLOWED_PET_SIZES = new Set(['small', 'medium', 'large'])
 
 async function pathExists(p) {
   if (!p) return false
@@ -66,7 +76,7 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms))
 }
 
-async function collectSwiftRelPaths(rootDir, relPrefix = '') {
+async function collectMatchingRelPaths(rootDir, relPrefix = '', matcher = () => false) {
   const fullDir = relPrefix ? join(rootDir, relPrefix) : rootDir
   let entries
   try {
@@ -78,9 +88,47 @@ async function collectSwiftRelPaths(rootDir, relPrefix = '') {
   for (const entry of entries) {
     const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name
     if (entry.isDirectory()) {
-      out.push(...(await collectSwiftRelPaths(rootDir, rel)))
-    } else if (entry.isFile() && entry.name.endsWith('.swift')) {
+      out.push(...(await collectMatchingRelPaths(rootDir, rel, matcher)))
+    } else if (entry.isFile() && matcher(entry.name)) {
       out.push(rel)
+    }
+  }
+  return out
+}
+
+async function discoverLocalPets(roots = []) {
+  const seen = new Set()
+  const out = []
+  for (const { dir, source } of roots) {
+    if (!dir) continue
+    let entries
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith('.')) continue
+      const petDir = join(dir, entry.name)
+      const manifest = await readJsonOrNull(join(petDir, 'pet.json'))
+      if (!manifest || typeof manifest !== 'object') continue
+      const id = String(manifest.id || '').trim()
+      if (!id || seen.has(id)) continue
+      const sheetRel = String(manifest.spritesheetPath || 'spritesheet.webp').trim()
+      const sheetAbs = resolve(petDir, sheetRel)
+      if (!sheetAbs.startsWith(resolve(petDir) + '/')) continue
+      if (!(await pathExists(sheetAbs))) continue
+      seen.add(id)
+      const version = Number(manifest.spriteVersionNumber) || 1
+      out.push({
+        id,
+        displayName: String(manifest.displayName || id).trim() || id,
+        description: String(manifest.description || '').trim(),
+        spriteVersionNumber: version,
+        supportsLookDirections: version >= 2,
+        source,
+      })
     }
   }
   return out
@@ -92,7 +140,14 @@ export async function computeMacClipperSourceFingerprint(clipperDir) {
   if (await pathExists(join(clipperDir, 'build_app.sh'))) {
     relFiles.push('build_app.sh')
   }
-  relFiles.push(...(await collectSwiftRelPaths(clipperDir, 'Sources')))
+  relFiles.push(...(await collectMatchingRelPaths(clipperDir, 'Sources', (name) => name.endsWith('.swift'))))
+  relFiles.push(
+    ...(await collectMatchingRelPaths(
+      clipperDir,
+      'Resources',
+      (name) => name.endsWith('.json') || name.endsWith('.webp') || name.endsWith('.png'),
+    )),
+  )
   if (relFiles.length === 0) return ''
 
   relFiles.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
@@ -147,6 +202,22 @@ export function sanitizeClipperPatch(raw = {}) {
   }
   if (typeof src.mailNotificationsEnabled === 'boolean') {
     out.mailNotificationsEnabled = src.mailNotificationsEnabled
+  }
+  if (typeof src.petEnabled === 'boolean') {
+    out.petEnabled = src.petEnabled
+  }
+  if (typeof src.petId === 'string') {
+    const cleanId = src.petId.trim()
+    if (cleanId && cleanId.length <= 80) out.petId = cleanId
+  }
+  if (typeof src.petSize === 'string' && ALLOWED_PET_SIZES.has(src.petSize)) {
+    out.petSize = src.petSize
+  }
+  if (typeof src.petFollowCursor === 'boolean') {
+    out.petFollowCursor = src.petFollowCursor
+  }
+  if (typeof src.petRoamEnabled === 'boolean') {
+    out.petRoamEnabled = src.petRoamEnabled
   }
   return out
 }
@@ -263,6 +334,11 @@ export class DesktopAssistantController {
       mailNotificationsEnabled:
         typeof raw.mailNotificationsEnabled === 'boolean' ? raw.mailNotificationsEnabled : true,
       doubleTapThresholdMs: Number(raw.doubleTapThresholdMs) > 0 ? Number(raw.doubleTapThresholdMs) : 420,
+      petEnabled: typeof raw.petEnabled === 'boolean' ? raw.petEnabled : true,
+      petId: typeof raw.petId === 'string' && raw.petId.trim() ? raw.petId.trim() : 'yuezheng-ling',
+      petSize: ALLOWED_PET_SIZES.has(raw.petSize) ? raw.petSize : 'medium',
+      petFollowCursor: typeof raw.petFollowCursor === 'boolean' ? raw.petFollowCursor : true,
+      petRoamEnabled: typeof raw.petRoamEnabled === 'boolean' ? raw.petRoamEnabled : false,
     }
   }
 
@@ -406,7 +482,41 @@ export class DesktopAssistantController {
         bridge.supportsLiveControl && typeof live?.mailNotificationsEnabled === 'boolean'
           ? live.mailNotificationsEnabled
           : saved.mailNotificationsEnabled,
+      petEnabled:
+        bridge.supportsLiveControl && typeof live?.petEnabled === 'boolean'
+          ? live.petEnabled
+          : saved.petEnabled,
+      petId:
+        bridge.supportsLiveControl && typeof live?.petId === 'string' && live.petId.trim()
+          ? live.petId.trim()
+          : saved.petId,
+      petSize:
+        bridge.supportsLiveControl && ALLOWED_PET_SIZES.has(live?.petSize)
+          ? live.petSize
+          : saved.petSize,
+      petFollowCursor:
+        bridge.supportsLiveControl && typeof live?.petFollowCursor === 'boolean'
+          ? live.petFollowCursor
+          : saved.petFollowCursor,
+      petRoamEnabled:
+        bridge.supportsLiveControl && typeof live?.petRoamEnabled === 'boolean'
+          ? live.petRoamEnabled
+          : saved.petRoamEnabled,
     }
+
+    const availablePets =
+      Array.isArray(live?.availablePets) && live.availablePets.length > 0
+        ? live.availablePets
+        : await discoverLocalPets([
+            { dir: join(this.homeDir, '.library-pets'), source: 'userLibrary' },
+            { dir: join(this.homeDir, '.codex/pets'), source: 'codex' },
+            ...(appPath ? [{ dir: join(appPath, 'Contents/Resources/pets'), source: 'bundled' }] : []),
+            ...(clipperDir ? [{ dir: join(clipperDir, 'Resources/pets'), source: 'bundled' }] : []),
+          ])
+    const activePet =
+      live?.activePet && typeof live.activePet === 'object' && live.activePet.id
+        ? live.activePet
+        : availablePets.find((p) => p.id === config.petId) || availablePets[0] || null
 
     return {
       supported,
@@ -437,6 +547,10 @@ export class DesktopAssistantController {
         typeof live?.accessibilityTrusted === 'boolean' ? live.accessibilityTrusted : null,
       hotkeyStatus: typeof live?.hotkeyStatus === 'string' ? live.hotkeyStatus : '',
       recordingState: live?.recordingState || bridge.legacyStatus?.state || 'idle',
+      agentState: typeof live?.agentState === 'string' ? live.agentState : 'idle',
+      agentLabel: typeof live?.agentLabel === 'string' ? live.agentLabel : '',
+      availablePets,
+      activePet,
       config,
       configPath: this.configFile,
       building: Boolean(this.buildPromise),
@@ -601,6 +715,15 @@ export class DesktopAssistantController {
         ['x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'],
         { timeout: 5000 },
       )
+      return this.status()
+    }
+    if (action === 'openPetsFolder' && (!current.running || !current.supportsLiveControl)) {
+      const petsDir = join(this.homeDir, '.library-pets')
+      await mkdir(petsDir, { recursive: true })
+      await this.execFileImpl('/usr/bin/open', [petsDir], { timeout: 5000 })
+      return this.status()
+    }
+    if (action === 'refreshPets' && (!current.running || !current.supportsLiveControl)) {
       return this.status()
     }
 

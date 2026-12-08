@@ -398,6 +398,154 @@ export function DesktopAssistantPanel({
         </div>
       </section>
 
+      {/* Desktop Companion Pet (Codex V2 Spec) */}
+      <section className="uaw-settings-card" data-clipper-pet-section>
+        <div className="uaw-settings-card-head">
+          <div className="uaw-settings-sec-header">
+            <div className="uaw-settings-sec-row">
+              <strong>桌面伙伴宠物（参考 Codex Pets V2）</strong>
+              <span className={'uaw-settings-pill' + (cfg.petEnabled !== false ? ' is-accent' : '')}>
+                {cfg.petEnabled !== false
+                  ? st.activePet?.displayName || cfg.petId || '乐正绫'
+                  : '极简胶囊模式'}
+              </span>
+            </div>
+            <p>
+              透明无边框桌面伙伴，支持 Codex V2 16 方向视线跟踪、拖动奔跑、Agent 运行/待审批/待查看/出错实时联动，并自动识别{' '}
+              <code>~/.library-pets</code> 与 <code>~/.codex/pets</code> 自定义宠物包。
+            </p>
+          </div>
+          <div className="uaw-clipper-quick-actions">
+            <button
+              type="button"
+              className="uaw-mini-btn"
+              disabled={busy}
+              onClick={() => onAction?.('refreshPets')}
+            >
+              <RefreshIcon size={12} />
+              <span>刷新宠物</span>
+            </button>
+            <button
+              type="button"
+              className="uaw-mini-btn"
+              disabled={busy}
+              onClick={() => onAction?.('openPetsFolder')}
+            >
+              打开宠物目录 ↗
+            </button>
+          </div>
+        </div>
+
+        <div className="uaw-switch-list">
+          <SwitchControl
+            label="启用桌面宠物形象（默认：乐正绫）"
+            desc="开启后悬浮栏收起时仅保留干净的透明桌面伙伴，悬停浮现轻量快捷栏，短按展开完整磨砂玻璃工具栏。"
+            checked={cfg.petEnabled !== false}
+            disabled={busy}
+            dataAttr="data-clipper-pet-toggle"
+            onChange={(next) => onUpdateConfig?.({ petEnabled: next })}
+          />
+          <SwitchControl
+            label="16 方向视线跟随鼠标"
+            desc="待机时眼睛与头部按 Codex V2 16 方向平滑注视鼠标，静止后自动回到呼吸待机循环。"
+            checked={cfg.petFollowCursor !== false}
+            disabled={busy || cfg.petEnabled === false}
+            dataAttr="data-clipper-pet-gaze-toggle"
+            onChange={(next) => onUpdateConfig?.({ petFollowCursor: next })}
+          />
+          <SwitchControl
+            label="桌面自由巡逻（偶发左右走动）"
+            desc="收起且空闲时偶尔在当前水平位置附近小幅漫步；悬停、拖动或工作时自动停驻不打扰。"
+            checked={Boolean(cfg.petRoamEnabled)}
+            disabled={busy || cfg.petEnabled === false}
+            dataAttr="data-clipper-pet-roam-toggle"
+            onChange={(next) => onUpdateConfig?.({ petRoamEnabled: next })}
+          />
+        </div>
+
+        <div className="uaw-settings-inline-field">
+          <div className="uaw-switch-copy">
+            <strong>宠物尺寸</strong>
+            <small>按 192×208 原生比例缩放，「标准」对应 Retina 1:1 清晰度。</small>
+          </div>
+          <div className="uaw-settings-seg-bar is-compact" role="group" aria-label="宠物尺寸">
+            {[
+              { id: 'small', label: '小巧' },
+              { id: 'medium', label: '标准' },
+              { id: 'large', label: '较大' },
+            ].map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                className={'uaw-settings-seg-btn' + ((cfg.petSize || 'medium') === opt.id ? ' is-active' : '')}
+                disabled={busy || cfg.petEnabled === false}
+                data-clipper-pet-size={opt.id}
+                onClick={() => onUpdateConfig?.({ petSize: opt.id })}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {Array.isArray(st.availablePets) && st.availablePets.length > 0 && (
+          <div className="uaw-settings-radio-grid" style={{ marginTop: 10 }}>
+            {st.availablePets.map((pet) => {
+              const active = cfg.petEnabled !== false && (cfg.petId || 'yuezheng-ling') === pet.id
+              const sourceTag =
+                pet.source === 'codex' ? 'Codex 宠物' : pet.source === 'userLibrary' ? '自定义' : '内置'
+              return (
+                <button
+                  key={pet.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  disabled={busy}
+                  data-clipper-pet-option={pet.id}
+                  className={'uaw-settings-radio-card' + (active ? ' is-active' : '')}
+                  onClick={() => onUpdateConfig?.({ petEnabled: true, petId: pet.id })}
+                >
+                  <div className="uaw-settings-radio-top">
+                    <span className={'uaw-settings-radio-dot' + (active ? ' is-checked' : '')}>
+                      {active && <CheckIcon size={10} strokeWidth={2.6} />}
+                    </span>
+                    <strong>{pet.displayName || pet.id}</strong>
+                    <span className="uaw-settings-pill" style={{ marginLeft: 'auto' }}>
+                      {sourceTag} · V{pet.spriteVersionNumber || 1}
+                    </span>
+                  </div>
+                  <p>{pet.description || 'Codex 兼容精灵表桌面宠物'}</p>
+                </button>
+              )
+            })}
+          </div>
+        )}
+
+        {st.running && st.supportsLiveControl && cfg.petEnabled !== false && (
+          <div className="uaw-clipper-action-bar" style={{ marginTop: 10 }}>
+            {[
+              { id: 'waving', label: '打招呼' },
+              { id: 'jumping', label: '跳一下' },
+              { id: 'running', label: '预览：工作中' },
+              { id: 'waiting', label: '预览：待确认' },
+              { id: 'review', label: '预览：待查看' },
+              { id: 'failed', label: '预览：出错' },
+            ].map((act) => (
+              <button
+                key={act.id}
+                type="button"
+                className="uaw-mini-btn"
+                disabled={busy}
+                data-clipper-pet-reaction={act.id}
+                onClick={() => onAction?.('petReaction', { reaction: act.id })}
+              >
+                {act.label}
+              </button>
+            ))}
+          </div>
+        )}
+      </section>
+
       {/* Primary Switches */}
       <section className="uaw-settings-card">
         <div className="uaw-settings-sec-header">

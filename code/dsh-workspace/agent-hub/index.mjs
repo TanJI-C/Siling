@@ -10,6 +10,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { CompanionServer } from './companion-server.mjs'
+import { AgentDesktopNotifier } from './desktop-bridge.mjs'
 import { AgentHub } from './hub.mjs'
 
 const _require = createRequire(import.meta.url)
@@ -52,6 +53,13 @@ export async function apply(ctx, config = {}) {
   const autoWarmup = Boolean(config.autoWarmup || process.env.UAW_AUTO_WARMUP === '1')
   const hub = new AgentHub({ defaultCwd, dataDir, autoWarmup })
   await hub.init()
+  const desktopNotifier = new AgentDesktopNotifier({
+    libraryRoot: defaultCwd,
+    bridgeFile: config.desktopBridgeFile || '',
+    platform: config.enableDesktopBridge === false ? 'disabled' : process.platform,
+  })
+  desktopNotifier.attach(hub)
+  hub._desktopNotifier = desktopNotifier
   const companion = new CompanionServer({ hub })
   hub.attachCompanionServer(companion)
   await companion.start().catch((err) => {
@@ -80,6 +88,7 @@ export async function apply(ctx, config = {}) {
 
   ctx.effect(() => () => {
     if (warmupTimer) clearTimeout(warmupTimer)
+    desktopNotifier.dispose()
     void companion.stop()
     void hub.dispose()
   })
@@ -280,6 +289,19 @@ async function dispatchRpc(hub, op, body = {}) {
         sessionKey: uiFocusState.sessionKey,
         focusAt: uiFocusState.at,
       }
+    case 'pet.status':
+      return hub._desktopNotifier
+        ? hub._desktopNotifier.getSnapshot()
+        : {
+            state: 'idle',
+            runningCount: 0,
+            waitingCount: 0,
+            sessionKey: '',
+            providerId: '',
+            label: '',
+            detail: '',
+            updatedAtMs: Date.now(),
+          }
     case 'bootstrap':
       return hub.getBootstrap({ targetId: body.targetId || 'local', refresh: Boolean(body.refresh) })
     case 'providers.status':

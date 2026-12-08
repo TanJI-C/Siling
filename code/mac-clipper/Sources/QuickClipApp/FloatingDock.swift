@@ -18,18 +18,42 @@ private final class DockPanel: NSPanel {
     }
 }
 
+private final class PassthroughContainerView: NSView {
+    override var isOpaque: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let hit = super.hitTest(point) else { return nil }
+        return hit === self ? nil : hit
+    }
+}
+
 private final class DropContainerView: NSView {
     var onDragEntered: ((NSDraggingInfo) -> NSDragOperation)?
     var onDragUpdated: ((NSDraggingInfo) -> NSDragOperation)?
     var onDragExited: (() -> Void)?
     var onPerformDrop: ((NSDraggingInfo) -> Bool)?
+    var interactiveRegions: () -> [NSView] = { [] }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         registerForDraggedTypes(DockDropParser.acceptedPasteboardTypes)
     }
 
-    required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not implemented") }
+
+    override var isOpaque: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let inSelf = convert(point, from: superview)
+        for region in interactiveRegions() {
+            guard !region.isHidden, region.alphaValue > 0.01, let regionSuper = region.superview else { continue }
+            let inRegionSuper = regionSuper.convert(inSelf, from: self)
+            if let hit = region.hitTest(inRegionSuper) {
+                return hit
+            }
+        }
+        return nil
+    }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         onDragEntered?(sender) ?? []
@@ -56,64 +80,307 @@ private final class DropContainerView: NSView {
     }
 }
 
-private final class RoundedBorderOverlayView: NSView {
-    let cornerRadius: CGFloat
-    var isDragging: Bool = false {
-        didSet {
-            if oldValue != isDragging {
-                needsDisplay = true
-            }
-        }
-    }
-    var isAlerting: Bool = false {
-        didSet {
-            if oldValue != isAlerting {
-                needsDisplay = true
-            }
-        }
-    }
-    var isDropTargeted: Bool = false {
-        didSet {
-            if oldValue != isDropTargeted {
-                needsDisplay = true
-            }
-        }
-    }
+/// Refined Apple-native frosted glass surface with inner top specular rim,
+/// adaptive border, and soft hardware-accelerated drop shadow.
+private final class GlassSurfaceView: NSView {
+    let effectView = NSVisualEffectView()
+    private let borderLayer = CAShapeLayer()
+    private let highlightLayer = CAShapeLayer()
 
-    init(cornerRadius: CGFloat) {
-        self.cornerRadius = cornerRadius
-        super.init(frame: .zero)
+    var cornerRadius: CGFloat = 17 {
+        didSet {
+            if abs(oldValue - cornerRadius) > 0.5 {
+                updateSurfaceGeometry()
+            }
+        }
+    }
+    var isDragging: Bool = false { didSet { if oldValue != isDragging { updateBorderColors() } } }
+    var isAlerting: Bool = false { didSet { if oldValue != isAlerting { updateBorderColors() } } }
+    var isDropTargeted: Bool = false { didSet { if oldValue != isDropTargeted { updateBorderColors() } } }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
         wantsLayer = true
-        layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.masksToBounds = false
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = 0.22
+        layer?.shadowRadius = 11
+        layer?.shadowOffset = CGSize(width: 0, height: -4)
+
+        effectView.material = .popover
+        effectView.blendingMode = .behindWindow
+        effectView.state = .active
+        effectView.wantsLayer = true
+        effectView.layer?.masksToBounds = true
+        effectView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(effectView)
+
+        NSLayoutConstraint.activate([
+            effectView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            effectView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            effectView.topAnchor.constraint(equalTo: topAnchor),
+            effectView.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+
+        borderLayer.fillColor = nil
+        borderLayer.lineWidth = 1.0
+        highlightLayer.fillColor = nil
+        highlightLayer.lineWidth = 0.75
+
+        effectView.layer?.addSublayer(highlightLayer)
+        effectView.layer?.addSublayer(borderLayer)
+        updateSurfaceGeometry()
     }
 
-    required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not implemented") }
 
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func layout() {
+        super.layout()
+        updateSurfaceGeometry()
+    }
 
-    override func draw(_ dirtyRect: NSRect) {
-        let lineWidth: CGFloat = isDropTargeted ? 2.0 : (isDragging ? 1.75 : (isAlerting ? 1.5 : 1.0))
-        let half = lineWidth / 2.0
-        let inset = bounds.insetBy(dx: half, dy: half)
-        guard inset.width > 0, inset.height > 0 else { return }
-        let path = NSBezierPath(roundedRect: inset, xRadius: cornerRadius - half, yRadius: cornerRadius - half)
-        path.lineWidth = lineWidth
-        if isDropTargeted {
-            let dash: [CGFloat] = [5.0, 3.0]
-            path.setLineDash(dash, count: dash.count, phase: 0)
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateBorderColors()
+    }
+
+    private func updateSurfaceGeometry() {
+        let r = min(cornerRadius, min(bounds.width, bounds.height) * 0.5)
+        effectView.layer?.cornerRadius = r
+        effectView.layer?.cornerCurve = .continuous
+
+        if bounds.width > 2 && bounds.height > 2 {
+            layer?.shadowPath = CGPath(
+                roundedRect: bounds,
+                cornerWidth: r,
+                cornerHeight: r,
+                transform: nil
+            )
+            let insetBorder = bounds.insetBy(dx: 0.75, dy: 0.75)
+            borderLayer.frame = bounds
+            borderLayer.path = CGPath(
+                roundedRect: insetBorder,
+                cornerWidth: max(0, r - 0.75),
+                cornerHeight: max(0, r - 0.75),
+                transform: nil
+            )
+
+            let insetHighlight = bounds.insetBy(dx: 1.5, dy: 1.5)
+            highlightLayer.frame = bounds
+            highlightLayer.path = CGPath(
+                roundedRect: insetHighlight,
+                cornerWidth: max(0, r - 1.5),
+                cornerHeight: max(0, r - 1.5),
+                transform: nil
+            )
         }
-        let strokeColor: NSColor
-        if isDropTargeted {
-            strokeColor = NSColor.systemTeal.withAlphaComponent(0.95)
-        } else if isDragging {
-            strokeColor = NSColor.controlAccentColor.withAlphaComponent(0.85)
-        } else if isAlerting {
-            strokeColor = NSColor.systemBlue.withAlphaComponent(0.85)
+        updateBorderColors()
+    }
+
+    private func updateBorderColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            layer?.shadowOpacity = isDark ? 0.36 : 0.16
+
+            if isDropTargeted {
+                borderLayer.lineWidth = 1.8
+                borderLayer.lineDashPattern = [5, 3]
+                borderLayer.strokeColor = NSColor.systemTeal.withAlphaComponent(0.95).cgColor
+            } else if isDragging {
+                borderLayer.lineWidth = 1.5
+                borderLayer.lineDashPattern = nil
+                borderLayer.strokeColor = NSColor.controlAccentColor.withAlphaComponent(0.85).cgColor
+            } else if isAlerting {
+                borderLayer.lineWidth = 1.35
+                borderLayer.lineDashPattern = nil
+                borderLayer.strokeColor = NSColor.systemBlue.withAlphaComponent(0.75).cgColor
+            } else {
+                borderLayer.lineWidth = 0.85
+                borderLayer.lineDashPattern = nil
+                borderLayer.strokeColor = (isDark
+                    ? NSColor.white.withAlphaComponent(0.16)
+                    : NSColor.black.withAlphaComponent(0.11)
+                ).cgColor
+            }
+
+            highlightLayer.strokeColor = (isDark
+                ? NSColor.white.withAlphaComponent(0.08)
+                : NSColor.white.withAlphaComponent(0.45)
+            ).cgColor
+        }
+    }
+}
+
+/// Modern macOS capsule button with true edge padding, crisp SF Symbols,
+/// hover elevation, and soft tinted accents (no manual whitespace padding hacks).
+private final class DockPillButton: NSButton {
+    enum VisualStyle {
+        case ghost
+        case softAccent(NSColor)
+        case pillBadge(NSColor)
+        case flatText
+    }
+
+    var visualStyle: VisualStyle = .ghost {
+        didSet { refreshVisualState() }
+    }
+    var horizontalPadding: CGFloat = 8 {
+        didSet { invalidateIntrinsicContentSize() }
+    }
+    var fixedHeight: CGFloat = 26 {
+        didSet { invalidateIntrinsicContentSize() }
+    }
+    var isExternallyPressed: Bool = false {
+        didSet {
+            if oldValue != isExternallyPressed {
+                refreshVisualState()
+            }
+        }
+    }
+
+    private var isHovered: Bool = false
+    private var trackingArea: NSTrackingArea?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        bezelStyle = .rounded
+        isBordered = false
+        wantsLayer = true
+        layer?.cornerRadius = 9
+        layer?.cornerCurve = .continuous
+        font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not implemented") }
+
+    override var intrinsicContentSize: NSSize {
+        var size = super.intrinsicContentSize
+        if title.isEmpty {
+            size.width = max(fixedHeight, size.width + horizontalPadding * 1.2)
         } else {
-            strokeColor = NSColor.separatorColor.withAlphaComponent(0.45)
+            size.width += horizontalPadding * 2
         }
-        strokeColor.setStroke()
-        path.stroke()
+        size.height = fixedHeight
+        return size
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        isHovered = true
+        refreshVisualState()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        isHovered = false
+        refreshVisualState()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshVisualState()
+    }
+
+    func configure(
+        title: String,
+        symbol: String? = nil,
+        symbolSize: CGFloat = 11.5,
+        tooltip: String? = nil,
+        style: VisualStyle = .ghost,
+        height: CGFloat = 26,
+        horizontalPadding: CGFloat = 8
+    ) {
+        self.title = title
+        if let tooltip { self.toolTip = tooltip }
+        self.fixedHeight = height
+        self.horizontalPadding = horizontalPadding
+        self.visualStyle = style
+        self.layer?.cornerRadius = min(11, height * 0.42)
+
+        if let symbol {
+            let cfg = NSImage.SymbolConfiguration(pointSize: symbolSize, weight: .semibold)
+            if let base = NSImage(systemSymbolName: symbol, accessibilityDescription: title.isEmpty ? symbol : title) {
+                let img = base.withSymbolConfiguration(cfg) ?? base
+                img.isTemplate = true
+                self.image = img
+                self.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
+                self.imageHugsTitle = true
+            }
+        } else {
+            self.image = nil
+            self.imagePosition = .noImage
+        }
+
+        invalidateIntrinsicContentSize()
+        refreshVisualState()
+    }
+
+    func refreshVisualState() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let pressed = isExternallyPressed
+
+            switch visualStyle {
+            case .ghost:
+                contentTintColor = .labelColor
+                if pressed {
+                    layer?.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(0.18) : NSColor.black.withAlphaComponent(0.12)).cgColor
+                } else if isHovered {
+                    layer?.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(0.11) : NSColor.black.withAlphaComponent(0.065)).cgColor
+                } else {
+                    layer?.backgroundColor = NSColor.clear.cgColor
+                }
+
+            case .softAccent(let color):
+                contentTintColor = color
+                if pressed {
+                    layer?.backgroundColor = color.withAlphaComponent(isDark ? 0.34 : 0.24).cgColor
+                } else if isHovered {
+                    layer?.backgroundColor = color.withAlphaComponent(isDark ? 0.24 : 0.16).cgColor
+                } else {
+                    layer?.backgroundColor = color.withAlphaComponent(isDark ? 0.15 : 0.10).cgColor
+                }
+
+            case .pillBadge(let color):
+                contentTintColor = .white
+                layer?.cornerRadius = fixedHeight * 0.5
+                if pressed {
+                    layer?.backgroundColor = color.blended(withFraction: 0.2, of: .black)?.cgColor ?? color.cgColor
+                } else if isHovered {
+                    layer?.backgroundColor = color.withAlphaComponent(0.95).cgColor
+                } else {
+                    layer?.backgroundColor = color.withAlphaComponent(0.88).cgColor
+                }
+
+            case .flatText:
+                contentTintColor = .secondaryLabelColor
+                if pressed {
+                    layer?.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(0.12) : NSColor.black.withAlphaComponent(0.07)).cgColor
+                } else if isHovered {
+                    layer?.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(0.07) : NSColor.black.withAlphaComponent(0.04)).cgColor
+                } else {
+                    layer?.backgroundColor = NSColor.clear.cgColor
+                }
+            }
+        }
+        alphaValue = isExternallyPressed ? 0.88 : 1.0
     }
 }
 
@@ -123,11 +390,11 @@ private final class LevelBarView: NSView {
 
     init(label: String) {
         self.labelText = label
-        super.init(frame: NSRect(x: 0, y: 0, width: 34, height: 18))
+        super.init(frame: NSRect(x: 0, y: 0, width: 32, height: 18))
         wantsLayer = true
     }
 
-    required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not implemented") }
 
     func update(level raw: Double) {
         let clamped = CGFloat(min(1.0, max(0.0, raw * 4.5)))
@@ -140,28 +407,31 @@ private final class LevelBarView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 9.5, weight: .medium),
+            .font: NSFont.systemFont(ofSize: 9.0, weight: .semibold),
             .foregroundColor: NSColor.secondaryLabelColor,
         ]
-        (labelText as NSString).draw(at: NSPoint(x: 0, y: 3), withAttributes: attrs)
+        (labelText as NSString).draw(at: NSPoint(x: 0, y: 3.5), withAttributes: attrs)
 
-        let trackRect = NSRect(x: 13, y: 6, width: 20, height: 5)
-        let trackPath = NSBezierPath(roundedRect: trackRect, xRadius: 2.5, yRadius: 2.5)
-        NSColor.separatorColor.withAlphaComponent(0.35).setFill()
+        let trackRect = NSRect(x: 12, y: 6.5, width: 19, height: 4.5)
+        let trackPath = NSBezierPath(roundedRect: trackRect, xRadius: 2.25, yRadius: 2.25)
+        NSColor.separatorColor.withAlphaComponent(0.32).setFill()
         trackPath.fill()
 
         if level > 0.01 {
             let fillW = max(3, trackRect.width * level)
             let fillRect = NSRect(x: trackRect.minX, y: trackRect.minY, width: fillW, height: trackRect.height)
-            let fillPath = NSBezierPath(roundedRect: fillRect, xRadius: 2.5, yRadius: 2.5)
+            let fillPath = NSBezierPath(roundedRect: fillRect, xRadius: 2.25, yRadius: 2.25)
             (level > 0.85 ? NSColor.systemOrange : NSColor.systemGreen).setFill()
             fillPath.fill()
         }
     }
 }
 
-/// Draggable, collapsible macOS floating mini dock combining Meeting Voice Recording
-/// and Quick Clip (selection / clipboard capture) without stealing window focus.
+/// Codex-inspired macOS Desktop Pet Companion + Redesigned Frosted Glass Floating Dock.
+///
+/// Combines a frameless, cursor-tracking Codex V2 sprite companion (default: 乐正绫) with
+/// Meeting Voice Recording, Quick Clip (selection / clipboard / drag-and-drop), Quick Chat,
+/// live AgentHub status bubbles, and inline new-mail triage — all without stealing window focus.
 final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDelegate, NSMenuDelegate {
     struct MailNotice {
         let unreadCount: Int
@@ -200,6 +470,14 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         }
     }
 
+    struct PetPreference {
+        var enabled: Bool
+        var petId: String
+        var size: PetSizePreset
+        var followCursor: Bool
+        var roamEnabled: Bool
+    }
+
     struct Callbacks {
         let onStartRecording: (RecordingMode) -> Void
         let onPauseToggle: () -> Void
@@ -214,18 +492,57 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         let onOpenMail: (String) -> Void
         let onRequestMailPreview: () -> Void
         let onMarkMailRead: (MailNotice) -> Void
+        let onOpenAgentSession: (String) -> Void
+        let onPetPreferenceChanged: (PetPreference) -> Void
+        let onOpenCustomPetsFolder: () -> Void
         let onHideDock: () -> Void
     }
 
-    private static let cornerRadius: CGFloat = 14
     private static let originDefaultsKey = "LibraryQuickClip.dockOrigin"
+    private static let anchorDefaultsKey = "LibraryQuickClip.petAnchor"
     private static let collapsedDefaultsKey = "LibraryQuickClip.dockCollapsed"
 
     private let panel: DockPanel
     private let containerView: DropContainerView
-    private let effectView: NSVisualEffectView
-    private let borderOverlay: RoundedBorderOverlayView
+    private let outerStack = NSStackView()
+
+    // Pet companion stage (frameless above the glass dock)
+    private let statusBubbleSurface = GlassSurfaceView()
+    private let statusBubbleDot = NSView()
+    private let statusBubbleBtn = DockPillButton()
+
+    private let petStageContainer = PassthroughContainerView()
+    private let petSpriteView = PetSpriteView()
+    private let petFloatingMailBadge = DockPillButton()
+    private var petWidthConstraint: NSLayoutConstraint?
+    private var petHeightConstraint: NSLayoutConstraint?
+
+    // Sleek frosted glass dock surface
+    private let dockGlassSurface = GlassSurfaceView()
+    private let dockRootStack = NSStackView()
+
     private let callbacks: Callbacks
+    private var petPref: PetPreference
+    private var petCatalog: [PetPackage]
+    private var petStateController = PetStateController()
+    private var animationTimer: Timer?
+    private var lastTickUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    private var lastMouseScreenPoint: NSPoint = NSEvent.mouseLocation
+    private var lastMouseMoveUptime: TimeInterval = 0
+    private var lastDragSamplePoint: NSPoint = .zero
+    private var lastDragSampleTime: TimeInterval = 0
+    private var smoothedDragVx: CGFloat = 0
+
+    // Hover micro-dock state (when collapsed in Pet mode)
+    private var isPointerHoveringCompanion = false
+    private var hoverExitWork: DispatchWorkItem?
+
+    // Optional autonomous roam state
+    private var roamNextChangeUptime: TimeInterval = 0
+    private var roamTargetCenterX: CGFloat? = nil
+
+    // Screen anchor for keeping the pet's feet completely stationary when dock/bubbles expand or collapse
+    private var savedAnchorPoint: NSPoint?
 
     private var collapsed: Bool
     private var markerInputOpen = false
@@ -238,55 +555,67 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     private var activeMailAlert: MailNotice?
     private var isMarkingMailRead = false
     private var mailAlertDismissWork: DispatchWorkItem?
+    private var activeAgentSessionKey: String = ""
+    private var activeStatusBubbleText: String = ""
+    private var activeStatusBubbleTone: PetStatusTone = .neutral
+
     private let dragPolicy = DockPressDragPolicy()
-    private var buttonTints: [ObjectIdentifier: NSColor] = [:]
-    private var flatButtons: Set<ObjectIdentifier> = []
     private var isTrackingInteraction = false
     private var pendingResizeAfterTracking = false
     private var activeDropHint: String?
     private var dropHintWidthConstraint: NSLayoutConstraint?
     private var mailAlertSnippetWidthConstraint: NSLayoutConstraint?
     private let mailContextMenu = NSMenu(title: "邮件")
+    private let petContextMenu = NSMenu(title: "桌面宠物")
 
-    // Main controls
+    // Main dock controls
     private let mainStack = NSStackView()
-    private let collapseBtn = NSButton()
-    private let collapsedLabel = NSTextField(labelWithString: "Library")
+    private let collapseBtn = DockPillButton()
+    private let classicBrandBadge = NSTextField(labelWithString: "Lib")
     private let recDotView = NSView()
 
-    // Idle recording controls
-    private let startRecBtn = NSButton()
-    private let modeBtn = NSButton()
+    // Compact pet hover micro-controls (shown cleanly under pet feet on hover when collapsed)
+    private let petQuickChatBtn = DockPillButton()
+    private let petQuickClipSelBtn = DockPillButton()
+    private let petQuickClipBoardBtn = DockPillButton()
+    private let petQuickRecBtn = DockPillButton()
+    private let petQuickMailBtn = DockPillButton()
+    private let petQuickExpandBtn = DockPillButton()
+
+    // Idle recording controls (expanded)
+    private let startRecBtn = DockPillButton()
+    private let modeBtn = DockPillButton()
 
     // Active recording controls
-    private let stopRecBtn = NSButton()
-    private let pauseRecBtn = NSButton()
+    private let stopRecBtn = DockPillButton()
+    private let pauseRecBtn = DockPillButton()
     private let timerLabel = NSTextField(labelWithString: "00:00")
     private let micMeter = LevelBarView(label: "麦")
     private let sysMeter = LevelBarView(label: "系")
-    private let markerBtn = NSButton()
+    private let markerBtn = DockPillButton()
 
     // Navigation + Quick Clip + Quick Chat + Mail controls
-    private let collapsedQuickChatBtn = NSButton()
-    private let collapsedMailBtn = NSButton()
-    private let openMeetingBtn = NSButton()
-    private let dividerView = NSView()
-    private let clipSelBtn = NSButton()
-    private let clipBoardBtn = NSButton()
-    private let openClipBtn = NSButton()
-    private let quickChatBtn = NSButton()
-    private let mailBtn = NSButton()
+    private let collapsedQuickChatBtn = DockPillButton()
+    private let collapsedMailBtn = DockPillButton()
+    private let openMeetingBtn = DockPillButton()
+    private let dividerA = NSView()
+    private let dividerB = NSView()
+    private let clipSelBtn = DockPillButton()
+    private let clipBoardBtn = DockPillButton()
+    private let openClipBtn = DockPillButton()
+    private let quickChatBtn = DockPillButton()
+    private let mailBtn = DockPillButton()
 
-    // Expandable inline new-mail notification strip (header + actions + snippet preview)
+    // Expandable inline new-mail notification strip
     private let mailAlertRow = NSStackView()
     private let mailAlertDivider = NSView()
     private let mailAlertTopRow = NSStackView()
     private let mailAlertBadgeLabel = NSTextField(labelWithString: " 新邮件 ")
-    private let mailAlertContentBtn = NSButton()
-    private let mailAlertMarkReadBtn = NSButton()
-    private let mailAlertOpenBtn = NSButton()
-    private let mailAlertDismissBtn = NSButton()
-    private let mailAlertSnippetBtn = NSButton()
+    private let mailAlertContentBtn = DockPillButton()
+    private let mailAlertMarkReadBtn = DockPillButton()
+    private let mailAlertOpenBtn = DockPillButton()
+    private let mailAlertDismissBtn = DockPillButton()
+    private let mailAlertSnippetBtn = DockPillButton()
 
     // Expandable inline file/path drop hint strip
     private let dropHintRow = NSStackView()
@@ -296,18 +625,34 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     // Expandable inline marker input row
     private let markerRow = NSStackView()
     private let markerField = NSTextField()
-    private let markerSendBtn = NSButton()
-    private let markerCancelBtn = NSButton()
+    private let markerSendBtn = DockPillButton()
+    private let markerCancelBtn = DockPillButton()
 
     var isVisible: Bool { panel.isVisible }
     var currentFrame: NSRect { panel.frame }
+    var currentPetPreference: PetPreference { petPref }
+    var availablePets: [PetPackage] { petCatalog }
+    var activePet: PetPackage? { petSpriteView.loadedPackage }
+    var currentAgentActivity: PetAgentActivity { petStateController.agentActivity }
 
-    init(initialSnapshot: RecordingSnapshot, callbacks: Callbacks) {
+    init(
+        initialSnapshot: RecordingSnapshot,
+        petPreference: PetPreference,
+        petCatalog: [PetPackage],
+        callbacks: Callbacks
+    ) {
         self.snapshot = initialSnapshot
+        self.petPref = petPreference
+        self.petCatalog = petCatalog
         self.callbacks = callbacks
-        self.collapsed = UserDefaults.standard.bool(forKey: Self.collapsedDefaultsKey)
+        // When pet mode is active on first launch, default to collapsed clean companion if user never saved a preference
+        if UserDefaults.standard.object(forKey: Self.collapsedDefaultsKey) == nil {
+            self.collapsed = petPreference.enabled
+        } else {
+            self.collapsed = UserDefaults.standard.bool(forKey: Self.collapsedDefaultsKey)
+        }
 
-        let initRect = NSRect(x: 120, y: 120, width: 470, height: 42)
+        let initRect = NSRect(x: 120, y: 120, width: 160, height: 150)
         self.panel = DockPanel(
             contentRect: initRect,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -315,8 +660,6 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             defer: false
         )
         self.containerView = DropContainerView(frame: initRect)
-        self.effectView = NSVisualEffectView(frame: initRect)
-        self.borderOverlay = RoundedBorderOverlayView(cornerRadius: Self.cornerRadius)
 
         super.init()
 
@@ -326,7 +669,9 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         panel.isReleasedWhenClosed = false
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
+        // Hardware-accelerated CALayer shadow on glass surfaces + soft contact shadow under pet
+        // prevents WindowServer shadow-recomputation flicker during sprite frame animation.
+        panel.hasShadow = false
         panel.isMovableByWindowBackground = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.delegate = self
@@ -336,113 +681,178 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
 
         containerView.wantsLayer = true
         containerView.layer?.backgroundColor = NSColor.clear.cgColor
-        containerView.onDragEntered = { [weak self] info in
-            self?.handleDragEntered(info) ?? []
+        containerView.interactiveRegions = { [weak self] in
+            guard let self else { return [] }
+            var regions: [NSView] = []
+            if !self.statusBubbleSurface.isHidden { regions.append(self.statusBubbleSurface) }
+            if !self.petStageContainer.isHidden { regions.append(self.petStageContainer) }
+            if !self.dockGlassSurface.isHidden { regions.append(self.dockGlassSurface) }
+            return regions
         }
-        containerView.onDragUpdated = { [weak self] info in
-            self?.handleDragUpdated(info) ?? []
-        }
-        containerView.onDragExited = { [weak self] in
-            self?.clearDropHoverState()
-        }
-        containerView.onPerformDrop = { [weak self] info in
-            self?.handlePerformDrop(info) ?? false
-        }
-
-        effectView.material = .hudWindow
-        effectView.blendingMode = .behindWindow
-        effectView.state = .active
-        effectView.maskImage = Self.makeRoundedMaskImage(cornerRadius: Self.cornerRadius)
-        effectView.translatesAutoresizingMaskIntoConstraints = false
-        containerView.addSubview(effectView)
-
-        borderOverlay.translatesAutoresizingMaskIntoConstraints = false
-        containerView.addSubview(borderOverlay)
-
-        NSLayoutConstraint.activate([
-            effectView.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
-            effectView.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
-            effectView.topAnchor.constraint(equalTo: containerView.topAnchor),
-            effectView.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
-            borderOverlay.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
-            borderOverlay.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
-            borderOverlay.topAnchor.constraint(equalTo: containerView.topAnchor),
-            borderOverlay.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
-        ])
+        containerView.onDragEntered = { [weak self] info in self?.handleDragEntered(info) ?? [] }
+        containerView.onDragUpdated = { [weak self] info in self?.handleDragUpdated(info) ?? [] }
+        containerView.onDragExited = { [weak self] in self?.clearDropHoverState() }
+        containerView.onPerformDrop = { [weak self] info in self?.handlePerformDrop(info) ?? false }
 
         panel.contentView = containerView
 
         setupControls()
+        loadSelectedPet()
         restorePositionOrDefault()
-        refreshLayout()
+        refreshLayout(forceResize: true)
     }
 
-    private static func makeRoundedMaskImage(cornerRadius r: CGFloat) -> NSImage {
-        let edge = r * 2 + 2
-        let size = NSSize(width: edge, height: edge)
-        let image = NSImage(size: size, flipped: false) { rect in
-            NSColor.black.setFill()
-            NSBezierPath(roundedRect: rect, xRadius: r, yRadius: r).fill()
-            return true
-        }
-        image.capInsets = NSEdgeInsets(top: r, left: r, bottom: r, right: r)
-        image.resizingMode = .stretch
-        return image
+    deinit {
+        animationTimer?.invalidate()
+        hoverExitWork?.cancel()
+        mailAlertDismissWork?.cancel()
     }
 
-    private func stylePillButton(_ btn: NSButton, title: String, symbol: String? = nil, tooltip: String, tint: NSColor? = nil) {
-        btn.title = title
-        btn.toolTip = tooltip
-        btn.bezelStyle = .rounded
-        btn.isBordered = false
-        btn.wantsLayer = true
-        btn.font = NSFont.systemFont(ofSize: 12, weight: .medium)
-        btn.contentTintColor = tint ?? .labelColor
-        btn.layer?.cornerRadius = 8
-        if let tint {
-            buttonTints[ObjectIdentifier(btn)] = tint
-        } else {
-            buttonTints.removeValue(forKey: ObjectIdentifier(btn))
-        }
-        applyButtonVisualState(btn, pressed: false)
-        if let symbol, let img = NSImage(systemSymbolName: symbol, accessibilityDescription: title) {
-            img.isTemplate = true
-            btn.image = img
-            btn.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
-            btn.imageScaling = .scaleProportionallyDown
-        }
-        btn.setContentHuggingPriority(.required, for: .horizontal)
-        btn.translatesAutoresizingMaskIntoConstraints = false
+    // MARK: - View Hierarchy Setup
+
+    private func makeDivider() -> NSView {
+        let v = NSView()
+        v.wantsLayer = true
+        v.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.38).cgColor
+        v.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            btn.heightAnchor.constraint(equalToConstant: 26),
+            v.widthAnchor.constraint(equalToConstant: 1),
+            v.heightAnchor.constraint(equalToConstant: 15),
         ])
+        return v
     }
 
     private func setupControls() {
-        let rootStack = NSStackView()
-        rootStack.orientation = .vertical
-        rootStack.alignment = .leading
-        rootStack.spacing = 6
-        rootStack.edgeInsets = NSEdgeInsets(top: 7, left: 9, bottom: 7, right: 9)
-        rootStack.translatesAutoresizingMaskIntoConstraints = false
-        effectView.addSubview(rootStack)
+        outerStack.orientation = .vertical
+        outerStack.alignment = .centerX
+        outerStack.spacing = 2
+        // Outer padding gives CALayer shadows generous room without clipping while remaining click-through
+        outerStack.edgeInsets = NSEdgeInsets(top: 10, left: 16, bottom: 14, right: 16)
+        outerStack.translatesAutoresizingMaskIntoConstraints = false
+        containerView.addSubview(outerStack)
         NSLayoutConstraint.activate([
-            rootStack.leadingAnchor.constraint(equalTo: effectView.leadingAnchor),
-            rootStack.trailingAnchor.constraint(equalTo: effectView.trailingAnchor),
-            rootStack.topAnchor.constraint(equalTo: effectView.topAnchor),
-            rootStack.bottomAnchor.constraint(equalTo: effectView.bottomAnchor),
+            outerStack.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
+            outerStack.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
+            outerStack.topAnchor.constraint(equalTo: containerView.topAnchor),
+            outerStack.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
+        ])
+
+        // 1. Codex-style floating status speech bubble above pet's head
+        statusBubbleSurface.cornerRadius = 12
+        statusBubbleSurface.translatesAutoresizingMaskIntoConstraints = false
+        let bubbleRow = NSStackView()
+        bubbleRow.orientation = .horizontal
+        bubbleRow.alignment = .centerY
+        bubbleRow.spacing = 5
+        bubbleRow.edgeInsets = NSEdgeInsets(top: 3, left: 8, bottom: 3, right: 8)
+        bubbleRow.translatesAutoresizingMaskIntoConstraints = false
+        statusBubbleSurface.effectView.addSubview(bubbleRow)
+        NSLayoutConstraint.activate([
+            bubbleRow.leadingAnchor.constraint(equalTo: statusBubbleSurface.effectView.leadingAnchor),
+            bubbleRow.trailingAnchor.constraint(equalTo: statusBubbleSurface.effectView.trailingAnchor),
+            bubbleRow.topAnchor.constraint(equalTo: statusBubbleSurface.effectView.topAnchor),
+            bubbleRow.bottomAnchor.constraint(equalTo: statusBubbleSurface.effectView.bottomAnchor),
+        ])
+
+        statusBubbleDot.wantsLayer = true
+        statusBubbleDot.layer?.cornerRadius = 3.5
+        statusBubbleDot.layer?.backgroundColor = NSColor.systemBlue.cgColor
+        statusBubbleDot.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            statusBubbleDot.widthAnchor.constraint(equalToConstant: 7),
+            statusBubbleDot.heightAnchor.constraint(equalToConstant: 7),
+        ])
+
+        statusBubbleBtn.configure(title: "", tooltip: "点击在 Agent 工作台查看详情", style: .flatText, height: 18, horizontalPadding: 2)
+        statusBubbleBtn.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        statusBubbleBtn.contentTintColor = .labelColor
+        statusBubbleBtn.target = self
+        statusBubbleBtn.action = #selector(statusBubbleClickedAction)
+
+        bubbleRow.addArrangedSubview(statusBubbleDot)
+        bubbleRow.addArrangedSubview(statusBubbleBtn)
+        statusBubbleSurface.isHidden = true
+
+        // 2. Frameless pet sprite stage + optional floating unread mail badge on shoulder
+        petStageContainer.wantsLayer = true
+        petStageContainer.layer?.backgroundColor = NSColor.clear.cgColor
+        petStageContainer.translatesAutoresizingMaskIntoConstraints = false
+
+        petSpriteView.translatesAutoresizingMaskIntoConstraints = false
+        petSpriteView.toolTip = "短按展开/收起快捷栏 · 长按/拖动移动（移动时奔跑）· 拖入文件即可剪藏 · 右键打开宠物菜单"
+        petSpriteView.onRightClick = { [weak self] event in
+            self?.presentPetContextMenu(event: event)
+        }
+        petStageContainer.addSubview(petSpriteView)
+
+        petFloatingMailBadge.configure(
+            title: "1",
+            symbol: "envelope.fill",
+            symbolSize: 9.5,
+            tooltip: "有未读邮件，点击展开预览或一键设为已读",
+            style: .pillBadge(.systemBlue),
+            height: 20,
+            horizontalPadding: 6
+        )
+        petFloatingMailBadge.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .bold)
+        petFloatingMailBadge.target = self
+        petFloatingMailBadge.action = #selector(mailBadgeButtonAction)
+        petFloatingMailBadge.menu = mailContextMenu
+        petFloatingMailBadge.translatesAutoresizingMaskIntoConstraints = false
+        petFloatingMailBadge.isHidden = true
+        petStageContainer.addSubview(petFloatingMailBadge)
+
+        let ptSize = petPref.size.pointSize
+        let pw = petSpriteView.widthAnchor.constraint(equalToConstant: ptSize.width)
+        let ph = petSpriteView.heightAnchor.constraint(equalToConstant: ptSize.height)
+        petWidthConstraint = pw
+        petHeightConstraint = ph
+
+        NSLayoutConstraint.activate([
+            pw,
+            ph,
+            petSpriteView.leadingAnchor.constraint(equalTo: petStageContainer.leadingAnchor, constant: 4),
+            petSpriteView.trailingAnchor.constraint(equalTo: petStageContainer.trailingAnchor, constant: -4),
+            petSpriteView.topAnchor.constraint(equalTo: petStageContainer.topAnchor),
+            petSpriteView.bottomAnchor.constraint(equalTo: petStageContainer.bottomAnchor),
+            petFloatingMailBadge.topAnchor.constraint(equalTo: petStageContainer.topAnchor, constant: 4),
+            petFloatingMailBadge.trailingAnchor.constraint(equalTo: petStageContainer.trailingAnchor, constant: 2),
+        ])
+
+        // 3. Redesigned frosted glass floating dock surface
+        dockGlassSurface.cornerRadius = 17
+        dockGlassSurface.translatesAutoresizingMaskIntoConstraints = false
+
+        dockRootStack.orientation = .vertical
+        dockRootStack.alignment = .leading
+        dockRootStack.spacing = 6
+        dockRootStack.edgeInsets = NSEdgeInsets(top: 5, left: 7, bottom: 5, right: 7)
+        dockRootStack.translatesAutoresizingMaskIntoConstraints = false
+        dockGlassSurface.effectView.addSubview(dockRootStack)
+        NSLayoutConstraint.activate([
+            dockRootStack.leadingAnchor.constraint(equalTo: dockGlassSurface.effectView.leadingAnchor),
+            dockRootStack.trailingAnchor.constraint(equalTo: dockGlassSurface.effectView.trailingAnchor),
+            dockRootStack.topAnchor.constraint(equalTo: dockGlassSurface.effectView.topAnchor),
+            dockRootStack.bottomAnchor.constraint(equalTo: dockGlassSurface.effectView.bottomAnchor),
         ])
 
         mainStack.orientation = .horizontal
         mainStack.alignment = .centerY
-        mainStack.spacing = 6
+        mainStack.spacing = 4
         mainStack.translatesAutoresizingMaskIntoConstraints = false
 
         // Collapse / Expand handle
-        stylePillButton(collapseBtn, title: "", symbol: "chevron.left", tooltip: "短按收起/展开悬浮栏；长按或拖动任意位置移动；拖入文件/本地路径即可剪藏")
+        collapseBtn.configure(
+            title: "",
+            symbol: "chevron.up",
+            symbolSize: 11,
+            tooltip: "收起/展开悬浮工具栏 · 长按或拖动任意位置移动",
+            style: .ghost,
+            height: 26,
+            horizontalPadding: 6
+        )
         collapseBtn.target = self
         collapseBtn.action = #selector(toggleCollapseAction)
-        collapseBtn.widthAnchor.constraint(equalToConstant: 24).isActive = true
 
         recDotView.wantsLayer = true
         recDotView.layer?.cornerRadius = 4
@@ -453,100 +863,298 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             recDotView.heightAnchor.constraint(equalToConstant: 8),
         ])
 
-        collapsedLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
-        collapsedLabel.textColor = .labelColor
-        collapsedLabel.toolTip = "短按展开悬浮栏；长按或拖动移动；拖入文档或本地路径链接即可剪藏"
+        classicBrandBadge.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+        classicBrandBadge.textColor = .labelColor
+        classicBrandBadge.toolTip = "短按展开悬浮栏 · 长按或拖动移动 · 拖入文档/链接即可剪藏"
+
+        // Compact Pet Hover Micro-Bar controls (shown right beneath her boots on hover in collapsed pet mode)
+        petQuickChatBtn.configure(
+            title: "随心聊",
+            symbol: "sparkles",
+            symbolSize: 11,
+            tooltip: "打开随心聊浮窗（不附带上下文）· 划词后按 ⌥S 可带选区提问",
+            style: .softAccent(.systemPurple),
+            height: 24,
+            horizontalPadding: 7
+        )
+        petQuickChatBtn.target = self
+        petQuickChatBtn.action = #selector(openQuickChatAction)
+
+        petQuickClipSelBtn.configure(
+            title: "",
+            symbol: "scissors",
+            symbolSize: 11,
+            tooltip: "静默收集当前选中片段（⌥C）",
+            style: .softAccent(.systemBlue),
+            height: 24,
+            horizontalPadding: 5
+        )
+        petQuickClipSelBtn.target = self
+        petQuickClipSelBtn.action = #selector(clipSelectionAction)
+
+        petQuickClipBoardBtn.configure(
+            title: "",
+            symbol: "doc.on.clipboard",
+            symbolSize: 11,
+            tooltip: "收集当前剪贴板内容（⌥V，免权限）",
+            style: .ghost,
+            height: 24,
+            horizontalPadding: 5
+        )
+        petQuickClipBoardBtn.target = self
+        petQuickClipBoardBtn.action = #selector(clipClipboardAction)
+
+        petQuickRecBtn.configure(
+            title: "",
+            symbol: "record.circle.fill",
+            symbolSize: 11.5,
+            tooltip: "开始会议双轨录音",
+            style: .softAccent(.systemRed),
+            height: 24,
+            horizontalPadding: 5
+        )
+        petQuickRecBtn.target = self
+        petQuickRecBtn.action = #selector(startRecAction)
+
+        petQuickMailBtn.configure(
+            title: "",
+            symbol: "envelope",
+            symbolSize: 11,
+            tooltip: "查看邮件 / 未读预览",
+            style: .ghost,
+            height: 24,
+            horizontalPadding: 5
+        )
+        petQuickMailBtn.target = self
+        petQuickMailBtn.action = #selector(mailBadgeButtonAction)
+        petQuickMailBtn.menu = mailContextMenu
+
+        petQuickExpandBtn.configure(
+            title: "",
+            symbol: "ellipsis",
+            symbolSize: 11,
+            tooltip: "展开完整工具栏",
+            style: .ghost,
+            height: 24,
+            horizontalPadding: 5
+        )
+        petQuickExpandBtn.target = self
+        petQuickExpandBtn.action = #selector(toggleCollapseAction)
+
+        // Expanded primary hero: Quick Chat
+        quickChatBtn.configure(
+            title: "随心聊",
+            symbol: "sparkles",
+            symbolSize: 11.5,
+            tooltip: "打开随心聊浮窗（不附带上下文）· 划词后按 ⌥S 可带选区提问",
+            style: .softAccent(.systemPurple),
+            height: 26,
+            horizontalPadding: 8
+        )
+        quickChatBtn.target = self
+        quickChatBtn.action = #selector(openQuickChatAction)
+
+        collapsedQuickChatBtn.configure(
+            title: "",
+            symbol: "sparkles",
+            symbolSize: 11.5,
+            tooltip: "打开随心聊浮窗（不附带上下文）· 划词后按 ⌥S 可带选区提问",
+            style: .softAccent(.systemPurple),
+            height: 24,
+            horizontalPadding: 5
+        )
+        collapsedQuickChatBtn.target = self
+        collapsedQuickChatBtn.action = #selector(openQuickChatAction)
 
         // Recording idle buttons
-        stylePillButton(startRecBtn, title: " 录音 ", symbol: "record.circle.fill", tooltip: "开始后台静默会议录音", tint: .systemRed)
+        startRecBtn.configure(
+            title: "录音",
+            symbol: "record.circle.fill",
+            symbolSize: 11.5,
+            tooltip: "开始后台静默会议录音",
+            style: .softAccent(.systemRed),
+            height: 26,
+            horizontalPadding: 8
+        )
         startRecBtn.target = self
         startRecBtn.action = #selector(startRecAction)
 
-        stylePillButton(modeBtn, title: " 双轨 ", tooltip: "点击切换录音轨道模式：双轨(系统+麦) / 仅麦 / 仅系统")
+        modeBtn.configure(
+            title: "双轨",
+            tooltip: "点击切换录音轨道模式：双轨(系统+麦) / 仅麦 / 仅系统",
+            style: .ghost,
+            height: 26,
+            horizontalPadding: 6
+        )
+        modeBtn.font = NSFont.systemFont(ofSize: 11, weight: .medium)
         modeBtn.target = self
         modeBtn.action = #selector(cycleModeAction)
 
         // Recording active controls
-        stylePillButton(stopRecBtn, title: " 停止 ", symbol: "stop.fill", tooltip: "停止录音并归档（插盘直存外置盘）", tint: .systemRed)
+        stopRecBtn.configure(
+            title: "停止",
+            symbol: "stop.fill",
+            symbolSize: 10.5,
+            tooltip: "停止录音并归档（插盘直存外置盘）",
+            style: .softAccent(.systemRed),
+            height: 26,
+            horizontalPadding: 8
+        )
         stopRecBtn.target = self
         stopRecBtn.action = #selector(stopRecAction)
 
-        stylePillButton(pauseRecBtn, title: "", symbol: "pause.fill", tooltip: "暂停 / 继续录音")
+        pauseRecBtn.configure(
+            title: "",
+            symbol: "pause.fill",
+            symbolSize: 11,
+            tooltip: "暂停 / 继续录音",
+            style: .ghost,
+            height: 26,
+            horizontalPadding: 6
+        )
         pauseRecBtn.target = self
         pauseRecBtn.action = #selector(pauseRecAction)
-        pauseRecBtn.widthAnchor.constraint(equalToConstant: 26).isActive = true
 
-        timerLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
+        timerLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
         timerLabel.textColor = .labelColor
 
         micMeter.translatesAutoresizingMaskIntoConstraints = false
         sysMeter.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            micMeter.widthAnchor.constraint(equalToConstant: 34),
+            micMeter.widthAnchor.constraint(equalToConstant: 32),
             micMeter.heightAnchor.constraint(equalToConstant: 18),
-            sysMeter.widthAnchor.constraint(equalToConstant: 34),
+            sysMeter.widthAnchor.constraint(equalToConstant: 32),
             sysMeter.heightAnchor.constraint(equalToConstant: 18),
         ])
 
-        stylePillButton(markerBtn, title: " 标记 ", symbol: "flag.fill", tooltip: "给当前录音时间点打一条笔记标记", tint: .systemOrange)
+        markerBtn.configure(
+            title: "标记",
+            symbol: "flag.fill",
+            symbolSize: 10.5,
+            tooltip: "给当前录音时间点打一条笔记标记",
+            style: .softAccent(.systemOrange),
+            height: 26,
+            horizontalPadding: 7
+        )
         markerBtn.target = self
         markerBtn.action = #selector(toggleMarkerInputAction)
 
-        stylePillButton(openMeetingBtn, title: "", symbol: "waveform", tooltip: "打开 Library 工作台「会议语音」页")
+        openMeetingBtn.configure(
+            title: "",
+            symbol: "waveform",
+            symbolSize: 11.5,
+            tooltip: "打开 Library 工作台「会议语音」页",
+            style: .ghost,
+            height: 26,
+            horizontalPadding: 6
+        )
         openMeetingBtn.target = self
         openMeetingBtn.action = #selector(openMeetingTabAction)
-        openMeetingBtn.widthAnchor.constraint(equalToConstant: 26).isActive = true
 
-        dividerView.wantsLayer = true
-        dividerView.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.6).cgColor
-        dividerView.translatesAutoresizingMaskIntoConstraints = false
+        dividerA.wantsLayer = true
+        dividerA.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.36).cgColor
+        dividerA.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            dividerView.widthAnchor.constraint(equalToConstant: 1),
-            dividerView.heightAnchor.constraint(equalToConstant: 18),
+            dividerA.widthAnchor.constraint(equalToConstant: 1),
+            dividerA.heightAnchor.constraint(equalToConstant: 15),
         ])
 
-        // Quick Clip buttons (integrated right into the floating dock)
-        stylePillButton(clipSelBtn, title: " 划词 ", symbol: "scissors", tooltip: "不抢焦点直接静默收集当前选中片段", tint: .systemBlue)
+        dividerB.wantsLayer = true
+        dividerB.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.36).cgColor
+        dividerB.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            dividerB.widthAnchor.constraint(equalToConstant: 1),
+            dividerB.heightAnchor.constraint(equalToConstant: 15),
+        ])
+
+        // Quick Clip buttons
+        clipSelBtn.configure(
+            title: "划词",
+            symbol: "scissors",
+            symbolSize: 11,
+            tooltip: "不抢焦点直接静默收集当前选中片段（⌥C）",
+            style: .softAccent(.systemBlue),
+            height: 26,
+            horizontalPadding: 8
+        )
         clipSelBtn.target = self
         clipSelBtn.action = #selector(clipSelectionAction)
 
-        stylePillButton(clipBoardBtn, title: " 剪贴板 ", symbol: "doc.on.clipboard", tooltip: "零权限直接收集当前剪贴板内容")
+        clipBoardBtn.configure(
+            title: "剪贴板",
+            symbol: "doc.on.clipboard",
+            symbolSize: 11,
+            tooltip: "零权限直接收集当前剪贴板内容（⌥V）",
+            style: .ghost,
+            height: 26,
+            horizontalPadding: 7
+        )
         clipBoardBtn.target = self
         clipBoardBtn.action = #selector(clipClipboardAction)
 
-        stylePillButton(openClipBtn, title: " 工作台 ", symbol: "arrow.up.right.square", tooltip: "打开 Library 工作台「随手剪藏」页")
+        openClipBtn.configure(
+            title: "工作台",
+            symbol: "arrow.up.right.square",
+            symbolSize: 11,
+            tooltip: "打开 Library 工作台「随手剪藏」页（⌥X）",
+            style: .ghost,
+            height: 26,
+            horizontalPadding: 7
+        )
         openClipBtn.target = self
         openClipBtn.action = #selector(openClipTabAction)
 
-        stylePillButton(collapsedQuickChatBtn, title: "", symbol: "sparkles", tooltip: "打开随心聊浮窗（不附带上下文）· 划词后按 ⌥S 可带选区提问", tint: .systemPurple)
-        collapsedQuickChatBtn.target = self
-        collapsedQuickChatBtn.action = #selector(openQuickChatAction)
-        collapsedQuickChatBtn.widthAnchor.constraint(equalToConstant: 24).isActive = true
-
-        stylePillButton(quickChatBtn, title: " 随心聊 ", symbol: "sparkles", tooltip: "打开随心聊浮窗（不附带上下文）· 划词后按 ⌥S 可带选区提问", tint: .systemPurple)
-        quickChatBtn.target = self
-        quickChatBtn.action = #selector(openQuickChatAction)
-
         mailContextMenu.delegate = self
+        petContextMenu.delegate = self
 
-        stylePillButton(collapsedMailBtn, title: " 1 ", symbol: "envelope.badge.fill", tooltip: "有未读邮件，点击展开预览或设为已读", tint: .systemBlue)
+        collapsedMailBtn.configure(
+            title: "1",
+            symbol: "envelope.badge.fill",
+            symbolSize: 10.5,
+            tooltip: "有未读邮件，点击展开预览或设为已读",
+            style: .pillBadge(.systemBlue),
+            height: 22,
+            horizontalPadding: 7
+        )
+        collapsedMailBtn.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
         collapsedMailBtn.target = self
         collapsedMailBtn.action = #selector(mailBadgeButtonAction)
         collapsedMailBtn.menu = mailContextMenu
         collapsedMailBtn.isHidden = true
 
-        stylePillButton(mailBtn, title: "", symbol: "envelope", tooltip: "打开工作台「邮件」（暂无未读）")
+        mailBtn.configure(
+            title: "",
+            symbol: "envelope",
+            symbolSize: 11.5,
+            tooltip: "打开工作台「邮件」（暂无未读）",
+            style: .ghost,
+            height: 26,
+            horizontalPadding: 6
+        )
         mailBtn.target = self
         mailBtn.action = #selector(mailBadgeButtonAction)
         mailBtn.menu = mailContextMenu
-        mailBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 26).isActive = true
 
         for v: NSView in [
-            collapseBtn,
+            // Classic collapsed cluster
             recDotView,
-            collapsedLabel,
+            classicBrandBadge,
             collapsedQuickChatBtn,
             collapsedMailBtn,
+            // Pet hover compact micro-bar cluster
+            petQuickChatBtn,
+            petQuickClipSelBtn,
+            petQuickClipBoardBtn,
+            petQuickRecBtn,
+            petQuickMailBtn,
+            petQuickExpandBtn,
+            // Expanded bar: Hero Chat -> Clip -> Recording -> Mail -> Collapse
+            quickChatBtn,
+            dividerA,
+            clipSelBtn,
+            clipBoardBtn,
+            openClipBtn,
+            dividerB,
             startRecBtn,
             modeBtn,
             stopRecBtn,
@@ -556,24 +1164,20 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             sysMeter,
             markerBtn,
             openMeetingBtn,
-            dividerView,
-            clipSelBtn,
-            clipBoardBtn,
-            openClipBtn,
-            quickChatBtn,
             mailBtn,
+            collapseBtn,
         ] {
             mainStack.addArrangedSubview(v)
         }
 
-        // Inline new-mail alert strip (non-activating, expands smoothly below main bar)
+        // Inline new-mail alert strip
         mailAlertRow.orientation = .vertical
         mailAlertRow.alignment = .leading
         mailAlertRow.spacing = 4
         mailAlertRow.translatesAutoresizingMaskIntoConstraints = false
 
         mailAlertDivider.wantsLayer = true
-        mailAlertDivider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
+        mailAlertDivider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.32).cgColor
         mailAlertDivider.translatesAutoresizingMaskIntoConstraints = false
         mailAlertDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
 
@@ -582,18 +1186,19 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         mailAlertTopRow.spacing = 6
         mailAlertTopRow.translatesAutoresizingMaskIntoConstraints = false
 
-        mailAlertBadgeLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        mailAlertBadgeLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
         mailAlertBadgeLabel.textColor = .systemBlue
         mailAlertBadgeLabel.wantsLayer = true
         mailAlertBadgeLabel.layer?.cornerRadius = 6
-        mailAlertBadgeLabel.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.16).cgColor
+        mailAlertBadgeLabel.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.14).cgColor
         mailAlertBadgeLabel.setContentHuggingPriority(.required, for: .horizontal)
         mailAlertBadgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         mailAlertBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
         mailAlertBadgeLabel.heightAnchor.constraint(equalToConstant: 20).isActive = true
 
-        stylePillButton(mailAlertContentBtn, title: " 新邮件提醒 ", tooltip: "点击直接打开邮件工作台查看", tint: nil)
+        mailAlertContentBtn.configure(title: "新邮件提醒", tooltip: "点击直接打开邮件工作台查看", style: .flatText, height: 22, horizontalPadding: 4)
         mailAlertContentBtn.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        mailAlertContentBtn.contentTintColor = .labelColor
         mailAlertContentBtn.lineBreakMode = .byTruncatingTail
         mailAlertContentBtn.alignment = .left
         mailAlertContentBtn.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -602,24 +1207,39 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         mailAlertContentBtn.target = self
         mailAlertContentBtn.action = #selector(openMailAction)
 
-        stylePillButton(
-            mailAlertMarkReadBtn,
-            title: " 已读 ",
-            symbol: "checkmark.circle",
+        mailAlertMarkReadBtn.configure(
+            title: "已读",
+            symbol: "checkmark.circle.fill",
+            symbolSize: 11,
             tooltip: "将此邮件设为已读并同步远端邮箱（无需打开邮件页）",
-            tint: .systemGreen
+            style: .softAccent(.systemGreen),
+            height: 23,
+            horizontalPadding: 7
         )
         mailAlertMarkReadBtn.target = self
         mailAlertMarkReadBtn.action = #selector(markMailAlertReadAction)
 
-        stylePillButton(mailAlertOpenBtn, title: " 查看 ", tooltip: "在邮件工作台打开此邮件", tint: .systemBlue)
+        mailAlertOpenBtn.configure(
+            title: "查看",
+            tooltip: "在邮件工作台打开此邮件",
+            style: .softAccent(.systemBlue),
+            height: 23,
+            horizontalPadding: 7
+        )
         mailAlertOpenBtn.target = self
         mailAlertOpenBtn.action = #selector(openMailAction)
 
-        stylePillButton(mailAlertDismissBtn, title: "", symbol: "xmark", tooltip: "仅关闭提醒（保留未读）")
+        mailAlertDismissBtn.configure(
+            title: "",
+            symbol: "xmark",
+            symbolSize: 10,
+            tooltip: "仅关闭提醒（保留未读）",
+            style: .ghost,
+            height: 22,
+            horizontalPadding: 5
+        )
         mailAlertDismissBtn.target = self
         mailAlertDismissBtn.action = #selector(dismissMailAlertAction)
-        mailAlertDismissBtn.widthAnchor.constraint(equalToConstant: 22).isActive = true
 
         mailAlertTopRow.addArrangedSubview(mailAlertBadgeLabel)
         mailAlertTopRow.addArrangedSubview(mailAlertContentBtn)
@@ -627,27 +1247,18 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         mailAlertTopRow.addArrangedSubview(mailAlertOpenBtn)
         mailAlertTopRow.addArrangedSubview(mailAlertDismissBtn)
 
-        // Subtle 1-line snippet preview so spam/promotional emails can be triaged at a glance
-        mailAlertSnippetBtn.title = ""
-        mailAlertSnippetBtn.bezelStyle = .rounded
-        mailAlertSnippetBtn.isBordered = false
-        mailAlertSnippetBtn.wantsLayer = true
-        mailAlertSnippetBtn.layer?.cornerRadius = 6
-        mailAlertSnippetBtn.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
-        mailAlertSnippetBtn.contentTintColor = .secondaryLabelColor
+        mailAlertSnippetBtn.configure(title: "", style: .flatText, height: 19, horizontalPadding: 4)
+        mailAlertSnippetBtn.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         mailAlertSnippetBtn.lineBreakMode = .byTruncatingTail
         mailAlertSnippetBtn.alignment = .left
         mailAlertSnippetBtn.setContentHuggingPriority(.defaultLow, for: .horizontal)
         mailAlertSnippetBtn.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         mailAlertSnippetBtn.translatesAutoresizingMaskIntoConstraints = false
-        mailAlertSnippetBtn.heightAnchor.constraint(equalToConstant: 20).isActive = true
-        let snippetMaxW = mailAlertSnippetBtn.widthAnchor.constraint(lessThanOrEqualToConstant: 460)
+        let snippetMaxW = mailAlertSnippetBtn.widthAnchor.constraint(lessThanOrEqualToConstant: 440)
         snippetMaxW.isActive = true
         mailAlertSnippetWidthConstraint = snippetMaxW
         mailAlertSnippetBtn.target = self
         mailAlertSnippetBtn.action = #selector(openMailAction)
-        flatButtons.insert(ObjectIdentifier(mailAlertSnippetBtn))
-        applyButtonVisualState(mailAlertSnippetBtn, pressed: false)
         mailAlertSnippetBtn.isHidden = true
 
         mailAlertRow.addArrangedSubview(mailAlertDivider)
@@ -663,17 +1274,17 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         markerRow.translatesAutoresizingMaskIntoConstraints = false
 
         markerField.placeholderString = "输入此时刻要点，回车打标记（Esc 取消）…"
-        markerField.font = NSFont.systemFont(ofSize: 12.5)
+        markerField.font = NSFont.systemFont(ofSize: 12)
         markerField.bezelStyle = .roundedBezel
         markerField.delegate = self
         markerField.translatesAutoresizingMaskIntoConstraints = false
         markerField.widthAnchor.constraint(greaterThanOrEqualToConstant: 260).isActive = true
 
-        stylePillButton(markerSendBtn, title: " 记录 ", tooltip: "记录时间标记", tint: .systemOrange)
+        markerSendBtn.configure(title: "记录", tooltip: "记录时间标记", style: .softAccent(.systemOrange), height: 24, horizontalPadding: 8)
         markerSendBtn.target = self
         markerSendBtn.action = #selector(submitMarkerAction)
 
-        stylePillButton(markerCancelBtn, title: " 取消 ", tooltip: "关闭标记输入框")
+        markerCancelBtn.configure(title: "取消", tooltip: "关闭标记输入框", style: .ghost, height: 24, horizontalPadding: 7)
         markerCancelBtn.target = self
         markerCancelBtn.action = #selector(cancelMarkerAction)
 
@@ -682,7 +1293,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         markerRow.addArrangedSubview(markerCancelBtn)
         markerRow.isHidden = true
 
-        // Inline drop hover hint strip (shown only while dragging files/paths over the dock)
+        // Inline drop hover hint strip
         dropHintRow.orientation = .horizontal
         dropHintRow.alignment = .centerY
         dropHintRow.spacing = 6
@@ -704,7 +1315,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         dropHintLabel.lineBreakMode = .byTruncatingMiddle
         dropHintLabel.maximumNumberOfLines = 1
         dropHintLabel.translatesAutoresizingMaskIntoConstraints = false
-        let hintMaxW = dropHintLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 220)
+        let hintMaxW = dropHintLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 240)
         hintMaxW.isActive = true
         dropHintWidthConstraint = hintMaxW
 
@@ -712,36 +1323,324 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         dropHintRow.addArrangedSubview(dropHintLabel)
         dropHintRow.isHidden = true
 
-        rootStack.addArrangedSubview(mainStack)
-        rootStack.addArrangedSubview(dropHintRow)
-        rootStack.addArrangedSubview(mailAlertRow)
-        rootStack.addArrangedSubview(markerRow)
+        dockRootStack.addArrangedSubview(mainStack)
+        dockRootStack.addArrangedSubview(dropHintRow)
+        dockRootStack.addArrangedSubview(mailAlertRow)
+        dockRootStack.addArrangedSubview(markerRow)
+
+        outerStack.addArrangedSubview(statusBubbleSurface)
+        outerStack.addArrangedSubview(petStageContainer)
+        outerStack.addArrangedSubview(dockGlassSurface)
+        // Nestle her boots gently right onto the top edge of the sleek glass dock
+        outerStack.setCustomSpacing(4, after: statusBubbleSurface)
+        outerStack.setCustomSpacing(-2, after: petStageContainer)
     }
+
+    // MARK: - Pet Loading & Animation Loop
+
+    private func loadSelectedPet() {
+        if let pkg = PetCatalog.resolvePet(id: petPref.petId, in: petCatalog) {
+            petPref.petId = pkg.id
+            _ = petSpriteView.load(package: pkg)
+        }
+        let ptSize = petPref.size.pointSize
+        petWidthConstraint?.constant = ptSize.width
+        petHeightConstraint?.constant = ptSize.height
+    }
+
+    func updatePetPreference(_ next: PetPreference, catalog nextCatalog: [PetPackage]? = nil) {
+        if let nextCatalog {
+            petCatalog = nextCatalog
+        }
+        let wasEnabled = petPref.enabled
+        petPref = next
+        if !petPref.roamEnabled {
+            petStateController.roamDirection = 0
+            roamTargetCenterX = nil
+        }
+        loadSelectedPet()
+        if !wasEnabled && petPref.enabled {
+            triggerPetReaction(.waving)
+        }
+        refreshLayout()
+        if panel.isVisible && petPref.enabled {
+            startAnimationLoop()
+        } else if !petPref.enabled {
+            stopAnimationLoop()
+        }
+    }
+
+    func triggerPetReaction(
+        _ state: PetAnimationState,
+        cycles: Int = 1,
+        holdSeconds: TimeInterval = 0,
+        statusText: String = "",
+        statusTone: PetStatusTone = .neutral
+    ) {
+        guard petPref.enabled else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        petStateController.triggerReaction(
+            state,
+            cycles: cycles,
+            holdSeconds: holdSeconds,
+            statusText: statusText,
+            statusTone: statusTone,
+            now: now
+        )
+        let frame = petStateController.renderFrame(now: now, supportsLookDirections: petSpriteView.supportsLookDirections)
+        petSpriteView.update(frame: frame)
+        syncStatusBubble(from: frame)
+    }
+
+    func updateAgentActivity(_ activity: PetAgentActivity) {
+        let now = ProcessInfo.processInfo.systemUptime
+        activeAgentSessionKey = activity.sessionKey
+        petStateController.updateAgentActivity(activity, now: now)
+        let frame = petStateController.renderFrame(now: now, supportsLookDirections: petSpriteView.supportsLookDirections)
+        petSpriteView.update(frame: frame)
+        syncStatusBubble(from: frame)
+    }
+
+    private func startAnimationLoop() {
+        guard animationTimer == nil else { return }
+        lastTickUptime = ProcessInfo.processInfo.systemUptime
+        lastMouseScreenPoint = NSEvent.mouseLocation
+        let timer = Timer(timeInterval: 1.0 / 20.0, repeats: true) { [weak self] _ in
+            self?.tickPetAnimation()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        animationTimer = timer
+    }
+
+    private func stopAnimationLoop() {
+        animationTimer?.invalidate()
+        animationTimer = nil
+    }
+
+    private func tickPetAnimation() {
+        guard panel.isVisible, petPref.enabled else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let dt = min(0.2, max(0, now - lastTickUptime))
+        lastTickUptime = now
+
+        let mouse = NSEvent.mouseLocation
+        if hypot(mouse.x - lastMouseScreenPoint.x, mouse.y - lastMouseScreenPoint.y) > 1.5 {
+            lastMouseScreenPoint = mouse
+            lastMouseMoveUptime = now
+        }
+
+        // 1. Track hover state cleanly for collapsed pet hover micro-bar (never gets stuck)
+        updateHoverState(mouseLocation: mouse)
+
+        // 2. Update Codex V2 16-direction cursor gaze when idle & pointer active
+        if petPref.followCursor && petSpriteView.supportsLookDirections && !isTrackingInteraction && (now - lastMouseMoveUptime) < 3.6 {
+            let headInWindow = petSpriteView.convert(petSpriteView.headCenterInView, to: nil)
+            let headOnScreen = panel.convertPoint(toScreen: headInWindow)
+            petStateController.lookDirectionIndex = PetLookCalculator.directionIndex(
+                fromHeadCenter: headOnScreen,
+                toCursor: mouse,
+                deadzoneRadius: max(30, petPref.size.pointSize.width * 0.36),
+                previousIndex: petStateController.lookDirectionIndex
+            )
+        } else {
+            petStateController.lookDirectionIndex = nil
+        }
+
+        // 3. Optional gentle autonomous roam when explicitly enabled
+        stepAutonomousRoam(dt: dt, now: now)
+
+        // 4. Advance sprite frame state machine
+        petStateController.recordingState = snapshot.state
+        petStateController.hasActiveMailAlert = (activeMailAlert != nil)
+        petStateController.isDropTargeted = (activeDropHint != nil)
+        let frame = petStateController.step(
+            dt: dt,
+            now: now,
+            supportsLookDirections: petSpriteView.supportsLookDirections
+        )
+        petSpriteView.update(frame: frame)
+        syncStatusBubble(from: frame)
+    }
+
+    private func updateHoverState(mouseLocation: NSPoint) {
+        let overPet: Bool
+        if !petStageContainer.isHidden {
+            let petWinRect = petSpriteView.convert(petSpriteView.interactiveHitRect.insetBy(dx: -8, dy: -8), to: nil)
+            let petScreenRect = panel.convertToScreen(petWinRect)
+            overPet = petScreenRect.contains(mouseLocation)
+        } else {
+            overPet = false
+        }
+
+        let overDock: Bool
+        if !dockGlassSurface.isHidden {
+            let dockWinRect = dockGlassSurface.convert(dockGlassSurface.bounds.insetBy(dx: -6, dy: -6), to: nil)
+            let dockScreenRect = panel.convertToScreen(dockWinRect)
+            overDock = dockScreenRect.contains(mouseLocation)
+        } else {
+            overDock = false
+        }
+
+        petSpriteView.isHoveredVisual = overPet
+
+        let shouldHover = overPet || (isPointerHoveringCompanion && overDock)
+        if shouldHover {
+            hoverExitWork?.cancel()
+            hoverExitWork = nil
+            if !isPointerHoveringCompanion {
+                isPointerHoveringCompanion = true
+                if collapsed && !isTrackingInteraction {
+                    refreshLayout()
+                }
+            }
+        } else if isPointerHoveringCompanion && hoverExitWork == nil && !isTrackingInteraction {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.hoverExitWork = nil
+                if self.isPointerHoveringCompanion {
+                    self.isPointerHoveringCompanion = false
+                    if self.collapsed {
+                        self.refreshLayout()
+                    }
+                }
+            }
+            hoverExitWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.34, execute: work)
+        }
+    }
+
+    private func stepAutonomousRoam(dt: TimeInterval, now: TimeInterval) {
+        let canRoam = petPref.roamEnabled
+            && collapsed
+            && !isTrackingInteraction
+            && !isPointerHoveringCompanion
+            && activeMailAlert == nil
+            && activeDropHint == nil
+            && snapshot.state == .idle
+            && !petStateController.agentActivity.isActive
+
+        guard canRoam else {
+            if petStateController.roamDirection != 0 {
+                petStateController.roamDirection = 0
+                roamTargetCenterX = nil
+            }
+            return
+        }
+
+        if let targetX = roamTargetCenterX {
+            let currentCenterX = currentPetAnchorOnScreen().x
+            let delta = targetX - currentCenterX
+            if abs(delta) < 3.0 {
+                roamTargetCenterX = nil
+                petStateController.roamDirection = 0
+                roamNextChangeUptime = now + Double.random(in: 11.0...22.0)
+                saveAnchorAndOrigin()
+                return
+            }
+            let speed: CGFloat = 62.0
+            let stepX = (delta > 0 ? 1.0 : -1.0) * min(abs(delta), speed * CGFloat(dt))
+            petStateController.roamDirection = delta > 0 ? 1 : -1
+            var origin = panel.frame.origin
+            origin.x += stepX
+            panel.setFrameOrigin(origin)
+            ensureOnScreen()
+            savedAnchorPoint = currentPetAnchorOnScreen()
+        } else if now >= roamNextChangeUptime {
+            if roamNextChangeUptime == 0 {
+                roamNextChangeUptime = now + Double.random(in: 8.0...15.0)
+                return
+            }
+            guard let screen = bestScreen(for: panel.frame) else { return }
+            let vis = screen.visibleFrame
+            let curX = currentPetAnchorOnScreen().x
+            let margin: CGFloat = max(80, panel.frame.width * 0.5 + 24)
+            let minX = vis.minX + margin
+            let maxX = vis.maxX - margin
+            guard maxX > minX + 40 else { return }
+            let stride = CGFloat.random(in: 80...200) * (Bool.random() ? 1 : -1)
+            let nextTarget = min(maxX, max(minX, curX + stride))
+            if abs(nextTarget - curX) > 36 {
+                roamTargetCenterX = nextTarget
+            } else {
+                roamNextChangeUptime = now + Double.random(in: 8.0...14.0)
+            }
+        }
+    }
+
+    private func syncStatusBubble(from frame: PetRenderFrame) {
+        let shouldShow = petPref.enabled && !frame.statusText.isEmpty && activeDropHint == nil
+        let nextText = shouldShow ? frame.statusText : ""
+        let nextTone = frame.statusTone
+        if nextText == activeStatusBubbleText && nextTone == activeStatusBubbleTone && statusBubbleSurface.isHidden == !shouldShow {
+            return
+        }
+        activeStatusBubbleText = nextText
+        activeStatusBubbleTone = nextTone
+
+        if shouldShow {
+            let dotColor: NSColor
+            switch nextTone {
+            case .waiting: dotColor = .systemOrange
+            case .running: dotColor = .systemPurple
+            case .review: dotColor = .systemGreen
+            case .failed: dotColor = .systemRed
+            case .recording: dotColor = .systemRed
+            case .neutral: dotColor = .systemBlue
+            }
+            statusBubbleDot.layer?.backgroundColor = dotColor.cgColor
+            statusBubbleBtn.title = nextText
+            statusBubbleBtn.invalidateIntrinsicContentSize()
+            statusBubbleSurface.isHidden = false
+        } else {
+            statusBubbleSurface.isHidden = true
+        }
+        resizeToFit()
+    }
+
+    // MARK: - Public Lifecycle & Updates
 
     func show() {
         ensureOnScreen()
-        panel.invalidateShadow()
+        savedAnchorPoint = currentPetAnchorOnScreen()
         panel.orderFrontRegardless()
+        if petPref.enabled {
+            startAnimationLoop()
+            triggerPetReaction(.waving)
+        }
     }
 
     func hide() {
+        stopAnimationLoop()
+        hoverExitWork?.cancel()
+        hoverExitWork = nil
+        isPointerHoveringCompanion = false
         dismissMailAlert()
         closeMarkerInput(restoreFocus: false)
-        saveOrigin()
+        saveAnchorAndOrigin()
         panel.orderOut(nil)
     }
 
     func update(snapshot next: RecordingSnapshot) {
+        let prevState = snapshot.state
         self.snapshot = next
+        petStateController.recordingState = next.state
         if next.state == .idle && markerInputOpen {
             closeMarkerInput(restoreFocus: false)
+        }
+        if prevState != .idle && next.state == .idle {
+            triggerPetReaction(.jumping)
         }
         refreshLayout()
     }
 
     func updateClipCount(_ count: Int) {
+        let increased = count > clipCount
         clipCount = max(0, count)
-        openClipBtn.title = clipCount > 0 ? " 剪藏(\(clipCount)) " : " 工作台 "
+        openClipBtn.title = clipCount > 0 ? "剪藏(\(clipCount))" : "工作台"
+        openClipBtn.invalidateIntrinsicContentSize()
+        if increased {
+            triggerPetReaction(.jumping)
+        }
         resizeToFit()
     }
 
@@ -774,8 +1673,8 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     func setMailMarkReadBusy(_ busy: Bool) {
         isMarkingMailRead = busy
         mailAlertMarkReadBtn.isEnabled = !busy
-        mailAlertMarkReadBtn.title = busy ? " … " : " 已读 "
-        applyButtonVisualState(mailAlertMarkReadBtn, pressed: false)
+        mailAlertMarkReadBtn.title = busy ? "…" : "已读"
+        mailAlertMarkReadBtn.invalidateIntrinsicContentSize()
     }
 
     private func scheduleMailAlertDismiss(after delay: TimeInterval) {
@@ -829,7 +1728,8 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         } else {
             moreSuffix = ""
         }
-        mailAlertContentBtn.title = " \(sender)：\(subject)\(moreSuffix) "
+        mailAlertContentBtn.title = "\(sender)：\(subject)\(moreSuffix)"
+        mailAlertContentBtn.invalidateIntrinsicContentSize()
 
         let cleanSnippet = Self.truncate(notice.snippet, maxChars: 90)
         if cleanSnippet.isEmpty {
@@ -837,7 +1737,8 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             mailAlertSnippetBtn.title = ""
             mailAlertSnippetBtn.toolTip = nil
         } else {
-            mailAlertSnippetBtn.title = "  \(cleanSnippet) "
+            mailAlertSnippetBtn.title = cleanSnippet
+            mailAlertSnippetBtn.invalidateIntrinsicContentSize()
             mailAlertSnippetBtn.isHidden = false
         }
 
@@ -853,10 +1754,12 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             mailAlertSnippetBtn.toolTip = fullTip
         }
 
-        borderOverlay.isAlerting = true
+        dockGlassSurface.isAlerting = true
+        if !notice.isManualPreview {
+            triggerPetReaction(.waving)
+        }
         refreshLayout()
         if panel.isVisible {
-            panel.invalidateShadow()
             panel.orderFrontRegardless()
         }
 
@@ -866,16 +1769,18 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     func dismissMailAlert() {
         mailAlertDismissWork?.cancel()
         mailAlertDismissWork = nil
-        let wasAlerting = activeMailAlert != nil || borderOverlay.isAlerting
+        let wasAlerting = activeMailAlert != nil || dockGlassSurface.isAlerting
         activeMailAlert = nil
         isMarkingMailRead = false
         mailAlertMarkReadBtn.isEnabled = true
-        mailAlertMarkReadBtn.title = " 已读 "
-        borderOverlay.isAlerting = false
+        mailAlertMarkReadBtn.title = "已读"
+        dockGlassSurface.isAlerting = false
         if wasAlerting {
             refreshLayout()
         }
     }
+
+    // MARK: - Layout & Visual Refresh
 
     private func updateMailButtonsAppearance() {
         let isAlerting = activeMailAlert != nil
@@ -898,32 +1803,62 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         }
 
         if hasUnread || isAlerting {
-            mailBtn.title = hasUnread ? " \(badgeText) " : " 新 "
-            mailBtn.imagePosition = .imageLeading
-            mailBtn.contentTintColor = accentTint
-            buttonTints[ObjectIdentifier(mailBtn)] = accentTint
-            if let img = NSImage(systemSymbolName: "envelope.badge.fill", accessibilityDescription: "未读邮件") {
-                img.isTemplate = true
-                mailBtn.image = img
-            }
+            mailBtn.configure(
+                title: hasUnread ? badgeText : "新",
+                symbol: "envelope.badge.fill",
+                symbolSize: 11,
+                tooltip: tip,
+                style: .softAccent(accentTint),
+                height: 26,
+                horizontalPadding: 7
+            )
+            petQuickMailBtn.configure(
+                title: hasUnread ? badgeText : "新",
+                symbol: "envelope.badge.fill",
+                symbolSize: 10.5,
+                tooltip: tip,
+                style: .softAccent(accentTint),
+                height: 24,
+                horizontalPadding: 6
+            )
+            collapsedMailBtn.configure(
+                title: hasUnread ? badgeText : "新",
+                symbol: "envelope.badge.fill",
+                symbolSize: 10.5,
+                tooltip: tip,
+                style: .pillBadge(accentTint),
+                height: 22,
+                horizontalPadding: 7
+            )
+            petFloatingMailBadge.configure(
+                title: badgeText,
+                symbol: "envelope.fill",
+                symbolSize: 9,
+                tooltip: tip,
+                style: .pillBadge(accentTint),
+                height: 19,
+                horizontalPadding: 6
+            )
         } else {
-            mailBtn.title = ""
-            mailBtn.imagePosition = .imageOnly
-            mailBtn.contentTintColor = .labelColor
-            buttonTints.removeValue(forKey: ObjectIdentifier(mailBtn))
-            if let img = NSImage(systemSymbolName: "envelope", accessibilityDescription: "邮件") {
-                img.isTemplate = true
-                mailBtn.image = img
-            }
+            mailBtn.configure(
+                title: "",
+                symbol: "envelope",
+                symbolSize: 11.5,
+                tooltip: tip,
+                style: .ghost,
+                height: 26,
+                horizontalPadding: 6
+            )
+            petQuickMailBtn.configure(
+                title: "",
+                symbol: "envelope",
+                symbolSize: 11,
+                tooltip: tip,
+                style: .ghost,
+                height: 24,
+                horizontalPadding: 5
+            )
         }
-        mailBtn.toolTip = tip
-        applyButtonVisualState(mailBtn, pressed: false)
-
-        collapsedMailBtn.title = hasUnread ? " \(badgeText) " : " 新 "
-        collapsedMailBtn.contentTintColor = accentTint
-        collapsedMailBtn.toolTip = tip
-        buttonTints[ObjectIdentifier(collapsedMailBtn)] = accentTint
-        applyButtonVisualState(collapsedMailBtn, pressed: false)
     }
 
     private func formatTimer(_ ms: Int) -> String {
@@ -934,90 +1869,164 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         return h > 0 ? String(format: "%02d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s)
     }
 
-    private func refreshLayout() {
+    private func refreshLayout(forceResize: Bool = false) {
         let isRecording = snapshot.state == .recording || snapshot.state == .paused
         let isPaused = snapshot.state == .paused
+        let petMode = petPref.enabled
 
-        if let img = NSImage(
-            systemSymbolName: collapsed ? "chevron.right" : "chevron.left",
-            accessibilityDescription: collapsed ? "展开悬浮栏" : "收起悬浮栏"
-        ) {
-            img.isTemplate = true
-            collapseBtn.image = img
+        petStageContainer.isHidden = !petMode
+        if !petMode {
+            statusBubbleSurface.isHidden = true
         }
 
-        recDotView.isHidden = !isRecording
+        // Determine what glass dock content should be shown
+        let showPetHoverMicroBar = petMode && collapsed && !isRecording && isPointerHoveringCompanion
+        let showPetCollapsedRecordingPill = petMode && collapsed && isRecording
+        let hasInlineDrawer = (activeDropHint != nil) || (activeMailAlert != nil) || (!collapsed && isRecording && markerInputOpen)
+        let showGlassDock = !petMode || !collapsed || showPetHoverMicroBar || showPetCollapsedRecordingPill || hasInlineDrawer
+        dockGlassSurface.isHidden = !showGlassDock
+
+        // Floating shoulder badge on pet only when collapsed & glass dock isn't already showing mail button
+        petFloatingMailBadge.isHidden = !(petMode && collapsed && mailUnreadCount > 0 && !showPetHoverMicroBar && activeMailAlert == nil)
+
+        // Show mainStack only when not solely showing an inline drop/mail drawer in collapsed pet mode
+        let showMainRow = !collapsed || !petMode || showPetHoverMicroBar || showPetCollapsedRecordingPill
+        mainStack.isHidden = !showMainRow
+
+        let showClassicCollapsed = !petMode && collapsed
+        let showExpanded = !collapsed
+
+        // Collapse chevron icon
+        let collapseSymbol = petMode
+            ? "chevron.up"
+            : (collapsed ? "chevron.right" : "chevron.left")
+        collapseBtn.configure(
+            title: "",
+            symbol: collapseSymbol,
+            symbolSize: 10.5,
+            tooltip: collapsed ? "展开悬浮工具栏" : (petMode ? "收起工具栏（仅保留桌面宠物）" : "收起为迷你胶囊"),
+            style: .ghost,
+            height: 26,
+            horizontalPadding: 6
+        )
+
+        recDotView.isHidden = !(isRecording && (showClassicCollapsed || showPetCollapsedRecordingPill || showExpanded))
         recDotView.layer?.backgroundColor = (isPaused ? NSColor.systemOrange : NSColor.systemRed).cgColor
 
-        collapsedLabel.isHidden = !collapsed
-        if collapsed {
-            collapsedLabel.stringValue = isRecording ? formatTimer(snapshot.elapsedMs) : "Library"
+        // Classic collapsed cluster
+        classicBrandBadge.isHidden = !showClassicCollapsed
+        if showClassicCollapsed {
+            classicBrandBadge.stringValue = isRecording ? formatTimer(snapshot.elapsedMs) : "Library"
         }
+        collapsedQuickChatBtn.isHidden = !showClassicCollapsed
+        collapsedMailBtn.isHidden = !(showClassicCollapsed && (mailUnreadCount > 0 || activeMailAlert != nil))
 
-        // Expanded recording controls
-        startRecBtn.isHidden = collapsed || isRecording
-        modeBtn.isHidden = collapsed || isRecording
-        modeBtn.title = " \(selectedMode.label) "
+        // Pet hover micro-bar cluster (ultra-compact quick actions right beneath her boots)
+        petQuickChatBtn.isHidden = !showPetHoverMicroBar
+        petQuickClipSelBtn.isHidden = !showPetHoverMicroBar
+        petQuickClipBoardBtn.isHidden = !showPetHoverMicroBar
+        petQuickRecBtn.isHidden = !showPetHoverMicroBar
+        petQuickMailBtn.isHidden = !showPetHoverMicroBar
+        petQuickExpandBtn.isHidden = !showPetHoverMicroBar
 
-        stopRecBtn.isHidden = collapsed || !isRecording
-        pauseRecBtn.isHidden = collapsed || !isRecording
-        timerLabel.isHidden = collapsed || !isRecording
-        micMeter.isHidden = collapsed || !isRecording || snapshot.mode == .system
-        sysMeter.isHidden = collapsed || !isRecording || snapshot.mode == .mic
-        markerBtn.isHidden = collapsed || !isRecording
-        openMeetingBtn.isHidden = collapsed
+        // Expanded primary controls
+        quickChatBtn.isHidden = !showExpanded
+        dividerA.isHidden = !showExpanded
+        clipSelBtn.isHidden = !showExpanded
+        clipBoardBtn.isHidden = !showExpanded
+        openClipBtn.isHidden = !showExpanded
+        dividerB.isHidden = !showExpanded
+
+        // Recording controls (idle vs active)
+        startRecBtn.isHidden = !(showExpanded && !isRecording)
+        modeBtn.isHidden = !(showExpanded && !isRecording)
+        modeBtn.title = selectedMode.label
+        modeBtn.invalidateIntrinsicContentSize()
+
+        let showActiveRecordingStrip = isRecording && (showExpanded || showPetCollapsedRecordingPill)
+        stopRecBtn.isHidden = !showActiveRecordingStrip
+        pauseRecBtn.isHidden = !showActiveRecordingStrip
+        timerLabel.isHidden = !showActiveRecordingStrip
+        micMeter.isHidden = !(showExpanded && isRecording && snapshot.mode != .system)
+        sysMeter.isHidden = !(showExpanded && isRecording && snapshot.mode != .mic)
+        markerBtn.isHidden = !(showExpanded && isRecording)
+        openMeetingBtn.isHidden = !showExpanded
 
         if isRecording {
             timerLabel.stringValue = formatTimer(snapshot.elapsedMs)
             micMeter.update(level: snapshot.micLevel)
             sysMeter.update(level: snapshot.systemLevel)
-            if let img = NSImage(
-                systemSymbolName: isPaused ? "play.fill" : "pause.fill",
-                accessibilityDescription: isPaused ? "继续" : "暂停"
-            ) {
-                img.isTemplate = true
-                pauseRecBtn.image = img
-            }
+            pauseRecBtn.configure(
+                title: "",
+                symbol: isPaused ? "play.fill" : "pause.fill",
+                symbolSize: 10.5,
+                tooltip: isPaused ? "继续录音" : "暂停录音",
+                style: .ghost,
+                height: 26,
+                horizontalPadding: 6
+            )
         }
 
-        dividerView.isHidden = collapsed
-        clipSelBtn.isHidden = collapsed
-        clipBoardBtn.isHidden = collapsed
-        openClipBtn.isHidden = collapsed
-        quickChatBtn.isHidden = collapsed
-        mailBtn.isHidden = collapsed
-        collapsedQuickChatBtn.isHidden = !collapsed
-        collapsedMailBtn.isHidden = !collapsed || (mailUnreadCount <= 0 && activeMailAlert == nil)
+        mailBtn.isHidden = !showExpanded
+        collapseBtn.isHidden = !(showExpanded || showClassicCollapsed)
 
         updateMailButtonsAppearance()
-        dropHintWidthConstraint?.constant = collapsed ? 210 : 340
+
+        dropHintWidthConstraint?.constant = collapsed ? 220 : 340
         mailAlertSnippetWidthConstraint?.constant = collapsed ? 370 : 475
         dropHintRow.isHidden = (activeDropHint == nil)
-        mailAlertRow.isHidden = activeMailAlert == nil
-        markerRow.isHidden = collapsed || !isRecording || !markerInputOpen
-        resizeToFit()
+        mailAlertRow.isHidden = (activeMailAlert == nil)
+        mailAlertDivider.isHidden = !showMainRow
+        markerRow.isHidden = !(showExpanded && isRecording && markerInputOpen)
+
+        dockGlassSurface.cornerRadius = hasInlineDrawer ? 15 : 18
+        resizeToFit(force: forceResize)
     }
 
-    private func resizeToFit() {
+    private func currentPetAnchorOnScreen() -> NSPoint {
+        if petPref.enabled && !petStageContainer.isHidden {
+            containerView.layoutSubtreeIfNeeded()
+            let feetInWin = petStageContainer.convert(NSPoint(x: petStageContainer.bounds.midX, y: petStageContainer.bounds.minY), to: nil)
+            return panel.convertPoint(toScreen: feetInWin)
+        }
+        return NSPoint(x: panel.frame.minX, y: panel.frame.maxY)
+    }
+
+    private func resizeToFit(force: Bool = false) {
         if isTrackingInteraction {
             pendingResizeAfterTracking = true
             return
         }
-        effectView.layoutSubtreeIfNeeded()
-        let fitting = effectView.fittingSize
+
+        let anchor = savedAnchorPoint ?? currentPetAnchorOnScreen()
+
+        containerView.layoutSubtreeIfNeeded()
+        let fitting = containerView.fittingSize
+        let newWidth = max(96, ceil(fitting.width))
+        let newHeight = max(46, ceil(fitting.height))
+
+        // Resize first in a temporary frame to measure exact post-layout pet offset
         let current = panel.frame
-        let minW: CGFloat = (collapsed && mailAlertRow.isHidden) ? 96 : 360
-        let newWidth = max(minW, ceil(fitting.width))
-        let newHeight = max(38, ceil(fitting.height))
-        // Keep top-left anchored when expanding downwards for marker/drop hint strips
-        let newY = current.maxY - newHeight
-        let targetFrame = NSRect(x: current.origin.x, y: newY, width: newWidth, height: newHeight)
-        if abs(targetFrame.width - current.width) > 1 || abs(targetFrame.height - current.height) > 1 {
-            panel.setFrame(targetFrame, display: true, animate: false)
-            borderOverlay.needsDisplay = true
-            panel.invalidateShadow()
-            ensureOnScreen()
+        if !force && abs(newWidth - current.width) <= 1 && abs(newHeight - current.height) <= 1 {
+            return
         }
+
+        var nextOrigin = current.origin
+        if petPref.enabled && !petStageContainer.isHidden {
+            // Compute where the pet's feet sit inside the resized container so her position stays 100% locked
+            let tempFrame = NSRect(origin: current.origin, size: NSSize(width: newWidth, height: newHeight))
+            panel.setFrame(tempFrame, display: false, animate: false)
+            containerView.layoutSubtreeIfNeeded()
+            let feetInWin = petStageContainer.convert(NSPoint(x: petStageContainer.bounds.midX, y: petStageContainer.bounds.minY), to: nil)
+            nextOrigin = NSPoint(x: anchor.x - feetInWin.x, y: anchor.y - feetInWin.y)
+        } else {
+            // Keep top-left anchored in classic mode
+            nextOrigin = NSPoint(x: current.origin.x, y: current.maxY - newHeight)
+        }
+
+        let targetFrame = NSRect(origin: nextOrigin, size: NSSize(width: newWidth, height: newHeight))
+        panel.setFrame(targetFrame, display: true, animate: false)
+        ensureOnScreen()
     }
 
     // MARK: - Drag-and-Drop to Clip
@@ -1029,7 +2038,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             return []
         }
         let summary = DockDropParser.previewSummary(for: content)
-        let wasTargeted = borderOverlay.isDropTargeted
+        let wasTargeted = dockGlassSurface.isDropTargeted
         activeDropHint = summary.isEmpty ? "松手剪藏" : summary
         dropHintLabel.stringValue = activeDropHint ?? ""
         if case .missingFiles = content {
@@ -1037,7 +2046,9 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         } else {
             dropHintIcon.contentTintColor = .systemTeal
         }
-        borderOverlay.isDropTargeted = true
+        dockGlassSurface.isDropTargeted = true
+        petSpriteView.isDropTargeted = true
+        petStateController.isDropTargeted = true
         refreshLayout()
         if !wasTargeted {
             NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
@@ -1046,13 +2057,15 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     }
 
     private func handleDragUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        borderOverlay.isDropTargeted ? .copy : handleDragEntered(sender)
+        dockGlassSurface.isDropTargeted ? .copy : handleDragEntered(sender)
     }
 
     private func clearDropHoverState() {
-        let hadHover = activeDropHint != nil || borderOverlay.isDropTargeted
+        let hadHover = activeDropHint != nil || dockGlassSurface.isDropTargeted || petSpriteView.isDropTargeted
         activeDropHint = nil
-        borderOverlay.isDropTargeted = false
+        dockGlassSurface.isDropTargeted = false
+        petSpriteView.isDropTargeted = false
+        petStateController.isDropTargeted = false
         if hadHover {
             refreshLayout()
         }
@@ -1063,6 +2076,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         clearDropHoverState()
         guard !content.isEmpty else { return false }
         NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+        triggerPetReaction(.jumping)
         callbacks.onDropContent(content)
         return true
     }
@@ -1096,6 +2110,9 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     @objc private func toggleCollapseAction() {
         collapsed.toggle()
         UserDefaults.standard.set(collapsed, forKey: Self.collapsedDefaultsKey)
+        if !collapsed && petPref.enabled {
+            triggerPetReaction(.waving)
+        }
         if collapsed && markerInputOpen {
             closeMarkerInput(restoreFocus: true)
         } else {
@@ -1103,19 +2120,22 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         }
     }
 
+    @objc private func statusBubbleClickedAction() {
+        let sk = activeAgentSessionKey
+        petStateController.clearTransientAgentStatus()
+        let now = ProcessInfo.processInfo.systemUptime
+        let frame = petStateController.renderFrame(now: now, supportsLookDirections: petSpriteView.supportsLookDirections)
+        syncStatusBubble(from: frame)
+        callbacks.onOpenAgentSession(sk)
+    }
+
     @objc private func cycleModeAction() {
         selectedMode = selectedMode.next
         refreshLayout()
     }
 
-    @objc private func startRecAction() {
-        callbacks.onStartRecording(selectedMode)
-    }
-
-    @objc private func pauseRecAction() {
-        callbacks.onPauseToggle()
-    }
-
+    @objc private func startRecAction() { callbacks.onStartRecording(selectedMode) }
+    @objc private func pauseRecAction() { callbacks.onPauseToggle() }
     @objc private func stopRecAction() {
         closeMarkerInput(restoreFocus: false)
         callbacks.onStopRecording()
@@ -1133,33 +2153,17 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         let text = markerField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         closeMarkerInput(restoreFocus: true)
         if !text.isEmpty {
+            triggerPetReaction(.jumping)
             callbacks.onSubmitMarker(text)
         }
     }
 
-    @objc private func cancelMarkerAction() {
-        closeMarkerInput(restoreFocus: true)
-    }
-
-    @objc private func clipSelectionAction() {
-        callbacks.onClipSelection()
-    }
-
-    @objc private func clipClipboardAction() {
-        callbacks.onClipClipboard()
-    }
-
-    @objc private func openMeetingTabAction() {
-        callbacks.onOpenMeetingTab()
-    }
-
-    @objc private func openClipTabAction() {
-        callbacks.onOpenClipTab()
-    }
-
-    @objc private func openQuickChatAction() {
-        callbacks.onOpenQuickChat()
-    }
+    @objc private func cancelMarkerAction() { closeMarkerInput(restoreFocus: true) }
+    @objc private func clipSelectionAction() { callbacks.onClipSelection() }
+    @objc private func clipClipboardAction() { callbacks.onClipClipboard() }
+    @objc private func openMeetingTabAction() { callbacks.onOpenMeetingTab() }
+    @objc private func openClipTabAction() { callbacks.onOpenClipTab() }
+    @objc private func openQuickChatAction() { callbacks.onOpenQuickChat() }
 
     @objc private func mailBadgeButtonAction() {
         if mailUnreadCount > 0 && activeMailAlert == nil {
@@ -1180,13 +2184,8 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         callbacks.onMarkMailRead(notice)
     }
 
-    @objc private func dismissMailAlertAction() {
-        dismissMailAlert()
-    }
-
-    @objc private func previewLatestMailMenuAction() {
-        callbacks.onRequestMailPreview()
-    }
+    @objc private func dismissMailAlertAction() { dismissMailAlert() }
+    @objc private func previewLatestMailMenuAction() { callbacks.onRequestMailPreview() }
 
     @objc private func markLatestMailReadMenuAction() {
         if let active = activeMailAlert {
@@ -1209,44 +2208,235 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         callbacks.onMarkMailRead(notice)
     }
 
-    @objc private func openMailWorkspaceMenuAction() {
-        openMailAction()
+    @objc private func openMailWorkspaceMenuAction() { openMailAction() }
+
+    // MARK: - Pet Context Menu
+
+    private func presentPetContextMenu(event: NSEvent) {
+        menuNeedsUpdate(petContextMenu)
+        NSMenu.popUpContextMenu(petContextMenu, with: event, for: petSpriteView)
     }
 
-    // MARK: - NSMenuDelegate (Right-Click Menu on Mail Badge)
+    @objc private func petReactionWaveAction() { triggerPetReaction(.waving, cycles: 2) }
+    @objc private func petReactionJumpAction() { triggerPetReaction(.jumping, cycles: 2) }
+    @objc private func petReactionWorkAction() {
+        triggerPetReaction(.running, cycles: 3, statusText: "认真工作中…", statusTone: .running)
+    }
+    @objc private func petReactionReviewAction() {
+        triggerPetReaction(.review, cycles: 3, statusText: "检查成果中", statusTone: .review)
+    }
+
+    @objc private func selectPetMenuAction(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String, !id.isEmpty else { return }
+        var next = petPref
+        next.enabled = true
+        next.petId = id
+        petPref = next
+        loadSelectedPet()
+        triggerPetReaction(.waving)
+        refreshLayout()
+        callbacks.onPetPreferenceChanged(next)
+    }
+
+    @objc private func selectPetSizeMenuAction(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String else { return }
+        var next = petPref
+        next.size = PetSizePreset.parse(raw)
+        petPref = next
+        loadSelectedPet()
+        refreshLayout()
+        callbacks.onPetPreferenceChanged(next)
+    }
+
+    @objc private func togglePetFollowCursorMenuAction() {
+        var next = petPref
+        next.followCursor.toggle()
+        petPref = next
+        if !next.followCursor {
+            petStateController.lookDirectionIndex = nil
+        }
+        callbacks.onPetPreferenceChanged(next)
+    }
+
+    @objc private func togglePetRoamMenuAction() {
+        var next = petPref
+        next.roamEnabled.toggle()
+        petPref = next
+        if !next.roamEnabled {
+            petStateController.roamDirection = 0
+            roamTargetCenterX = nil
+        } else {
+            roamNextChangeUptime = ProcessInfo.processInfo.systemUptime + 1.2
+        }
+        callbacks.onPetPreferenceChanged(next)
+    }
+
+    @objc private func togglePetEnabledMenuAction() {
+        var next = petPref
+        next.enabled.toggle()
+        petPref = next
+        if next.enabled {
+            loadSelectedPet()
+            startAnimationLoop()
+            triggerPetReaction(.waving)
+        } else {
+            stopAnimationLoop()
+        }
+        refreshLayout()
+        callbacks.onPetPreferenceChanged(next)
+    }
+
+    @objc private func openCustomPetsFolderMenuAction() {
+        callbacks.onOpenCustomPetsFolder()
+    }
+
+    @objc private func hideDockMenuAction() {
+        callbacks.onHideDock()
+    }
+
+    // MARK: - NSMenuDelegate
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        guard menu === mailContextMenu else { return }
-        menu.removeAllItems()
-        if mailUnreadCount > 0 {
-            let previewItem = NSMenuItem(
-                title: "展开最新未读预览（\(mailUnreadCount) 封未读）",
-                action: #selector(previewLatestMailMenuAction),
-                keyEquivalent: ""
-            )
-            previewItem.target = self
-            menu.addItem(previewItem)
+        if menu === mailContextMenu {
+            menu.removeAllItems()
+            if mailUnreadCount > 0 {
+                let previewItem = NSMenuItem(
+                    title: "展开最新未读预览（\(mailUnreadCount) 封未读）",
+                    action: #selector(previewLatestMailMenuAction),
+                    keyEquivalent: ""
+                )
+                previewItem.target = self
+                menu.addItem(previewItem)
 
-            let markReadItem = NSMenuItem(
-                title: "将最新未读设为已读",
-                action: #selector(markLatestMailReadMenuAction),
+                let markReadItem = NSMenuItem(
+                    title: "将最新未读设为已读",
+                    action: #selector(markLatestMailReadMenuAction),
+                    keyEquivalent: ""
+                )
+                markReadItem.target = self
+                markReadItem.isEnabled = (activeMailAlert != nil || latestMail != nil) && !isMarkingMailRead
+                menu.addItem(markReadItem)
+                menu.addItem(.separator())
+            }
+            let openItem = NSMenuItem(
+                title: "打开邮件工作台",
+                action: #selector(openMailWorkspaceMenuAction),
                 keyEquivalent: ""
             )
-            markReadItem.target = self
-            markReadItem.isEnabled = (activeMailAlert != nil || latestMail != nil) && !isMarkingMailRead
-            menu.addItem(markReadItem)
-            menu.addItem(.separator())
+            openItem.target = self
+            menu.addItem(openItem)
+            return
         }
-        let openItem = NSMenuItem(
-            title: "打开邮件工作台",
-            action: #selector(openMailWorkspaceMenuAction),
+
+        guard menu === petContextMenu else { return }
+        menu.removeAllItems()
+
+        let petName = activePet?.displayName ?? "桌面伙伴"
+        let header = NSMenuItem(title: "\(petName) · Library 桌面伙伴", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+        menu.addItem(.separator())
+
+        let toggleBar = NSMenuItem(
+            title: collapsed ? "展开悬浮工具栏" : "收起工具栏（仅保留宠物）",
+            action: #selector(toggleCollapseAction),
             keyEquivalent: ""
         )
-        openItem.target = self
-        menu.addItem(openItem)
+        toggleBar.target = self
+        menu.addItem(toggleBar)
+
+        let chatItem = NSMenuItem(title: "打开随心聊浮窗（⌥S）", action: #selector(openQuickChatAction), keyEquivalent: "")
+        chatItem.target = self
+        menu.addItem(chatItem)
+
+        let recTitle = snapshot.state == .idle ? "开始会议双轨录音" : "停止当前会议录音"
+        let recItem = NSMenuItem(
+            title: recTitle,
+            action: snapshot.state == .idle ? #selector(startRecAction) : #selector(stopRecAction),
+            keyEquivalent: ""
+        )
+        recItem.target = self
+        menu.addItem(recItem)
+
+        let clipSelItem = NSMenuItem(title: "静默划词剪藏（⌥C）", action: #selector(clipSelectionAction), keyEquivalent: "")
+        clipSelItem.target = self
+        menu.addItem(clipSelItem)
+
+        let clipBoardItem = NSMenuItem(title: "收集剪贴板内容（⌥V）", action: #selector(clipClipboardAction), keyEquivalent: "")
+        clipBoardItem.target = self
+        menu.addItem(clipBoardItem)
+
+        menu.addItem(.separator())
+
+        // Interactive reactions submenu
+        let reactMenu = NSMenu(title: "互动动作")
+        for (title, sel) in [
+            ("挥手打招呼", #selector(petReactionWaveAction)),
+            ("开心跳一下", #selector(petReactionJumpAction)),
+            ("预览：工作中", #selector(petReactionWorkAction)),
+            ("预览：待查看", #selector(petReactionReviewAction)),
+        ] {
+            let it = NSMenuItem(title: title, action: sel, keyEquivalent: "")
+            it.target = self
+            reactMenu.addItem(it)
+        }
+        let reactRoot = NSMenuItem(title: "互动动作", action: nil, keyEquivalent: "")
+        reactRoot.submenu = reactMenu
+        menu.addItem(reactRoot)
+
+        // Pet switcher submenu (supports built-in + ~/.library-pets + ~/.codex/pets)
+        let petsMenu = NSMenu(title: "切换宠物")
+        for pkg in petCatalog {
+            let suffix = pkg.source == .codex ? "（Codex）" : (pkg.source == .userLibrary ? "（自定义）" : "")
+            let it = NSMenuItem(title: "\(pkg.displayName)\(suffix)", action: #selector(selectPetMenuAction(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = pkg.id
+            it.state = (petPref.enabled && petPref.petId == pkg.id) ? .on : .off
+            petsMenu.addItem(it)
+        }
+        petsMenu.addItem(.separator())
+        let openFolderItem = NSMenuItem(title: "打开自定义宠物目录（~/.library-pets）…", action: #selector(openCustomPetsFolderMenuAction), keyEquivalent: "")
+        openFolderItem.target = self
+        petsMenu.addItem(openFolderItem)
+        let petsRoot = NSMenuItem(title: "切换宠物", action: nil, keyEquivalent: "")
+        petsRoot.submenu = petsMenu
+        menu.addItem(petsRoot)
+
+        // Size submenu
+        let sizeMenu = NSMenu(title: "宠物大小")
+        for preset in PetSizePreset.allCases {
+            let it = NSMenuItem(title: preset.label, action: #selector(selectPetSizeMenuAction(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = preset.rawValue
+            it.state = (petPref.size == preset) ? .on : .off
+            sizeMenu.addItem(it)
+        }
+        let sizeRoot = NSMenuItem(title: "宠物大小", action: nil, keyEquivalent: "")
+        sizeRoot.submenu = sizeMenu
+        menu.addItem(sizeRoot)
+
+        let gazeItem = NSMenuItem(title: "视线跟随鼠标（16 方向）", action: #selector(togglePetFollowCursorMenuAction), keyEquivalent: "")
+        gazeItem.target = self
+        gazeItem.state = petPref.followCursor ? .on : .off
+        menu.addItem(gazeItem)
+
+        let roamItem = NSMenuItem(title: "桌面自由巡逻（偶发走动）", action: #selector(togglePetRoamMenuAction), keyEquivalent: "")
+        roamItem.target = self
+        roamItem.state = petPref.roamEnabled ? .on : .off
+        menu.addItem(roamItem)
+
+        let classicItem = NSMenuItem(title: "关闭宠物形象（切回极简胶囊）", action: #selector(togglePetEnabledMenuAction), keyEquivalent: "")
+        classicItem.target = self
+        menu.addItem(classicItem)
+
+        menu.addItem(.separator())
+
+        let hideItem = NSMenuItem(title: "隐藏桌面悬浮助手", action: #selector(hideDockMenuAction), keyEquivalent: "")
+        hideItem.target = self
+        menu.addItem(hideItem)
     }
 
-    // MARK: - NSTextFieldDelegate (Enter submits, Esc cancels)
+    // MARK: - NSTextFieldDelegate
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
@@ -1260,39 +2450,17 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         return false
     }
 
-    // MARK: - Press vs Long-Press Drag Handling
-
-    private func applyButtonVisualState(_ btn: NSButton, pressed: Bool) {
-        let id = ObjectIdentifier(btn)
-        if flatButtons.contains(id) {
-            panel.effectiveAppearance.performAsCurrentDrawingAppearance {
-                btn.layer?.backgroundColor = pressed
-                    ? NSColor.controlBackgroundColor.withAlphaComponent(0.38).cgColor
-                    : NSColor.clear.cgColor
-            }
-            btn.alphaValue = pressed ? 0.88 : 1.0
-            return
-        }
-        let tint = buttonTints[id]
-        panel.effectiveAppearance.performAsCurrentDrawingAppearance {
-            if pressed {
-                btn.layer?.backgroundColor = (
-                    tint?.withAlphaComponent(0.32) ?? NSColor.controlBackgroundColor.withAlphaComponent(0.78)
-                ).cgColor
-            } else {
-                btn.layer?.backgroundColor = (
-                    tint?.withAlphaComponent(0.14) ?? NSColor.controlBackgroundColor.withAlphaComponent(0.45)
-                ).cgColor
-            }
-        }
-        btn.alphaValue = pressed ? 0.84 : 1.0
-    }
+    // MARK: - Press vs Long-Press Drag Handling (with Codex Directional Run!)
 
     private func setDragVisualState(_ active: Bool, cursorPushed: inout Bool, haptic: Bool = false) {
-        borderOverlay.isDragging = active
-        mainStack.alphaValue = active ? 0.86 : 1.0
-        mailAlertRow.alphaValue = active ? 0.86 : 1.0
-        markerRow.alphaValue = active ? 0.86 : 1.0
+        dockGlassSurface.isDragging = active
+        petSpriteView.isDraggingVisual = active
+        petStateController.isDragging = active
+        if !active {
+            petStateController.dragHorizontalVelocity = 0
+            smoothedDragVx = 0
+        }
+        dockGlassSurface.alphaValue = active ? 0.90 : 1.0
         if active {
             if !cursorPushed {
                 NSCursor.closedHand.push()
@@ -1306,6 +2474,27 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             cursorPushed = false
         }
         panel.displayIfNeeded()
+    }
+
+    private func updateDragLocomotion(cursor: NSPoint, timestamp: TimeInterval) {
+        let dt = timestamp - lastDragSampleTime
+        if dt > 0.008 {
+            let instantVx = (cursor.x - lastDragSamplePoint.x) / CGFloat(dt)
+            smoothedDragVx = smoothedDragVx * 0.55 + instantVx * 0.45
+            petStateController.dragHorizontalVelocity = smoothedDragVx
+            lastDragSamplePoint = cursor
+            lastDragSampleTime = timestamp
+        }
+        if petPref.enabled {
+            let stepDt = min(0.08, max(0, timestamp - lastTickUptime))
+            lastTickUptime = timestamp
+            let frame = petStateController.step(
+                dt: stepDt,
+                now: timestamp,
+                supportsLookDirections: false
+            )
+            petSpriteView.update(frame: frame)
+        }
     }
 
     private func isDescendant(_ view: NSView, of ancestor: NSView) -> Bool {
@@ -1336,33 +2525,48 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             return false
         }
 
-        let pointInContainer = containerView.convert(event.locationInWindow, from: nil)
-        guard let hitView = effectView.hitTest(pointInContainer) ?? containerView.hitTest(pointInContainer) else {
+        let pointInContainerSuper: NSPoint
+        if let superV = containerView.superview {
+            pointInContainerSuper = superV.convert(event.locationInWindow, from: nil)
+        } else {
+            pointInContainerSuper = event.locationInWindow
+        }
+        guard let hitView = containerView.hitTest(pointInContainerSuper) else {
             return false
         }
 
-        // Preserve native text editing & drag-selection inside the inline marker field.
         if markerInputOpen && isDescendant(hitView, of: markerField) {
             return false
         }
 
+        let hitPet = !petStageContainer.isHidden && isDescendant(hitView, of: petSpriteView)
         let targetButton: NSButton?
+        let isPetClickToggle: Bool
         if let btn = enclosingEnabledButton(from: hitView) {
             targetButton = btn
+            isPetClickToggle = false
+        } else if hitPet {
+            targetButton = nil
+            isPetClickToggle = true
         } else if collapsed && collapseBtn.isEnabled && !collapseBtn.isHidden {
             targetButton = collapseBtn
+            isPetClickToggle = false
         } else {
             targetButton = nil
+            isPetClickToggle = false
         }
 
         isTrackingInteraction = true
-        var activePressedButton: NSButton?
+        roamTargetCenterX = nil
+        petStateController.roamDirection = 0
+
+        var activePressedButton: DockPillButton?
         var dragVisualActive = false
         var didPushDragCursor = false
 
         func cleanupTrackingVisuals() {
             if let btn = activePressedButton {
-                applyButtonVisualState(btn, pressed: false)
+                btn.isExternallyPressed = false
                 activePressedButton = nil
             }
             if dragVisualActive {
@@ -1390,21 +2594,25 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         let startOrigin = panel.frame.origin
         let startTime = ProcessInfo.processInfo.systemUptime
         let hardwareButtonWasDown = (NSEvent.pressedMouseButtons & 1) != 0
+        lastDragSamplePoint = startCursor
+        lastDragSampleTime = startTime
+        smoothedDragVx = 0
 
+        let hasActionTarget = (targetButton != nil) || isPetClickToggle
         let initialUpdate = tracker.beginPress(
             at: startCursor,
             windowOrigin: startOrigin,
             timestamp: startTime,
-            hasActionTarget: targetButton != nil
+            hasActionTarget: hasActionTarget
         )
         switch initialUpdate {
         case .enteredDrag:
             dragVisualActive = true
             setDragVisualState(true, cursorPushed: &didPushDragCursor, haptic: false)
         case .unchanged, .moved:
-            if let btn = targetButton {
+            if let btn = targetButton as? DockPillButton {
                 activePressedButton = btn
-                applyButtonVisualState(btn, pressed: true)
+                btn.isExternallyPressed = true
                 panel.displayIfNeeded()
             }
         }
@@ -1418,7 +2626,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             if let remaining = tracker.remainingLongPressInterval(at: now) {
                 untilDate = Date(timeIntervalSinceNow: max(0.001, remaining))
             } else {
-                untilDate = Date(timeIntervalSinceNow: 0.05)
+                untilDate = Date(timeIntervalSinceNow: 0.035)
             }
 
             guard let nextEvent = NSApp.nextEvent(
@@ -1440,16 +2648,21 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
                 }
                 if case .enteredDrag(let newOrigin) = tracker.handleTick(at: cursor, timestamp: tickNow) {
                     if let btn = activePressedButton {
-                        applyButtonVisualState(btn, pressed: false)
+                        btn.isExternallyPressed = false
                         activePressedButton = nil
                     }
                     dragVisualActive = true
                     setDragVisualState(true, cursorPushed: &didPushDragCursor, haptic: true)
                     panel.setFrameOrigin(newOrigin)
-                } else if tracker.phase == .dragging,
-                          case .moved(let newOrigin) = tracker.handleDrag(to: cursor, timestamp: tickNow),
-                          panel.frame.origin != newOrigin {
-                    panel.setFrameOrigin(newOrigin)
+                } else if tracker.phase == .dragging {
+                    // Decay horizontal velocity smoothly when pointer pauses mid-drag
+                    smoothedDragVx *= 0.6
+                    petStateController.dragHorizontalVelocity = smoothedDragVx
+                    if case .moved(let newOrigin) = tracker.handleDrag(to: cursor, timestamp: tickNow),
+                       panel.frame.origin != newOrigin {
+                        panel.setFrameOrigin(newOrigin)
+                    }
+                    updateDragLocomotion(cursor: cursor, timestamp: tickNow)
                 }
                 continue
             }
@@ -1463,14 +2676,16 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
                     break
                 case .enteredDrag(let newOrigin):
                     if let btn = activePressedButton {
-                        applyButtonVisualState(btn, pressed: false)
+                        btn.isExternallyPressed = false
                         activePressedButton = nil
                     }
                     dragVisualActive = true
                     setDragVisualState(true, cursorPushed: &didPushDragCursor, haptic: true)
                     panel.setFrameOrigin(newOrigin)
+                    updateDragLocomotion(cursor: cursor, timestamp: eventNow)
                 case .moved(let newOrigin):
                     panel.setFrameOrigin(newOrigin)
+                    updateDragLocomotion(cursor: cursor, timestamp: eventNow)
                 }
 
             case .leftMouseUp:
@@ -1496,16 +2711,17 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             }
         }
 
-        // Restore visual state & tracking flag before dispatching any short-press button action.
         cleanupTrackingVisuals()
 
         switch outcome {
         case .finishedDrag(let finalOrigin):
             panel.setFrameOrigin(finalOrigin)
             ensureOnScreen()
-            saveOrigin()
+            saveAnchorAndOrigin()
         case .triggerShortPressAction:
-            if let btn = targetButton, btn.isEnabled, !btn.isHidden, let action = btn.action {
+            if isPetClickToggle {
+                toggleCollapseAction()
+            } else if let btn = targetButton, btn.isEnabled, !btn.isHidden, let action = btn.action {
                 NSApp.sendAction(action, to: btn.target, from: btn)
             }
         case .none:
@@ -1515,29 +2731,42 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         return true
     }
 
-    // MARK: - Frame Persistence
+    // MARK: - Frame & Anchor Persistence
 
     func windowDidMove(_ notification: Notification) {
-        if !isTrackingInteraction {
-            saveOrigin()
+        if !isTrackingInteraction && petStateController.roamDirection == 0 {
+            saveAnchorAndOrigin()
         }
     }
 
-    private func saveOrigin() {
+    private func saveAnchorAndOrigin() {
+        let anchor = currentPetAnchorOnScreen()
+        savedAnchorPoint = anchor
+        UserDefaults.standard.set(NSStringFromPoint(anchor), forKey: Self.anchorDefaultsKey)
         UserDefaults.standard.set(NSStringFromPoint(panel.frame.origin), forKey: Self.originDefaultsKey)
     }
 
     private func restorePositionOrDefault() {
-        if let str = UserDefaults.standard.string(forKey: Self.originDefaultsKey) {
+        if let anchorStr = UserDefaults.standard.string(forKey: Self.anchorDefaultsKey) {
+            let anchor = NSPointFromString(anchorStr)
+            savedAnchorPoint = anchor
+            if let origStr = UserDefaults.standard.string(forKey: Self.originDefaultsKey) {
+                panel.setFrameOrigin(NSPointFromString(origStr))
+                ensureOnScreen()
+                return
+            }
+        } else if let str = UserDefaults.standard.string(forKey: Self.originDefaultsKey) {
             let pt = NSPointFromString(str)
             panel.setFrameOrigin(pt)
             ensureOnScreen()
+            savedAnchorPoint = currentPetAnchorOnScreen()
             return
         }
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let x = screen.maxX - panel.frame.width - 24
-        let y = screen.maxY - panel.frame.height - 16
+        let x = screen.maxX - panel.frame.width - 28
+        let y = screen.minY + 36
         panel.setFrameOrigin(NSPoint(x: x, y: y))
+        savedAnchorPoint = currentPetAnchorOnScreen()
     }
 
     private func bestScreen(for frame: NSRect) -> NSScreen? {
@@ -1566,10 +2795,10 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         }
         let vis = screen.visibleFrame
         var origin = panel.frame.origin
-        if origin.x + panel.frame.width > vis.maxX { origin.x = vis.maxX - panel.frame.width - 8 }
-        if origin.x < vis.minX { origin.x = vis.minX + 8 }
-        if origin.y + panel.frame.height > vis.maxY { origin.y = vis.maxY - panel.frame.height - 8 }
-        if origin.y < vis.minY { origin.y = vis.minY + 8 }
+        if origin.x + panel.frame.width > vis.maxX { origin.x = vis.maxX - panel.frame.width - 4 }
+        if origin.x < vis.minX { origin.x = vis.minX + 4 }
+        if origin.y + panel.frame.height > vis.maxY { origin.y = vis.maxY - panel.frame.height - 4 }
+        if origin.y < vis.minY { origin.y = vis.minY + 4 }
         panel.setFrameOrigin(origin)
     }
 }

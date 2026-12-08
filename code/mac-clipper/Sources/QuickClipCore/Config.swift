@@ -13,6 +13,11 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
     public var autoLaunchOnWorkspaceStart: Bool
     public var mailNotificationsEnabled: Bool
     public var doubleTapThresholdMs: Int
+    public var petEnabled: Bool
+    public var petId: String
+    public var petSize: String // "small" | "medium" | "large"
+    public var petFollowCursor: Bool
+    public var petRoamEnabled: Bool
 
     public init(
         workspaceCheckout: String,
@@ -26,7 +31,12 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         autoStartWorkspace: Bool = false,
         autoLaunchOnWorkspaceStart: Bool = true,
         mailNotificationsEnabled: Bool = true,
-        doubleTapThresholdMs: Int = 420
+        doubleTapThresholdMs: Int = 420,
+        petEnabled: Bool = true,
+        petId: String = "yuezheng-ling",
+        petSize: String = "medium",
+        petFollowCursor: Bool = true,
+        petRoamEnabled: Bool = false
     ) {
         self.workspaceCheckout = workspaceCheckout
         self.libraryRoot = libraryRoot
@@ -40,12 +50,18 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         self.autoLaunchOnWorkspaceStart = autoLaunchOnWorkspaceStart
         self.mailNotificationsEnabled = mailNotificationsEnabled
         self.doubleTapThresholdMs = doubleTapThresholdMs
+        self.petEnabled = petEnabled
+        self.petId = petId
+        self.petSize = petSize
+        self.petFollowCursor = petFollowCursor
+        self.petRoamEnabled = petRoamEnabled
     }
 
     private enum CodingKeys: String, CodingKey {
         case workspaceCheckout, libraryRoot, port, hotkeysEnabled, openMode,
              alwaysOnTop, showFloatingDock, followDshLifecycle, autoStartWorkspace,
-             autoLaunchOnWorkspaceStart, mailNotificationsEnabled, doubleTapThresholdMs
+             autoLaunchOnWorkspaceStart, mailNotificationsEnabled, doubleTapThresholdMs,
+             petEnabled, petId, petSize, petFollowCursor, petRoamEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -62,6 +78,16 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         self.autoLaunchOnWorkspaceStart = try c.decodeIfPresent(Bool.self, forKey: .autoLaunchOnWorkspaceStart) ?? true
         self.mailNotificationsEnabled = try c.decodeIfPresent(Bool.self, forKey: .mailNotificationsEnabled) ?? true
         self.doubleTapThresholdMs = try c.decodeIfPresent(Int.self, forKey: .doubleTapThresholdMs) ?? 420
+        self.petEnabled = try c.decodeIfPresent(Bool.self, forKey: .petEnabled) ?? true
+        let rawPetId = (try c.decodeIfPresent(String.self, forKey: .petId) ?? "yuezheng-ling")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.petId = rawPetId.isEmpty ? "yuezheng-ling" : rawPetId
+        let rawSize = (try c.decodeIfPresent(String.self, forKey: .petSize) ?? "medium")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        self.petSize = ["small", "medium", "large"].contains(rawSize) ? rawSize : "medium"
+        self.petFollowCursor = try c.decodeIfPresent(Bool.self, forKey: .petFollowCursor) ?? true
+        self.petRoamEnabled = try c.decodeIfPresent(Bool.self, forKey: .petRoamEnabled) ?? false
     }
 
     public static var configFileURL: URL {
