@@ -1070,6 +1070,11 @@ body[data-ds-dark-theme] .uaw-menu-pop {
   background: var(--dsw-alias-bg-base, #ffffff);
   z-index: 20;
 }
+:root[data-native-mac-app='1'] .uaw-topbar {
+  padding-left: var(--native-mac-topbar-left-inset, 80px);
+  user-select: none;
+  -webkit-user-select: none;
+}
 .uaw-topbar-sep {
   width: 1px;
   height: 16px;

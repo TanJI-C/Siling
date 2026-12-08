@@ -14,7 +14,7 @@ import {
 import { PersonalCalendar } from './personal-calendar.jsx'
 
 export async function personalApi(session, op, payload = {}, signal) {
-  const res = await fetch('api/library.personal', {
+  const res = await fetch('api/silico.personal', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ session, op, ...payload }),
@@ -791,8 +791,8 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
   useEffect(() => {
     return inspector.registerHandlers({
       onOpenPrompt(promptId) {
-        sessionStorage.setItem('library.pendingSection', 'prompts')
-        if (promptId) sessionStorage.setItem('library.pendingPrompt', promptId)
+        sessionStorage.setItem('silico.pendingSection', 'prompts')
+        if (promptId) sessionStorage.setItem('silico.pendingPrompt', promptId)
         onLibrary?.()
       },
       onLocateSlot() {
@@ -862,13 +862,13 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
     const unsubWs = subscribeWorkspaceUpdates({ workspace: 'personal' }, () => {
       pull(true).catch(() => {})
     })
-    window.addEventListener('library:personal-settings-changed', onSettingsChanged)
+    window.addEventListener('silico:personal-settings-changed', onSettingsChanged)
     return () => {
       aliveRef.current = false
       ac.abort()
       clearInterval(timer)
       unsubWs()
-      window.removeEventListener('library:personal-settings-changed', onSettingsChanged)
+      window.removeEventListener('silico:personal-settings-changed', onSettingsChanged)
     }
   }, [pull])
 

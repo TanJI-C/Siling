@@ -106,7 +106,7 @@ class DocumentServiceTests(unittest.TestCase):
             root = Path(directory)
             opener = FakeOpener([b"fake-pdf-content"])
             parser = FakeParser()
-            with SQLiteStore(root / "library.db") as store:
+            with SQLiteStore(root / "silico.db") as store:
                 service = DocumentService(
                     store,
                     root=root,
@@ -165,7 +165,7 @@ class DocumentServiceTests(unittest.TestCase):
             root = Path(directory)
             opener = FakeOpener([b"same-pdf"])
             parser = FakeParser()
-            with SQLiteStore(root / "library.db") as store:
+            with SQLiteStore(root / "silico.db") as store:
                 service = DocumentService(
                     store,
                     root=root,
@@ -193,7 +193,7 @@ class DocumentServiceTests(unittest.TestCase):
                 fp=None,
             )
             opener = FakeOpener([error, error])
-            with SQLiteStore(root / "library.db") as store:
+            with SQLiteStore(root / "silico.db") as store:
                 service = DocumentService(
                     store,
                     root=root,
@@ -218,7 +218,7 @@ class DocumentServiceTests(unittest.TestCase):
             root = Path(directory)
             opener = FakeOpener([b"unmarked", b"saved", b"local"])
             parser = FakeParser()
-            with SQLiteStore(root / "library.db") as store:
+            with SQLiteStore(root / "silico.db") as store:
                 service = DocumentService(
                     store,
                     root=root,

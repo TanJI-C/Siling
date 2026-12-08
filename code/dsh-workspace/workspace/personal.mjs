@@ -32,7 +32,7 @@ import {
   todayInShanghai,
 } from './personal-parser.mjs'
 
-export const PERSONAL_SESSION_RE = /^library-personal-[a-f0-9-]{36}$/
+export const PERSONAL_SESSION_RE = /^silico-personal-[a-f0-9-]{36}$/
 
 export const DEFAULT_SETTINGS = {
   baseCurrency: 'CNY',
@@ -121,7 +121,7 @@ function createEmptyState() {
   return {
     version: 1,
     revision: 1,
-    chatSessionId: 'library-personal-' + randomUUID(),
+    chatSessionId: 'silico-personal-' + randomUUID(),
     settings: sanitizeSettings(DEFAULT_SETTINGS),
     items: [],
     subscriptions: [],
@@ -662,7 +662,7 @@ export class PersonalStore {
         chatSessionId:
           typeof raw.chatSessionId === 'string' && PERSONAL_SESSION_RE.test(raw.chatSessionId)
             ? raw.chatSessionId
-            : 'library-personal-' + randomUUID(),
+            : 'silico-personal-' + randomUUID(),
         settings: sanitizeSettings(raw.settings),
         items: Array.isArray(raw.items) ? raw.items.slice(0, MAX_ITEMS) : [],
         subscriptions: Array.isArray(raw.subscriptions) ? raw.subscriptions.slice(0, MAX_SUBS) : [],
@@ -1061,7 +1061,7 @@ export class PersonalStore {
   resetChatSession() {
     return this._serialize(async () => {
       await this.ensureFresh()
-      this.state.chatSessionId = 'library-personal-' + randomUUID()
+      this.state.chatSessionId = 'silico-personal-' + randomUUID()
       await this._persist()
       return { snapshot: await this.snapshot() }
     })
@@ -1513,7 +1513,7 @@ export function registerPersonal(ctx, papers, belongs, scope, options = {}) {
   }
 
   ctx.connection.fetch.register({
-    path: '/api/library.personal',
+    path: '/api/silico.personal',
     methods: ['POST'],
     requestBody: 'buffered',
     async fetch(request) {
@@ -1562,7 +1562,7 @@ export function registerPersonal(ctx, papers, belongs, scope, options = {}) {
   })
 
   ctx.systemPrompt.context({
-    name: 'library:personal',
+    name: 'silico:personal',
     order: 130,
     required: true,
     interpolate: false,

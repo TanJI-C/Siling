@@ -219,14 +219,14 @@ const WORKSPACE_META = {
 const GLOBAL_NAV_TABS = [
   {
     id: 'general',
-    label: '外观与偏好',
-    subtitle: '切换全局浅色/深色外观、字号、悬浮栏快捷开关、工具步骤折叠粒度与隐藏目录',
+    label: '常规与外观',
+    subtitle: '配置 Silico 开机自启、桌面客户端启动行为、外观主题、字号、工作细节与隐藏目录',
     Icon: SlidersIcon,
   },
   {
     id: 'desktop',
-    label: '桌面悬浮助手',
-    subtitle: '一站式启停 macOS 桌面悬浮栏（会议双轨录音 + 一键划词）、快捷键与跨全屏浮窗',
+    label: 'Silico 桌面应用',
+    subtitle: '管理 Silico.app 原生主窗口、开机自启、桌面伙伴桌宠、悬浮栏录音与快捷键',
     Icon: DesktopDockIcon,
   },
   {
@@ -374,7 +374,7 @@ export function UawSettingsModal({
   }, [open, initialTab, workspaceTab.id])
 
   useEffect(() => {
-    if (!open || activeTab !== 'desktop') return
+    if (!open || (activeTab !== 'desktop' && activeTab !== 'general')) return
     void Promise.resolve(onRefreshClipper?.()).catch(() => {})
   }, [open, activeTab, onRefreshClipper])
 
@@ -658,7 +658,7 @@ export function UawSettingsModal({
         {/* Left Navigation Column */}
         <aside className="uaw-settings-nav" aria-label="设置分类">
           <div className="uaw-settings-nav-head">
-            <h3 className="uaw-settings-nav-title">工作台设置</h3>
+            <h3 className="uaw-settings-nav-title">Silico 设置</h3>
             <span className="uaw-settings-nav-sub">当前 · {wsMeta.label}</span>
           </div>
 
@@ -963,6 +963,10 @@ export function UawSettingsModal({
                   onFontSizeChange={onFontSizeChange}
                   clipperStatus={clipperStatus}
                   clipperBusy={Boolean(clipperState?.busy)}
+                  clipperError={clipperState?.error || ''}
+                  clipperNotice={clipperState?.notice || ''}
+                  onUpdateClipperConfig={onUpdateClipperConfig}
+                  onClipperAction={onClipperAction}
                   onToggleFloatingDock={(next) => onUpdateClipperConfig?.({ showFloatingDock: next })}
                   onOpenDesktopTab={() => setActiveTab('desktop')}
                 />

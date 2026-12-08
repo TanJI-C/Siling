@@ -713,7 +713,7 @@ test('ChatGPT Companion Extension manifest.json MV3 validity & strict zero-cooki
 
   assert.equal(manifest.manifest_version, 3)
   assert.equal(manifest.version, '0.4.0')
-  assert.equal(manifest.name, 'UAW · ChatGPT 网页伴随同步')
+  assert.equal(manifest.name, 'Silico · ChatGPT 网页伴随同步')
   assert.ok(Array.isArray(manifest.permissions))
   assert.ok(manifest.permissions.includes('storage'))
   assert.ok(manifest.permissions.includes('activeTab'))
@@ -1172,10 +1172,10 @@ test('ChatGPT Companion Extension v0.3.1 cascading strategies (2026 section turn
 test('Cross-Agent MCP runtime discovery prefers live PID (including launch.py harness/uaw layout) and returns clean MCP errors', async () => {
   const fakeWorktree = await mkdtemp(join(tmpdir(), 'uaw-mcp-discovery-'))
   try {
-    const dirOldLive = join(fakeWorktree, 'data', 'runtime', 'dsh-journal-3081', 'uaw')
-    const dirNewLiveHarness = join(fakeWorktree, 'data', 'runtime', 'dsh-journal-3083', 'harness', 'uaw')
-    const dirLibraryHarness = join(fakeWorktree, 'data', 'runtime', 'dsh-library', 'harness', 'uaw')
-    const dirDeadNewest = join(fakeWorktree, 'data', 'runtime', 'dsh-journal-3099', 'harness', 'uaw')
+    const dirOldLive = join(fakeWorktree, 'data', 'runtime', 'dsh-worktree-3081', 'uaw')
+    const dirNewLiveHarness = join(fakeWorktree, 'data', 'runtime', 'dsh-worktree-3083', 'harness', 'uaw')
+    const dirLibraryHarness = join(fakeWorktree, 'data', 'runtime', 'dsh-silico', 'harness', 'uaw')
+    const dirDeadNewest = join(fakeWorktree, 'data', 'runtime', 'dsh-worktree-3099', 'harness', 'uaw')
     await mkdir(dirOldLive, { recursive: true })
     await mkdir(dirNewLiveHarness, { recursive: true })
     await mkdir(dirLibraryHarness, { recursive: true })
@@ -1229,7 +1229,7 @@ test('Cross-Agent MCP runtime discovery prefers live PID (including launch.py ha
     assert.equal(discovered.url, 'http://127.0.0.1:3183')
     assert.equal(discovered.token, 'tok-new-live-harness')
 
-    // Also verify dsh-library/harness/uaw discovery when journal-3083 is absent
+    // Also verify dsh-silico/harness/uaw discovery when journal-3083 is absent
     await rm(dirNewLiveHarness, { recursive: true, force: true })
     const discoveredLib = await discoverCompanionConnection(
       {},

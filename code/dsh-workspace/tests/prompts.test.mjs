@@ -14,7 +14,7 @@ import { prepareSearchCatalog, runStructuredSearch } from '../workspace/catalog-
 import { hash } from '../workspace/paper-catalog.mjs'
 
 async function createPromptFixture(t) {
-  const base = await realpath(await mkdtemp(join(tmpdir(), 'library-prompts-')))
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'silico-prompts-')))
   t.after(() => rm(base, { recursive: true, force: true }))
   const root = join(base, 'repo')
   const codexSkills = join(base, 'codex-skills')
@@ -81,8 +81,8 @@ test('PromptRegistry persists overrides, exposes injection maps, handles legacy 
     (s) => assert.equal(s, 'ok-session'),
   )
   const api = async (op, body = {}) => {
-    const res = await routes['/api/library.prompts'].fetch(
-      new Request('http://local/api/library.prompts', {
+    const res = await routes['/api/silico.prompts'].fetch(
+      new Request('http://local/api/silico.prompts', {
         method: 'POST',
         body: JSON.stringify({ session: 'ok-session', op, ...body }),
       }),
@@ -122,11 +122,11 @@ test('PromptRegistry persists overrides, exposes injection maps, handles legacy 
 
   // Survey report & First Impression slots delegate detailed structures to SSOT guides via tool skill loading.
   const surveySlot = initial.data.slots.find((s) => s.id === 'survey.report')
-  assert.match(surveySlot.defaultPrompt, /library_survey\(op: "skill"\)/)
+  assert.match(surveySlot.defaultPrompt, /silico_survey\(op: "skill"\)/)
   assert.match(surveySlot.defaultPrompt, /docs\/RESEARCH_SURVEY_GUIDE\.md/)
 
   const impressionSlot = initial.data.slots.find((s) => s.id === 'paper.impression')
-  assert.match(impressionSlot.defaultPrompt, /library_research\(op: "skill", kind: "impression"\)/)
+  assert.match(impressionSlot.defaultPrompt, /silico_research\(op: "skill", kind: "impression"\)/)
   assert.match(impressionSlot.defaultPrompt, /docs\/PAPER_NOTE_GUIDE\.md/)
 
   // Repo skills linked into codexSkillsDir should be deduplicated and marked codexLinked=true;
@@ -178,7 +178,7 @@ test('PromptRegistry persists overrides, exposes injection maps, handles legacy 
   await writeFile(
     join(root, 'data/user/prompts/overrides.json'),
     JSON.stringify({
-      schema: 'library.prompts.v1',
+      schema: 'silico.prompts.v1',
       prompts: {
         'journal.chat': { text: 'USER_LEGACY_JOURNAL_OVERRIDE', updatedAt: '2026-12-06T00:00:00.000Z' },
       },
@@ -194,7 +194,7 @@ test('PromptRegistry persists overrides, exposes injection maps, handles legacy 
   await writeFile(
     join(root, 'data/user/prompts/overrides.json'),
     JSON.stringify({
-      schema: 'library.prompts.v1',
+      schema: 'silico.prompts.v1',
       prompts: {
         'journal.chat': { text: 'LEGACY_CONFLICT_A', updatedAt: '2026-12-06T00:00:00.000Z' },
         'notes.chat': { text: 'CANONICAL_CONFLICT_B', updatedAt: '2026-12-07T00:00:00.000Z' },
@@ -292,12 +292,12 @@ test('Prompt overrides inject live into research, shared journal/notes, queue, s
   registerJournal(mockCtx, papers, belongs, scope, {
     folder: '普通笔记',
     label: '普通笔记',
-    apiPath: '/api/library.notes',
-    assetPath: '/api/library.notes-asset',
-    sessionPrefix: 'library-notes-',
-    contextName: 'library:notes',
+    apiPath: '/api/silico.notes',
+    assetPath: '/api/silico.notes-asset',
+    sessionPrefix: 'silico-notes-',
+    contextName: 'silico:notes',
     contextOrder: 128,
-    toolName: 'library_notes',
+    toolName: 'silico_notes',
     chatPromptId: 'notes.chat',
     prompts: registry,
   })
@@ -355,27 +355,27 @@ test('Prompt overrides inject live into research, shared journal/notes, queue, s
   assert.equal(verifySkill.template, '')
   assert.equal(verifySkill.spec, '')
 
-  const paperSessionText = contexts['library:paper'].text({
-    agent: { session: { id: 'library-paper-' + pid, cwd: root } },
+  const paperSessionText = contexts['silico:paper'].text({
+    agent: { session: { id: 'silico-paper-' + pid, cwd: root } },
   })
   assert.match(paperSessionText, /LIVE_PAPER_SESSION/)
 
   // 2. Shared notes.chat prompt injects session-specific label & tool name for journal vs notes without mixing tools
-  const jChat = 'library-journal-' + crypto.randomUUID()
-  await routes['/api/library.journal'].fetch(
-    new Request('http://local/api/library.journal', {
+  const jChat = 'silico-journal-' + crypto.randomUUID()
+  await routes['/api/silico.journal'].fetch(
+    new Request('http://local/api/silico.journal', {
       method: 'POST',
       body: JSON.stringify({ session: 'b', chat: jChat, op: 'context', id: '专题笔记/测试专题.md' }),
     }),
   )
-  const journalCtxText = contexts['library:journal'].text({ agent: { session: { id: jChat, cwd: root } } })
-  assert.match(journalCtxText, /当前文档类别：具身学习日志；当前笔记工具：library_journal/)
+  const journalCtxText = contexts['silico:journal'].text({ agent: { session: { id: jChat, cwd: root } } })
+  assert.match(journalCtxText, /当前文档类别：具身学习日志；当前笔记工具：silico_journal/)
   assert.match(journalCtxText, /LIVE_SHARED_NOTES_CHAT/)
-  assert.ok(!journalCtxText.includes('library_notes'))
+  assert.ok(!journalCtxText.includes('silico_notes'))
 
   const genRes = await (
-    await routes['/api/library.journal'].fetch(
-      new Request('http://local/api/library.journal', {
+    await routes['/api/silico.journal'].fetch(
+      new Request('http://local/api/silico.journal', {
         method: 'POST',
         body: JSON.stringify({ session: 'b', chat: jChat, op: 'generateMeta', id: '专题笔记/测试专题.md', force: true }),
       }),
@@ -384,29 +384,29 @@ test('Prompt overrides inject live into research, shared journal/notes, queue, s
   assert.equal(genRes.fallback, false)
   assert.equal(capturedSystemPrompt, 'LIVE_JOURNAL_META_SYSTEM')
 
-  const nChat = 'library-notes-' + crypto.randomUUID()
-  await routes['/api/library.notes'].fetch(
-    new Request('http://local/api/library.notes', {
+  const nChat = 'silico-notes-' + crypto.randomUUID()
+  await routes['/api/silico.notes'].fetch(
+    new Request('http://local/api/silico.notes', {
       method: 'POST',
       body: JSON.stringify({ session: 'b', chat: nChat, op: 'context', id: '专题笔记/测试笔记.md' }),
     }),
   )
-  const notesCtxText = contexts['library:notes'].text({ agent: { session: { id: nChat, cwd: root } } })
-  assert.match(notesCtxText, /当前文档类别：普通笔记；当前笔记工具：library_notes/)
+  const notesCtxText = contexts['silico:notes'].text({ agent: { session: { id: nChat, cwd: root } } })
+  assert.match(notesCtxText, /当前文档类别：普通笔记；当前笔记工具：silico_notes/)
   assert.match(notesCtxText, /LIVE_SHARED_NOTES_CHAT/)
-  assert.ok(!notesCtxText.includes('library_journal'))
+  assert.ok(!notesCtxText.includes('silico_journal'))
 
   // 3. Queue organize context
-  const qChat = 'library-organize-' + crypto.randomUUID()
+  const qChat = 'silico-organize-' + crypto.randomUUID()
   assert.match(
-    contexts['library:reading-intake'].text({ agent: { session: { id: qChat, cwd: root } } }),
+    contexts['silico:reading-intake'].text({ agent: { session: { id: qChat, cwd: root } } }),
     /^LIVE_QUEUE_ORGANIZE/,
   )
 
   // 4. Survey report and chat context overrides
   const createdSurvey = await (
-    await routes['/api/library.survey'].fetch(
-      new Request('http://local/api/library.survey', {
+    await routes['/api/silico.survey'].fetch(
+      new Request('http://local/api/silico.survey', {
         method: 'POST',
         body: JSON.stringify({ session: 'b', op: 'create', title: '测试领域调研', topic: 'VLA' }),
       }),
@@ -414,15 +414,15 @@ test('Prompt overrides inject live into research, shared journal/notes, queue, s
   ).json()
   const sid = surveySessionFor(createdSurvey.survey.id)
   const begunSurvey = await (
-    await routes['/api/library.survey'].fetch(
-      new Request('http://local/api/library.survey', {
+    await routes['/api/silico.survey'].fetch(
+      new Request('http://local/api/silico.survey', {
         method: 'POST',
         body: JSON.stringify({ session: 'b', op: 'begin', id: createdSurvey.survey.id }),
       }),
     )
   ).json()
   assert.match(begunSurvey.instruction, /^LIVE_SURVEY_REPORT/)
-  const surveyContextText = contexts['library:survey'].text({ agent: { session: { id: sid, cwd: root } } })
+  const surveyContextText = contexts['silico:survey'].text({ agent: { session: { id: sid, cwd: root } } })
   assert.match(surveyContextText, /LIVE_SURVEY_CHAT/)
   assert.match(surveyContextText, /LIVE_SURVEY_REPORT/)
 

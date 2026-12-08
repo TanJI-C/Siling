@@ -41,6 +41,8 @@ fi
 
 CORE_SOURCES=(
   "$SCRIPT_DIR/Sources/QuickClipCore/Config.swift"
+  "$SCRIPT_DIR/Sources/QuickClipCore/LoginItemManager.swift"
+  "$SCRIPT_DIR/Sources/QuickClipCore/LocalStackManager.swift"
   "$SCRIPT_DIR/Sources/QuickClipCore/DoubleTapDetector.swift"
   "$SCRIPT_DIR/Sources/QuickClipCore/DockDragGestureTracker.swift"
   "$SCRIPT_DIR/Sources/QuickClipCore/DockDropParser.swift"

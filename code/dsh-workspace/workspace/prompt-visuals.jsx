@@ -532,7 +532,7 @@ function NotesScreen({ slotsById, activeId, compact, onSelect }) {
           </Hotspot>
           <div className="pm-mock-chatbox">
             <div className="pm-mock-ctx-pill">当前笔记 + 自动/手动划词引用</div>
-            <p>通过 library_notes 检索普通笔记并生成待审阅追加草稿。</p>
+            <p>通过 silico_notes 检索普通笔记并生成待审阅追加草稿。</p>
           </div>
           <Hotspot
             id="clip.chat"

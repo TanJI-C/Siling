@@ -55,7 +55,7 @@ async function startMockBridge(handlers = {}) {
 async function createFakeApp(appDir) {
   const binDir = join(appDir, 'Contents/MacOS')
   await mkdir(binDir, { recursive: true })
-  const bin = join(binDir, 'LibraryQuickClip')
+  const bin = join(binDir, 'Silico')
   await writeFile(bin, '#!/bin/sh\nexit 0\n', 'utf8')
   await chmod(bin, 0o755)
 }
@@ -81,6 +81,23 @@ test('sanitizeClipperPatch filters unknown keys and syncs autoStartWorkspace wit
     autoLaunchOnWorkspaceStart: false,
     mailNotificationsEnabled: false,
   })
+  assert.deepEqual(sanitizeClipperPatch({ openMode: 'native' }), { openMode: 'native' })
+  assert.deepEqual(
+    sanitizeClipperPatch({
+      launchAtLogin: true,
+      launchAtLoginSilently: false,
+      autoStartWorkspace: true,
+      stopBackendOnQuit: false,
+      hibernateOnWindowClose: true,
+    }),
+    {
+      launchAtLogin: true,
+      launchAtLoginSilently: false,
+      autoStartWorkspace: true,
+      stopBackendOnQuit: false,
+      hibernateOnWindowClose: true,
+    },
+  )
   assert.deepEqual(sanitizeClipperPatch({ openMode: 'invalid' }), {})
 })
 
@@ -90,6 +107,7 @@ test('DesktopAssistantController handles live bridge status, config toggle, acti
   let openMode = 'web'
   let autoLaunch = true
   let mailNotify = true
+  let workspaceWindowVisible = false
   let recordingState = 'idle'
   let quitCalled = false
   let bridgeAlive = true
@@ -101,7 +119,7 @@ test('DesktopAssistantController handles live bridge status, config toggle, acti
         running: true,
         supportsLiveControl: true,
         pid: process.pid,
-        bundlePath: join(dir, 'code/mac-clipper/build/LibraryQuickClip.app'),
+        bundlePath: join(dir, 'code/mac-clipper/build/Silico.app'),
         port: 3082,
         dockVisible,
         showFloatingDock: dockVisible,
@@ -112,6 +130,7 @@ test('DesktopAssistantController handles live bridge status, config toggle, acti
         autoLaunchOnWorkspaceStart: autoLaunch,
         mailNotificationsEnabled: mailNotify,
         panelVisible: false,
+        workspaceWindowVisible,
         accessibilityTrusted: true,
         hotkeyStatus: 'CGEventTap',
         recordingState,
@@ -125,6 +144,14 @@ test('DesktopAssistantController handles live bridge status, config toggle, acti
       return { ok: true, dockVisible, openMode, autoLaunchOnWorkspaceStart: autoLaunch, mailNotificationsEnabled: mailNotify }
     },
     'POST /assistant/action': (payload) => {
+      if (payload.action === 'openWorkspace') {
+        workspaceWindowVisible = true
+        return { ok: true, workspaceWindowVisible }
+      }
+      if (payload.action === 'closeWorkspace' || payload.action === 'hibernateWorkspace') {
+        workspaceWindowVisible = false
+        return { ok: true, workspaceWindowVisible }
+      }
       if (payload.action === 'quit') {
         if (recordingState !== 'idle' && !payload.force) {
           throw new Error('正在录音中')
@@ -138,12 +165,12 @@ test('DesktopAssistantController handles live bridge status, config toggle, acti
   })
 
   try {
-    const appDir = join(dir, 'code/mac-clipper/build/LibraryQuickClip.app')
+    const appDir = join(dir, 'code/mac-clipper/build/Silico.app')
     await createFakeApp(appDir)
     const bridgeFile = join(dir, 'data/runtime/meetings/recorder-bridge.json')
     await mkdir(join(dir, 'data/runtime/meetings'), { recursive: true })
     await writeFile(bridgeFile, JSON.stringify({ pid: process.pid, port: bridge.port, token: bridge.token }))
-    const configFile = join(dir, '.library-quick-clip.json')
+    const configFile = join(dir, '.silico.json')
 
     const ctrl = new DesktopAssistantController(dir, {
       platform: 'darwin',
@@ -181,7 +208,14 @@ test('DesktopAssistantController handles live bridge status, config toggle, acti
     assert.equal(persisted.autoLaunchOnWorkspaceStart, false)
     assert.equal(persisted.mailNotificationsEnabled, false)
 
-    // Perform openPanel & testMailNotice actions
+    // Perform openWorkspace / closeWorkspace / openPanel / testMailNotice actions
+    const stNativeOpen = await ctrl.performAction('openWorkspace', { hash: '#workspace=agents' })
+    assert.equal(stNativeOpen.workspaceWindowVisible, true)
+    assert.ok(bridge.requests.some((r) => r.url === '/assistant/action' && r.body.action === 'openWorkspace'))
+    const stNativeClose = await ctrl.performAction('closeWorkspace')
+    assert.equal(stNativeClose.workspaceWindowVisible, false)
+    const stNativeMode = await ctrl.updateConfig({ openMode: 'native' })
+    assert.equal(stNativeMode.config.openMode, 'native')
     await ctrl.performAction('openPanel')
     assert.ok(bridge.requests.some((r) => r.url === '/assistant/action' && r.body.action === 'openPanel'))
     await ctrl.performAction('testMailNotice')
@@ -224,10 +258,10 @@ test('DesktopAssistantController auto-starts app when toggling showFloatingDock 
   })
 
   try {
-    const appDir = join(dir, 'code/mac-clipper/build/LibraryQuickClip.app')
+    const appDir = join(dir, 'code/mac-clipper/build/Silico.app')
     await createFakeApp(appDir)
     const bridgeFile = join(dir, 'data/runtime/meetings/recorder-bridge.json')
-    const configFile = join(dir, '.library-quick-clip.json')
+    const configFile = join(dir, '.silico.json')
 
     const ctrl = new DesktopAssistantController(dir, {
       platform: 'darwin',
@@ -282,7 +316,7 @@ test('DesktopAssistantController gracefully detects legacy bridge without /assis
         connection: {
           fetch: {
             register(route) {
-              if (route.path === '/api/library.clipper') routeHandler = route.fetch
+              if (route.path === '/api/silico.clipper') routeHandler = route.fetch
             },
           },
         },
@@ -292,14 +326,14 @@ test('DesktopAssistantController gracefully detects legacy bridge without /assis
         platform: 'darwin',
         checkoutRoot: dir,
         homeDir: dir,
-        configFile: join(dir, '.library-quick-clip.json'),
+        configFile: join(dir, '.silico.json'),
         bridgeFile,
       },
     )
-    assert.ok(routeHandler, '/api/library.clipper route registered')
+    assert.ok(routeHandler, '/api/silico.clipper route registered')
 
     const res = await routeHandler(
-      new Request('http://127.0.0.1/api/library.clipper', {
+      new Request('http://127.0.0.1/api/silico.clipper', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ op: 'status' }),
@@ -312,7 +346,7 @@ test('DesktopAssistantController gracefully detects legacy bridge without /assis
     assert.equal(data.needsRebuild, true)
 
     const badRes = await routeHandler(
-      new Request('http://127.0.0.1/api/library.clipper', {
+      new Request('http://127.0.0.1/api/silico.clipper', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ op: 'nonexistent' }),
@@ -332,14 +366,14 @@ test('DesktopAssistantController default checkout resolves to repo root and self
     const defaultCtrl = new DesktopAssistantController(repoRoot, {
       platform: 'darwin',
       homeDir: dir,
-      configFile: join(dir, '.library-quick-clip.json'),
+      configFile: join(dir, '.silico.json'),
       bridgeFile: join(dir, 'missing-bridge.json'),
     })
     assert.equal(defaultCtrl.checkoutRoot, repoRoot)
     assert.equal(defaultCtrl.isLinkedWorktree, false)
 
     // Legacy bug wrote <libraryRoot>/code into workspaceCheckout; reading/writing must heal it.
-    const cfgFile = join(dir, '.library-quick-clip.json')
+    const cfgFile = join(dir, '.silico.json')
     await writeFile(
       cfgFile,
       JSON.stringify({
@@ -373,7 +407,7 @@ test('DesktopAssistantController detects stale installed and running bundles via
       running: true,
       supportsLiveControl: true,
       pid: process.pid,
-      bundlePath: join(dir, 'Applications/LibraryQuickClip.app'),
+      bundlePath: join(dir, 'Applications/Silico.app'),
       sourceFingerprint: runningFp,
       port: 3081,
       dockVisible: true,
@@ -397,20 +431,20 @@ test('DesktopAssistantController detects stale installed and running bundles via
     assert.match(expectedFp, /^[0-9a-f]{64}$/)
 
     // Create stale canonical app in Applications/ and fresh build in code/mac-clipper/build/
-    const canonicalApp = join(dir, 'Applications/LibraryQuickClip.app')
+    const canonicalApp = join(dir, 'Applications/Silico.app')
     await createFakeApp(canonicalApp)
     await writeFile(
       join(canonicalApp, 'Contents/Info.plist'),
-      '<?xml version="1.0"?><plist version="1.0"><dict><key>LibrarySourceFingerprint</key><string>stale-fp</string></dict></plist>',
+      '<?xml version="1.0"?><plist version="1.0"><dict><key>SilicoSourceFingerprint</key><string>stale-fp</string></dict></plist>',
       'utf8',
     )
     assert.equal(await readBundleSourceFingerprint(canonicalApp), 'stale-fp')
 
-    const freshApp = join(clipperDir, 'build/LibraryQuickClip.app')
+    const freshApp = join(clipperDir, 'build/Silico.app')
     await createFakeApp(freshApp)
     await writeFile(
       join(freshApp, 'Contents/Info.plist'),
-      `<?xml version="1.0"?><plist version="1.0"><dict><key>LibrarySourceFingerprint</key><string>${expectedFp}</string></dict></plist>`,
+      `<?xml version="1.0"?><plist version="1.0"><dict><key>SilicoSourceFingerprint</key><string>${expectedFp}</string></dict></plist>`,
       'utf8',
     )
 
@@ -422,7 +456,7 @@ test('DesktopAssistantController detects stale installed and running bundles via
       platform: 'darwin',
       checkoutRoot: dir,
       homeDir: dir,
-      configFile: join(dir, '.library-quick-clip.json'),
+      configFile: join(dir, '.silico.json'),
       bridgeFile,
       dshPort: 3081,
     })
@@ -510,7 +544,7 @@ test('sanitizeClipperPatch and DesktopAssistantController support Codex V2 pet s
       platform: 'darwin',
       checkoutRoot: dir,
       homeDir: dir,
-      configFile: join(dir, '.library-quick-clip.json'),
+      configFile: join(dir, '.silico.json'),
       bridgeFile: join(dir, 'missing-bridge.json'),
     })
     const st = await ctrl.status()

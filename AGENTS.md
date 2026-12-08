@@ -1,6 +1,6 @@
 # AGENTS.md
 
-This repository is a local research library and personal assistant. Work from the repository root; use existing interfaces and keep corpus, code and generated data in `papers/`, `code/` and `data/`.
+This repository (**Silico**) is a local research library and personal assistant. Work from the repository root; use existing interfaces and keep corpus, code and generated data in `papers/`, `code/` and `data/`.
 
 ## Evidence and trust
 

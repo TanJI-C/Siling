@@ -52,7 +52,7 @@ public final class RecorderBridgeServer: @unchecked Sendable {
     private let token: String
     private var listenFD: Int32 = -1
     private var running = false
-    private let queue = DispatchQueue(label: "com.library.quickclip.recorder.bridge", qos: .utility, attributes: .concurrent)
+    private let queue = DispatchQueue(label: "com.silico.app.recorder.bridge", qos: .utility, attributes: .concurrent)
     public private(set) var boundPort: Int = 0
 
     public init(bridgeFileURL: URL, handlers: Handlers) {
@@ -116,7 +116,15 @@ public final class RecorderBridgeServer: @unchecked Sendable {
             close(listenFD)
             listenFD = -1
         }
-        try? FileManager.default.removeItem(at: bridgeFileURL)
+        // Only remove the shared bridge file if it still belongs to this process and token
+        // so a retiring instance never deletes a newly launched instance's bridge file.
+        let myPid = ProcessInfo.processInfo.processIdentifier
+        if let data = try? Data(contentsOf: bridgeFileURL),
+           let info = try? JSONDecoder().decode(RecorderBridgeInfo.self, from: data) {
+            if info.pid == myPid && info.token == token {
+                try? FileManager.default.removeItem(at: bridgeFileURL)
+            }
+        }
     }
 
     private func writeBridgeFile(port: Int) throws {

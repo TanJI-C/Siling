@@ -418,7 +418,7 @@ class ReadingQueue:
             "sources": sources,
             "paper_ids": [paper_id] if paper_id else [],
             "authorship": "agent_assisted",
-            "origin": {"channel": "dsh-library"},
+            "origin": {"channel": "dsh-silico"},
         }
         # arXiv identifiers in Library use the canonical arxiv:<id> form. Let the
         # notes CLI validate the candidate against its own catalog in the same DB.
@@ -439,7 +439,7 @@ class ReadingQueue:
                     "-m",
                     "backend.cli",
                     "--db",
-                    str(self.root / "data/runtime/library.db"),
+                    str(self.root / "data/runtime/silico.db"),
                     "notes",
                     "--notes-dir",
                     str(self.root / "data/user/notes"),
@@ -498,7 +498,7 @@ def main():
         return queue.material(q)
     if q["op"] == "list":
         return queue.list()
-    lock_dir = queue.root / "data/runtime/dsh-library"
+    lock_dir = queue.root / "data/runtime/dsh-silico"
     lock_dir.mkdir(parents=True, exist_ok=True)
     with (lock_dir / "reading-queue.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

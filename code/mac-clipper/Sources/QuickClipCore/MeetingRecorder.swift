@@ -65,7 +65,7 @@ public enum MeetingRecorderError: LocalizedError {
         case .notRecording:
             return "当前没有进行中的录音"
         case .microphoneDenied:
-            return "未获得麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」中允许 LibraryQuickClip"
+            return "未获得麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」中允许 Silico"
         case .systemAudioUnavailable(let detail):
             return "无法开启系统音频采集：\(detail)"
         case .ioFailure(let detail):
@@ -216,7 +216,7 @@ private final class SystemAudioTapCapture {
         let isNonInterleaved = (streamDesc.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
 
         let tapUID = tapDesc.uuid.uuidString
-        let aggUID = "com.library.quickclip.tap.\(UUID().uuidString)"
+        let aggUID = "com.silico.app.tap.\(UUID().uuidString)"
         let aggDict: [String: Any] = [
             kAudioAggregateDeviceNameKey: "LibraryMeetingTap",
             kAudioAggregateDeviceUIDKey: aggUID,
@@ -313,7 +313,7 @@ private final class SystemAudioTapCapture {
 /// Dual-track native meeting audio recorder (Local Microphone + macOS Core Audio System Tap).
 public final class MeetingRecorder: @unchecked Sendable {
     private let lock = NSLock()
-    private let writerQueue = DispatchQueue(label: "com.library.quickclip.recorder.writer", qos: .utility)
+    private let writerQueue = DispatchQueue(label: "com.silico.app.recorder.writer", qos: .utility)
 
     private var state: RecordingState = .idle
     private var meetingId: String = ""

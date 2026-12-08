@@ -19,7 +19,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { formatRelativeTime, uawRpc } from './uaw-api.mjs'
 import { UawContextMenu } from './uaw-context-menu.jsx'
-import { SettingsIcon } from './workbench.jsx'
+import { SettingsIcon, WorkspaceIcon } from './workbench.jsx'
 import { formatWorkspaceOriginBadge } from '../agent-chat-window/contract.mjs'
 import {
   ArchiveIcon,
@@ -60,21 +60,26 @@ import { BotAvatar } from './uaw-bot-studio.jsx'
 import { WORKTREE_STATUS_META } from './uaw-worktree-modals.jsx'
 import {
   abbreviateHomePath,
+  AGENT_WORKSPACE_ID,
   buildSessionSubtopicForest,
   canonicalProjectPath,
   collectDiscoveredWorkspaces,
   deriveProjectGroups,
+  getWorkspaceSectionMeta,
   groupProjectSessionsByWorktree,
+  isSessionInExplicitWorkspaces,
   normalizePosixPath,
   pathBasename,
   requiredWatermark,
+  resolveSessionWorkspace,
   SESSION_WATERMARK_BASE,
   SESSION_WATERMARK_STEP,
   watermarkRows,
+  workspaceSectionKey,
 } from './uaw-project-tree.mjs'
 
 const EXPANSION_STORAGE_KEY = 'uaw.sidebar.projectExpansion.v1'
-const GROUP_BY_STORAGE_KEY = 'uaw.sidebar.groupBy.v1'
+const GROUP_BY_STORAGE_KEY = 'uaw.sidebar.groupBy.v2'
 const PROJECT_ORDER_STORAGE_KEY = 'uaw.sidebar.projectOrder.v1'
 const SESSION_ORDER_STORAGE_KEY = 'uaw.sidebar.sessionOrder.v1'
 
@@ -230,6 +235,26 @@ function countTreeSessions(node) {
   return n
 }
 
+function formatOriginBadgeForContext(origin, containerWorkspaceId = '') {
+  const ob = formatWorkspaceOriginBadge(origin)
+  if (!ob) return null
+  if (!containerWorkspaceId || containerWorkspaceId !== ob.workspace) {
+    return { ...ob, fullLabel: ob.label }
+  }
+  const wsMeta = getWorkspaceSectionMeta(ob.workspace, { workspaceOrigin: origin })
+  const wsName = String(wsMeta?.label || '').trim()
+  let shortLabel = ob.label
+  if (wsName) {
+    if (shortLabel === wsName) return null
+    const sepPrefix = `${wsName} · `
+    if (shortLabel.startsWith(sepPrefix)) {
+      shortLabel = shortLabel.slice(sepPrefix.length).trim()
+    }
+  }
+  if (!shortLabel) return null
+  return { ...ob, label: shortLabel, fullLabel: ob.label }
+}
+
 function pointerHalf(event) {
   const rect = event.currentTarget.getBoundingClientRect()
   return event.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
@@ -382,7 +407,7 @@ function AddWorkspaceDialog({ open, homeDir = '', existingPaths = new Set(), onC
         <header className="uaw-modal-head">
           <div>
             <h3>新增工作区</h3>
-            <p className="uaw-muted">输入或浏览本机目录，将常用项目固定显示在侧栏工作区树中（即使尚无历史会话）。</p>
+            <p className="uaw-muted">输入或浏览本机目录，只有你主动添加的项目目录才会展示在侧栏工作区中。</p>
           </div>
           <button type="button" className="uaw-ghost-icon" aria-label="关闭" onClick={onClose}>
             <CloseIcon size={15} />
@@ -746,8 +771,8 @@ function WorkspaceCleanupModal({
       >
         <header className="uaw-modal-head">
           <div>
-            <h3>清理与管理工作区</h3>
-            <p className="uaw-muted">批量整理临时目录或仅含单条会话的散落工作区；随时可在「已隐藏工作区」中一键恢复。</p>
+            <h3>管理工作区</h3>
+            <p className="uaw-muted">侧栏仅展示你主动添加的工作区目录；可在此批量移除或从「已隐藏工作区」一键恢复。</p>
           </div>
           <button type="button" className="uaw-ghost-icon" aria-label="关闭" onClick={onClose}>
             <CloseIcon size={15} />
@@ -765,7 +790,7 @@ function WorkspaceCleanupModal({
                 className={'uaw-cleanup-tab' + (tab === 'active' ? ' is-active' : '')}
                 onClick={() => setTab('active')}
               >
-                <span>活跃工作区</span>
+                <span>已添加工作区</span>
                 <span className="uaw-cleanup-tab-count">{activeWorkspaces.length}</span>
               </button>
               <button
@@ -1029,6 +1054,7 @@ export function UawSidebar({
   sessions = [],
   targets = [],
   homeDir = '',
+  defaultCwd = '',
   customWorkspaces = [],
   hiddenWorkspaces = [],
   worktreeMeta = {},
@@ -1065,6 +1091,7 @@ export function UawSidebar({
   onOpenInspector,
   onOpenSettings,
   onOpenBridgeSettings,
+  onOpenWorkspace,
   onRefreshAll,
 }) {
   const triggerHandoff = onHandoffSession || onOpenHandoff
@@ -1086,8 +1113,10 @@ export function UawSidebar({
   const [agentFilter, setAgentFilter] = useState('all')
   const [statusFilter, setStatusFilter] = useState('active') // 'active' | 'running' | 'show_archived' | 'archived'
   const [groupBy, setGroupBy] = useState(() => {
-    const saved = loadStoredJson(GROUP_BY_STORAGE_KEY, 'workspace-tree')
-    return ['workspace-tree', 'workspace', 'agent', 'flat'].includes(saved) ? saved : 'workspace-tree'
+    const saved = loadStoredJson(GROUP_BY_STORAGE_KEY, 'workspace')
+    return ['workspace', 'workspace-tree', 'directory-tree', 'agent', 'flat'].includes(saved)
+      ? saved
+      : 'workspace'
   })
   const [expansionMap, setExpansionMap] = useState(() => loadStoredJson(EXPANSION_STORAGE_KEY, {}))
   const [projectOrder, setProjectOrder] = useState(() => loadStoredJson(PROJECT_ORDER_STORAGE_KEY, []))
@@ -1200,9 +1229,11 @@ export function UawSidebar({
       collectDiscoveredWorkspaces(effectiveSessions, {
         homeDir,
         customWorkspaces,
+        defaultCwd,
         hiddenWorkspaces,
+        explicitWorkspacesOnly: true,
       }),
-    [effectiveSessions, homeDir, customWorkspaces, hiddenWorkspaces],
+    [effectiveSessions, homeDir, customWorkspaces, defaultCwd, hiddenWorkspaces],
   )
 
   const existingWorkspacePaths = useMemo(
@@ -1210,28 +1241,55 @@ export function UawSidebar({
     [discovered.active],
   )
 
-  const activeSessionsTotal = useMemo(() => effectiveSessions.filter((s) => !s.archived).length, [effectiveSessions])
+  const botHomeDirSet = useMemo(() => {
+    const set = new Set()
+    for (const b of bots || []) {
+      if (b.homeDir) set.add(normalizePosixPath(b.homeDir))
+    }
+    return set
+  }, [bots])
+
+  const scopedSessions = useMemo(
+    () =>
+      effectiveSessions.filter((s) => {
+        if (s.botId) return true
+        if (resolveSessionWorkspace(s) !== AGENT_WORKSPACE_ID) return true
+        const normCwd = normalizePosixPath(s.cwd)
+        if (normCwd && botHomeDirSet.has(normCwd)) return true
+        return isSessionInExplicitWorkspaces(s, {
+          homeDir,
+          customWorkspaces,
+          defaultCwd,
+          hiddenWorkspaces,
+          includeHidden: statusFilter === 'archived',
+          providerMap,
+        })
+      }),
+    [effectiveSessions, botHomeDirSet, homeDir, customWorkspaces, defaultCwd, hiddenWorkspaces, statusFilter, providerMap],
+  )
+
+  const activeSessionsTotal = useMemo(() => scopedSessions.filter((s) => !s.archived).length, [scopedSessions])
 
   const activeCountByProvider = useMemo(() => {
     const map = new Map()
-    for (const s of effectiveSessions) {
+    for (const s of scopedSessions) {
       if (s.archived) continue
       map.set(s.providerId, (map.get(s.providerId) || 0) + 1)
     }
     return map
-  }, [effectiveSessions])
+  }, [scopedSessions])
 
   const runningCount = useMemo(
     () =>
-      effectiveSessions.filter(
+      scopedSessions.filter(
         (s) => !s.archived && (s.status === 'running' || s.status === 'waiting_approval' || s.status === 'waiting_input'),
       ).length,
-    [effectiveSessions],
+    [scopedSessions],
   )
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
-    return effectiveSessions.filter((s) => {
+    return scopedSessions.filter((s) => {
       if (agentFilter !== 'all' && s.providerId !== agentFilter) return false
       if (statusFilter === 'active' && s.archived) return false
       if (statusFilter === 'archived' && !s.archived) return false
@@ -1262,15 +1320,7 @@ export function UawSidebar({
       }
       return true
     })
-  }, [effectiveSessions, query, agentFilter, statusFilter])
-
-  const botHomeDirSet = useMemo(() => {
-    const set = new Set()
-    for (const b of bots || []) {
-      if (b.homeDir) set.add(normalizePosixPath(b.homeDir))
-    }
-    return set
-  }, [bots])
+  }, [scopedSessions, query, agentFilter, statusFilter])
 
   const workspaceSessions = useMemo(
     () =>
@@ -1324,9 +1374,12 @@ export function UawSidebar({
         activeSessionKey,
         projectOrder,
         sessionOrderMap,
-        customWorkspaces: statusFilter === 'running' || statusFilter === 'archived' ? [] : customWorkspaces,
+        customWorkspaces,
+        defaultCwd,
         hiddenWorkspaces,
         includeHidden: statusFilter === 'archived',
+        explicitWorkspacesOnly: true,
+        showEmptyWorkspaces: statusFilter !== 'running' && statusFilter !== 'archived',
       }),
     [
       workspaceSessions,
@@ -1338,6 +1391,7 @@ export function UawSidebar({
       projectOrder,
       sessionOrderMap,
       customWorkspaces,
+      defaultCwd,
       hiddenWorkspaces,
       statusFilter,
     ],
@@ -1345,6 +1399,30 @@ export function UawSidebar({
 
   const defaultExpandedRootKeys = useMemo(() => {
     const set = new Set()
+    const hasWorkspaceSections = tree.roots.some((r) => r.isWorkspaceGroup)
+    if (hasWorkspaceSections) {
+      const agentsKey = workspaceSectionKey(AGENT_WORKSPACE_ID)
+      const hasAgents = tree.roots.some((r) => r.key === agentsKey)
+      if (hasAgents) set.add(agentsKey)
+      else if (tree.roots.length > 0) set.add(tree.roots[0].key)
+
+      // Within each workspace section, auto-expand its top 2 directories so expanding
+      // a workspace immediately reveals its sessions in 1 click.
+      for (const wsNode of tree.roots) {
+        let opened = 0
+        for (const child of wsNode.children || []) {
+          if (!child.isUngrouped && opened < 2) {
+            set.add(child.key)
+            opened += 1
+          }
+        }
+        if (opened === 0 && (wsNode.children || []).length > 0) {
+          set.add(wsNode.children[0].key)
+        }
+      }
+      return set
+    }
+
     let opened = 0
     for (const root of tree.roots) {
       if (!root.isUngrouped && !root.isQuickChat && opened < 2) {
@@ -1465,7 +1543,7 @@ export function UawSidebar({
         await uawRpc('workspaces.add', { path: clean })
       }
       setExpansionMap((prev) => {
-        const next = { ...prev, [clean]: true }
+        const next = { ...prev, [workspaceSectionKey(AGENT_WORKSPACE_ID)]: true, [clean]: true }
         saveStoredJson(EXPANSION_STORAGE_KEY, next)
         return next
       })
@@ -1546,7 +1624,12 @@ export function UawSidebar({
         })
       }
 
-      if (onBindSessionWorktree && (s.targetId || 'local') === 'local' && s.cwd) {
+      if (
+        onBindSessionWorktree &&
+        (s.targetId || 'local') === 'local' &&
+        s.cwd &&
+        (resolveSessionWorkspace(s) === AGENT_WORKSPACE_ID || Boolean(s.worktreePath))
+      ) {
         const projPath = canonicalProjectPath(s.cwd, homeDir)
         const wtMap = new Map()
         for (const w of liveWorktrees || []) {
@@ -1748,10 +1831,47 @@ export function UawSidebar({
       }
       if (node.isUngrouped || groupBy === 'agent' || !node.cwd) return
 
+      const isAgentBaseDir = !node.workspaceId || node.workspaceId === AGENT_WORKSPACE_ID
+      if (!isAgentBaseDir) {
+        const wsMeta = getWorkspaceSectionMeta(node.workspaceId)
+        const canJumpWs = Boolean(
+          onOpenWorkspace && (node.workspaceId === 'library' || node.workspaceId === 'personal' || node.workspaceId === 'mail'),
+        )
+        const extraItems = [
+          ...(canJumpWs
+            ? [
+                {
+                  id: 'open-workspace',
+                  label: `前往「${wsMeta.label}」工作区 ↗`,
+                  icon: <ExternalLinkIcon size={14} />,
+                  onSelect: () => onOpenWorkspace?.(node.workspaceId),
+                },
+              ]
+            : []),
+          {
+            id: 'copy-path',
+            label: '复制目录路径',
+            icon: <CopyIcon size={14} />,
+            onSelect: async () => {
+              const ok = await copyTextToClipboard(node.cwd)
+              if (ok) showToast('已复制目录路径')
+            },
+          },
+        ]
+        setContextMenu({
+          x: eventOrCoords.clientX,
+          y: eventOrCoords.clientY,
+          targetKey: node.key,
+          ariaLabel: `目录操作：${node.label}`,
+          items: extraItems,
+        })
+        return
+      }
+
       const items = [
         {
           id: 'new-session',
-          label: '在此工作区新建会话',
+          label: '在此目录新建会话',
           icon: <NewChatIcon size={14} />,
           onSelect: () => {
             if (!expanded) toggleGroup(node, false)
@@ -1780,13 +1900,13 @@ export function UawSidebar({
         { type: 'divider' },
         {
           id: 'archive-workspace',
-          label: '归档此工作区（归档旗下会话并隐藏）',
+          label: '归档此目录（归档旗下会话并隐藏）',
           icon: <ArchiveIcon size={14} />,
           onSelect: () => void handleRemoveWorkspace(node.cwd, { archiveSessions: true }),
         },
         {
           id: 'remove-workspace',
-          label: '从侧栏删除此工作区',
+          label: '从侧栏移除此目录',
           icon: <TrashMiniIcon size={14} />,
           danger: true,
           onSelect: () => void handleRemoveWorkspace(node.cwd, { archiveSessions: false }),
@@ -1797,11 +1917,64 @@ export function UawSidebar({
         x: eventOrCoords.clientX,
         y: eventOrCoords.clientY,
         targetKey: node.key,
-        ariaLabel: `工作区操作：${node.label}`,
+        ariaLabel: `目录操作：${node.label}`,
         items,
       })
     },
-    [groupBy, providerMap, toggleGroup, onStartNew, onStartNewInProject, showToast, handleRemoveWorkspace, openBridgeSettings],
+    [groupBy, providerMap, toggleGroup, onStartNew, onStartNewInProject, onOpenWorkspace, onCreateWorktree, showToast, handleRemoveWorkspace, openBridgeSettings],
+  )
+
+  const openWorkspaceSectionContextMenu = useCallback(
+    (e, wsNode, expanded) => {
+      e.preventDefault()
+      e.stopPropagation()
+      const wsId = wsNode.workspaceId
+      const canJumpWs = Boolean(onOpenWorkspace && (wsId === 'library' || wsId === 'personal' || wsId === 'mail'))
+      const menuItems = [
+        {
+          id: 'toggle-ws',
+          label: expanded ? `收起「${wsNode.label}」` : `展开「${wsNode.label}」`,
+          icon: <FolderOpenIcon size={14} />,
+          onSelect: () => toggleGroup(wsNode, expanded),
+        },
+      ]
+      if (wsId === AGENT_WORKSPACE_ID) {
+        menuItems.push(
+          {
+            id: 'new-agent-session',
+            label: '在 Agent 工作台新建会话',
+            icon: <NewChatIcon size={14} />,
+            onSelect: () => {
+              if (!expanded) toggleGroup(wsNode, false)
+              const providerId =
+                agentFilter === 'all' ? selectedNewProviderId || providers[0]?.id || 'codex' : agentFilter
+              onStartNew?.(providerId)
+            },
+          },
+          {
+            id: 'add-project-dir',
+            label: '新增项目目录…',
+            icon: <PlusIcon size={14} />,
+            onSelect: () => setAddWorkspaceOpen(true),
+          },
+        )
+      } else if (canJumpWs) {
+        menuItems.push({
+          id: 'jump-workspace',
+          label: `前往「${wsNode.label}」工作区 ↗`,
+          icon: <ExternalLinkIcon size={14} />,
+          onSelect: () => onOpenWorkspace?.(wsId),
+        })
+      }
+      setContextMenu({
+        x: e.clientX,
+        y: e.clientY,
+        targetKey: wsNode.key,
+        ariaLabel: `工作区操作：${wsNode.label}`,
+        items: menuItems,
+      })
+    },
+    [agentFilter, selectedNewProviderId, providers, toggleGroup, onStartNew, onOpenWorkspace],
   )
 
   const commitProjectDrop = useCallback((sourceKey, targetKey, half, siblings) => {
@@ -1841,7 +2014,15 @@ export function UawSidebar({
 
   const renderSessionRow = (
     s,
-    { depth = 0, groupKey = '__flat__', groupSessions = [], inProject = false, subtopicNode = null, isChildSubtopic = false } = {},
+    {
+      depth = 0,
+      groupKey = '__flat__',
+      groupSessions = [],
+      inProject = false,
+      subtopicNode = null,
+      isChildSubtopic = false,
+      containerWorkspaceId = '',
+    } = {},
   ) => {
     const p = providerMap.get(s.providerId)
     const isSelected = s.sessionKey === activeSessionKey && !activeBotStudioId
@@ -2014,9 +2195,9 @@ export function UawSidebar({
                 </span>
               )}
               {s.workspaceOrigin && (() => {
-                const ob = formatWorkspaceOriginBadge(s.workspaceOrigin)
+                const ob = formatOriginBadgeForContext(s.workspaceOrigin, containerWorkspaceId)
                 return ob ? (
-                  <span className={`uaw-origin-badge is-${ob.tone}`} title={`工作区来源：${ob.label}`}>
+                  <span className={`uaw-origin-badge is-${ob.tone}`} title={`工作区来源：${ob.fullLabel || ob.label}`}>
                     {ob.label}
                   </span>
                 ) : null
@@ -2072,6 +2253,7 @@ export function UawSidebar({
                 inProject,
                 subtopicNode: childNode,
                 isChildSubtopic: true,
+                containerWorkspaceId,
               }),
             )}
           </div>
@@ -2080,11 +2262,18 @@ export function UawSidebar({
     )
   }
 
-  const renderProjectGroup = (node, depth = 0, parentKey = '__root__', siblings = tree.roots) => {
+  const renderProjectGroup = (
+    node,
+    depth = 0,
+    parentKey = '__root__',
+    siblings = tree.roots,
+    { containerWorkspaceId = '' } = {},
+  ) => {
     const expanded = isGroupExpanded(node)
     const activeFolder = node.containsCurrentDescendant || (expanded && node.containsCurrent)
     const totalCount = countTreeSessions(node)
     const isAgentGroup = groupBy === 'agent'
+    const isAgentBaseDir = !node.workspaceId || node.workspaceId === AGENT_WORKSPACE_ID
     const nodeHasPinned = Boolean(node.hasPinned || node.hasPinnedDescendant)
     const isContextOpen = contextMenu?.targetKey === node.key
 
@@ -2252,24 +2441,26 @@ export function UawSidebar({
             </span>
           ) : !node.isUngrouped && !isAgentGroup && node.cwd ? (
             <span className="uaw-project-actions" onClick={(e) => e.stopPropagation()}>
-              <button
-                type="button"
-                className="uaw-project-new-btn"
-                title={`在 ${node.label} 中新建会话`}
-                aria-label={`在 ${node.label} 中新建会话`}
-                onClick={() => {
-                  if (!expanded) toggleGroup(node, false)
-                  onStartNewInProject?.(node.cwd, node.targetId || 'local')
-                }}
-              >
-                <NewChatIcon size={14} />
-              </button>
+              {isAgentBaseDir && (
+                <button
+                  type="button"
+                  className="uaw-project-new-btn"
+                  title={`在 ${node.label} 中新建会话`}
+                  aria-label={`在 ${node.label} 中新建会话`}
+                  onClick={() => {
+                    if (!expanded) toggleGroup(node, false)
+                    onStartNewInProject?.(node.cwd, node.targetId || 'local')
+                  }}
+                >
+                  <NewChatIcon size={14} />
+                </button>
+              )}
               <button
                 type="button"
                 className="uaw-project-more-btn"
                 data-uaw-project-more=""
-                title="工作区操作（归档 / 移除 / 复制路径）"
-                aria-label={`更多工作区操作：${node.label}`}
+                title={isAgentBaseDir ? '目录操作（归档 / 移除 / 复制路径）' : '目录操作（前往工作区 / 复制路径）'}
+                aria-label={`更多目录操作：${node.label}`}
                 onClick={(e) => {
                   e.stopPropagation()
                   const rect = e.currentTarget.getBoundingClientRect()
@@ -2287,8 +2478,8 @@ export function UawSidebar({
           const split =
             !node.isUngrouped && !isAgentGroup && node.cwd
               ? groupProjectSessionsByWorktree(node.cwd, node.sessions, {
-                  worktreeMetaMap: worktreeMeta,
-                  liveWorktrees,
+                  worktreeMetaMap: isAgentBaseDir ? worktreeMeta : {},
+                  liveWorktrees: isAgentBaseDir ? liveWorktrees : [],
                 })
               : { primarySessions: node.sessions, worktrees: [] }
 
@@ -2470,6 +2661,7 @@ export function UawSidebar({
                                       groupSessions: wt.sessions,
                                       inProject: true,
                                       subtopicNode: subNode,
+                                      containerWorkspaceId,
                                     }),
                                   )
                                 )}
@@ -2482,7 +2674,9 @@ export function UawSidebar({
                 )
               })()}
 
-              {(node.children || []).map((child) => renderProjectGroup(child, depth + 1, node.key, node.children))}
+              {(node.children || []).map((child) =>
+                renderProjectGroup(child, depth + 1, node.key, node.children, { containerWorkspaceId }),
+              )}
 
               {/* Primary checkout sessions with nested sub-topics */}
               {visibleForest.rows.map((subNode) =>
@@ -2492,17 +2686,22 @@ export function UawSidebar({
                   groupSessions: split.primarySessions,
                   inProject: true,
                   subtopicNode: subNode,
+                  containerWorkspaceId,
                 }),
               )}
 
-              {visibleForest.rows.length === 0 && split.worktrees.length === 0 && (node.children || []).length === 0 && node.cwd && (
+              {visibleForest.rows.length === 0 &&
+                split.worktrees.length === 0 &&
+                (node.children || []).length === 0 &&
+                node.cwd &&
+                isAgentBaseDir && (
                 <button
                   type="button"
                   className="uaw-project-empty-new"
                   onClick={() => onStartNewInProject?.(node.cwd, node.targetId || 'local')}
                 >
                   <PlusIcon size={12} />
-                  <span>在此工作区新建会话</span>
+                  <span>在此目录新建会话</span>
                 </button>
               )}
 
@@ -2535,6 +2734,113 @@ export function UawSidebar({
             </div>
           )
         })()}
+      </div>
+    )
+  }
+
+  const renderWorkspaceSection = (wsNode) => {
+    const expanded = isGroupExpanded(wsNode)
+    const totalCount = countTreeSessions(wsNode)
+    const wsHasPinned = Boolean(wsNode.hasPinned || wsNode.hasPinnedDescendant)
+    const isContextOpen = contextMenu?.targetKey === wsNode.key
+    const wsId = wsNode.workspaceId || AGENT_WORKSPACE_ID
+    const canJumpWs = Boolean(onOpenWorkspace && (wsId === 'library' || wsId === 'personal' || wsId === 'mail'))
+    const hasQuickAction = wsId === AGENT_WORKSPACE_ID || canJumpWs
+
+    return (
+      <div
+        key={wsNode.key}
+        className={
+          'uaw-ws-section' +
+          (expanded ? ' is-expanded' : '') +
+          (wsNode.containsCurrentDescendant ? ' has-current' : '') +
+          ` is-ws-${wsNode.tone || 'default'}`
+        }
+        data-workspace-group={wsId}
+      >
+        <div
+          className={
+            'uaw-ws-section-head' +
+            (expanded ? ' is-expanded' : '') +
+            (isContextOpen ? ' is-context-open' : '')
+          }
+          role="treeitem"
+          aria-expanded={expanded}
+          tabIndex={0}
+          title={`${wsNode.label}工作区（共 ${totalCount} 条会话 · 右键查看更多操作）`}
+          onClick={() => toggleGroup(wsNode, expanded)}
+          onContextMenu={(e) => openWorkspaceSectionContextMenu(e, wsNode, expanded)}
+          onKeyDown={(e) => {
+            if (e.target !== e.currentTarget) return
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault()
+              toggleGroup(wsNode, expanded)
+            }
+          }}
+        >
+          <span className="uaw-ws-section-chev" aria-hidden="true">
+            <TriangleRightIcon size={9} className={'uaw-tri' + (expanded ? ' is-open' : '')} />
+          </span>
+          <span className={`uaw-ws-section-icon is-${wsNode.tone || 'default'}`} aria-hidden="true">
+            {wsId === 'quick-chat' ? (
+              <SparklesIcon size={12} />
+            ) : wsId === 'agents' || wsId === 'library' || wsId === 'personal' || wsId === 'mail' ? (
+              <WorkspaceIcon kind={wsId} size={12} />
+            ) : (
+              <LayersIcon size={12} />
+            )}
+          </span>
+          <span className="uaw-ws-section-name">{wsNode.label}</span>
+
+          <span className="uaw-ws-section-resting">
+            {wsHasPinned && !expanded && <PinIcon size={10} className="uaw-pin-ic is-pinned" />}
+            {wsNode.hasAttention && !expanded && <span className="uaw-dot is-auth_required" />}
+            <span className="uaw-ws-section-count">{totalCount}</span>
+          </span>
+
+          {hasQuickAction && (
+            <span className="uaw-ws-section-actions" onClick={(e) => e.stopPropagation()}>
+              {wsId === AGENT_WORKSPACE_ID ? (
+                <button
+                  type="button"
+                  className="uaw-project-new-btn"
+                  title="在 Agent 工作台新建会话"
+                  aria-label="在 Agent 工作台新建会话"
+                  onClick={() => {
+                    if (!expanded) toggleGroup(wsNode, false)
+                    const providerId =
+                      agentFilter === 'all' ? selectedNewProviderId || providers[0]?.id || 'codex' : agentFilter
+                    if (providerId === 'chatgpt-web' && !providerMap.get(providerId)?.status?.bridgeConnected) {
+                      openBridgeSettings()
+                    } else {
+                      onStartNew?.(providerId)
+                    }
+                  }}
+                >
+                  <NewChatIcon size={13} />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="uaw-project-new-btn"
+                  title={`前往「${wsNode.label}」工作区`}
+                  aria-label={`前往 ${wsNode.label} 工作区`}
+                  onClick={() => onOpenWorkspace?.(wsId)}
+                >
+                  <ExternalLinkIcon size={12} />
+                </button>
+              )}
+            </span>
+          )}
+        </div>
+
+        {expanded && (
+          <div className="uaw-ws-section-body" role="group">
+            {(wsNode.children || []).map((child) =>
+              renderProjectGroup(child, 0, wsNode.key, wsNode.children, { containerWorkspaceId: wsId }),
+            )}
+          </div>
+        )}
       </div>
     )
   }
@@ -2866,7 +3172,7 @@ export function UawSidebar({
                 type="button"
                 className={
                   'uaw-ghost-icon is-sm' +
-                  (filterMenuOpen || statusFilter !== 'active' || groupBy !== 'workspace-tree' || hasManualOrder
+                  (filterMenuOpen || statusFilter !== 'active' || groupBy !== 'workspace' || hasManualOrder
                     ? ' is-active'
                     : '')
                 }
@@ -2924,8 +3230,9 @@ export function UawSidebar({
           <div className="uaw-menu-pop uaw-side-filter-pop" role="menu">
             <div className="uaw-menu-group-label">分组方式</div>
             {[
-              ['workspace-tree', '按项目树', <WorkspaceTreeIcon key="wt" size={14} />],
-              ['workspace', '按项目平级', <FolderIcon key="w" size={14} />],
+              ['workspace', '按工作区 · 目录平级', <FolderIcon key="w" size={14} />],
+              ['workspace-tree', '按工作区 · 目录树', <WorkspaceTreeIcon key="wt" size={14} />],
+              ['directory-tree', '仅按目录树', <FolderOpenIcon key="dt" size={14} />],
               ['agent', '按 Agent', <LayersIcon key="a" size={14} />],
               ['flat', '平铺列表', <FlatListIcon key="f" size={14} />],
             ].map(([id, label, icon]) => (
@@ -3033,6 +3340,9 @@ export function UawSidebar({
                     : '未指定项目'
                 const badge = isChatGpt ? 'GPT' : p?.badge || s.providerId
                 const isSelected = s.sessionKey === activeSessionKey
+                const wsId = resolveSessionWorkspace(s)
+                const wsMeta = getWorkspaceSectionMeta(wsId, s)
+                const originBadge = s.workspaceOrigin ? formatWorkspaceOriginBadge(s.workspaceOrigin) : null
                 return (
                   <button
                     key={s.sessionKey}
@@ -3052,6 +3362,12 @@ export function UawSidebar({
                       {s.pinned && !s.archived && <PinIcon size={11} className="uaw-pin-ic is-pinned" />}
                     </span>
                     <span className="uaw-search-result-meta">
+                      {originBadge ? (
+                        <span className={`uaw-origin-badge is-${originBadge.tone}`}>{originBadge.label}</span>
+                      ) : (
+                        <span>{wsMeta.label}</span>
+                      )}
+                      <span>·</span>
                       <span>{projLabel}</span>
                       <span>·</span>
                       <span className={isChatGpt ? 'uaw-session-badge is-gpt' : undefined}>{badge}</span>
@@ -3087,7 +3403,11 @@ export function UawSidebar({
                 : '暂无会话'}
           </div>
         ) : (
-          tree.roots.map((root) => renderProjectGroup(root, 0, '__root__', tree.roots))
+          tree.roots.map((root) =>
+            root.isWorkspaceGroup
+              ? renderWorkspaceSection(root)
+              : renderProjectGroup(root, 0, '__root__', tree.roots),
+          )
         )}
       </div>
 

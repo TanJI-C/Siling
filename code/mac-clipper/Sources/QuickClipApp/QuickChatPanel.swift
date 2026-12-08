@@ -33,8 +33,8 @@ final class QuickChatPanelController: NSObject, WKNavigationDelegate, WKUIDelega
         let windowTitle: String
     }
 
-    private static let legacyFrameDefaultsKey = "LibraryQuickClip.quickChatFrame"
-    private static let sizeDefaultsKey = "LibraryQuickClip.quickChatSize"
+    private static let legacyFrameDefaultsKey = "Silico.quickChatFrame"
+    private static let sizeDefaultsKey = "Silico.quickChatSize"
     private static let messageHandlerName = "quickChat"
     private static let defaultSize = NSSize(width: 460, height: 540)
     private static let maxSelectionTextChars = 120_000
@@ -74,7 +74,7 @@ final class QuickChatPanelController: NSObject, WKNavigationDelegate, WKUIDelega
 
         contentController.add(self, name: Self.messageHandlerName)
 
-        panel.title = "Library · 随心聊"
+        panel.title = "Silico · 随心聊"
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
@@ -216,7 +216,7 @@ final class QuickChatPanelController: NSObject, WKNavigationDelegate, WKUIDelega
             } catch {
                 await MainActor.run {
                     self.showStatusHTML(
-                        title: "尚未连接到 Library 工作台",
+                        title: "尚未连接到 Silico 工作台",
                         detail: "\(error.localizedDescription)\n\n请先确认本地工作台（127.0.0.1:\(port)）正在运行。"
                     )
                 }
@@ -261,7 +261,7 @@ final class QuickChatPanelController: NSObject, WKNavigationDelegate, WKUIDelega
         guard let ctx = pendingContext else {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
                 self?.webView.evaluateJavaScript(
-                    "window.dispatchEvent(new CustomEvent('library:quick-chat-focus'));",
+                    "window.dispatchEvent(new CustomEvent('silico:quick-chat-focus'));",
                     completionHandler: nil
                 )
             }
@@ -273,7 +273,7 @@ final class QuickChatPanelController: NSObject, WKNavigationDelegate, WKUIDelega
         (function() {
           var payload = \(jsonStr);
           if (window.__libraryQuickChatReady) {
-            window.dispatchEvent(new CustomEvent('library:quick-chat-context', { detail: payload }));
+            window.dispatchEvent(new CustomEvent('silico:quick-chat-context', { detail: payload }));
           } else {
             window.__libraryPendingQuickChatContext = payload;
           }
@@ -394,7 +394,7 @@ final class QuickChatPanelController: NSObject, WKNavigationDelegate, WKUIDelega
                   if (!window.__libraryQuickChatReady) {
                     window.__libraryPendingQuickChatContext = \(jsonStr);
                   } else {
-                    window.dispatchEvent(new CustomEvent('library:quick-chat-focus'));
+                    window.dispatchEvent(new CustomEvent('silico:quick-chat-focus'));
                   }
                 })();
                 """

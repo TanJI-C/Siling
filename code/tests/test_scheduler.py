@@ -19,12 +19,12 @@ class SchedulerTests(unittest.TestCase):
             **{
                 **config.__dict__,
                 "root": root,
-                "db_path": root / "library.db",
+                "db_path": root / "silico.db",
                 "schedule_enabled": False,
             }
         )
         return WorkerScheduler(
-            root / "library.db",
+            root / "silico.db",
             project_root=root,
             config=config,
             sources=(),

@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "UAW · ChatGPT 网页伴随同步",
+  "name": "Silico · ChatGPT 网页伴随同步",
   "version": "0.4.0",
   "description": "双向伴随桥接当前打开的 ChatGPT 网页与本地 Unified Agent Workspace（零 Cookie 抓取，绝不绕过人机验证）。",
   "permissions": [
@@ -31,7 +31,7 @@
     }
   ],
   "action": {
-    "default_title": "UAW · ChatGPT 网页伴随同步",
+    "default_title": "Silico · ChatGPT 网页伴随同步",
     "default_popup": "popup.html"
   }
 }

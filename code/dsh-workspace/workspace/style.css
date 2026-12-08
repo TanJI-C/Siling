@@ -2048,6 +2048,12 @@
 .rd-catalog-bar.lw-top {
   min-width: 0; height: 44px; padding: 0 14px; gap: 12px;
 }
+:root[data-native-mac-app='1'] .lw-top,
+:root[data-native-mac-app='1'] .rd-catalog-bar.lw-top {
+  padding-left: var(--native-mac-topbar-left-inset, 80px);
+  user-select: none;
+  -webkit-user-select: none;
+}
 .rd-library-mark {
   height: 26px; width: 26px; flex: none; display: grid; place-items: center;
   border-radius: 6px; background: var(--rd-wash); color: var(--rd-ink);

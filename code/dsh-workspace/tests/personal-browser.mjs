@@ -115,14 +115,14 @@ export async function personalBrowser(page, _libraryRoot) {
   const pane = pmPanel.locator('[data-conversation-kind="main"]')
   await pane.locator('[data-composer-input]').waitFor()
   const session = await pane.locator('[data-conversation-session]').getAttribute('data-conversation-session')
-  assert.match(session, /^library-personal-/)
+  assert.match(session, /^silico-personal-/)
 
   // Check Personal Session Drawer shows personal session only
   await pmPanel.getByRole('button', { name: '会话列表' }).click()
   const pmDrawer = pmPanel.getByRole('region', { name: '个人管家会话列表' })
   await pmDrawer.waitFor()
   assert.equal(
-    await pmDrawer.locator('[data-library-session-item^="library-catalog-"], [data-library-session-item^="library-paper-"]').count(),
+    await pmDrawer.locator('[data-silico-session-item^="silico-catalog-"], [data-silico-session-item^="silico-paper-"]').count(),
     0,
     'Personal session drawer must not show Library sessions',
   )
@@ -144,7 +144,7 @@ export async function personalBrowser(page, _libraryRoot) {
   const libDrawer = libPanel.getByRole('region', { name: '研究助手会话列表' })
   await libDrawer.waitFor()
   assert.equal(
-    await libDrawer.locator('[data-library-session-item^="library-personal-"]').count(),
+    await libDrawer.locator('[data-silico-session-item^="silico-personal-"]').count(),
     0,
     'Library session drawer must not leak Personal Manager sessions',
   )
@@ -158,7 +158,7 @@ export async function personalBrowser(page, _libraryRoot) {
   await root.getByRole('complementary', { name: '个人管家' }).waitFor()
 
   // 8. Verify live context injection + personal_manager(propose) tool -> 1-click Proposal Card
-  const probe = await page.request.post(new URL('api/library.test-personal', page.url()).href, {
+  const probe = await page.request.post(new URL('api/silico.test-personal', page.url()).href, {
     data: { session },
   })
   assert.equal(probe.status(), 200)

@@ -117,6 +117,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   const [recentCwds, setRecentCwds] = useState(() => initialBoot?.recentCwds || [])
   const [customWorkspaces, setCustomWorkspaces] = useState(() => initialBoot?.customWorkspaces || [])
   const [hiddenWorkspaces, setHiddenWorkspaces] = useState(() => initialBoot?.hiddenWorkspaces || [])
+  const [defaultCwd, setDefaultCwd] = useState(() => initialBoot?.defaultCwd || '')
   const [homeDir, setHomeDir] = useState(() => initialBoot?.homeDir || '')
   const [pendingRequests, setPendingRequests] = useState(() => initialBoot?.pendingRequests || [])
   const [worktreeMeta, setWorktreeMeta] = useState(() => initialBoot?.worktreeMeta || {})
@@ -329,6 +330,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     if (Array.isArray(data.recentCwds)) setRecentCwds(data.recentCwds)
     if (Array.isArray(data.customWorkspaces)) setCustomWorkspaces(data.customWorkspaces)
     if (Array.isArray(data.hiddenWorkspaces)) setHiddenWorkspaces(data.hiddenWorkspaces)
+    if (data.defaultCwd) setDefaultCwd(data.defaultCwd)
     if (data.homeDir) setHomeDir(data.homeDir)
     if (Array.isArray(data.pendingRequests)) setPendingRequests(data.pendingRequests)
     if (data.worktreeMeta && typeof data.worktreeMeta === 'object') setWorktreeMeta(data.worktreeMeta)
@@ -360,7 +362,19 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
       else if (!silent && !getCachedBootstrap()) setBootLoading(true)
       setBootError('')
       try {
-        const data = refresh ? await uawRpc('bootstrap', { refresh: true }) : await prefetchUawBootstrap()
+        if (refresh) {
+          const [bootData, synced] = await Promise.all([
+            uawRpc('bootstrap', { refresh: true }),
+            uawRpc('sessions.sync', { force: true }).catch(() => null),
+          ])
+          const merged =
+            synced && Array.isArray(synced.sessions)
+              ? { ...bootData, sessions: synced.sessions }
+              : bootData
+          applyBootstrapData(merged)
+          return merged
+        }
+        const data = await prefetchUawBootstrap()
         applyBootstrapData(data)
         return data
       } catch (err) {
@@ -378,6 +392,28 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     return subscribeSharedRuntime((nextRuntime) => {
       setLaunchProviderId(nextRuntime)
     })
+  }, [])
+
+  // Lightweight focus/visibility sync so external Codex/Antigravity updates appear promptly
+  // even after OS sleep or coalesced FSEvents (fast local SQLite path, throttled to 4s).
+  useEffect(() => {
+    let lastSyncAt = 0
+    const triggerQuickSync = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      const now = Date.now()
+      if (now - lastSyncAt < 4000) return
+      lastSyncAt = now
+      void uawRpc('sessions.sync', { onlyIfChanged: true }).catch(() => {})
+    }
+    const onVis = () => {
+      if (document.visibilityState === 'visible') triggerQuickSync()
+    }
+    window.addEventListener('focus', triggerQuickSync)
+    document.addEventListener('visibilitychange', onVis)
+    return () => {
+      window.removeEventListener('focus', triggerQuickSync)
+      document.removeEventListener('visibilitychange', onVis)
+    }
   }, [])
 
   const openSession = useCallback(async (sessionKey) => {
@@ -1341,6 +1377,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               sessions={sessions}
               targets={targets}
               homeDir={homeDir}
+              defaultCwd={defaultCwd}
               customWorkspaces={customWorkspaces}
               hiddenWorkspaces={hiddenWorkspaces}
               worktreeMeta={worktreeMeta}
@@ -1415,6 +1452,11 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               onOpenBridgeSettings={() => openSettings('bridge')}
               onOpenInspector={() => openSettings('runtimes')}
               onOpenSettings={(tab) => openSettings(typeof tab === 'string' && tab ? tab : 'runtimes')}
+              onOpenWorkspace={(wsId) => {
+                if (wsId === 'library') onLibrary?.()
+                else if (wsId === 'personal') onPersonal?.()
+                else if (wsId === 'mail') onMail?.()
+              }}
               onRefreshAll={() => void loadBootstrap({ refresh: true })}
             />
             <div

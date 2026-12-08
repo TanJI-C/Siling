@@ -17,9 +17,43 @@
 export const UNGROUPED_KEY = '__ungrouped__'
 export const CHATGPT_WEB_KEY = '__chatgpt_web__'
 export const QUICK_CHAT_KEY = '__quick_chat__'
+export const AGENT_WORKSPACE_ID = 'agents'
+export const WORKSPACE_SECTION_PREFIX = '__ws__:'
 export const SESSION_WATERMARK_BASE = 5
 export const SESSION_WATERMARK_STEP = 10
 export const SESSION_WATERMARK_AUTO_MAX = 50
+
+export const WORKSPACE_SECTION_META = Object.freeze({
+  agents: Object.freeze({ id: 'agents', label: 'Agent 工作台', order: 0, tone: 'agents' }),
+  library: Object.freeze({ id: 'library', label: 'Library', order: 1, tone: 'library' }),
+  personal: Object.freeze({ id: 'personal', label: '个人管家', order: 2, tone: 'personal' }),
+  mail: Object.freeze({ id: 'mail', label: '邮件', order: 3, tone: 'mail' }),
+  'quick-chat': Object.freeze({ id: 'quick-chat', label: '随心聊', order: 4, tone: 'quick-chat' }),
+})
+
+export function workspaceSectionKey(workspaceId = AGENT_WORKSPACE_ID) {
+  const clean = String(workspaceId || AGENT_WORKSPACE_ID).trim().toLowerCase() || AGENT_WORKSPACE_ID
+  return `${WORKSPACE_SECTION_PREFIX}${clean}`
+}
+
+export function resolveSessionWorkspace(session) {
+  const ws = String(session?.workspaceOrigin?.workspace || '').trim().toLowerCase()
+  if (!ws || ws === AGENT_WORKSPACE_ID) return AGENT_WORKSPACE_ID
+  return ws
+}
+
+export function getWorkspaceSectionMeta(workspaceId = AGENT_WORKSPACE_ID, sampleSession = null) {
+  const clean = String(workspaceId || AGENT_WORKSPACE_ID).trim().toLowerCase() || AGENT_WORKSPACE_ID
+  if (WORKSPACE_SECTION_META[clean]) return WORKSPACE_SECTION_META[clean]
+  const rawLabel = String(sampleSession?.workspaceOrigin?.label || '').trim()
+  const baseLabel = rawLabel ? rawLabel.split('·')[0].trim() : ''
+  return {
+    id: clean,
+    label: baseLabel || clean,
+    order: 99,
+    tone: 'default',
+  }
+}
 
 export function normalizePosixPath(rawPath = '') {
   const s = String(rawPath || '').trim()
@@ -53,6 +87,104 @@ function normalizeWorkspacePath(rawPath = '', homeDir = '') {
   const canonical = canonicalProjectPath(rawPath, homeDir)
   if (canonical) return canonical
   return normalizePosixPath(rawPath)
+}
+
+export function isPathWithinWorkspace(targetPath = '', workspaceRoot = '') {
+  const normTarget = normalizePosixPath(targetPath)
+  const normRoot = normalizePosixPath(workspaceRoot)
+  if (!normTarget || !normRoot) return false
+  if (normTarget === normRoot) return true
+  if (normRoot === '/') return normTarget.startsWith('/')
+  return normTarget.startsWith(`${normRoot}/`)
+}
+
+/**
+ * Resolve the ordered list of explicitly allowed local workspace root paths:
+ * - User-added `customWorkspaces` (excluding `hiddenWorkspaces`)
+ * - Host `defaultCwd` (when provided, not equal to `homeDir`, and not in `hiddenWorkspaces`)
+ */
+export function resolveAllowedWorkspacePaths({
+  customWorkspaces = [],
+  defaultCwd = '',
+  hiddenWorkspaces = [],
+  homeDir = '',
+  includeHidden = false,
+} = {}) {
+  const hiddenSet = new Set(
+    (hiddenWorkspaces || []).map((p) => normalizeWorkspacePath(p, homeDir)).filter(Boolean),
+  )
+  const seen = new Set()
+  const out = []
+  const addCandidate = (raw) => {
+    const norm = canonicalProjectPath(raw, homeDir)
+    if (!norm || seen.has(norm)) return
+    if (!includeHidden && hiddenSet.has(norm)) return
+    seen.add(norm)
+    out.push(norm)
+  }
+  for (const raw of customWorkspaces || []) addCandidate(raw)
+  if (defaultCwd) addCandidate(defaultCwd)
+  return out
+}
+
+/**
+ * Match a local session `cwd` against explicitly allowed workspace roots.
+ * - Empty `cwd` or exact `homeDir` counts as an ungrouped general chat (`matched: true, isUngrouped: true`).
+ * - Exact match or subdirectory/worktree under an allowed workspace returns the deepest matching root.
+ */
+export function matchAllowedWorkspace(cwd = '', allowedPaths = [], homeDir = '') {
+  const projPath = canonicalProjectPath(cwd, homeDir)
+  if (!projPath) {
+    return { matched: true, isUngrouped: true, root: '', projPath: '' }
+  }
+  let bestRoot = ''
+  for (const rawAllowed of allowedPaths || []) {
+    const allowed = canonicalProjectPath(rawAllowed, homeDir)
+    if (!allowed) continue
+    if (isPathWithinWorkspace(projPath, allowed) && allowed.length > bestRoot.length) {
+      bestRoot = allowed
+    }
+  }
+  if (bestRoot) {
+    return { matched: true, isUngrouped: false, root: bestRoot, projPath }
+  }
+  return { matched: false, isUngrouped: false, root: '', projPath }
+}
+
+/**
+ * Check whether a session should be visible in an explicit-workspaces-only sidebar.
+ * Keeps Quick Chat, Web Companion (ChatGPT Web), remote SSH/WS targets, ungrouped (no-cwd/home) chats,
+ * and local sessions whose cwd belongs to an explicitly allowed workspace (or hidden workspace when `includeHidden`).
+ */
+export function isSessionInExplicitWorkspaces(
+  session,
+  {
+    homeDir = '',
+    customWorkspaces = [],
+    defaultCwd = '',
+    hiddenWorkspaces = [],
+    includeHidden = false,
+    providerMap = null,
+  } = {},
+) {
+  if (!session) return false
+  if (resolveSessionWorkspace(session) !== AGENT_WORKSPACE_ID) return true
+  const p = providerMap?.get?.(session.providerId)
+  if (session.providerId === 'chatgpt-web' || Boolean(p?.capabilities?.webCompanion)) return true
+  if ((session.targetId || 'local') !== 'local') return true
+
+  const allowedPaths = resolveAllowedWorkspacePaths({
+    customWorkspaces,
+    defaultCwd,
+    hiddenWorkspaces,
+    homeDir,
+    includeHidden,
+  })
+  const hiddenPaths = includeHidden
+    ? (hiddenWorkspaces || []).map((x) => canonicalProjectPath(x, homeDir)).filter(Boolean)
+    : []
+  const pool = hiddenPaths.length ? [...allowedPaths, ...hiddenPaths] : allowedPaths
+  return matchAllowedWorkspace(session.cwd, pool, homeDir).matched
 }
 
 export function abbreviateHomePath(rawPath = '', homeDir = '') {
@@ -175,7 +307,13 @@ export function classifyWorkspace({ cwd = '', label = '', sessionCount = 0, isCu
  */
 export function collectDiscoveredWorkspaces(
   sessions = [],
-  { homeDir = '', customWorkspaces = [], hiddenWorkspaces = [] } = {},
+  {
+    homeDir = '',
+    customWorkspaces = [],
+    defaultCwd = '',
+    hiddenWorkspaces = [],
+    explicitWorkspacesOnly = false,
+  } = {},
 ) {
   const customSet = new Set(
     (customWorkspaces || []).map((p) => normalizeWorkspacePath(p, homeDir)).filter(Boolean),
@@ -183,6 +321,10 @@ export function collectDiscoveredWorkspaces(
   const hiddenSet = new Set(
     (hiddenWorkspaces || []).map((p) => normalizeWorkspacePath(p, homeDir)).filter(Boolean),
   )
+  const allowedPaths = explicitWorkspacesOnly
+    ? resolveAllowedWorkspacePaths({ customWorkspaces, defaultCwd, hiddenWorkspaces, homeDir })
+    : []
+  const allowedSet = new Set(allowedPaths)
 
   const byPath = new Map()
   const ensureEntry = (path) => {
@@ -198,7 +340,7 @@ export function collectDiscoveredWorkspaces(
         totalSessionCount: 0,
         pinnedCount: 0,
         latestAt: 0,
-        isCustom: customSet.has(path),
+        isCustom: customSet.has(path) || allowedSet.has(path),
         isHidden: hiddenSet.has(path),
       })
     }
@@ -209,7 +351,17 @@ export function collectDiscoveredWorkspaces(
     if ((s.targetId || 'local') !== 'local') continue
     const projPath = canonicalProjectPath(s.cwd, homeDir)
     if (!projPath) continue
-    const entry = ensureEntry(projPath)
+    let entryPath = projPath
+    if (explicitWorkspacesOnly) {
+      const m = matchAllowedWorkspace(s.cwd, allowedPaths, homeDir)
+      if (m.matched && m.root) {
+        entryPath = m.root
+      } else {
+        const hm = matchAllowedWorkspace(s.cwd, [...hiddenSet], homeDir)
+        if (hm.matched && hm.root) entryPath = hm.root
+      }
+    }
+    const entry = ensureEntry(entryPath)
     if (!entry) continue
     entry.totalSessionCount += 1
     if (s.archived) entry.archivedSessionCount += 1
@@ -220,6 +372,7 @@ export function collectDiscoveredWorkspaces(
   }
 
   for (const p of customSet) ensureEntry(p)
+  for (const p of allowedSet) ensureEntry(p)
   for (const p of hiddenSet) ensureEntry(p)
 
   const all = [...byPath.values()]
@@ -244,12 +397,16 @@ export function collectDiscoveredWorkspaces(
   }))
 
   const active = enriched
-    .filter((w) => !w.isHidden && (w.sessionCount > 0 || w.isCustom))
+    .filter((w) =>
+      explicitWorkspacesOnly
+        ? !w.isHidden && allowedSet.has(w.path)
+        : !w.isHidden && (w.sessionCount > 0 || w.isCustom),
+    )
     .sort((a, b) => {
-      if (a.classification.isTempOrScattered !== b.classification.isTempOrScattered) {
+      if (!explicitWorkspacesOnly && a.classification.isTempOrScattered !== b.classification.isTempOrScattered) {
         return a.classification.isTempOrScattered ? -1 : 1
       }
-      if (a.sessionCount !== b.sessionCount && (a.sessionCount <= 1 || b.sessionCount <= 1)) {
+      if (!explicitWorkspacesOnly && a.sessionCount !== b.sessionCount && (a.sessionCount <= 1 || b.sessionCount <= 1)) {
         return a.sessionCount - b.sessionCount
       }
       const diff = b.latestAt - a.latestAt
@@ -269,41 +426,53 @@ export function collectDiscoveredWorkspaces(
 }
 
 /**
- * Derive collapsible project groups (and optional parent-child nesting for `workspace-tree`).
- *
- * Returns `{ roots: GroupNode[], byKey: Map<string, GroupNode>, parentOf: Map<string, string>, flat: Session[] | null }`.
+ * Build directory/project buckets (and optional parent-child subdirectory nesting)
+ * for a single workspace slice or a cross-workspace directory view.
  */
-export function deriveProjectGroups(
+function buildDirectoryGroupTree(
   sessions = [],
   {
     homeDir = '',
-    groupBy = 'workspace',
+    nestSubdirs = true,
+    rollUpToAllowedRoot = false,
+    splitQuickChat = false,
     providerMap = new Map(),
     targetMap = new Map(),
     activeSessionKey = '',
     projectOrder = [],
     sessionOrderMap = {},
     customWorkspaces = [],
+    defaultCwd = '',
     hiddenWorkspaces = [],
     includeHidden = false,
+    explicitWorkspacesOnly = false,
+    showEmptyWorkspaces = true,
+    workspaceId = AGENT_WORKSPACE_ID,
+    keyPrefix = '',
   } = {},
 ) {
-  if (groupBy === 'flat') {
-    return {
-      roots: [],
-      byKey: new Map(),
-      parentOf: new Map(),
-      flat: sortSessionsInGroup(sessions, sessionOrderMap.__flat__ || []),
-    }
-  }
-
-  const isWorkspaceGrouping = groupBy === 'workspace' || groupBy === 'workspace-tree'
+  const scopeKey = (rawKey) => (keyPrefix ? `${keyPrefix}${rawKey}` : rawKey)
   const hiddenSet = new Set(
     (hiddenWorkspaces || []).map((p) => normalizeWorkspacePath(p, homeDir)).filter(Boolean),
   )
+  const allowedPaths = explicitWorkspacesOnly
+    ? resolveAllowedWorkspacePaths({
+        customWorkspaces,
+        defaultCwd,
+        hiddenWorkspaces,
+        homeDir,
+        includeHidden,
+      })
+    : []
+  const allowedPool =
+    explicitWorkspacesOnly && includeHidden
+      ? [...allowedPaths, ...[...hiddenSet].filter((p) => !allowedPaths.includes(p))]
+      : allowedPaths
+
   const customPaths = []
   const customSet = new Set()
-  for (const raw of customWorkspaces || []) {
+  const seedWorkspaces = explicitWorkspacesOnly ? allowedPaths : customWorkspaces || []
+  for (const raw of seedWorkspaces) {
     const norm = normalizeWorkspacePath(raw, homeDir)
     if (!norm || customSet.has(norm)) continue
     if (!includeHidden && hiddenSet.has(norm)) continue
@@ -329,6 +498,8 @@ export function deriveProjectGroups(
       cwd,
       displayPath: cwd ? abbreviateHomePath(cwd, homeDir) : '',
       targetId,
+      workspaceId,
+      isWorkspaceGroup: false,
       isUngrouped,
       isWebCompanion,
       isQuickChat,
@@ -347,12 +518,13 @@ export function deriveProjectGroups(
     return node
   }
 
-  // Register custom workspaces first so they appear even with 0 sessions
-  if (isWorkspaceGrouping) {
+  // Register custom/explicit workspaces first so they appear even with 0 sessions
+  if (showEmptyWorkspaces) {
     for (const normPath of customPaths) {
-      if (!bucketMap.has(normPath)) {
+      const scoped = scopeKey(normPath)
+      if (!bucketMap.has(scoped)) {
         createBucket({
-          key: normPath,
+          key: scoped,
           label: pathBasename(normPath),
           cwd: normPath,
           targetId: 'local',
@@ -363,8 +535,8 @@ export function deriveProjectGroups(
     }
   }
 
-  for (const s of sessions) {
-    let key
+  for (const s of sessions || []) {
+    let rawKey
     let label
     let cwd = ''
     const targetId = s.targetId || 'local'
@@ -372,35 +544,41 @@ export function deriveProjectGroups(
     let isWebCompanion = false
     let isQuickChat = false
 
-    if (groupBy === 'agent') {
-      const p = providerMap.get(s.providerId)
-      key = `agent:${s.providerId}`
-      label = p ? p.name : s.providerId
-      isWebCompanion = s.providerId === 'chatgpt-web' || Boolean(p?.capabilities?.webCompanion)
-    } else if (s.workspaceOrigin?.workspace === 'quick-chat') {
-      key = QUICK_CHAT_KEY
+    if (splitQuickChat && s.workspaceOrigin?.workspace === 'quick-chat') {
+      rawKey = QUICK_CHAT_KEY
       label = '随心聊'
       isQuickChat = true
     } else {
-      const projPath = canonicalProjectPath(s.cwd, homeDir)
+      let projPath = canonicalProjectPath(s.cwd, homeDir)
       const p = providerMap.get(s.providerId)
       const isCompanionSession = s.providerId === 'chatgpt-web' || Boolean(p?.capabilities?.webCompanion)
       if (!projPath) {
         if (isCompanionSession) {
-          key = CHATGPT_WEB_KEY
+          rawKey = CHATGPT_WEB_KEY
           label = p?.name || 'ChatGPT 网页'
           isWebCompanion = true
         } else {
-          key = UNGROUPED_KEY
+          rawKey = UNGROUPED_KEY
           label = '未指定项目'
           isUngrouped = true
         }
       } else {
-        // Filter out hidden local workspaces from the main active workspace tree
-        if (!includeHidden && targetId === 'local' && hiddenSet.has(projPath)) {
-          continue
+        if (targetId === 'local') {
+          if (explicitWorkspacesOnly) {
+            const matched = matchAllowedWorkspace(s.cwd, allowedPool, homeDir)
+            if (!matched.matched) continue
+            // In flat `workspace` mode, roll nested subdirectories up into the explicitly added root.
+            // In `workspace-tree` mode, keep nested subdirs so they appear cleanly inside their allowed root.
+            if (rollUpToAllowedRoot && matched.root) {
+              projPath = matched.root
+            }
+          }
+          // Filter out hidden local workspaces from the main active workspace tree
+          if (!includeHidden && hiddenSet.has(projPath)) {
+            continue
+          }
         }
-        key = targetId !== 'local' ? `${targetId}:${projPath}` : projPath
+        rawKey = targetId !== 'local' ? `${targetId}:${projPath}` : projPath
         cwd = projPath
         const base = pathBasename(projPath)
         const targetLabel = targetId !== 'local' ? targetMap.get(targetId)?.name || targetId : ''
@@ -408,6 +586,7 @@ export function deriveProjectGroups(
       }
     }
 
+    const key = scopeKey(rawKey)
     const g =
       bucketMap.get(key) ||
       createBucket({
@@ -438,23 +617,21 @@ export function deriveProjectGroups(
   }
 
   // Disambiguate duplicate folder basenames (exact DSH path-suffix UX)
-  if (isWorkspaceGrouping) {
-    const byLabel = new Map()
-    for (const g of allGroups) {
-      if (g.isUngrouped) continue
-      if (!byLabel.has(g.label)) byLabel.set(g.label, [])
-      byLabel.get(g.label).push(g)
-    }
-    for (const dupes of byLabel.values()) {
-      if (dupes.length <= 1) continue
-      for (const g of dupes) {
-        g.disambiguator = pathParentHint(g.cwd, homeDir)
-      }
+  const byLabel = new Map()
+  for (const g of allGroups) {
+    if (g.isUngrouped || g.isWebCompanion || g.isQuickChat) continue
+    if (!byLabel.has(g.label)) byLabel.set(g.label, [])
+    byLabel.get(g.label).push(g)
+  }
+  for (const dupes of byLabel.values()) {
+    if (dupes.length <= 1) continue
+    for (const g of dupes) {
+      g.disambiguator = pathParentHint(g.cwd, homeDir)
     }
   }
 
   const projectRank = new Map((projectOrder || []).map((k, idx) => [k, idx]))
-  const customRank = new Map(customPaths.map((p, idx) => [p, idx]))
+  const customRank = new Map(customPaths.map((p, idx) => [scopeKey(p), idx]))
   const sortGroups = (list) =>
     list.sort((a, b) => {
       if (a.isUngrouped !== b.isUngrouped) return a.isUngrouped ? 1 : -1
@@ -486,8 +663,8 @@ export function deriveProjectGroups(
   const parentOf = new Map()
   let roots = allGroups
 
-  // In `workspace-tree` mode, nest any project under its nearest ancestor project (same target)
-  if (groupBy === 'workspace-tree') {
+  // In tree mode, nest any project under its nearest ancestor project (same target within this workspace)
+  if (nestSubdirs) {
     const byTargetAndPath = new Map()
     for (const g of allGroups) {
       if (!g.isUngrouped && g.cwd) {
@@ -541,7 +718,247 @@ export function deriveProjectGroups(
   }
 
   sortGroups(roots)
-  return { roots, byKey: bucketMap, parentOf, flat: null }
+  return { roots, byKey: bucketMap, parentOf }
+}
+
+/**
+ * Derive collapsible sidebar groups:
+ * - `workspace` (default): Level 1 = App Workspace (`Agent 工作台`, `Library`, `个人管家`, `邮件`, `随心聊`),
+ *   Level 2 = flat directories within each workspace.
+ * - `workspace-tree`: Level 1 = App Workspace, Level 2 = nested directory tree within each workspace.
+ * - `directory-tree`: Single-tier directory tree across all workspaces (with dedicated `随心聊` bucket).
+ * - `agent`: Grouped by runtime provider.
+ * - `flat`: Flat recency/pin-sorted session list.
+ *
+ * Returns `{ roots: GroupNode[], byKey: Map<string, GroupNode>, parentOf: Map<string, string>, flat: Session[] | null }`.
+ */
+export function deriveProjectGroups(
+  sessions = [],
+  {
+    homeDir = '',
+    groupBy = 'workspace',
+    providerMap = new Map(),
+    targetMap = new Map(),
+    activeSessionKey = '',
+    projectOrder = [],
+    sessionOrderMap = {},
+    customWorkspaces = [],
+    defaultCwd = '',
+    hiddenWorkspaces = [],
+    includeHidden = false,
+    explicitWorkspacesOnly = false,
+    showEmptyWorkspaces = true,
+  } = {},
+) {
+  const effectiveInputSessions = explicitWorkspacesOnly
+    ? (sessions || []).filter((s) => {
+        if (resolveSessionWorkspace(s) !== AGENT_WORKSPACE_ID) return true
+        return isSessionInExplicitWorkspaces(s, {
+          homeDir,
+          customWorkspaces,
+          defaultCwd,
+          hiddenWorkspaces,
+          includeHidden,
+          providerMap,
+        })
+      })
+    : sessions || []
+
+  if (groupBy === 'flat') {
+    return {
+      roots: [],
+      byKey: new Map(),
+      parentOf: new Map(),
+      flat: sortSessionsInGroup(effectiveInputSessions, sessionOrderMap.__flat__ || []),
+    }
+  }
+
+  if (groupBy === 'agent') {
+    const bucketMap = new Map()
+    for (const s of effectiveInputSessions) {
+      const p = providerMap.get(s.providerId)
+      const key = `agent:${s.providerId}`
+      let g = bucketMap.get(key)
+      if (!g) {
+        g = {
+          key,
+          label: p ? p.name : s.providerId,
+          disambiguator: '',
+          cwd: '',
+          displayPath: '',
+          targetId: s.targetId || 'local',
+          workspaceId: '',
+          isWorkspaceGroup: false,
+          isUngrouped: false,
+          isWebCompanion: s.providerId === 'chatgpt-web' || Boolean(p?.capabilities?.webCompanion),
+          isQuickChat: false,
+          isCustom: false,
+          sessions: [],
+          children: [],
+          latestAt: 0,
+          containsCurrent: false,
+          containsCurrentDescendant: false,
+          hasAttention: false,
+          pinnedCount: 0,
+          hasPinned: false,
+          hasPinnedDescendant: false,
+        }
+        bucketMap.set(key, g)
+      }
+      g.sessions.push(s)
+      const ts = sessionTimestamp(s)
+      if (ts > g.latestAt) g.latestAt = ts
+      if (s.sessionKey === activeSessionKey) g.containsCurrent = true
+      if (isAttentionSession(s)) g.hasAttention = true
+      if (isPinnedSession(s)) {
+        g.pinnedCount += 1
+        g.hasPinned = true
+      }
+    }
+    const roots = [...bucketMap.values()]
+    for (const g of roots) {
+      g.sessions = sortSessionsInGroup(g.sessions, sessionOrderMap[g.key] || [])
+    }
+    roots.sort((a, b) => {
+      if (a.hasPinned !== b.hasPinned) return a.hasPinned ? -1 : 1
+      const diff = b.latestAt - a.latestAt
+      if (diff !== 0) return diff
+      return a.label.localeCompare(b.label)
+    })
+    return { roots, byKey: bucketMap, parentOf: new Map(), flat: null }
+  }
+
+  if (groupBy === 'directory-tree') {
+    const dirTree = buildDirectoryGroupTree(effectiveInputSessions, {
+      homeDir,
+      nestSubdirs: true,
+      rollUpToAllowedRoot: false,
+      splitQuickChat: true,
+      providerMap,
+      targetMap,
+      activeSessionKey,
+      projectOrder,
+      sessionOrderMap,
+      customWorkspaces,
+      defaultCwd,
+      hiddenWorkspaces,
+      includeHidden,
+      explicitWorkspacesOnly,
+      showEmptyWorkspaces,
+      workspaceId: '',
+      keyPrefix: '',
+    })
+    return { ...dirTree, flat: null }
+  }
+
+  // Two-tier workspace-first, directory-second grouping (`workspace-tree` | `workspace`)
+  const nestSubdirs = groupBy !== 'workspace'
+  const sessionsByWs = new Map()
+  for (const s of effectiveInputSessions) {
+    const wsId = resolveSessionWorkspace(s)
+    if (!sessionsByWs.has(wsId)) sessionsByWs.set(wsId, [])
+    sessionsByWs.get(wsId).push(s)
+  }
+
+  // Ensure Agent 工作台 is evaluated whenever explicit/custom workspaces can surface empty directories
+  const hasSeedDirs =
+    showEmptyWorkspaces &&
+    ((customWorkspaces || []).length > 0 || (explicitWorkspacesOnly && Boolean(defaultCwd)))
+  if (hasSeedDirs && !sessionsByWs.has(AGENT_WORKSPACE_ID)) {
+    sessionsByWs.set(AGENT_WORKSPACE_ID, [])
+  }
+
+  const byKey = new Map()
+  const parentOf = new Map()
+  const workspaceRoots = []
+
+  for (const [wsId, wsSessions] of sessionsByWs.entries()) {
+    const isAgentBase = wsId === AGENT_WORKSPACE_ID
+    const wsKey = workspaceSectionKey(wsId)
+    const wsMeta = getWorkspaceSectionMeta(wsId, wsSessions[0] || null)
+
+    const dirTree = buildDirectoryGroupTree(wsSessions, {
+      homeDir,
+      nestSubdirs,
+      rollUpToAllowedRoot: !nestSubdirs && isAgentBase,
+      splitQuickChat: false,
+      providerMap,
+      targetMap,
+      activeSessionKey,
+      projectOrder,
+      sessionOrderMap,
+      customWorkspaces: isAgentBase ? customWorkspaces : [],
+      defaultCwd: isAgentBase ? defaultCwd : '',
+      hiddenWorkspaces: isAgentBase ? hiddenWorkspaces : [],
+      includeHidden,
+      explicitWorkspacesOnly: isAgentBase ? explicitWorkspacesOnly : false,
+      showEmptyWorkspaces: isAgentBase ? showEmptyWorkspaces : false,
+      workspaceId: wsId,
+      // Keep raw directory keys in Agent 工作台 for saved expansion/order compatibility;
+      // scope non-agent workspaces by prefix so shared directories (e.g. `Library`) never collide.
+      keyPrefix: isAgentBase ? '' : `${wsKey}::`,
+    })
+
+    if (dirTree.roots.length === 0) continue
+
+    let latestAt = 0
+    let containsCurrentDescendant = false
+    let hasAttention = false
+    let hasPinnedDescendant = false
+    let pinnedCount = 0
+
+    for (const [k, node] of dirTree.byKey.entries()) {
+      byKey.set(k, node)
+      pinnedCount += node.pinnedCount || 0
+    }
+    for (const [childKey, pKey] of dirTree.parentOf.entries()) {
+      parentOf.set(childKey, pKey)
+    }
+    for (const child of dirTree.roots) {
+      if (child.latestAt > latestAt) latestAt = child.latestAt
+      if (child.containsCurrent || child.containsCurrentDescendant) containsCurrentDescendant = true
+      if (child.hasAttention) hasAttention = true
+      if (child.hasPinned || child.hasPinnedDescendant) hasPinnedDescendant = true
+      parentOf.set(child.key, wsKey)
+    }
+
+    const wsNode = {
+      key: wsKey,
+      label: wsMeta.label,
+      tone: wsMeta.tone,
+      workspaceOrder: wsMeta.order,
+      workspaceId: wsId,
+      disambiguator: '',
+      cwd: '',
+      displayPath: '',
+      targetId: 'local',
+      isWorkspaceGroup: true,
+      isUngrouped: false,
+      isWebCompanion: false,
+      isQuickChat: wsId === 'quick-chat',
+      isCustom: false,
+      sessions: [],
+      children: dirTree.roots,
+      latestAt,
+      containsCurrent: false,
+      containsCurrentDescendant,
+      hasAttention,
+      pinnedCount,
+      hasPinned: false,
+      hasPinnedDescendant,
+    }
+    byKey.set(wsKey, wsNode)
+    workspaceRoots.push(wsNode)
+  }
+
+  workspaceRoots.sort((a, b) => {
+    if (a.workspaceOrder !== b.workspaceOrder) return a.workspaceOrder - b.workspaceOrder
+    const diff = b.latestAt - a.latestAt
+    if (diff !== 0) return diff
+    return a.label.localeCompare(b.label)
+  })
+
+  return { roots: workspaceRoots, byKey, parentOf, flat: null }
 }
 
 /** Alias for `deriveProjectGroups` */

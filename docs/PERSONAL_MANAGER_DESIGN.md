@@ -12,8 +12,8 @@
 
 确定性本地逻辑负责单条快录、日期/金额/周期解析、折算、到期计算和状态投影；Agent 负责复杂语义拆解、查重、分类、建议与复盘，行为边界见 Skill。跨库活跃度只读，不修改论文库。
 
-- Host API: `POST /api/library.personal`（含 `calendar` 范围查询与 `scheduleEvent` 结构化排期）
-- Agent Context: `library:personal`（附带今日日程及未来 14 天日历与冲突提醒）
+- Host API: `POST /api/silico.personal`（含 `calendar` 范围查询与 `scheduleEvent` 结构化排期）
+- Agent Context: `silico:personal`（附带今日日程及未来 14 天日历与冲突提醒）
 - Agent Tool: `personal_manager`（`snapshot` / `search` / `calendar` / `schedule` / `capture` / `propose`）
 - CLI: `code/dsh-workspace/workspace/personal-cli.mjs`（含 `calendar` / `schedule`）
 - 权威状态：`data/user/personal-manager/state.json`（Git 忽略、原子替换、0600）；尽力投影 `overview.md`。

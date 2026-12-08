@@ -37,7 +37,7 @@ class DownloadConfig:
     timeout: float = 30.0
     max_retries: int = 3
     retry_backoff: float = 1.0
-    user_agent: str = "local-research-library/1.0"
+    user_agent: str = "silico/1.0"
     chunk_size: int = 64 * 1024
 
     def __post_init__(self) -> None:

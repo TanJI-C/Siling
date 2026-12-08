@@ -90,28 +90,28 @@ class OpenAICompatibleClient:
     @classmethod
     def from_env(cls) -> "OpenAICompatibleClient | None":
         load_local_env()
-        api_key = os.getenv("LIBRARY_LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
-        model = os.getenv("LIBRARY_LLM_MODEL")
+        api_key = os.getenv("SILICO_LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
+        model = os.getenv("SILICO_LLM_MODEL")
         if not api_key or not model:
             return None
         try:
-            timeout_seconds = float(os.getenv("LIBRARY_LLM_TIMEOUT", "60"))
+            timeout_seconds = float(os.getenv("SILICO_LLM_TIMEOUT", "60"))
         except ValueError:
             timeout_seconds = 60.0
         try:
-            retry_attempts = int(os.getenv("LIBRARY_LLM_MAX_RETRIES", "2"))
+            retry_attempts = int(os.getenv("SILICO_LLM_MAX_RETRIES", "2"))
         except ValueError:
             retry_attempts = 2
         try:
-            retry_backoff_seconds = float(os.getenv("LIBRARY_LLM_RETRY_BACKOFF", "0.75"))
+            retry_backoff_seconds = float(os.getenv("SILICO_LLM_RETRY_BACKOFF", "0.75"))
         except ValueError:
             retry_backoff_seconds = 0.75
         model_effort = os.getenv(
-            "LIBRARY_LLM_MODEL_EFFORT",
-            os.getenv("LIBRARY_LLM_REASONING_EFFORT", ""),
+            "SILICO_LLM_MODEL_EFFORT",
+            os.getenv("SILICO_LLM_REASONING_EFFORT", ""),
         ).strip() or None
         return cls(
-            base_url=os.getenv("LIBRARY_LLM_BASE_URL", "https://api.openai.com/v1"),
+            base_url=os.getenv("SILICO_LLM_BASE_URL", "https://api.openai.com/v1"),
             api_key=api_key,
             model=model,
             timeout_seconds=max(1.0, min(600.0, timeout_seconds)),
@@ -269,7 +269,7 @@ class OpenAICompatibleClient:
                 "Content-Type": "application/json",
                 "Accept": "text/event-stream, application/json",
                 "Connection": "close",
-                "User-Agent": "personal-research-library/0.1",
+                "User-Agent": "silico/1.0",
             },
             method="POST",
         )
@@ -463,7 +463,7 @@ class OpenAICompatibleClient:
                 # Avoid reusing a provider-side TLS connection that was
                 # already closed while a long JSON request was in flight.
                 "Connection": "close",
-                "User-Agent": "personal-research-library/0.1",
+                "User-Agent": "silico/1.0",
             },
             method="POST",
         )

@@ -64,6 +64,11 @@ export async function uawRpc(op, payload = {}, signal = null) {
 
   if (op === 'bootstrap') {
     setCachedBootstrap(data)
+  } else if (op === 'sessions.sync' && _bootstrapCache && Array.isArray(data?.sessions)) {
+    patchCachedBootstrap((prev) => ({
+      ...prev,
+      sessions: data.sessions,
+    }))
   } else if (
     (op === 'workspaces.add' || op === 'workspaces.remove' || op === 'workspaces.restore') &&
     _bootstrapCache

@@ -1,6 +1,6 @@
 import { join } from 'node:path'
 
-export const name = 'library-research-workspace'
+export const name = 'silico-workspace'
 export const inject = [
   'connection',
   'libraryPapers',
@@ -16,13 +16,13 @@ const string = { type: 'string' }
 
 export function apply(ctx) {
   const papers = ctx.libraryPapers
-  const viewsDir = join(process.env.DSH_HOME || join(papers.root, 'data/runtime/dsh-library'), 'library-views')
+  const viewsDir = join(process.env.DSH_HOME || join(papers.root, 'data/runtime/dsh-silico'), 'library-views')
 
   const belongs = (session) => session && ctx.workingDirectory.get(session) === papers.root
   const scope = (id) => {
     if (typeof id === 'string' && /^browse-[a-f0-9-]{36}$/.test(id)) return id
     if (typeof id === 'string' && belongs(ctx.sessions.get(id))) return id
-    if (typeof id === 'string' && /^library-[a-z0-9._-]+$/i.test(id)) return id
+    if (typeof id === 'string' && /^silico-[a-z0-9._-]+$/i.test(id)) return id
     const hub = ctx.get?.('agentHub') || ctx.agentHub
     if (typeof id === 'string' && hub && (hub.liveSessions?.has(id) || id.includes(':'))) {
       return id
@@ -106,12 +106,12 @@ export function apply(ctx) {
       return registerJournal(proxyCtx, papers, belongs, scope, {
         folder: '普通笔记',
         label: '普通笔记',
-        apiPath: '/api/library.notes',
-        assetPath: '/api/library.notes-asset',
-        sessionPrefix: 'library-notes-',
-        contextName: 'library:notes',
+        apiPath: '/api/silico.notes',
+        assetPath: '/api/silico.notes-asset',
+        sessionPrefix: 'silico-notes-',
+        contextName: 'silico:notes',
         contextOrder: 128,
-        toolName: 'library_notes',
+        toolName: 'silico_notes',
         chatPromptId: 'notes.chat',
         metaPromptId: 'journal.metadata',
         prompts,
@@ -219,7 +219,7 @@ export function apply(ctx) {
         ensureQueue,
       })
       ctx.tools.register({
-        name: 'library_catalog',
+        name: 'silico_catalog',
         description:
           'Search the modern Library paper catalog (search_papers), inspect any paper card/note (paper_preview), or search/read/create structured notes in the SQLite research-notes database across any Library conversation.',
         parameters: {
@@ -423,25 +423,25 @@ export function apply(ctx) {
     })
   }
 
-  registerLazyRoute('/api/library.prompts', ['POST'], ensurePrompts)
-  registerLazyRoute('/api/library.journal', ['POST'], ensureEmbodied)
-  registerLazyRoute('/api/library.journal-asset', ['GET'], ensureEmbodied)
-  registerLazyRoute('/api/library.notes', ['POST'], ensureNotes)
-  registerLazyRoute('/api/library.notes-asset', ['GET'], ensureNotes)
-  registerLazyRoute('/api/library.clip', ['POST'], ensureClip)
-  registerLazyRoute('/api/library.clipper', ['POST'], ensureClipperControl)
-  registerLazyRoute('/api/library.meeting', ['POST'], ensureMeeting)
-  registerLazyRoute('/api/library.meeting-upload', ['POST'], ensureMeeting)
-  registerLazyRoute('/api/library.meeting-asset', ['GET'], ensureMeeting)
-  registerLazyRoute('/api/library.personal', ['POST'], ensurePersonal)
-  registerLazyRoute('/api/library.news', ['POST'], ensureNews)
-  registerLazyRoute('/api/library.research', ['POST'], ensureResearch)
-  registerLazyRoute('/api/library.paper-asset', ['GET'], ensureResearch)
-  registerLazyRoute('/api/library.paper-pdf-upload', ['POST'], ensureResearch, 'streaming')
-  registerLazyRoute('/api/library.pdfjs-asset', ['GET'], ensureResearch)
-  registerLazyRoute('/api/library.catalog-search', ['POST'], ensureResearch)
-  registerLazyRoute('/api/library.survey', ['POST'], ensureSurvey)
-  registerLazyRoute('/api/library.queue-file', ['GET'], ensureQueue)
+  registerLazyRoute('/api/silico.prompts', ['POST'], ensurePrompts)
+  registerLazyRoute('/api/silico.journal', ['POST'], ensureEmbodied)
+  registerLazyRoute('/api/silico.journal-asset', ['GET'], ensureEmbodied)
+  registerLazyRoute('/api/silico.notes', ['POST'], ensureNotes)
+  registerLazyRoute('/api/silico.notes-asset', ['GET'], ensureNotes)
+  registerLazyRoute('/api/silico.clip', ['POST'], ensureClip)
+  registerLazyRoute('/api/silico.clipper', ['POST'], ensureClipperControl)
+  registerLazyRoute('/api/silico.meeting', ['POST'], ensureMeeting)
+  registerLazyRoute('/api/silico.meeting-upload', ['POST'], ensureMeeting)
+  registerLazyRoute('/api/silico.meeting-asset', ['GET'], ensureMeeting)
+  registerLazyRoute('/api/silico.personal', ['POST'], ensurePersonal)
+  registerLazyRoute('/api/silico.news', ['POST'], ensureNews)
+  registerLazyRoute('/api/silico.research', ['POST'], ensureResearch)
+  registerLazyRoute('/api/silico.paper-asset', ['GET'], ensureResearch)
+  registerLazyRoute('/api/silico.paper-pdf-upload', ['POST'], ensureResearch, 'streaming')
+  registerLazyRoute('/api/silico.pdfjs-asset', ['GET'], ensureResearch)
+  registerLazyRoute('/api/silico.catalog-search', ['POST'], ensureResearch)
+  registerLazyRoute('/api/silico.survey', ['POST'], ensureSurvey)
+  registerLazyRoute('/api/silico.queue-file', ['GET'], ensureQueue)
 
   // Ensure all workspace tools & systemPrompt contexts are registered before any
   // native DSH Agent in this Library workspace builds its tool catalog or prompt.
@@ -454,7 +454,7 @@ export function apply(ctx) {
   }
 
   ctx.connection.fetch.register({
-    path: '/api/library.workspace',
+    path: '/api/silico.workspace',
     methods: ['POST'],
     requestBody: 'buffered',
     async fetch(request) {
@@ -504,7 +504,7 @@ export function apply(ctx) {
   })
 
   ctx.systemPrompt.context({
-    name: 'library:workspace',
+    name: 'silico:workspace',
     order: 126,
     required: true,
     interpolate: false,
@@ -513,21 +513,21 @@ export function apply(ctx) {
       if (
         !workInstance ||
         !belongs(session) ||
-        session.id.startsWith('library-general-') ||
-        session.id.startsWith('library-mail-') ||
-        session.id.startsWith('library-personal-') ||
+        session.id.startsWith('silico-general-') ||
+        session.id.startsWith('silico-mail-') ||
+        session.id.startsWith('silico-personal-') ||
         !workInstance.states.has(session.id)
       )
         return ''
       return (
-        '当前工作台状态（选区仅作上下文）。使用 library_workspace 查询、阅读、比较或提交草稿。\n' +
+        '当前工作台状态（选区仅作上下文）。使用 silico_workspace 查询、阅读、比较或提交草稿。\n' +
         JSON.stringify(workInstance.context(session.id))
       )
     },
   })
 
   ctx.tools.register({
-    name: 'library_workspace',
+    name: 'silico_workspace',
     description:
       'Operate the Library research workspace in the current Library session. context lists note IDs. search, read, compare, evidence and draft update the visible GUI. read returns the selected note body (offset in characters, use subsequent calls for long notes). draft proposes a new research note for human review. edit-draft modifies the pending proposal using draftId from context. revise proposes a revision of this session’s last saved note. Supply its full revised title/body, or omit the fields to open that note for editing.',
     parameters: {

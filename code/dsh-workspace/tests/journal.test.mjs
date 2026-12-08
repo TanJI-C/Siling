@@ -7,7 +7,7 @@ import { Journal } from '../workspace/journal.mjs'
 import { registerJournal } from '../workspace/journal-host.mjs'
 
 async function fixture(t) {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'library-journal-')))
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'silico-journal-')))
   t.after(() => rm(root, { recursive: true, force: true }))
   const j = new Journal(root)
   for (const dir of ['每日日志', '专题笔记', '外部资料', 'attachments'])
@@ -63,7 +63,7 @@ test('journal creates today once and preserves external and concurrent edits', a
 test('journal agent can propose for its own view and GUI alone confirms writes', async (t) => {
   const { j, root, id } = await fixture(t)
   const routes = {},
-    sessions = ['library-journal-' + crypto.randomUUID(), 'library-journal-' + crypto.randomUUID()]
+    sessions = ['silico-journal-' + crypto.randomUUID(), 'silico-journal-' + crypto.randomUUID()]
   let tool, context
   registerJournal(
     {
@@ -93,8 +93,8 @@ test('journal agent can propose for its own view and GUI alone confirms writes',
   )
   const web = async (chat, op, args = {}) =>
     (
-      await routes['/api/library.journal'].fetch(
-        new Request('http://local/api/library.journal', {
+      await routes['/api/silico.journal'].fetch(
+        new Request('http://local/api/silico.journal', {
           method: 'POST',
           body: JSON.stringify({ chat, session: 'browser', op, ...args }),
         }),
@@ -231,7 +231,7 @@ test('journal strips duplicate leading H1, renames files with link rewrites, and
 test('journal metadata persists in YAML frontmatter, indexes into search, and supports auto/manual/batch generation', async (t) => {
   const { j, root, id, topic } = await fixture(t)
   const routes = {}
-  const chat = 'library-journal-' + crypto.randomUUID()
+  const chat = 'silico-journal-' + crypto.randomUUID()
   const llmCalls = []
   let failLlm = false
   const mockCtx = {
@@ -266,8 +266,8 @@ test('journal metadata persists in YAML frontmatter, indexes into search, and su
   registerJournal(mockCtx, { root }, (s) => s?.cwd === root, () => {}, { meta: { autoDelayMs: 25, minAutoChars: 5 } })
   const web = async (op, args = {}) =>
     (
-      await routes['/api/library.journal'].fetch(
-        new Request('http://local/api/library.journal', {
+      await routes['/api/silico.journal'].fetch(
+        new Request('http://local/api/silico.journal', {
           method: 'POST',
           body: JSON.stringify({ chat, session: 'browser', op, ...args }),
         }),
@@ -388,7 +388,7 @@ test('journal metadata persists in YAML frontmatter, indexes into search, and su
 test('journal metadata single-doc cancelMeta and batchMeta cancel abort in-flight LLM streams cleanly', async (t) => {
   const { j, root, id, topic } = await fixture(t)
   const routes = {}
-  const chat = 'library-journal-' + crypto.randomUUID()
+  const chat = 'silico-journal-' + crypto.randomUUID()
   let abortSignals = []
   let streamStarted = null
   let blockStream = true
@@ -429,8 +429,8 @@ test('journal metadata single-doc cancelMeta and batchMeta cancel abort in-fligh
   registerJournal(mockCtx, { root }, (s) => s?.cwd === root, () => {}, { meta: { autoDelayMs: 5000 } })
   const web = async (op, args = {}) =>
     (
-      await routes['/api/library.journal'].fetch(
-        new Request('http://local/api/library.journal', {
+      await routes['/api/silico.journal'].fetch(
+        new Request('http://local/api/silico.journal', {
           method: 'POST',
           body: JSON.stringify({ chat, session: 'browser', op, ...args }),
         }),
@@ -498,20 +498,20 @@ test('general notes workspace shares the journal engine in isolation and support
   registerJournal(mockCtx, { root }, belongs, scope, {
     folder: '普通笔记',
     label: '普通笔记',
-    apiPath: '/api/library.notes',
-    assetPath: '/api/library.notes-asset',
-    sessionPrefix: 'library-notes-',
-    contextName: 'library:notes',
+    apiPath: '/api/silico.notes',
+    assetPath: '/api/silico.notes-asset',
+    sessionPrefix: 'silico-notes-',
+    contextName: 'silico:notes',
     contextOrder: 128,
-    toolName: 'library_notes',
+    toolName: 'silico_notes',
     chatPromptId: 'notes.chat',
   })
 
-  const notesChat = 'library-notes-' + crypto.randomUUID()
-  const journalChat = 'library-journal-' + crypto.randomUUID()
+  const notesChat = 'silico-notes-' + crypto.randomUUID()
+  const journalChat = 'silico-journal-' + crypto.randomUUID()
   const callNotes = async (op, args = {}) => {
-    const res = await routes['/api/library.notes'].fetch(
-      new Request('http://local/api/library.notes', {
+    const res = await routes['/api/silico.notes'].fetch(
+      new Request('http://local/api/silico.notes', {
         method: 'POST',
         body: JSON.stringify({ chat: notesChat, session: 'browser', op, ...args }),
       }),
@@ -526,8 +526,8 @@ test('general notes workspace shares the journal engine in isolation and support
   assert.equal(firstView.data.rows.length, 1)
 
   // 2. Reject wrong session prefix on notes API
-  const badSession = await routes['/api/library.notes'].fetch(
-    new Request('http://local/api/library.notes', {
+  const badSession = await routes['/api/silico.notes'].fetch(
+    new Request('http://local/api/silico.notes', {
       method: 'POST',
       body: JSON.stringify({ chat: journalChat, session: 'browser', op: 'view' }),
     }),
@@ -554,21 +554,21 @@ test('general notes workspace shares the journal engine in isolation and support
     body: '组内相对优势估计。\n\n![图](../attachments/fig.png)',
   })
   assert.equal(saved.status, 200)
-  const assetRes = await routes['/api/library.notes-asset'].fetch(
-    new Request('http://local/api/library.notes-asset?session=browser&id=attachments%2Ffig.png'),
+  const assetRes = await routes['/api/silico.notes-asset'].fetch(
+    new Request('http://local/api/silico.notes-asset?session=browser&id=attachments%2Ffig.png'),
   )
   assert.equal(assetRes.status, 200)
   assert.equal(await assetRes.text(), 'pngbytes')
 
   const agent = { session: { id: notesChat, cwd: root } }
-  const searchNotes = JSON.parse(await tools.library_notes.execute({ action: 'search', query: 'GRPO' }, { agent }))
+  const searchNotes = JSON.parse(await tools.silico_notes.execute({ action: 'search', query: 'GRPO' }, { agent }))
   assert.equal(searchNotes.length, 1)
   assert.equal(searchNotes[0].id, '专题笔记/GRPO 原理.md')
-  const searchJournal = JSON.parse(await tools.library_journal.execute({ action: 'search', query: 'GRPO' }, { agent }))
+  const searchJournal = JSON.parse(await tools.silico_journal.execute({ action: 'search', query: 'GRPO' }, { agent }))
   assert.equal(searchJournal.length, 0)
 
   await callNotes('context', { id: created.data.id, selection: '组内相对优势' })
-  assert.match(contexts['library:notes'].text({ agent }), /library_notes/)
-  assert.match(contexts['library:notes'].text({ agent }), /组内相对优势/)
-  assert.equal(contexts['library:journal'].text({ agent }), '')
+  assert.match(contexts['silico:notes'].text({ agent }), /silico_notes/)
+  assert.match(contexts['silico:notes'].text({ agent }), /组内相对优势/)
+  assert.equal(contexts['silico:journal'].text({ agent }), '')
 })

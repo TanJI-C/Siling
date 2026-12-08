@@ -53,16 +53,16 @@ test('resolveJournalImageUrl and resolveJournalLink resolve local wiki assets an
       '图 1.png': { kind: 'asset', id: 'attachments/图 1.png', image: true },
       'RL Infra': { kind: 'doc', id: '专题笔记/RL Infra.md' },
     },
-    asset: (id) => '/api/library.journal-asset?id=' + encodeURIComponent(id),
+    asset: (id) => '/api/silico.journal-asset?id=' + encodeURIComponent(id),
   }
 
   assert.equal(
     resolveJournalImageUrl(WIKI_IMAGE_PREFIX + encodeURIComponent('图 1.png'), journal),
-    '/api/library.journal-asset?id=' + encodeURIComponent('attachments/图 1.png'),
+    '/api/silico.journal-asset?id=' + encodeURIComponent('attachments/图 1.png'),
   )
   assert.equal(
     resolveJournalImageUrl('图 1.png', journal),
-    '/api/library.journal-asset?id=' + encodeURIComponent('attachments/图 1.png'),
+    '/api/silico.journal-asset?id=' + encodeURIComponent('attachments/图 1.png'),
   )
   assert.deepEqual(resolveJournalLink(WIKI_LINK_PREFIX + 'RL%20Infra', journal), {
     raw: 'RL Infra',

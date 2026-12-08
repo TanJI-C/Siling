@@ -570,7 +570,7 @@ only `content.answer` for `delta` events, then validates the complete object and
 its local citations before sending `complete`. If streaming is unavailable or
 rejected by a compatible provider, the analysis service retries through the
 synchronous JSON path; partial text is never treated as a completed report.
-When `LIBRARY_LLM_MODEL_EFFORT=max` is configured, long-context calls use the
+When `SILICO_LLM_MODEL_EFFORT=max` is configured, long-context calls use the
 provider-compatible `medium` effort override to avoid the endpoint's fixed
 long-request timeout; `model_metadata` records both `configured_effort` and
 the actual `effort` used.
@@ -679,7 +679,7 @@ The Codex-first workflow is documented in `CODEX_WORKFLOW.md`.
 
 ## DSH paper research workspace
 
-The DSH owner Web profile serves `POST /api/library.research` for paper-scoped
+The DSH owner Web profile serves `POST /api/silico.research` for paper-scoped
 catalog, reading, PDF binding/indexing, comparison and review operations. Paper
 `detail` includes `latestRevision` when the selected note has a managed
 revision, `src` (`pdf`, `pdfPath`, `pdfSource`, `markdown`, `url`,
@@ -688,7 +688,7 @@ revision, `src` (`pdf`, `pdfPath`, `pdfSource`, `markdown`, `url`,
 in `data/user/research-workspace/<id>.json`, archive/queue/note paths,
 `data/processed/documents/`, and automatic arXiv ID / title matching across
 `papers/**` without moving corpus files. `op: "pdfCandidates"`, `op: "pdfBind"`,
-`op: "pdfDownload"`, and `POST /api/library.paper-pdf-upload` manage manual PDF
+`op: "pdfDownload"`, and `POST /api/silico.paper-pdf-upload` manage manual PDF
 binding, upload (saved under `data/user/paper-pdfs/`), and arXiv/PDF downloads.
 `op: "pdfIndex"` returns cached PyMuPDF (`fitz`) page blocks and normalized
 bounding boxes (`[x0, y0, x1, y1]`); PDF `source` reads return `[pX-bY]`
@@ -698,14 +698,14 @@ intercept locally in the workspace to scroll and highlight exact bounding boxes
 and TextLayer spans. `op: "context"` also accepts PDF `page`, `selectionPage`,
 `selectionBlock`, monotonic `contextVersion`, and up to 24 pinned `excerpts`
 (4,000 chars each, 16,000 total). Registered local PDF/image assets are served
-by `GET /api/library.paper-asset`, and local `pdfjs-dist` worker/CMap/font/WASM
-assets are served via `GET /api/library.pdfjs-asset`. The DSH tool
-`library_research` uses the same Research service for paper sessions. Published
+by `GET /api/silico.paper-asset`, and local `pdfjs-dist` worker/CMap/font/WASM
+assets are served via `GET /api/silico.pdfjs-asset`. The DSH tool
+`silico_research` uses the same Research service for paper sessions. Published
 Agent results are structured proposals. The review endpoint writes approved notes
 through the public notes CLI and marks the associated Markdown queue rows after a
 successful paper-note save. See the [workspace interface and acceptance report](../code/dsh-workspace/RESEARCH-WORKSPACE.md).
 
-For journal chat, `POST /api/library.journal` with `op: "context"` accepts the
+For journal chat, `POST /api/silico.journal` with `op: "context"` accepts the
 workspace binding in `session`, journal session in `chat`, current Markdown
 document in `id`, one transient `selection` from that document, and an ordered
 `excerpts` array of manually pinned `{id, text}` pairs. Manual mode sends an
@@ -716,7 +716,7 @@ the session context. Up to 24 excerpts, 4,000 UTF-16 code units each and 16,000
 in total are accepted. An empty array clears pinned quotes. The transient
 selection retains its own 4,000-unit limit and may be sent by itself.
 
-The journal UI calls `POST /api/library.journal` with `op: "delete"`, the
+The journal UI calls `POST /api/silico.journal` with `op: "delete"`, the
 workspace binding, journal chat, indexed document `id` and saved `revision`.
 The Host checks the revision under the editor's directory lock and moves the
 Markdown into a unique folder under `具身学习日志/.trash/`. Success returns
@@ -725,7 +725,7 @@ or stale revision returns HTTP 400.
 
 Journal documents strip any leading `# <title>` H1 that duplicates the filename
 title (including date-prefixed filenames) from the edited body so the header
-title is the single title surface. `POST /api/library.journal` also supports:
+title is the single title surface. `POST /api/silico.journal` also supports:
 
 - `op: "create"` with `group`, `title`, and optional `body`: atomically creates a new `.md` document under one of the configured groups (`每日日志` / `专题笔记` / `外部资料`) with duplicate and path-character validation.
 - `op: "rename"` with `id`, `revision` (or `bodyRevision`), and `title`:
@@ -743,7 +743,7 @@ title is the single title surface. `POST /api/library.journal` also supports:
   `meta_source_hash`.
 - `op: "generateMeta"` with `id` and optional `force`: generates structured
   retrieval metadata from the current note body via DSH `ctx.llm` (falling back
-  to project `.env` `LIBRARY_LLM_*` and, on manual requests without existing
+  to project `.env` `SILICO_LLM_*` and, on manual requests without existing
   LLM metadata, deterministic local extraction marked `local-fallback`). Saving
   a note body (`op: "save"`) also schedules a debounced background auto-refresh
   using `bodyRevision` so frontmatter updates never trigger body edit conflicts.
@@ -757,13 +757,13 @@ title is the single title surface. `POST /api/library.journal` also supports:
 
 The same journal engine is registered a second time for general notes stored
 under `普通笔记/` (`每日日志/`, `专题笔记/`, `外部资料/`, `attachments/`,
-`.trash/`) via `POST /api/library.notes`, `GET /api/library.notes-asset`,
-session prefix `library-notes-*`, context `library:notes` (`notes.chat` prompt
-slot, sharing `journal.metadata`), and Agent tool `library_notes`. Paper
+`.trash/`) via `POST /api/silico.notes`, `GET /api/silico.notes-asset`,
+session prefix `silico-notes-*`, context `silico:notes` (`notes.chat` prompt
+slot, sharing `journal.metadata`), and Agent tool `silico_notes`. Paper
 backlinks (`PaperJournalLinks`) aggregate matching paper URL references from
 both `具身学习日志/` and `普通笔记/`.
 
-The DSH daily news panel uses `POST /api/library.news` with a Library session
+The DSH daily news panel uses `POST /api/silico.news` with a Library session
 binding. `list` combines paginated public `GET /api/daily-reports` summaries with
 local Codex report editions, reading marks, source health and the matching
 project automation's schedule. `read` takes an ISO date, version (default
@@ -771,7 +771,7 @@ project automation's schedule. `read` takes an ISO date, version (default
 to that chat. `mark` sets an explicit boolean `read` or `starred` field for the
 date. Successful list and edition reads may be reused for up to 30 seconds.
 An explicit `force: true` bypasses that cache. A successful mark invalidates the
-catalog. The session-scoped Agent tool `library_daily_news` can list dates or read
+catalog. The session-scoped Agent tool `silico_daily_news` can list dates or read
 an excerpt with an offset. Schedule changes use the Codex local task editor.
 
 The DSH paper catalog cards include bounded note highlights, typed observations,
@@ -779,7 +779,7 @@ and `formatMissing` for the indexed note. The `organize` tool receipt and
 single-paper review `save` receipt return the missing retrieval fields for the
 submitted body. These diagnostics allow partial and historical notes to be saved.
 
-`POST /api/library.catalog-search` accepts `start` with the workspace session,
+`POST /api/silico.catalog-search` accepts `start` with the workspace session,
 a Library search chat ID, stage, query, and optional `strategy`
 (`auto` | `hierarchical` | `compact`). Explicit field filters bound the
 candidate snapshot; free text is the semantic question. When `ctx.llm` resolves
@@ -789,8 +789,8 @@ hierarchical L1 index coarse screening → selective L2 detail fine ranking for
 larger scopes or explicit `hierarchical`), avoiding full coding-agent session
 overhead and reporting live phase/token/latency `stats`. Clicking
 "查看检索对话" lazily creates/connects the DSH chat session with the ranked
-search context injected via `library:catalog-search`. The chat-scoped tool
-`library_catalog_search` exposes `index` (compact L1 rows, up to 80/page),
+search context injected via `silico:catalog-search`. The chat-scoped tool
+`silico_catalog_search` exposes `index` (compact L1 rows, up to 80/page),
 `details` (batch deduplicated L2 notes by short or full IDs), `candidates`
 (deduplicated fallback), and `rank` (accepting short or full IDs with Chinese
 reasons). The originating workspace polls `status` for pending, ready
@@ -799,7 +799,7 @@ to abort an in-flight direct LLM stream or agent turn and fence late rankings.
 Search snapshots are kept in Host memory; native conversation history is
 retained by DSH when opened.
 
-`POST /api/library.prompts` serves the Library Prompt & Skill management page
+`POST /api/silico.prompts` serves the Library Prompt & Skill management page
 (`code/dsh-workspace/workspace/prompts.mjs`, `prompt-visuals.jsx`,
 `prompt-inspector.jsx`, and `prompts-view.jsx`) with the Library workspace
 session scope. `op: "list"` returns the 20 live editable workspace prompt
@@ -823,7 +823,7 @@ overrides in `data/user/prompts/overrides.json` and take effect immediately
 across runtime `systemPrompt.context`, research action `begin`, survey `begin`,
 and `journal-metadata` LLM calls. `op: "readFile"` serves path-confined
 previews of discovered Skill files and registered spec documents.
-`library_research` `op: "skill"` routes each action to its Skill
+`silico_research` `op: "skill"` routes each action to its Skill
 (`paper-reading` for `deep`/`note`/`comparisonNote`/`impression`/`insight`/`delta`,
 and `research-library` for `verify`) and progressively loads only the
 task-relevant authoritative `docs/` guides and templates (`PAPER_READING_GUIDE.md`
@@ -832,13 +832,13 @@ for `deep`/`verify`, `PAPER_NOTE_GUIDE.md` + Layer 1 template excerpt for
 template + `NOTE_METADATA_SPEC.md` for `note`/`comparisonNote`, returning
 `SYNTHESIS_NOTE_TEMPLATE` for `comparisonNote`).
 
-`POST /api/library.survey` serves the Research Landscape & Open Problems Survey
+`POST /api/silico.survey` serves the Research Landscape & Open Problems Survey
 workspace (`code/dsh-workspace/workspace/survey.mjs`, `survey_paper.py`, and
 `survey-view.jsx`). Survey reports persist under `data/user/surveys/<id>/`
 (`meta.json` + `report.md`, soft-deleted into `data/user/surveys/.trash/`) with
-per-survey persistent DSH sessions (`library-survey-<id>`), context
-`library:survey` (combining `survey.chat` and active `survey.report` run
-instructions), and Agent tool `library_survey` (`context`, `skill`, `catalog`,
+per-survey persistent DSH sessions (`silico-survey-<id>`), context
+`silico:survey` (combining `survey.chat` and active `survey.report` run
+instructions), and Agent tool `silico_survey` (`context`, `skill`, `catalog`,
 `readPaper`, `listSurveys`, `readSurvey`, `publish`, `addPapers`). Survey
 `detail` merges structured Agent citations and Markdown-extracted paper links
 (arXiv, alphaXiv, Hugging Face Papers, OpenReview, ACL Anthology, DOI, and
@@ -847,7 +847,7 @@ support one-click PDF download/ingest/parse (`downloadPaper` via
 `survey_paper.py` -> `papers/inbox/<sha256>.pdf` -> public `backend.cli ingest`
 & `process` -> `queueCommand add`), link-only queue add (`queuePaper`), catalog
 preparation (`ensurePaper`, enabling direct one-click paper note / First
-Impression generation via `/api/library.research` and multi-paper comparison
+Impression generation via `/api/silico.research` and multi-paper comparison
 matrices), Library synthesis note archival (`exportNote` via `notes` CLI), and
 topic note export (`exportJournal` into `具身学习日志/专题笔记/` or
 `普通笔记/专题笔记/`). The authoritative framework lives in

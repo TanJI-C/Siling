@@ -9,7 +9,7 @@
 
 import { execFile } from 'node:child_process'
 import { access, readdir, readFile } from 'node:fs/promises'
-import { constants as fsConstants, existsSync } from 'node:fs'
+import { constants as fsConstants, existsSync, watch as fsWatch } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -485,8 +485,69 @@ export class CodexProvider {
     return !target || target.kind === 'local'
   }
 
+  _canUseLocalSessionDbFastPath(targetId) {
+    if (targetId !== 'local' || this.binaryOverride) return false
+    const target = this.hostApi?.getTarget?.(targetId)
+    return !target || target.kind === 'local'
+  }
+
   _codexHomeDir() {
     return process.env.CODEX_HOME || join(homedir(), '.codex')
+  }
+
+  watchSessions(onChange) {
+    if (typeof onChange !== 'function' || this.binaryOverride) return () => {}
+    const codexHome = this._codexHomeDir()
+    if (!existsSync(codexHome)) return () => {}
+    let watcher = null
+    let debounceTimer = null
+    let maxWaitTimer = null
+    let closed = false
+
+    const fire = () => {
+      if (debounceTimer) {
+        clearTimeout(debounceTimer)
+        debounceTimer = null
+      }
+      if (maxWaitTimer) {
+        clearTimeout(maxWaitTimer)
+        maxWaitTimer = null
+      }
+      if (!closed) onChange({ targetId: 'local' })
+    }
+
+    const schedule = () => {
+      if (closed) return
+      if (debounceTimer) clearTimeout(debounceTimer)
+      debounceTimer = setTimeout(fire, 350)
+      debounceTimer.unref?.()
+      if (!maxWaitTimer) {
+        maxWaitTimer = setTimeout(fire, 1000)
+        maxWaitTimer.unref?.()
+      }
+    }
+
+    try {
+      watcher = fsWatch(codexHome, { persistent: false }, (_eventType, filename) => {
+        if (closed) return
+        const name = filename ? String(filename) : ''
+        if (name && !/^(state_5\.sqlite(-wal|-journal)?|session_index\.jsonl)$/.test(name)) return
+        schedule()
+      })
+      watcher.on?.('error', () => {})
+    } catch {
+      return () => {}
+    }
+
+    return () => {
+      closed = true
+      if (debounceTimer) clearTimeout(debounceTimer)
+      if (maxWaitTimer) clearTimeout(maxWaitTimer)
+      debounceTimer = null
+      maxWaitTimer = null
+      try { watcher?.close() } catch {}
+      watcher = null
+    }
   }
 
   async _readLocalStatusFast() {
@@ -632,7 +693,7 @@ export class CodexProvider {
     }
   }
 
-  async _readLocalSessionsFast({ includeArchived = false } = {}) {
+  async _readLocalSessionsFast({ includeArchived = false, workspacePaths = null } = {}) {
     const codexHome = this._codexHomeDir()
     const dbPath = join(codexHome, 'state_5.sqlite')
     if (!existsSync(dbPath)) return null
@@ -640,26 +701,56 @@ export class CodexProvider {
     try {
       const { DatabaseSync } = await import('node:sqlite')
       db = new DatabaseSync(dbPath, { readOnly: true })
+      const normWorkspaces = Array.isArray(workspacePaths)
+        ? [...new Set(workspacePaths.map((p) => String(p || '').trim().replace(/\/+$/, '')).filter(Boolean))]
+        : []
+      const filterByWorkspaces = Array.isArray(workspacePaths)
+      const escapeLike = (s) => s.replace(/[\\%_]/g, (m) => `\\${m}`)
+      const whereParts = []
+      const whereParams = []
+      if (filterByWorkspaces) {
+        const home = homedir().replace(/\/+$/, '')
+        const cwdClauses = ["cwd = ''", 'cwd IS NULL']
+        if (home) {
+          cwdClauses.push('cwd = ?')
+          whereParams.push(home)
+        }
+        for (const wp of normWorkspaces) {
+          cwdClauses.push('cwd = ?')
+          whereParams.push(wp)
+          cwdClauses.push("cwd LIKE ? ESCAPE '\\'")
+          whereParams.push(`${escapeLike(wp)}/%`)
+        }
+        whereParts.push(`(${cwdClauses.join(' OR ')})`)
+      }
+      const cols = `
+        id, created_at, updated_at, cwd, title, name,
+        substr(preview, 1, 260) AS preview,
+        substr(first_user_message, 1, 260) AS first_user_message,
+        archived, source, model, reasoning_effort, git_branch, git_sha, git_origin_url
+      `
+      const activeWhere = ['archived = 0', ...whereParts].join(' AND ')
+      const activeLimit = filterByWorkspaces ? 500 : 200
       const activeStmt = db.prepare(`
-        SELECT id, created_at, updated_at, cwd, title, name, preview, first_user_message,
-               archived, source, model, reasoning_effort, git_branch, git_sha, git_origin_url
+        SELECT ${cols}
         FROM threads
-        WHERE archived = 0
+        WHERE ${activeWhere}
         ORDER BY updated_at DESC
-        LIMIT 200
+        LIMIT ${activeLimit}
       `)
-      const activeRows = activeStmt.all()
+      const activeRows = activeStmt.all(...whereParams)
       let archivedRows = []
       if (includeArchived) {
+        const archWhere = ['archived != 0', ...whereParts].join(' AND ')
+        const archLimit = filterByWorkspaces ? 100 : 50
         const archStmt = db.prepare(`
-          SELECT id, created_at, updated_at, cwd, title, name, preview, first_user_message,
-                 archived, source, model, reasoning_effort, git_branch, git_sha, git_origin_url
+          SELECT ${cols}
           FROM threads
-          WHERE archived != 0
+          WHERE ${archWhere}
           ORDER BY updated_at DESC
-          LIMIT 50
+          LIMIT ${archLimit}
         `)
-        archivedRows = archStmt.all()
+        archivedRows = archStmt.all(...whereParams)
       }
       return [...activeRows, ...archivedRows].map((t) => {
         const preview = String(t.preview || t.first_user_message || '')
@@ -673,6 +764,7 @@ export class CodexProvider {
                 originUrl: t.git_origin_url || null,
               }
             : null
+        const liveState = this.threadState.get(this._threadKey('local', t.id))
         return {
           nativeSessionId: t.id,
           targetId: 'local',
@@ -681,7 +773,7 @@ export class CodexProvider {
           cwd: t.cwd || '',
           createdAt: isoFromUnix(t.created_at),
           updatedAt: isoFromUnix(t.updated_at),
-          status: 'idle',
+          status: liveState?.activeTurnId ? 'running' : 'idle',
           model: t.model || null,
           effort: t.reasoning_effort || null,
           source: t.source || 'codex',
@@ -1217,7 +1309,12 @@ export class CodexProvider {
     }
     try {
       const conn = await this._ensureConnection(targetId)
-      const acc = await conn.rpc.request('account/read', { refreshToken: false })
+      let acc = conn.cachedAccount
+      if (!acc || Date.now() - (conn.cachedAccountAt || 0) > 60_000) {
+        acc = await conn.rpc.request('account/read', { refreshToken: false })
+        conn.cachedAccount = acc
+        conn.cachedAccountAt = Date.now()
+      }
       const account = acc?.account || null
       return {
         state: account ? 'ready' : 'auth_required',
@@ -1373,9 +1470,9 @@ export class CodexProvider {
     return this.getConfig(targetId, nativeSessionId)
   }
 
-  async listSessions({ targetId = 'local', includeArchived = false } = {}) {
-    if (this._canUseLocalDiskFastPath(targetId)) {
-      const fast = await this._readLocalSessionsFast({ includeArchived })
+  async listSessions({ targetId = 'local', includeArchived = false, workspacePaths = null } = {}) {
+    if (this._canUseLocalSessionDbFastPath(targetId)) {
+      const fast = await this._readLocalSessionsFast({ includeArchived, workspacePaths })
       if (fast) return fast
     }
     const conn = await this._ensureConnection(targetId)

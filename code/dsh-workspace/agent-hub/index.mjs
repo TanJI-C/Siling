@@ -322,6 +322,13 @@ async function dispatchRpc(hub, op, body = {}) {
         query: body.query || '',
         includeArchived: Boolean(body.includeArchived),
       })
+    case 'sessions.sync':
+      return hub.syncSessions({
+        providerId: body.providerId || null,
+        targetId: body.targetId || 'local',
+        force: body.force !== false,
+        onlyIfChanged: Boolean(body.onlyIfChanged),
+      })
     case 'sessions.create':
       return hub.createSession(body)
     case 'sessions.load':

@@ -24,7 +24,7 @@ import { MeetingAudioStorage } from './meeting-storage.mjs'
 
 export const MEETING_TARGETS = ['journal', 'notes', 'research-notes']
 export const MEETING_GROUPS = CLIP_GROUPS
-export const MEETING_SESSION_RE = /^library-meeting-[a-f0-9-]{36}$/
+export const MEETING_SESSION_RE = /^silico-meeting-[a-f0-9-]{36}$/
 const ALLOWED_UPLOAD_EXTS = new Set(['.m4a', '.mp3', '.wav', '.mp4', '.mov', '.webm', '.ogg', '.flac', '.aac', '.opus'])
 const MAX_UPLOAD_BYTES = 512 * 1024 * 1024 // 512 MiB
 
@@ -293,7 +293,7 @@ export class NativeRecorderBridge {
 
   async request(path, method = 'GET', body = null, timeoutMs = 4500) {
     const info = await this.readInfo()
-    if (!info) return { reachable: false, error: 'macOS 原生录音助手未运行（请通过 launch.py 启动工作台或手动打开 LibraryQuickClip）' }
+    if (!info) return { reachable: false, error: 'macOS 原生录音助手未运行（请通过 launch.py 启动工作台或手动打开 Silico）' }
     const ctrl = new AbortController()
     const timer = setTimeout(() => ctrl.abort(), timeoutMs)
     try {
@@ -485,7 +485,7 @@ export class MeetingStore {
       notes: String(opts.notes || ''),
       target: MEETING_TARGETS.includes(opts.target) ? opts.target : this.config.defaultTarget,
       group: MEETING_GROUPS.includes(opts.group) ? opts.group : this.config.defaultGroup,
-      chatSessionId: 'library-meeting-' + randomUUID(),
+      chatSessionId: 'silico-meeting-' + randomUUID(),
       markers: [],
       audioFiles: {},
       transcriptMeta: null,
@@ -846,7 +846,7 @@ export function registerMeeting(ctx, papers, belongs, scope, options = {}) {
 
   // Main JSON API
   ctx.connection.fetch.register({
-    path: '/api/library.meeting',
+    path: '/api/silico.meeting',
     methods: ['POST'],
     requestBody: 'buffered',
     async fetch(request) {
@@ -1240,7 +1240,7 @@ export function registerMeeting(ctx, papers, belongs, scope, options = {}) {
 
   // Upload external audio/video file or browser microphone recording
   ctx.connection.fetch.register({
-    path: '/api/library.meeting-upload',
+    path: '/api/silico.meeting-upload',
     methods: ['POST'],
     requestBody: 'buffered',
     async fetch(request) {
@@ -1292,7 +1292,7 @@ export function registerMeeting(ctx, papers, belongs, scope, options = {}) {
 
   // Audio playback asset endpoint with HTTP Range streaming support
   ctx.connection.fetch.register({
-    path: '/api/library.meeting-asset',
+    path: '/api/silico.meeting-asset',
     methods: ['GET'],
     requestBody: 'buffered',
     async fetch(request) {
@@ -1668,7 +1668,7 @@ export function registerMeeting(ctx, papers, belongs, scope, options = {}) {
 
   // DSH Agent system prompt context injection
   ctx.systemPrompt.context({
-    name: 'library:meeting',
+    name: 'silico:meeting',
     order: 130,
     required: true,
     interpolate: false,
@@ -1683,9 +1683,9 @@ export function registerMeeting(ctx, papers, belongs, scope, options = {}) {
     },
   })
 
-  // DSH Agent Tool: library_meeting
+  // DSH Agent Tool: silico_meeting
   ctx.tools.register({
-    name: 'library_meeting',
+    name: 'silico_meeting',
     description:
       'Inspect meetings, read timestamped transcripts in pages, update meeting metadata (title, speakers, participants, topics, markers, notes), search/read existing notes, propose structured meeting minutes (type: meeting) for GUI Diff review (propose), or directly archive new meeting minutes with transcript attachment (save_minutes, create-only) when explicitly requested.',
     parameters: {

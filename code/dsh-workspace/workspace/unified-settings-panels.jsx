@@ -1,7 +1,7 @@
 /**
  * Modular settings panels for the global Unified Settings Center:
  *  - Appearance & Font Size controls (bound live to DSH `ctx.theme`)
- *  - macOS Desktop Floating Assistant (`LibraryQuickClip`) one-stop control center
+ *  - macOS Desktop Floating Assistant (`Silico`) one-stop control center
  *  - Per-workspace extra settings panels (`agents`, `library`, `personal`, `mail`)
  */
 
@@ -74,6 +74,10 @@ export function AppearanceSection({
   onFontSizeChange,
   clipperStatus,
   clipperBusy,
+  clipperError = '',
+  clipperNotice = '',
+  onUpdateClipperConfig,
+  onClipperAction,
   onToggleFloatingDock,
   onOpenDesktopTab,
 }) {
@@ -83,9 +87,108 @@ export function AppearanceSection({
 
   const dockActive = Boolean(clipperStatus?.running && clipperStatus?.dockVisible)
   const dockDesired = Boolean(clipperStatus?.config?.showFloatingDock)
+  const cfg = clipperStatus?.config || {}
 
   return (
     <>
+      {clipperStatus && clipperStatus.supported !== false && (
+        <section className="uaw-settings-card uaw-clipper-quick-card" data-settings-autostart>
+          <div className="uaw-settings-card-head">
+            <div className="uaw-settings-sec-header" style={{ flex: 1 }}>
+              <div className="uaw-settings-sec-row">
+                <strong>启动与自动运行（Silico 桌面应用）</strong>
+                <span
+                  className={
+                    'uaw-settings-status ' +
+                    (clipperStatus.running ? 'is-ready' : clipperStatus.appInstalled ? 'is-degraded' : 'is-unavailable')
+                  }
+                >
+                  <span className="uaw-settings-status-dot" />
+                  {clipperStatus.running
+                    ? dockActive
+                      ? '运行中 · 悬浮栏已开启'
+                      : '运行中 · 后台就绪'
+                    : clipperStatus.appInstalled
+                      ? '已安装 · 未运行'
+                      : '未构建'}
+                </span>
+              </div>
+              <p>管理 macOS 开机自启、本地后端自动拉起与退出行为；与原生偏好设置（⌘,）实时同步到 ~/.silico.json。</p>
+            </div>
+            <div className="uaw-clipper-quick-actions">
+              <button
+                type="button"
+                className={dockActive ? 'uaw-mini-btn is-danger-soft' : 'uaw-btn-primary is-compact'}
+                disabled={clipperBusy}
+                data-clipper-quick-toggle=""
+                onClick={() => onToggleFloatingDock?.(!dockActive)}
+              >
+                {clipperBusy ? '处理中…' : dockActive ? '关闭悬浮栏' : dockDesired && !clipperStatus.running ? '启动并显示' : '开启悬浮栏'}
+              </button>
+              {clipperStatus.running && clipperStatus.supportsLiveControl && (
+                <button
+                  type="button"
+                  className="uaw-mini-btn"
+                  disabled={clipperBusy}
+                  onClick={() => onClipperAction?.('openNativeSettings')}
+                >
+                  Mac 偏好 (⌘,)
+                </button>
+              )}
+              <button type="button" className="uaw-mini-btn" onClick={onOpenDesktopTab}>
+                桌宠与详细设置 →
+              </button>
+            </div>
+          </div>
+
+          {clipperError && (
+            <div className="uaw-settings-alert is-error" role="alert" style={{ marginTop: 10 }}>
+              {clipperError}
+            </div>
+          )}
+          {clipperNotice && (
+            <div className="uaw-settings-alert is-info" role="status" style={{ marginTop: 10 }}>
+              {clipperNotice}
+            </div>
+          )}
+
+          <div className="uaw-switch-list" style={{ marginTop: 12 }}>
+            <SwitchControl
+              label="登录 macOS 时自动启动 Silico"
+              desc="注册当前用户 LaunchAgent（~/Library/LaunchAgents/com.silico.app.plist），开机自动就绪。"
+              checked={Boolean(cfg.launchAtLogin)}
+              disabled={clipperBusy}
+              dataAttr="data-general-login-item-toggle"
+              onChange={(next) => onUpdateClipperConfig?.({ launchAtLogin: next })}
+            />
+            <SwitchControl
+              label="开机自启时静默后台运行"
+              desc="仅在开机自启时在后台启动服务与菜单栏/桌宠，不弹出主窗口打扰；手动点击图标仍正常打开主窗口。"
+              checked={cfg.launchAtLoginSilently !== false}
+              disabled={clipperBusy || !cfg.launchAtLogin}
+              dataAttr="data-general-login-silent-toggle"
+              onChange={(next) => onUpdateClipperConfig?.({ launchAtLoginSilently: next })}
+            />
+            <SwitchControl
+              label="打开 Silico 时自动启动本地后端（API 8787 + DSH）"
+              desc="双击 /Applications/Silico.app 即可自动拉起全部本地服务，无需打开终端或运行脚本。"
+              checked={cfg.autoStartWorkspace !== false}
+              disabled={clipperBusy}
+              dataAttr="data-general-autostart-backend-toggle"
+              onChange={(next) => onUpdateClipperConfig?.({ autoStartWorkspace: next })}
+            />
+            <SwitchControl
+              label="退出 Silico（⌘Q）时一并停止本地后端"
+              desc="完全退出应用时同步关闭本地 API 与 DSH 释放全部内存（会议录音期间受保护不会中断）。"
+              checked={cfg.stopBackendOnQuit !== false}
+              disabled={clipperBusy}
+              dataAttr="data-general-stop-on-quit-toggle"
+              onChange={(next) => onUpdateClipperConfig?.({ stopBackendOnQuit: next })}
+            />
+          </div>
+        </section>
+      )}
+
       <section className="uaw-settings-card" data-settings-appearance>
         <div className="uaw-settings-sec-header">
           <div className="uaw-settings-sec-row">
@@ -153,42 +256,6 @@ export function AppearanceSection({
           </div>
         )}
       </section>
-
-      {clipperStatus && clipperStatus.supported !== false && (
-        <section className="uaw-settings-card uaw-clipper-quick-card">
-          <div className="uaw-settings-card-head">
-            <div className="uaw-settings-sec-header" style={{ flex: 1 }}>
-              <div className="uaw-settings-sec-row">
-                <strong>macOS 桌面悬浮助手</strong>
-                <span
-                  className={
-                    'uaw-settings-status ' +
-                    (dockActive ? 'is-ready' : clipperStatus.running ? 'is-degraded' : 'is-unavailable')
-                  }
-                >
-                  <span className="uaw-settings-status-dot" />
-                  {dockActive ? '悬浮栏已开启' : clipperStatus.running ? '后台运行（悬浮栏已隐藏）' : '未运行'}
-                </span>
-              </div>
-              <p>一站式开关桌面悬浮栏（会议双轨录音 + 一键划词/剪贴板收集），无需切去顶部菜单栏操作。</p>
-            </div>
-            <div className="uaw-clipper-quick-actions">
-              <button
-                type="button"
-                className={dockActive ? 'uaw-mini-btn is-danger-soft' : 'uaw-btn-primary is-compact'}
-                disabled={clipperBusy}
-                data-clipper-quick-toggle=""
-                onClick={() => onToggleFloatingDock?.(!dockActive)}
-              >
-                {clipperBusy ? '处理中…' : dockActive ? '关闭悬浮栏' : dockDesired && !clipperStatus.running ? '启动并显示' : '开启悬浮栏'}
-              </button>
-              <button type="button" className="uaw-mini-btn" onClick={onOpenDesktopTab}>
-                详细设置 →
-              </button>
-            </div>
-          </div>
-        </section>
-      )}
     </>
   )
 }
@@ -216,7 +283,7 @@ export function DesktopAssistantPanel({
         <div className="uaw-settings-sec-header">
           <strong>当前平台不支持原生桌面悬浮助手</strong>
           <p>
-            `LibraryQuickClip.app` 为 macOS 原生 Swift 应用（当前系统：{status.platform || 'unknown'}）。Web 端研究助手与随手剪藏功能仍可正常使用。
+            `Silico.app` 为 macOS 原生 Swift 应用（当前系统：{status.platform || 'unknown'}）。Web 端研究助手与随手剪藏功能仍可正常使用。
           </p>
         </div>
       </section>
@@ -245,15 +312,15 @@ export function DesktopAssistantPanel({
           <span>
             {st.running && !st.supportsLiveControl ? (
               <>
-                当前运行中的 <code>LibraryQuickClip.app</code> 为旧版本，暂不支持从网页实时热切换悬浮栏。点击右侧按钮即可升级。
+                当前运行中的 <code>Silico.app</code> 为旧版本，暂不支持从网页实时热切换悬浮栏。点击右侧按钮即可升级。
               </>
             ) : st.running ? (
               <>
-                检测到 <code>code/mac-clipper</code> 源码已有更新，当前运行的 <code>LibraryQuickClip.app</code> 仍为旧构建。点击右侧按钮即可重新编译并重启。
+                检测到 <code>code/mac-clipper</code> 源码已有更新，当前运行的 <code>Silico.app</code> 仍为旧构建。点击右侧按钮即可重新编译并重启。
               </>
             ) : (
               <>
-                检测到 <code>code/mac-clipper</code> 源码已有更新，已安装的 <code>LibraryQuickClip.app</code> 为旧构建。点击右侧按钮即可重新编译并启动。
+                检测到 <code>code/mac-clipper</code> 源码已有更新，已安装的 <code>Silico.app</code> 为旧构建。点击右侧按钮即可重新编译并启动。
               </>
             )}
           </span>
@@ -270,7 +337,7 @@ export function DesktopAssistantPanel({
         <div className="uaw-settings-card-head">
           <div className="uaw-settings-sec-header">
             <div className="uaw-settings-sec-row">
-              <strong>Library 桌面悬浮助手（LibraryQuickClip）</strong>
+              <strong>Silico 桌面应用与悬浮助手</strong>
               <span
                 className={
                   'uaw-settings-status ' +
@@ -353,11 +420,35 @@ export function DesktopAssistantPanel({
               type="button"
               className="uaw-btn-secondary"
               disabled={busy || isRecording}
-              title={isRecording ? '正在会议录音中，请先停止录音' : '完全退出 LibraryQuickClip 进程'}
+              title={isRecording ? '正在会议录音中，请先停止录音' : '完全退出 Silico 进程'}
               data-clipper-stop-btn=""
               onClick={() => onStop?.()}
             >
               {busy ? '处理中…' : isRecording ? '录音中（受保护）' : '退出悬浮助手'}
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="uaw-btn-secondary"
+            disabled={busy || (!st.appInstalled && !st.running)}
+            data-clipper-workspace-win-btn=""
+            title="在系统 WebKit 原生 Mac 窗口中打开完整工作台（复用当前轻量 Host，不额外启动 Electron）"
+            onClick={() => onAction?.(st.workspaceWindowVisible ? 'closeWorkspace' : 'openWorkspace')}
+          >
+            {st.workspaceWindowVisible ? '隐藏原生 Mac 主窗口' : '打开原生 Mac 主窗口'}
+          </button>
+
+          {st.running && st.supportsLiveControl && (
+            <button
+              type="button"
+              className="uaw-mini-btn"
+              disabled={busy}
+              data-clipper-native-prefs-btn=""
+              title="打开原生 macOS 偏好设置窗口（快捷键 ⌘,）"
+              onClick={() => onAction?.('openNativeSettings')}
+            >
+              打开 Mac 偏好设置 (⌘,)
             </button>
           )}
 
@@ -412,7 +503,7 @@ export function DesktopAssistantPanel({
             </div>
             <p>
               透明无边框桌面伙伴，支持 Codex V2 16 方向视线跟踪、拖动奔跑、Agent 运行/待审批/待查看/出错实时联动，并自动识别{' '}
-              <code>~/.library-pets</code> 与 <code>~/.codex/pets</code> 自定义宠物包。
+              <code>~/.silico-pets</code> 与 <code>~/.codex/pets</code> 自定义宠物包。
             </p>
           </div>
           <div className="uaw-clipper-quick-actions">
@@ -549,11 +640,51 @@ export function DesktopAssistantPanel({
       {/* Primary Switches */}
       <section className="uaw-settings-card">
         <div className="uaw-settings-sec-header">
-          <strong>悬浮栏与行为控制</strong>
-          <p>所有修改实时同步至 macOS 顶部菜单栏并持久化到 <code>~/.library-quick-clip.json</code>。</p>
+          <strong>Mac 客户端启动与行为控制</strong>
+          <p>所有修改与原生偏好设置（<code>⌘,</code>）实时双向同步，并持久化到 <code>~/.silico.json</code>。</p>
         </div>
 
         <div className="uaw-switch-list">
+          <SwitchControl
+            label="登录 macOS 时自动启动 Silico"
+            desc="写入用户 LaunchAgent（~/Library/LaunchAgents/com.silico.app.plist），开机自动就绪。"
+            checked={Boolean(cfg.launchAtLogin)}
+            disabled={busy}
+            dataAttr="data-clipper-login-item-toggle"
+            onChange={(next) => onUpdateConfig?.({ launchAtLogin: next })}
+          />
+          <SwitchControl
+            label="开机自启时静默后台运行"
+            desc="仅在开机自启时后台启动服务与菜单栏/桌宠，不弹出主窗口打扰；手动点开应用仍会直接显示主窗口。"
+            checked={cfg.launchAtLoginSilently !== false}
+            disabled={busy || !cfg.launchAtLogin}
+            dataAttr="data-clipper-login-silent-toggle"
+            onChange={(next) => onUpdateConfig?.({ launchAtLoginSilently: next })}
+          />
+          <SwitchControl
+            label="打开 Silico 时自动启动本地后端（API 8787 + DSH）"
+            desc="直接双击 /Applications/Silico.app 即可自动拉起全部本地服务，无需打开终端或启动脚本。"
+            checked={cfg.autoStartWorkspace !== false}
+            disabled={busy}
+            dataAttr="data-clipper-autostart-backend-toggle"
+            onChange={(next) => onUpdateConfig?.({ autoStartWorkspace: next })}
+          />
+          <SwitchControl
+            label="退出 Silico（⌘Q）时一并停止本地后端"
+            desc="退出桌面应用时同步关闭 API 与 DSH 进程释放全部内存（会议录音期间受保护不会中断）。"
+            checked={cfg.stopBackendOnQuit !== false}
+            disabled={busy}
+            dataAttr="data-clipper-stop-on-quit-toggle"
+            onChange={(next) => onUpdateConfig?.({ stopBackendOnQuit: next })}
+          />
+          <SwitchControl
+            label="关闭主窗口（⌘W）时休眠释放 WebKit 内存"
+            desc="关闭后默认隐藏保留热状态（<10ms 瞬开）；开启后每次 ⌘W 会释放页面内存，重开时自动重连。"
+            checked={Boolean(cfg.hibernateOnWindowClose)}
+            disabled={busy}
+            dataAttr="data-clipper-hibernate-close-toggle"
+            onChange={(next) => onUpdateConfig?.({ hibernateOnWindowClose: next })}
+          />
           <SwitchControl
             label="显示桌面悬浮栏（录音 + 划词 + 邮件提醒）"
             desc="开启后在桌面显示可拖动/可收起的悬浮胶囊；若助手未运行将自动启动并显示。"
@@ -572,7 +703,7 @@ export function DesktopAssistantPanel({
           />
           <SwitchControl
             label="随工作台启动自动拉起桌面悬浮助手"
-            desc="通过「打开工作台.command」或 launch.py 启动工作台时自动在后台启动 LibraryQuickClip。"
+            desc="通过「启动 Silico.command」或 launch.py 启动工作台时自动在后台启动 Silico。"
             checked={cfg.autoLaunchOnWorkspaceStart !== false}
             disabled={busy}
             dataAttr="data-clipper-autolaunch-toggle"
@@ -581,7 +712,7 @@ export function DesktopAssistantPanel({
           <SwitchControl
             label="跟随 DeepSeek Harness 自动退出"
             desc="关闭工作台后端后自动退出悬浮助手（会议录音期间受保护不会中断）；关闭此项则独立常驻。"
-            checked={cfg.followDshLifecycle !== false}
+            checked={Boolean(cfg.followDshLifecycle)}
             disabled={busy}
             onChange={(next) => onUpdateConfig?.({ followDshLifecycle: next })}
           />
@@ -603,14 +734,26 @@ export function DesktopAssistantPanel({
 
         <div className="uaw-settings-inline-field">
           <div className="uaw-switch-copy">
-            <strong>⌥X 唤出方式</strong>
-            <small>选择按下 ⌥X 或点击悬浮栏「剪藏页」时打开默认浏览器工作台还是独立轻量悬浮窗。</small>
+            <strong>工作台唤出方式</strong>
+            <small>
+              选择启动工作台、点击桌宠/邮件提醒或按下 ⌥X 时使用原生 Mac 窗口（系统 WebKit，独立 Dock 图标且复用当前轻量 Host）、默认浏览器还是独立剪藏浮窗。
+            </small>
           </div>
           <div className="uaw-settings-seg-bar is-compact" role="group" aria-label="唤出方式">
             <button
               type="button"
-              className={'uaw-settings-seg-btn' + ((cfg.openMode || 'web') === 'web' ? ' is-active' : '')}
+              className={'uaw-settings-seg-btn' + ((cfg.openMode || 'native') === 'native' ? ' is-active' : '')}
               disabled={busy}
+              data-clipper-open-mode="native"
+              onClick={() => onUpdateConfig?.({ openMode: 'native' })}
+            >
+              原生 Mac 窗口
+            </button>
+            <button
+              type="button"
+              className={'uaw-settings-seg-btn' + (cfg.openMode === 'web' ? ' is-active' : '')}
+              disabled={busy}
+              data-clipper-open-mode="web"
               onClick={() => onUpdateConfig?.({ openMode: 'web' })}
             >
               浏览器 Web 工作台
@@ -619,6 +762,7 @@ export function DesktopAssistantPanel({
               type="button"
               className={'uaw-settings-seg-btn' + (cfg.openMode === 'panel' ? ' is-active' : '')}
               disabled={busy}
+              data-clipper-open-mode="panel"
               onClick={() => onUpdateConfig?.({ openMode: 'panel' })}
             >
               独立轻量悬浮窗
@@ -900,7 +1044,7 @@ export function LibraryWorkspaceSettingsPanel({
               desc="关闭后隐藏 Library 顶栏入口并暂停后端接收剪藏。"
               checked={clipConfig.enabled}
               disabled={saving}
-              dataAttr="data-library-clip-enabled"
+              dataAttr="data-silico-clip-enabled"
               onChange={(enabled) => onSaveClipConfig?.({ enabled })}
             />
             <SwitchControl

@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 
 const checkout = fileURLToPath(new URL('../../..', import.meta.url))
 export const library =
-  process.env.LIBRARY_WORKSPACE_ROOT ||
+  process.env.SILICO_WORKSPACE_ROOT ||
   (existsSync(join(checkout, 'code/backend'))
     ? checkout
     : dirname(

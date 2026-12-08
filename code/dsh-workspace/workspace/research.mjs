@@ -79,9 +79,9 @@ const empty = () => ({
   related: [],
   comparison: { papers: [], dimensions: [], cells: [] },
 })
-export const PAPER_SESSION_RE = /^library-paper-([a-f0-9]{24})(?:-[a-f0-9-]{36})?$/
+export const PAPER_SESSION_RE = /^silico-paper-([a-f0-9]{24})(?:-[a-f0-9-]{36})?$/
 export const paperIdFromSession = (sid) => PAPER_SESSION_RE.exec(String(sid || ''))?.[1] || ''
-export const sessionFor = (id) => 'library-paper-' + id
+export const sessionFor = (id) => 'silico-paper-' + id
 export const resolvePaperSession = (paperId, chat = '') =>
   chat && paperIdFromSession(chat) === paperId ? chat : sessionFor(paperId)
 const owner = randomUUID()
@@ -183,7 +183,7 @@ export class Research {
           url:
             m.url ||
             (m.file
-              ? 'api/library.queue-file?' + new URLSearchParams({ id: q.id, index: i, group: g })
+              ? 'api/silico.queue-file?' + new URLSearchParams({ id: q.id, index: i, group: g })
               : null),
         })),
       ),
@@ -550,7 +550,7 @@ export class Research {
         const actionPrompt = await this.prompts.getText('paper.' + q.kind)
         const instruction =
           actionPrompt +
-          '\n用 library_research 读取 context、source；按动作补齐尚未加载的 skill 规范和 discussion、note、preview。纯链接论文用可用来源核验。用 publish 提交当前 run。'
+          '\n用 silico_research 读取 context、source；按动作补齐尚未加载的 skill 规范和 discussion、note、preview。纯链接论文用可用来源核验。用 publish 提交当前 run。'
         return {
           run,
           prompt:
@@ -715,7 +715,7 @@ export class Research {
           type: comparison ? 'synthesis' : 'paper',
           state: 'organized',
           authorship: 'user_reviewed',
-          origin: { channel: 'dsh-library', capture: 'reviewed_draft' },
+          origin: { channel: 'dsh-silico', capture: 'reviewed_draft' },
           paper_ids: targets.map((t) => t.paperId).filter(Boolean),
           sources: targets.flatMap((t) => [
             ...t.urls.map((url) => ({ kind: 'url', url })),
@@ -802,7 +802,7 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
   ]
   const json = (v, status = 200) => Response.json(v, { status, headers: { 'Cache-Control': 'no-store' } })
   ctx.connection.fetch.register({
-    path: '/api/library.research',
+    path: '/api/silico.research',
     methods: ['POST'],
     requestBody: 'buffered',
     async fetch(req) {
@@ -862,7 +862,7 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
     },
   })
   ctx.connection.fetch.register({
-    path: '/api/library.paper-asset',
+    path: '/api/silico.paper-asset',
     methods: ['GET'],
     requestBody: 'buffered',
     async fetch(req) {
@@ -909,7 +909,7 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
     },
   })
   ctx.connection.fetch.register({
-    path: '/api/library.paper-pdf-upload',
+    path: '/api/silico.paper-pdf-upload',
     methods: ['POST'],
     requestBody: 'streaming',
     async fetch(req) {
@@ -932,7 +932,7 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
     },
   })
   ctx.connection.fetch.register({
-    path: '/api/library.pdfjs-asset',
+    path: '/api/silico.pdfjs-asset',
     methods: ['GET'],
     requestBody: 'buffered',
     async fetch(req) {
@@ -954,7 +954,7 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
     },
   })
   ctx.systemPrompt.context({
-    name: 'library:paper',
+    name: 'silico:paper',
     order: 128,
     required: true,
     interpolate: false,
@@ -973,7 +973,7 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
     },
   })
   ctx.tools.register({
-    name: 'library_research',
+    name: 'silico_research',
     description:
       'Read paper context, source by section/page or literal query ([pX-bY] block IDs), note by version/offset, related preview, discussion by offset, and skill by kind. related/matrix/insight/mark_read update the GUI; propose_note / edit_draft submit or revise a paper note draft for human review in one step; begin + publish runs structured research actions (impression/deep/verify/insight/note/delta/comparisonNote). Note drafts always require human review.',
     parameters: {

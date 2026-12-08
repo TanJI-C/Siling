@@ -28,7 +28,7 @@ export function CatalogIcon({ name }) {
   )
 }
 async function searchApi(session, op, chat, options = {}, signal) {
-  const response = await fetch('api/library.catalog-search', {
+  const response = await fetch('api/silico.catalog-search', {
     method: 'POST',
     signal,
     headers: { 'Content-Type': 'application/json' },
@@ -77,7 +77,7 @@ function pendingStatusText(run) {
 
 export function useCatalogSearch({ ctx, binding, folder, registerSearchChat }) {
   const [mode, setMode] = useState('local'),
-    [strategy, setStrategy] = useState(() => sessionStorage.getItem('library.searchStrategy') || 'auto'),
+    [strategy, setStrategy] = useState(() => sessionStorage.getItem('silico.searchStrategy') || 'auto'),
     [run, setRun] = useState(null),
     [stopping, setStopping] = useState(false)
   const latest = useRef(null),
@@ -85,7 +85,7 @@ export function useCatalogSearch({ ctx, binding, folder, registerSearchChat }) {
     activeHold = useRef(null),
     canceledChats = useRef(new Set())
   useEffect(() => {
-    sessionStorage.setItem('library.searchStrategy', strategy)
+    sessionStorage.setItem('silico.searchStrategy', strategy)
   }, [strategy])
   useEffect(
     () => () => {
@@ -108,7 +108,7 @@ export function useCatalogSearch({ ctx, binding, folder, registerSearchChat }) {
       }
       if (previous.started) void searchApi(binding, 'cancel', previous.chat).catch(() => {})
     }
-    const chat = 'library-search-' + crypto.randomUUID()
+    const chat = 'silico-search-' + crypto.randomUUID()
     latest.current = chat
     const state = {
       query,

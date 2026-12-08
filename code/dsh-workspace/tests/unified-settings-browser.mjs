@@ -3,7 +3,7 @@
  * 1. Unified Settings Entry Point (far right of the 44px topbar across ALL 4 workspaces)
  * 2. Identical Unified Settings Modal & shared logic (opening in-place without leaving current workspace)
  * 3. Per-workspace extra settings tabs (`ws-agents`, `ws-library`, `ws-personal`, `ws-mail`)
- * 4. One-stop Web control for macOS Desktop Floating Assistant (`LibraryQuickClip` via `/api/library.clipper`)
+ * 4. One-stop Web control for macOS Desktop Floating Assistant (`Silico` via `/api/silico.clipper`)
  */
 
 import assert from 'node:assert/strict'
@@ -21,7 +21,7 @@ const pluginDir = fileURLToPath(new URL('..', import.meta.url))
 const worktreeRoot = fileURLToPath(new URL('../../..', import.meta.url))
 
 function resolveDshDir() {
-  if (process.env.LIBRARY_DSH_CHECKOUT) return process.env.LIBRARY_DSH_CHECKOUT
+  if (process.env.SILICO_DSH_CHECKOUT) return process.env.SILICO_DSH_CHECKOUT
   const direct = join(library, 'code', 'deepseek-harness')
   if (existsSync(join(direct, 'apps/web/package.json'))) return direct
   const common = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
@@ -51,20 +51,20 @@ await mkdir(join(tempLib, 'data/runtime/meetings'), { recursive: true })
 await mkdir(join(tempLib, '具身学习日志/专题笔记'), { recursive: true })
 await mkdir(join(tempLib, '普通笔记/专题笔记'), { recursive: true })
 
-// Create a mock macOS LibraryQuickClip.app under isolated tempHome/Applications
-const fakeAppBinDir = join(tempHome, 'Applications/LibraryQuickClip.app/Contents/MacOS')
+// Create a mock macOS Silico.app under isolated tempHome/Applications
+const fakeAppBinDir = join(tempHome, 'Applications/Silico.app/Contents/MacOS')
 await mkdir(fakeAppBinDir, { recursive: true })
-const fakeBin = join(fakeAppBinDir, 'LibraryQuickClip')
+const fakeBin = join(fakeAppBinDir, 'Silico')
 await writeFile(fakeBin, '#!/bin/sh\nexit 0\n', 'utf8')
 await chmod(fakeBin, 0o755)
 
-// Start a real loopback mock RecorderBridgeServer simulating LibraryQuickClip.app
+// Start a real loopback mock RecorderBridgeServer simulating Silico.app
 const bridgeToken = 'e2e-bridge-token-xyz'
 let mockState = {
   running: true,
   supportsLiveControl: true,
   pid: process.pid,
-  bundlePath: join(tempHome, 'Applications/LibraryQuickClip.app'),
+  bundlePath: join(tempHome, 'Applications/Silico.app'),
   port: 3082,
   dockVisible: true,
   showFloatingDock: true,
@@ -134,7 +134,7 @@ await writeFile(
     {
       insert: [
         {
-          id: 'library-paper-index',
+          id: 'silico-paper-index',
           name: join(pluginDir, 'paper-index/index.mjs'),
           config: { root: tempLib },
         },
@@ -148,11 +148,11 @@ await writeFile(
           name: join(pluginDir, 'agent-plugins/dsh/index.mjs'),
         },
         {
-          id: 'library-research-workspace',
+          id: 'silico-workspace',
           name: join(pluginDir, 'workspace/index.mjs'),
         },
         {
-          id: 'library-mail-hub',
+          id: 'silico-mail-hub',
           name: join(pluginDir, 'mail-hub/index.mjs'),
           config: { libraryRoot: tempLib },
         },
@@ -277,7 +277,7 @@ try {
   )
   if (shotsDir) await page.screenshot({ path: join(shotsDir, '01-agents-desktop-assistant.png') })
 
-  // Toggle floating dock OFF -> verify live mock bridge + persisted ~/.library-quick-clip.json
+  // Toggle floating dock OFF -> verify live mock bridge + persisted ~/.silico.json
   const dockToggle = agentsModal.locator('[data-clipper-dock-toggle]')
   assert.equal(await dockToggle.isChecked(), true)
   await dockToggle.click({ force: true })
@@ -287,7 +287,7 @@ try {
     { timeout: 6_000 },
   )
   assert.equal(mockState.showFloatingDock, false)
-  const savedClipper = JSON.parse(await readFile(join(tempHome, '.library-quick-clip.json'), 'utf8'))
+  const savedClipper = JSON.parse(await readFile(join(tempHome, '.silico.json'), 'utf8'))
   assert.equal(savedClipper.showFloatingDock, false)
 
   // Toggle floating dock back ON
@@ -403,17 +403,17 @@ try {
   assert.equal(await page.locator('[data-uaw-keepalive]').getAttribute('data-uaw-active'), 'false')
   await libModal.locator('[data-uaw-settings-tab="ws-library"]').click()
   await libModal.locator('[data-workspace-specific-panel="library"]').waitFor({ timeout: 5_000 })
-  await libModal.locator('[data-library-clip-enabled]').waitFor({ timeout: 6_000 })
-  if (shotsDir) await page.screenshot({ path: join(shotsDir, '02-library-unified-settings.png') })
+  await libModal.locator('[data-silico-clip-enabled]').waitFor({ timeout: 6_000 })
+  if (shotsDir) await page.screenshot({ path: join(shotsDir, '02-silico-unified-settings.png') })
 
   // Toggle Quick Clip off inside unified settings and verify Library topbar live-syncs to '剪藏: 关'
-  await libModal.locator('[data-library-clip-enabled]').click({ force: true })
+  await libModal.locator('[data-silico-clip-enabled]').click({ force: true })
   await page.waitForFunction(
     () => document.querySelector('.qc-nav-toggle')?.textContent?.includes('剪藏: 关'),
     null,
     { timeout: 6_000 },
   )
-  await libModal.locator('[data-library-clip-enabled]').click({ force: true })
+  await libModal.locator('[data-silico-clip-enabled]').click({ force: true })
   await page.waitForFunction(
     () => document.querySelector('.qc-nav-toggle')?.textContent?.includes('剪藏: 开'),
     null,

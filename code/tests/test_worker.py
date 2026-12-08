@@ -110,21 +110,21 @@ class ConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             env_path = Path(directory) / ".env"
             env_path.write_text(
-                'LIBRARY_LLM_API_KEY="from-file"\n'
-                "LIBRARY_LLM_BASE_URL=https://example.test/v1 # local endpoint\n"
-                "export LIBRARY_LLM_MODEL=file-model\n",
+                'SILICO_LLM_API_KEY="from-file"\n'
+                "SILICO_LLM_BASE_URL=https://example.test/v1 # local endpoint\n"
+                "export SILICO_LLM_MODEL=file-model\n",
                 encoding="utf-8",
             )
             with patch.dict(
                 "os.environ",
-                {"LIBRARY_LLM_API_KEY": "from-process"},
+                {"SILICO_LLM_API_KEY": "from-process"},
                 clear=True,
             ):
                 loaded = load_local_env(env_path)
                 self.assertEqual(loaded, env_path)
-                self.assertEqual(os.environ["LIBRARY_LLM_API_KEY"], "from-process")
-                self.assertEqual(os.environ["LIBRARY_LLM_BASE_URL"], "https://example.test/v1")
-                self.assertEqual(os.environ["LIBRARY_LLM_MODEL"], "file-model")
+                self.assertEqual(os.environ["SILICO_LLM_API_KEY"], "from-process")
+                self.assertEqual(os.environ["SILICO_LLM_BASE_URL"], "https://example.test/v1")
+                self.assertEqual(os.environ["SILICO_LLM_MODEL"], "file-model")
 
     def test_defaults_to_three_days_and_five_local_time(self):
         with patch.dict("os.environ", {}, clear=True):
@@ -140,10 +140,10 @@ class ConfigTests(unittest.TestCase):
         with patch.dict(
             "os.environ",
             {
-                "LIBRARY_ARXIV_LOOKBACK_DAYS": "10",
-                "LIBRARY_WORKER_SCHEDULE_TIME": "5:07",
-                "LIBRARY_DAILY_REPORT_DIR": "reports",
-                "LIBRARY_LLM_MODEL_EFFORT": "max",
+                "SILICO_ARXIV_LOOKBACK_DAYS": "10",
+                "SILICO_WORKER_SCHEDULE_TIME": "5:07",
+                "SILICO_DAILY_REPORT_DIR": "reports",
+                "SILICO_LLM_MODEL_EFFORT": "max",
             },
             clear=True,
         ):
@@ -156,7 +156,7 @@ class ConfigTests(unittest.TestCase):
 
     def test_invalid_schedule_falls_back(self):
         self.assertEqual(normalize_schedule_time("25:61"), "05:00")
-        with patch.dict("os.environ", {"LIBRARY_ARXIV_LOOKBACK_DAYS": "0"}, clear=True):
+        with patch.dict("os.environ", {"SILICO_ARXIV_LOOKBACK_DAYS": "0"}, clear=True):
             self.assertIsNone(LibraryConfig.from_environment(Path("/tmp/library-test")).arxiv_lookback_days)
 
 
@@ -169,7 +169,7 @@ class WorkerTests(unittest.TestCase):
     def test_run_once_uses_three_day_cursor_deduplicates_processing_and_archives_report(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            db = root / "library.db"
+            db = root / "silico.db"
             reports = root / "reports"
             source = FakeSource([paper("p1"), paper("p1"), paper("p2")])
             run_at = datetime(2026, 8, 3, 1, 0, tzinfo=timezone.utc)
@@ -228,7 +228,7 @@ class WorkerTests(unittest.TestCase):
                 "backend.search.service.LibrarySearchService", FakeIndexer
             ), patch("backend.analysis.service.PaperAnalysisService", FakeAnalyzer):
                 result = run_once(
-                    root / "library.db",
+                    root / "silico.db",
                     sources=(source,),
                     auto_download=True,
                     auto_analysis=True,
@@ -249,8 +249,8 @@ class WorkerTests(unittest.TestCase):
             report_dir = root / "reports"
             run_at = datetime(2026, 8, 3, 1, 0, tzinfo=timezone.utc)
             with patch.object(SQLiteStore, "save_daily_report", None):
-                first = run_once(root / "library.db", project_root=root, daily_report_dir=report_dir, now=run_at)
-                second = run_once(root / "library.db", project_root=root, daily_report_dir=report_dir, now=run_at)
+                first = run_once(root / "silico.db", project_root=root, daily_report_dir=report_dir, now=run_at)
+                second = run_once(root / "silico.db", project_root=root, daily_report_dir=report_dir, now=run_at)
 
             self.assertNotEqual(first["daily_report_path"], second["daily_report_path"])
             self.assertEqual(len(list(report_dir.glob("2026-08-03*.json"))), 2)

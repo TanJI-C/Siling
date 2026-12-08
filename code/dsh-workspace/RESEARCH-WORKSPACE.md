@@ -20,7 +20,7 @@
 | DSH 原生服务 | 通过插件注入会话、模型、工具、系统上下文、会话历史与 Web 接口。论文 ID 映射为稳定的 DSH 会话 ID。当前视图与选区进入轻量上下文，长文、历史和 Skill 通过工具按需读取。模型目录来自 DSH，支持会话默认模型和一次动作的模型覆盖。 |
 | Library 笔记服务与文件 | 正式笔记通过公开 notes CLI 创建或按预期修订号更新。旧 reading.md 原位保留。原始 PDF、待读清单及已有 notes 数据仍由原有模块管理。新产生的洞察、比较状态、任务及待审稿写入 data/user/research-workspace/ 下的逐论文 JSON，以文件锁和原子替换串行更新。聊天记录仍保存在 DSH。 |
 
-GUI 请求 `POST /api/library.research`。例如，`related` 更新候选，`source` 读取原文，`discussion` 按页读取该论文的用户消息及助手公开答复，`matrix` 调整比较范围，`save` 提交人工审阅。模型通过 `library_research` 调用同一业务实现，用 `begin` 和带运行编号的 `publish` 启动、提交结构化结果。客户端依据视图修订刷新主区。模型的自然语言结语不参与保存或界面跳转。原文有处理索引时保留可用的 chunk ID 和页码，降级到 PDF 页或 Markdown 行时显示实际读取位置。
+GUI 请求 `POST /api/silico.research`。例如，`related` 更新候选，`source` 读取原文，`discussion` 按页读取该论文的用户消息及助手公开答复，`matrix` 调整比较范围，`save` 提交人工审阅。模型通过 `silico_research` 调用同一业务实现，用 `begin` 和带运行编号的 `publish` 启动、提交结构化结果。客户端依据视图修订刷新主区。模型的自然语言结语不参与保存或界面跳转。原文有处理索引时保留可用的 chunk ID 和页码，降级到 PDF 页或 Markdown 行时显示实际读取位置。
 
 本轮沿用两个原生插件和既有模型执行循环。导入链接、附件、批量整理以及旧会话草稿继续使用已有入口。未改动 DSH Core。
 
@@ -45,23 +45,23 @@ GUI 请求 `POST /api/library.research`。例如，`related` 更新候选，`sou
 
 正式库首页
 
-![正式论文库](../../data/output/dsh-library/research-workspace/00-live-library.png)
+![正式论文库](../../data/output/dsh-silico/research-workspace/00-live-library.png)
 
 讨论中的研究判断
 
-![讨论与洞察](../../data/output/dsh-library/research-workspace/02-discussion-insight.png)
+![讨论与洞察](../../data/output/dsh-silico/research-workspace/02-discussion-insight.png)
 
 跨论文比较与依据
 
-![比较工作台](../../data/output/dsh-library/research-workspace/03-comparison.png)
+![比较工作台](../../data/output/dsh-silico/research-workspace/03-comparison.png)
 
 笔记修订审阅
 
-![笔记差异](../../data/output/dsh-library/research-workspace/04-note-review.png)
+![笔记差异](../../data/output/dsh-silico/research-workspace/04-note-review.png)
 
 原文和笔记分屏
 
-![来源与笔记](../../data/output/dsh-library/research-workspace/05-source-note.png)
+![来源与笔记](../../data/output/dsh-silico/research-workspace/05-source-note.png)
 
 ## 使用边界
 

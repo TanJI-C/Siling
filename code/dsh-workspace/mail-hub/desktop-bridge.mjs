@@ -1,6 +1,6 @@
 /**
  * MailDesktopNotifier — Bridges real-time `MailHub` events (`mail.new`, `messages.changed`,
- * `sync.completed`, etc.) to the local macOS floating dock (`LibraryQuickClip.app`) via its
+ * `sync.completed`, etc.) to the local macOS floating dock (`Silico.app`) via its
  * token-authenticated loopback `RecorderBridgeServer` (`POST /mail/notify`).
  *
  * Best-effort & non-blocking: silently no-ops when the desktop assistant is not running,
@@ -47,7 +47,7 @@ export class MailDesktopNotifier {
     this.libraryRoot = resolve(libraryRoot || process.cwd())
     this.platform = platform
     this.homeDir = resolve(homeDir)
-    this.configFile = resolve(configFile || join(this.homeDir, '.library-quick-clip.json'))
+    this.configFile = resolve(configFile || join(this.homeDir, '.silico.json'))
     this.bridgeFile = resolve(
       bridgeFile || join(this.libraryRoot, 'data/runtime/meetings/recorder-bridge.json'),
     )

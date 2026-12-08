@@ -294,6 +294,9 @@ export class UawStore {
     const norm = normalizeWorkspacePath(rawPath)
     if (!norm) throw new Error('工作区路径不能为空')
     this.data.hiddenWorkspaces = (this.data.hiddenWorkspaces || []).filter((p) => p !== norm)
+    if (!(this.data.customWorkspaces || []).includes(norm)) {
+      this.data.customWorkspaces = [norm, ...(this.data.customWorkspaces || [])]
+    }
     await this.save()
     return {
       path: norm,

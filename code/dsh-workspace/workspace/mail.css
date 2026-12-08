@@ -38,6 +38,11 @@
   border-bottom: 1px solid var(--dsw-alias-border-l1, rgba(15, 17, 21, 0.08));
   background: var(--dsw-alias-bg-base, #ffffff);
 }
+:root[data-native-mac-app='1'] .mail-topbar {
+  padding-left: var(--native-mac-topbar-left-inset, 80px);
+  user-select: none;
+  -webkit-user-select: none;
+}
 .mail-topbar-left {
   display: flex;
   align-items: center;

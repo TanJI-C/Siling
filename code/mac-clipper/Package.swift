@@ -2,13 +2,13 @@
 import PackageDescription
 
 let package = Package(
-    name: "LibraryQuickClip",
+    name: "Silico",
     platforms: [
         .macOS(.v14),
     ],
     products: [
         .library(name: "QuickClipCore", targets: ["QuickClipCore"]),
-        .executable(name: "LibraryQuickClip", targets: ["QuickClipApp"]),
+        .executable(name: "Silico", targets: ["QuickClipApp"]),
     ],
     targets: [
         .target(

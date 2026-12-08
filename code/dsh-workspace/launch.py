@@ -102,7 +102,7 @@ def read_bundle_source_fingerprint(app_path):
         return ""
     try:
         data = plistlib.loads(plist_path.read_bytes())
-        return str(data.get("LibrarySourceFingerprint") or "").strip()
+        return str(data.get("SilicoSourceFingerprint") or "").strip()
     except Exception:
         return ""
 
@@ -196,6 +196,8 @@ def main():
     parser.add_argument("--port", type=int)
     parser.add_argument("--restart", action="store_true", help="Stop the existing DSH web process on this port before launching")
     parser.add_argument("--no-open", action="store_true")
+    parser.add_argument("--native", action="store_true", help="Open workspace inside the native macOS WebKit window instead of the system browser")
+    parser.add_argument("--browser", action="store_true", help="Always open workspace in the system browser even if openMode=native")
     parser.add_argument("--no-clipper", action="store_true", help="Do not launch the macOS Quick Clip menu bar helper")
     parser.add_argument("--no-memory-opt", action="store_true", help="Launch legacy pnpm/tsx mode without memory optimizations")
     args = parser.parse_args()
@@ -215,7 +217,7 @@ def main():
             ).strip()
             candidate = Path(common).parent / "code" / "deepseek-harness"
         args.dsh = candidate.resolve()
-    runtime = CHECKOUT / "data/runtime" / (f"dsh-journal-{args.port}" if linked else "dsh-library")
+    runtime = CHECKOUT / "data/runtime" / (f"dsh-worktree-{args.port}" if linked else "dsh-silico")
     runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
     log = runtime / f"web-{args.port}.log"
     env = os.environ.copy()
@@ -229,10 +231,10 @@ def main():
     env["PATH"] = os.pathsep.join([*(str(p) for p in bins if p.is_dir()), env["PATH"]])
     api = "http://127.0.0.1:8787"
     if not healthy(api + "/api/health"):
-        backend_log = runtime / "library-api.log"
+        backend_log = runtime / "silico-api.log"
         api_proc = start([sys.executable, "-u", "-m", "backend.cli", "web", "--host", "127.0.0.1", "--port", "8787"],
                          library, {**env, "PYTHONPATH": str(library/"code")}, backend_log)
-        wait_for(lambda: healthy(api + "/api/health"), api_proc, "Library API", backend_log)
+        wait_for(lambda: healthy(api + "/api/health"), api_proc, "Silico API", backend_log)
     pid_file = runtime / f"web-{args.port}.pid"
     if args.restart and pid_file.exists():
         old_pid = None
@@ -262,15 +264,15 @@ def main():
         if not (PLUGIN/"node_modules/esbuild").exists():
             subprocess.run(["npm","ci","--no-audit","--no-fund"],cwd=PLUGIN,env=env,check=True)
         subprocess.run(["npm","run","build"],cwd=PLUGIN,env=env,check=True)
-        overlay = runtime / "library.patch.yml"
+        overlay = runtime / "silico.patch.yml"
         plugins = [
-            {"id":"library-paper-index","name":str(PLUGIN/"paper-index/index.mjs"),"config":{"root":str(library),"api":api}},
+            {"id":"silico-paper-index","name":str(PLUGIN/"paper-index/index.mjs"),"config":{"root":str(library),"api":api}},
             {"id":"unified-agent-hub","name":str(PLUGIN/"agent-hub/index.mjs"),"config":{"defaultCwd":str(library)}},
             {"id":"unified-agent-dsh","name":str(PLUGIN/"agent-plugins/dsh/index.mjs")},
             {"id":"unified-agent-codex","name":str(PLUGIN/"agent-plugins/codex/index.mjs")},
             {"id":"unified-agent-antigravity","name":str(PLUGIN/"agent-plugins/antigravity/index.mjs")},
-            {"id":"library-research-workspace","name":str(PLUGIN/"workspace/index.mjs")},
-            {"id":"library-mail-hub","name":str(PLUGIN/"mail-hub/index.mjs"),"config":{"libraryRoot":str(library)}},
+            {"id":"silico-workspace","name":str(PLUGIN/"workspace/index.mjs")},
+            {"id":"silico-mail-hub","name":str(PLUGIN/"mail-hub/index.mjs"),"config":{"libraryRoot":str(library)}},
         ]
         chatgpt_web_plugin = PLUGIN / "agent-plugins/chatgpt-web/index.mjs"
         if chatgpt_web_plugin.is_file():
@@ -327,14 +329,9 @@ def main():
                            args.dsh, env, log)
         (runtime/f"web-{args.port}.pid").write_text(str(server.pid))
         url = wait_for(lambda: entry(log,args.port),server,"DSH",log)
-    if not args.no_open:
-        if sys.platform == "darwin":
-            subprocess.run(["/usr/bin/open", url], check=True)
-        elif not webbrowser.open(url):
-            raise SystemExit(f"Could not open the system browser. DSH printed its login URL in {log}.")
-    if sys.platform == "darwin" and not args.no_clipper:
-        clipper_cfg = {}
-        clipper_cfg_path = Path.home() / ".library-quick-clip.json"
+    clipper_cfg = {}
+    if sys.platform == "darwin":
+        clipper_cfg_path = Path.home() / ".silico.json"
         if clipper_cfg_path.is_file():
             try:
                 loaded = json.loads(clipper_cfg_path.read_text(encoding="utf-8"))
@@ -342,11 +339,27 @@ def main():
                     clipper_cfg = loaded
             except (OSError, ValueError):
                 clipper_cfg = {}
+
+    prefer_native_window = (
+        sys.platform == "darwin"
+        and not args.no_clipper
+        and not args.browser
+        and (args.native or clipper_cfg.get("openMode") == "native")
+    )
+    opened_native_window = False
+
+    if not args.no_open and not prefer_native_window:
+        if sys.platform == "darwin":
+            subprocess.run(["/usr/bin/open", url], check=True)
+        elif not webbrowser.open(url):
+            raise SystemExit(f"Could not open the system browser. DSH printed its login URL in {log}.")
+    if sys.platform == "darwin" and not args.no_clipper:
         auto_launch = clipper_cfg.get("autoLaunchOnWorkspaceStart", True)
-        if auto_launch is not False:
-            canonical_clipper = Path.home() / "Applications" / "LibraryQuickClip.app"
-            checkout_clipper = CHECKOUT / "code/mac-clipper/build/LibraryQuickClip.app"
-            library_clipper = library / "code/mac-clipper/build/LibraryQuickClip.app"
+        if auto_launch is not False or prefer_native_window:
+            system_silico = Path("/Applications/Silico.app")
+            user_silico = Path.home() / "Applications" / "Silico.app"
+            checkout_silico = CHECKOUT / "code/mac-clipper/build/Silico.app"
+            library_silico = library / "code/mac-clipper/build/Silico.app"
             clipper_dir = CHECKOUT / "code/mac-clipper"
             if not clipper_dir.is_dir():
                 clipper_dir = library / "code/mac-clipper"
@@ -355,18 +368,18 @@ def main():
             bridge_state = probe_clipper_bridge(library)
             is_recording = bool(bridge_state and bridge_state.get("recording_state", "idle") != "idle")
 
-            preferred_app = checkout_clipper if linked else canonical_clipper
+            preferred_app = checkout_silico if linked else (system_silico if system_silico.is_dir() else user_silico)
             preferred_fp = read_bundle_source_fingerprint(preferred_app) if preferred_app.is_dir() else ""
             did_rebuild = False
             if (
                 expected_fp
                 and preferred_fp != expected_fp
                 and build_script.is_file()
-                and os.environ.get("LIBRARY_CLIPPER_NO_AUTO_REBUILD") != "1"
+                and os.environ.get("SILICO_CLIPPER_NO_AUTO_REBUILD") != "1"
                 and not is_recording
             ):
                 print(
-                    f"Rebuilding LibraryQuickClip.app ({'worktree build' if linked else '~/Applications'}) to match current mac-clipper sources...",
+                    f"Rebuilding Silico.app ({'worktree build' if linked else '/Applications'}) to match current mac-clipper sources...",
                     flush=True,
                 )
                 build_cmd = ["/bin/bash", str(build_script)] + (["--no-install"] if linked else [])
@@ -380,11 +393,15 @@ def main():
                     print(f"Warning: mac-clipper auto-rebuild skipped ({err}).", file=sys.stderr)
 
             candidates = (
-                (checkout_clipper, canonical_clipper, library_clipper)
+                (checkout_silico, system_silico, user_silico, library_silico)
                 if linked
-                else (canonical_clipper, checkout_clipper, library_clipper)
+                else (system_silico, user_silico, checkout_silico, library_silico)
             )
-            existing_candidates = [p for p in candidates if (p / "Contents/MacOS/LibraryQuickClip").is_file()]
+            def _app_exec(app_bundle):
+                exe = app_bundle / "Contents/MacOS/Silico"
+                return exe if exe.is_file() else None
+
+            existing_candidates = [p for p in candidates if _app_exec(p) is not None]
             clipper_app = None
             if expected_fp:
                 clipper_app = next(
@@ -412,24 +429,43 @@ def main():
                 else:
                     try:
                         ps_out = subprocess.check_output(["/bin/ps", "-axo", "command="], text=True, stderr=subprocess.DEVNULL)
-                        exec_prefix = str(clipper_app / "Contents/MacOS/LibraryQuickClip")
+                        exec_path = _app_exec(clipper_app)
+                        exec_prefix = str(exec_path) if exec_path else str(clipper_app / "Contents/MacOS/Silico")
                         for line in ps_out.splitlines():
                             tokens = line.split()
-                            if exec_prefix in line and f"--port {args.port} " in f"{line} ":
+                            if exec_prefix in line and (
+                                f"--port {args.port} " in f"{line} "
+                                or (args.port == 3081 and "--port" not in tokens)
+                            ):
                                 if not dsh_pid.isdigit() or (
                                     "--dsh-pid" in tokens and f"--dsh-pid {dsh_pid} " in f"{line} "
-                                ):
+                                ) or "--follow-dsh" not in tokens:
                                     already_bound = True
                                     break
                     except OSError:
                         already_bound = False
-                if not already_bound:
+                if already_bound:
+                    if prefer_native_window and not args.no_open and bridge_state and bridge_state.get("supports_live"):
+                        binfo = bridge_state.get("info") or {}
+                        if binfo.get("port") and binfo.get("token"):
+                            st_code, _ = _bridge_http_json(
+                                binfo["port"],
+                                binfo["token"],
+                                "/assistant/action",
+                                method="POST",
+                                payload={"action": "openWorkspace"},
+                            )
+                            opened_native_window = st_code == 200
+                else:
                     follow_dsh = clipper_cfg.get("followDshLifecycle", True) is not False
                     show_dock = clipper_cfg.get("showFloatingDock", True) is not False
                     clip_args = [
                         "/usr/bin/open",
                         "-n",
-                        "-g",
+                    ]
+                    if not (prefer_native_window and not args.no_open):
+                        clip_args.append("-g")
+                    clip_args.extend([
                         "-a",
                         str(clipper_app),
                         "--args",
@@ -441,11 +477,18 @@ def main():
                         str(library),
                         "--follow-dsh" if follow_dsh else "--standalone",
                         "--show-dock" if show_dock else "--hide-dock",
-                    ]
+                    ])
+                    if prefer_native_window and not args.no_open:
+                        clip_args.extend(["--mode", "native", "--open-workspace"])
                     if dsh_pid.isdigit() and follow_dsh:
                         clip_args.extend(["--dsh-pid", dsh_pid])
-                    subprocess.run(clip_args, check=False)
-    print(f"Library Workspace is ready on local port {args.port}.")
+                    res = subprocess.run(clip_args, check=False)
+                    if prefer_native_window and not args.no_open and res.returncode == 0:
+                        opened_native_window = True
+
+    if not args.no_open and prefer_native_window and not opened_native_window:
+        subprocess.run(["/usr/bin/open", url], check=True)
+    print(f"Silico Workspace is ready on local port {args.port}.")
 
 
 if __name__ == "__main__":

@@ -95,9 +95,9 @@ installation remains dependency-free.
 
 The scheduled worker runs once per local day at `05:00`, uses a three-day
 overlap by default, and upserts version-independent paper IDs so repeated
-fetches are idempotent. Set `LIBRARY_DAILY_WINDOW_DAYS=10` (or
-`LIBRARY_ARXIV_LOOKBACK_DAYS=10`) for a ten-day window. Set
-`LIBRARY_ARXIV_LOOKBACK_DAYS=all` and raise `LIBRARY_ARXIV_MAX_PAGES` only for
+fetches are idempotent. Set `SILICO_DAILY_WINDOW_DAYS=10` (or
+`SILICO_ARXIV_LOOKBACK_DAYS=10`) for a ten-day window. Set
+`SILICO_ARXIV_LOOKBACK_DAYS=all` and raise `SILICO_ARXIV_MAX_PAGES` only for
 an explicit historical backfill. Each run downloads, parses, indexes, and
 analyzes collected papers before archiving a date-keyed report. PDF cleanup is
 retention-based and protects papers with active liked, saved, or starred

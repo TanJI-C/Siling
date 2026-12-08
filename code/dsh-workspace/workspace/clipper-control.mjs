@@ -11,12 +11,16 @@ const execFileAsync = promisify(execFile)
 export const DEFAULT_CLIPPER_CONFIG = Object.freeze({
   port: 3081,
   hotkeysEnabled: true,
-  openMode: 'web',
+  openMode: 'native',
   alwaysOnTop: true,
   showFloatingDock: true,
-  followDshLifecycle: true,
-  autoStartWorkspace: false,
+  followDshLifecycle: false,
+  autoStartWorkspace: true,
   autoLaunchOnWorkspaceStart: true,
+  launchAtLogin: false,
+  launchAtLoginSilently: true,
+  stopBackendOnQuit: true,
+  hibernateOnWindowClose: false,
   mailNotificationsEnabled: true,
   doubleTapThresholdMs: 420,
   petEnabled: true,
@@ -27,6 +31,12 @@ export const DEFAULT_CLIPPER_CONFIG = Object.freeze({
 })
 
 const ALLOWED_ACTIONS = new Set([
+  'openWorkspace',
+  'closeWorkspace',
+  'hibernateWorkspace',
+  'openNativeSettings',
+  'restartServices',
+  'stopServices',
   'openPanel',
   'closePanel',
   'openAccessibilitySettings',
@@ -36,6 +46,8 @@ const ALLOWED_ACTIONS = new Set([
   'refreshPets',
   'openPetsFolder',
 ])
+
+const ALLOWED_OPEN_MODES = new Set(['native', 'web', 'panel'])
 
 const ALLOWED_PET_SIZES = new Set(['small', 'medium', 'large'])
 
@@ -173,7 +185,7 @@ export async function readBundleSourceFingerprint(appPath, execFileImpl = execFi
     try {
       const { stdout = '' } = await execFileImpl(
         '/usr/bin/plutil',
-        ['-extract', 'LibrarySourceFingerprint', 'raw', '-o', '-', plistPath],
+        ['-extract', 'SilicoSourceFingerprint', 'raw', '-o', '-', plistPath],
         { timeout: 3000 },
       )
       return String(stdout).trim()
@@ -182,7 +194,7 @@ export async function readBundleSourceFingerprint(appPath, execFileImpl = execFi
     }
   }
   const xml = buf.toString('utf8')
-  const match = xml.match(/<key>LibrarySourceFingerprint<\/key>\s*<string>([^<]*)<\/string>/)
+  const match = xml.match(/<key>SilicoSourceFingerprint<\/key>\s*<string>([^<]*)<\/string>/)
   return match ? match[1].trim() : ''
 }
 
@@ -191,14 +203,31 @@ export function sanitizeClipperPatch(raw = {}) {
   const out = {}
   if (typeof src.showFloatingDock === 'boolean') out.showFloatingDock = src.showFloatingDock
   if (typeof src.hotkeysEnabled === 'boolean') out.hotkeysEnabled = src.hotkeysEnabled
-  if (src.openMode === 'web' || src.openMode === 'panel') out.openMode = src.openMode
+  if (ALLOWED_OPEN_MODES.has(src.openMode)) out.openMode = src.openMode
   if (typeof src.alwaysOnTop === 'boolean') out.alwaysOnTop = src.alwaysOnTop
   if (typeof src.followDshLifecycle === 'boolean') {
     out.followDshLifecycle = src.followDshLifecycle
-    out.autoStartWorkspace = !src.followDshLifecycle
+    if (typeof src.autoStartWorkspace !== 'boolean') {
+      out.autoStartWorkspace = !src.followDshLifecycle
+    }
+  }
+  if (typeof src.autoStartWorkspace === 'boolean') {
+    out.autoStartWorkspace = src.autoStartWorkspace
   }
   if (typeof src.autoLaunchOnWorkspaceStart === 'boolean') {
     out.autoLaunchOnWorkspaceStart = src.autoLaunchOnWorkspaceStart
+  }
+  if (typeof src.launchAtLogin === 'boolean') {
+    out.launchAtLogin = src.launchAtLogin
+  }
+  if (typeof src.launchAtLoginSilently === 'boolean') {
+    out.launchAtLoginSilently = src.launchAtLoginSilently
+  }
+  if (typeof src.stopBackendOnQuit === 'boolean') {
+    out.stopBackendOnQuit = src.stopBackendOnQuit
+  }
+  if (typeof src.hibernateOnWindowClose === 'boolean') {
+    out.hibernateOnWindowClose = src.hibernateOnWindowClose
   }
   if (typeof src.mailNotificationsEnabled === 'boolean') {
     out.mailNotificationsEnabled = src.mailNotificationsEnabled
@@ -229,7 +258,7 @@ export class DesktopAssistantController {
     this.checkoutRoot = resolve(options.checkoutRoot || defaultCheckout)
     this.platform = options.platform || process.platform
     this.homeDir = resolve(options.homeDir || homedir())
-    this.configFile = resolve(options.configFile || join(this.homeDir, '.library-quick-clip.json'))
+    this.configFile = resolve(options.configFile || join(this.homeDir, '.silico.json'))
     this.bridgeFile = resolve(
       options.bridgeFile || join(this.libraryRoot, 'data/runtime/meetings/recorder-bridge.json'),
     )
@@ -272,19 +301,23 @@ export class DesktopAssistantController {
   }
 
   async findAppBundle(expectedFingerprint = '') {
+    const isRealHome = this.homeDir === resolve(homedir())
+    const systemSilico = isRealHome ? ['/Applications/Silico.app'] : []
     const candidates = this.isLinkedWorktree
       ? [
-          join(this.checkoutRoot, 'code/mac-clipper/build/LibraryQuickClip.app'),
-          join(this.homeDir, 'Applications/LibraryQuickClip.app'),
-          join(this.libraryRoot, 'code/mac-clipper/build/LibraryQuickClip.app'),
+          join(this.checkoutRoot, 'code/mac-clipper/build/Silico.app'),
+          ...systemSilico,
+          join(this.homeDir, 'Applications/Silico.app'),
+          join(this.libraryRoot, 'code/mac-clipper/build/Silico.app'),
         ]
       : [
-          join(this.homeDir, 'Applications/LibraryQuickClip.app'),
-          join(this.checkoutRoot, 'code/mac-clipper/build/LibraryQuickClip.app'),
+          ...systemSilico,
+          join(this.homeDir, 'Applications/Silico.app'),
+          join(this.checkoutRoot, 'code/mac-clipper/build/Silico.app'),
         ]
     const existing = []
     for (const candidate of candidates) {
-      if (await pathExists(join(candidate, 'Contents/MacOS/LibraryQuickClip'))) {
+      if (await pathExists(join(candidate, 'Contents/MacOS/Silico'))) {
         existing.push(candidate)
       }
     }
@@ -323,14 +356,20 @@ export class DesktopAssistantController {
       ...raw,
       workspaceCheckout: this.normalizeWorkspaceCheckout(raw.workspaceCheckout),
       port: Number(raw.port) > 0 ? Number(raw.port) : defaults.port,
-      openMode: raw.openMode === 'panel' ? 'panel' : 'web',
+      openMode: ALLOWED_OPEN_MODES.has(raw.openMode) ? raw.openMode : 'native',
       showFloatingDock: typeof raw.showFloatingDock === 'boolean' ? raw.showFloatingDock : true,
       hotkeysEnabled: typeof raw.hotkeysEnabled === 'boolean' ? raw.hotkeysEnabled : true,
       alwaysOnTop: typeof raw.alwaysOnTop === 'boolean' ? raw.alwaysOnTop : true,
-      followDshLifecycle: typeof raw.followDshLifecycle === 'boolean' ? raw.followDshLifecycle : true,
-      autoStartWorkspace: typeof raw.autoStartWorkspace === 'boolean' ? raw.autoStartWorkspace : false,
+      followDshLifecycle: typeof raw.followDshLifecycle === 'boolean' ? raw.followDshLifecycle : false,
+      autoStartWorkspace: typeof raw.autoStartWorkspace === 'boolean' ? raw.autoStartWorkspace : true,
       autoLaunchOnWorkspaceStart:
         typeof raw.autoLaunchOnWorkspaceStart === 'boolean' ? raw.autoLaunchOnWorkspaceStart : true,
+      launchAtLogin: typeof raw.launchAtLogin === 'boolean' ? raw.launchAtLogin : false,
+      launchAtLoginSilently:
+        typeof raw.launchAtLoginSilently === 'boolean' ? raw.launchAtLoginSilently : true,
+      stopBackendOnQuit: typeof raw.stopBackendOnQuit === 'boolean' ? raw.stopBackendOnQuit : true,
+      hibernateOnWindowClose:
+        typeof raw.hibernateOnWindowClose === 'boolean' ? raw.hibernateOnWindowClose : false,
       mailNotificationsEnabled:
         typeof raw.mailNotificationsEnabled === 'boolean' ? raw.mailNotificationsEnabled : true,
       doubleTapThresholdMs: Number(raw.doubleTapThresholdMs) > 0 ? Number(raw.doubleTapThresholdMs) : 420,
@@ -463,7 +502,7 @@ export class DesktopAssistantController {
           ? live.hotkeysEnabled
           : saved.hotkeysEnabled,
       openMode:
-        bridge.supportsLiveControl && (live?.openMode === 'web' || live?.openMode === 'panel')
+        bridge.supportsLiveControl && ALLOWED_OPEN_MODES.has(live?.openMode)
           ? live.openMode
           : saved.openMode,
       alwaysOnTop:
@@ -474,10 +513,30 @@ export class DesktopAssistantController {
         bridge.supportsLiveControl && typeof live?.followDshLifecycle === 'boolean'
           ? live.followDshLifecycle
           : saved.followDshLifecycle,
+      autoStartWorkspace:
+        bridge.supportsLiveControl && typeof live?.autoStartWorkspace === 'boolean'
+          ? live.autoStartWorkspace
+          : saved.autoStartWorkspace,
       autoLaunchOnWorkspaceStart:
         bridge.supportsLiveControl && typeof live?.autoLaunchOnWorkspaceStart === 'boolean'
           ? live.autoLaunchOnWorkspaceStart
           : saved.autoLaunchOnWorkspaceStart,
+      launchAtLogin:
+        bridge.supportsLiveControl && typeof live?.launchAtLogin === 'boolean'
+          ? live.launchAtLogin
+          : saved.launchAtLogin,
+      launchAtLoginSilently:
+        bridge.supportsLiveControl && typeof live?.launchAtLoginSilently === 'boolean'
+          ? live.launchAtLoginSilently
+          : saved.launchAtLoginSilently,
+      stopBackendOnQuit:
+        bridge.supportsLiveControl && typeof live?.stopBackendOnQuit === 'boolean'
+          ? live.stopBackendOnQuit
+          : saved.stopBackendOnQuit,
+      hibernateOnWindowClose:
+        bridge.supportsLiveControl && typeof live?.hibernateOnWindowClose === 'boolean'
+          ? live.hibernateOnWindowClose
+          : saved.hibernateOnWindowClose,
       mailNotificationsEnabled:
         bridge.supportsLiveControl && typeof live?.mailNotificationsEnabled === 'boolean'
           ? live.mailNotificationsEnabled
@@ -508,7 +567,7 @@ export class DesktopAssistantController {
       Array.isArray(live?.availablePets) && live.availablePets.length > 0
         ? live.availablePets
         : await discoverLocalPets([
-            { dir: join(this.homeDir, '.library-pets'), source: 'userLibrary' },
+            { dir: join(this.homeDir, '.silico-pets'), source: 'userLibrary' },
             { dir: join(this.homeDir, '.codex/pets'), source: 'codex' },
             ...(appPath ? [{ dir: join(appPath, 'Contents/Resources/pets'), source: 'bundled' }] : []),
             ...(clipperDir ? [{ dir: join(clipperDir, 'Resources/pets'), source: 'bundled' }] : []),
@@ -543,6 +602,7 @@ export class DesktopAssistantController {
           : Boolean(saved.showFloatingDock)
         : false,
       panelVisible: Boolean(live?.panelVisible),
+      workspaceWindowVisible: Boolean(live?.workspaceWindowVisible),
       accessibilityTrusted:
         typeof live?.accessibilityTrusted === 'boolean' ? live.accessibilityTrusted : null,
       hotkeyStatus: typeof live?.hotkeyStatus === 'string' ? live.hotkeyStatus : '',
@@ -593,7 +653,7 @@ export class DesktopAssistantController {
       appPath = await this.findAppBundle(sourceFingerprint)
     }
     if (!appPath) {
-      throw new Error('尚未检测到已构建的 LibraryQuickClip.app，请先点击「一键构建并启动」')
+      throw new Error('尚未检测到已构建的 Silico.app，请先点击「一键构建并启动」')
     }
 
     const args = [
@@ -670,7 +730,7 @@ export class DesktopAssistantController {
       const st = await this.status()
       return {
         ...st,
-        notice: '已开启悬浮栏偏好；尚未检测到 LibraryQuickClip.app，请点击「一键构建并启动」',
+        notice: '已开启悬浮栏偏好；尚未检测到 Silico.app，请点击「一键构建并启动」',
       }
     }
 
@@ -718,7 +778,7 @@ export class DesktopAssistantController {
       return this.status()
     }
     if (action === 'openPetsFolder' && (!current.running || !current.supportsLiveControl)) {
-      const petsDir = join(this.homeDir, '.library-pets')
+      const petsDir = join(this.homeDir, '.silico-pets')
       await mkdir(petsDir, { recursive: true })
       await this.execFileImpl('/usr/bin/open', [petsDir], { timeout: 5000 })
       return this.status()
@@ -727,7 +787,7 @@ export class DesktopAssistantController {
       return this.status()
     }
 
-    if (action === 'openPanel' && !current.running) {
+    if ((action === 'openPanel' || action === 'openWorkspace' || action === 'openNativeSettings') && !current.running) {
       await this.start()
       current = await this.probeBridge()
     }
@@ -754,7 +814,7 @@ export class DesktopAssistantController {
 
   async build(options = {}) {
     if (this.platform !== 'darwin') {
-      throw new Error('构建 LibraryQuickClip.app 仅支持 macOS')
+      throw new Error('构建 Silico.app 仅支持 macOS')
     }
     const buildScript = await this.findBuildScript()
     if (!buildScript) {
@@ -795,7 +855,7 @@ export function registerClipperControl(ctx, papers, options = {}) {
   const controller = new DesktopAssistantController(papers.root, options)
 
   ctx.connection.fetch.register({
-    path: '/api/library.clipper',
+    path: '/api/silico.clipper',
     methods: ['POST'],
     requestBody: 'buffered',
     async fetch(request) {

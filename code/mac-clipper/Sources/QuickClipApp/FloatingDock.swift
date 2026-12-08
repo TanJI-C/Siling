@@ -498,9 +498,9 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         let onHideDock: () -> Void
     }
 
-    private static let originDefaultsKey = "LibraryQuickClip.dockOrigin"
-    private static let anchorDefaultsKey = "LibraryQuickClip.petAnchor"
-    private static let collapsedDefaultsKey = "LibraryQuickClip.dockCollapsed"
+    private static let originDefaultsKey = "Silico.dockOrigin"
+    private static let anchorDefaultsKey = "Silico.petAnchor"
+    private static let collapsedDefaultsKey = "Silico.dockCollapsed"
 
     private let panel: DockPanel
     private let containerView: DropContainerView
@@ -1043,7 +1043,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             title: "",
             symbol: "waveform",
             symbolSize: 11.5,
-            tooltip: "打开 Library 工作台「会议语音」页",
+            tooltip: "打开 Silico 工作台「会议语音」页",
             style: .ghost,
             height: 26,
             horizontalPadding: 6
@@ -1096,7 +1096,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             title: "工作台",
             symbol: "arrow.up.right.square",
             symbolSize: 11,
-            tooltip: "打开 Library 工作台「随手剪藏」页（⌥X）",
+            tooltip: "打开 Silico 工作台「随手剪藏」页（⌥X）",
             style: .ghost,
             height: 26,
             horizontalPadding: 7
@@ -2384,7 +2384,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         reactRoot.submenu = reactMenu
         menu.addItem(reactRoot)
 
-        // Pet switcher submenu (supports built-in + ~/.library-pets + ~/.codex/pets)
+        // Pet switcher submenu (supports built-in + ~/.silico-pets + ~/.codex/pets)
         let petsMenu = NSMenu(title: "切换宠物")
         for pkg in petCatalog {
             let suffix = pkg.source == .codex ? "（Codex）" : (pkg.source == .userLibrary ? "（自定义）" : "")
@@ -2395,7 +2395,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             petsMenu.addItem(it)
         }
         petsMenu.addItem(.separator())
-        let openFolderItem = NSMenuItem(title: "打开自定义宠物目录（~/.library-pets）…", action: #selector(openCustomPetsFolderMenuAction), keyEquivalent: "")
+        let openFolderItem = NSMenuItem(title: "打开自定义宠物目录（~/.silico-pets）…", action: #selector(openCustomPetsFolderMenuAction), keyEquivalent: "")
         openFolderItem.target = self
         petsMenu.addItem(openFolderItem)
         let petsRoot = NSMenuItem(title: "切换宠物", action: nil, keyEquivalent: "")

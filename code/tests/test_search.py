@@ -59,7 +59,7 @@ def parsed_document(paper_id: str, chunks: list[DocumentChunk]) -> ParsedDocumen
 class SearchTests(unittest.TestCase):
     def setUp(self) -> None:
         self.directory = tempfile.TemporaryDirectory()
-        self.store = SQLiteStore(Path(self.directory.name) / "library.db")
+        self.store = SQLiteStore(Path(self.directory.name) / "silico.db")
         self.store.add_paper(
             PaperRecord(
                 paper_id="arxiv:1",

@@ -210,7 +210,7 @@ def daily_chat_payload():
 class StructuredAnalysisTests(unittest.TestCase):
     def setUp(self) -> None:
         self.directory = tempfile.TemporaryDirectory()
-        self.store = SQLiteStore(Path(self.directory.name) / "library.db")
+        self.store = SQLiteStore(Path(self.directory.name) / "silico.db")
         self.store.add_paper(
             PaperRecord(
                 paper_id="p1",

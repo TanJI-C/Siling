@@ -1,7 +1,7 @@
 import React, { useRef, useState } from 'react'
 
 const margin = 8
-const storageKey = 'library.chatFloatRect'
+const storageKey = 'silico.chatFloatRect'
 const clamp = (value, min, max) => Math.max(min, Math.min(value, max))
 const arrows = { ArrowLeft: [-16, 0], ArrowRight: [16, 0], ArrowUp: [0, -16], ArrowDown: [0, 16] }
 
@@ -26,7 +26,7 @@ export function useChatWindow(defaultOpen, defaultMode = 'floating') {
   const mode = userMode ?? defaultMode
   const restoreMode = useRef(sharedRestoreMode)
   const [width, setWidth] = useState(() =>
-    clamp(Number(localStorage.getItem('library.chatWidth')) || 480, 280, 960),
+    clamp(Number(localStorage.getItem('silico.chatWidth')) || 480, 280, 960),
   )
 
   function setOpen(next) {
@@ -40,7 +40,7 @@ export function useChatWindow(defaultOpen, defaultMode = 'floating') {
   function resizeSidebar(value) {
     const next = clamp(Math.round(value), 280, 960)
     setWidth(next)
-    localStorage.setItem('library.chatWidth', String(next))
+    localStorage.setItem('silico.chatWidth', String(next))
   }
   function maximize() {
     if (mode === 'maximized') {
