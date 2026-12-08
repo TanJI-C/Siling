@@ -24,7 +24,7 @@ export function queueCommand(root, input) {
   })
 }
 
-const taskKind = (id) => /^silico-(add|organize)-[a-f0-9-]{36}$/.exec(id)?.[1]
+const taskKind = (id) => /^siling-(add|organize)-[a-f0-9-]{36}$/.exec(id)?.[1]
 const WRITE_ACTIONS = new Set(['add', 'organize'])
 
 function materials(ctx, session) {
@@ -62,7 +62,7 @@ function inputFile(root, value, { files, texts }) {
 
 export function registerQueue(ctx, papers, belongs, prompts) {
   ctx.connection.fetch.register({
-    path: '/api/silico.queue-file',
+    path: '/api/siling.queue-file',
     methods: ['GET'],
     requestBody: 'buffered',
     async fetch(request) {
@@ -91,7 +91,7 @@ export function registerQueue(ctx, papers, belongs, prompts) {
     },
   })
   ctx.systemPrompt.context({
-    name: 'silico:reading-intake',
+    name: 'siling:reading-intake',
     order: 127,
     required: true,
     interpolate: false,

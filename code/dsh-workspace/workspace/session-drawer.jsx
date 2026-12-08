@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 
-export const PAPER_SESSION_RE = /^silico-paper-([a-f0-9]{24})(?:-([a-f0-9-]{36}))?$/
+export const PAPER_SESSION_RE = /^siling-paper-([a-f0-9]{24})(?:-([a-f0-9-]{36}))?$/
 
 const KIND_META = {
   paper: { workspace: 'library', label: '论文', titleFallback: '论文讨论' },
@@ -30,7 +30,7 @@ export function classifyLibrarySession(id) {
       ...KIND_META.paper,
     }
   }
-  const pg = /^silico-personal-general-([a-f0-9-]{36})$/.exec(id)
+  const pg = /^siling-personal-general-([a-f0-9-]{36})$/.exec(id)
   if (pg) {
     return {
       kind: 'personal-general',
@@ -38,7 +38,7 @@ export function classifyLibrarySession(id) {
     }
   }
   const m =
-    /^silico-(catalog|general|journal|notes|news|clip|meeting|survey|personal|search|add|organize)-([a-f0-9-]{36})$/.exec(id)
+    /^siling-(catalog|general|journal|notes|news|clip|meeting|survey|personal|search|add|organize)-([a-f0-9-]{36})$/.exec(id)
   if (!m) return null
   return {
     kind: m[1],
@@ -397,7 +397,7 @@ export function SessionDrawer({
                   (item.isActive ? ' is-active' : '') +
                   (item.archived ? ' is-archived' : '')
                 }
-                data-silico-session-item={item.id}
+                data-siling-session-item={item.id}
               >
                 {editingId === item.id ? (
                   <form

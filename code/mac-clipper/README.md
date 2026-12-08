@@ -1,9 +1,9 @@
-# Silico（macOS 原生独立桌面应用：融合标题栏主窗口 + 偏好设置 + Codex 桌宠 + 会议双轨录音 + 随手剪藏 + 随心聊）
+# Siling（macOS 原生独立桌面应用：融合标题栏主窗口 + 偏好设置 + Codex 桌宠 + 会议双轨录音 + 随手剪藏 + 随心聊）
 
-原生 Swift macOS 桌面应用（`/Applications/Silico.app`，无 Electron，底层使用系统原生 WebKit），自带本地环境加载、后端服务托管、开机自启与偏好设置窗口，可直接从「应用程序 / Spotlight / 程序坞」双击独立使用：
+原生 Swift macOS 桌面应用（`/Applications/Siling.app`，无 Electron，底层使用系统原生 WebKit），自带本地环境加载、后端服务托管、开机自启与偏好设置窗口，可直接从「应用程序 / Spotlight / 程序坞」双击独立使用：
 
 0. **独立 Mac 桌面应用体验（系统 `WKWebView` + 融合标题栏 + `⌘,` 原生偏好设置）**：
-   - **单一独立 App（`/Applications/Silico.app`）**：双击即自动拉起本地 `Library API (8787)` 与已做 90% 内存优化的轻量 `DSH Host (3081)`，无需终端或外部启动脚本；支持在应用内 `⌘,`（或状态栏 → `偏好设置…` / 工作台 `⚙ 设置`）直接配置**登录 macOS 自动启动**（写入 `~/Library/LaunchAgents/com.silico.app.plist`）、**开机静默后台运行**、**启动自动拉起本地后端**、**`⌘Q` 退出时一并停止本地后端**、**`⌘W` 关窗休眠释放 WebKit 内存**以及一键重启/停止后端与查看日志；
+   - **单一独立 App（`/Applications/Siling.app`）**：双击即自动拉起本地 `Library API (8787)` 与已做 90% 内存优化的轻量 `DSH Host (3081)`，无需终端或外部启动脚本；支持在应用内 `⌘,`（或状态栏 → `偏好设置…` / 工作台 `⚙ 设置`）直接配置**登录 macOS 自动启动**（写入 `~/Library/LaunchAgents/com.siling.app.plist`）、**开机静默后台运行**、**启动自动拉起本地后端**、**`⌘Q` 退出时一并停止本地后端**、**`⌘W` 关窗休眠释放 WebKit 内存**以及一键重启/停止后端与查看日志；
    - **融合 44px 顶部标题栏**：macOS 红/黄/绿交通灯与 `Agent 工作台 / Library / 个人管家 / 邮件` 合并为一行，支持空白处拖动窗口、双击缩放与全屏自动收起留白；
    - 支持原生 Dock 图标、⌘Tab 独立切换、标准 macOS 顶部菜单栏与完整编辑快捷键（`⌘C/V/X/A/Z`、`⌘,` 偏好设置、`⌘1–4` 瞬切四大工作区、`⌘R` 刷新、`⌘+`/`⌘-`/`⌘0` 缩放、`⌘W` 隐藏/休眠、`⌥⌘W` 手动休眠释放 WebKit 内存、`⇧⌘B` 一键在默认浏览器打开当前页、`⌃⌘F` 原生全屏）；
    - 完整实现原生 WebKit 代理：`window.alert/confirm/prompt` 原生弹窗、`<input type="file">` 原生 `NSOpenPanel` 上传、`WKDownloadDelegate` 附件自动下载到 `~/Downloads`、外链交由默认浏览器打开、持久化 `WKWebsiteDataStore.default()` 与 `isInspectable = true`（支持 Safari Web Inspector 调试）。
@@ -13,7 +13,7 @@
      - 透明无边框悬浮在桌面上（非角色区域鼠标穿透，不误挡下方应用点击），脚下带柔和地面接触阴影，支持小巧 / 标准（Retina 1:1）/ 较大三档尺寸；
      - **16 方向视线跟踪（Rows 9–10）**：待机时眼睛与头部按 Codex V2 顺时针 16 方向平滑跟随鼠标，进入中心死区或鼠标静止后自然回到呼吸眨眼待机循环；
      - **实时联动 Agent 工作台与本地事件**：Agent 执行中（`running`）、等待审批/输入（`waiting`）、任务完成待查看（`review`）、任务出错（`failed`）时通过 `POST /agent/status` 实时切换动画并弹出可点击状态气泡直达对应会话；拖动窗口左右移动时播放奔跑动画（`running-left` / `running-right`），拖入文件悬停呈期待态、松手剪藏成功开心跳起（`jumping`），唤起/问候挥手（`waving`）；
-     - **自定义宠物扩展（兼容 Codex Pets）**：自动扫描 `~/.silico-pets/<pet>/pet.json`、`~/.codex/pets/<pet>/pet.json` 及内置资源目录，支持标准 Codex V1（8×9）与 V2（8×11）`pet.json` + PNG/WebP 精灵表；右键宠物或在 Web 设置中可一键切换宠物、尺寸、视线跟随、桌面自由巡逻或切回极简玻璃胶囊模式。
+     - **自定义宠物扩展（兼容 Codex Pets）**：自动扫描 `~/.siling-pets/<pet>/pet.json`、`~/.codex/pets/<pet>/pet.json` 及内置资源目录，支持标准 Codex V1（8×9）与 V2（8×11）`pet.json` + PNG/WebP 精灵表；右键宠物或在 Web 设置中可一键切换宠物、尺寸、视线跟随、桌面自由巡逻或切回极简玻璃胶囊模式。
    - **磨砂玻璃悬浮栏交互**：收起态仅保留干净的透明桌面伙伴，鼠标悬停在角色附近自动浮现轻量快捷微栏（`✦ 随心聊` / `✂` / `📋` / `●` / `✉` / `⋯`），短按宠物即可展开/收起完整重设计后的磨砂玻璃工具栏。
    - **会议双轨录音**：一键开始/暂停/停止录音，支持切换 `双轨（系统+麦克风）` / `仅麦` / `仅系统`；实时显示计时器与双轨声学电平，并支持点击 **「⚑ 标记」** 在悬浮栏下方展开轻量输入条随手记录带时间戳的会议要点（回车提交后自动归还焦点给当前会议软件）。
    - **片段划取（随手剪藏）**：直接集成在悬浮栏右侧，点击 **「✂ 划词」**（不抢焦点静默收集当前最前窗口的选中片段）或 **「📋 剪贴板」**（零权限直接收集当前剪贴板），以及一键跳回 Web 工作台的「会议语音」或「随手剪藏」页。
@@ -28,7 +28,7 @@
 
 ## 进程生命周期与 Web 一站式控制
 
-- **Web 端一站式控制**：在任意工作区（`Agent 工作台` / `Library` / `个人管家` / `邮件`）点击顶部导航栏最右侧的 **⚙ 设置**，即可在 **「外观与偏好」** 快捷开关桌面悬浮栏，或在 **「桌面悬浮助手」** 页一站式完成启动/退出、悬浮栏热显隐、随工作台自动拉起、全局快捷键、`⌥X` 唤出方式、独立浮窗置顶、权限设置跳转以及一键重新构建重启（经本地认证回环接口 `/api/silico.clipper` ↔ `RecorderBridgeServer` `/assistant/*` 与 `~/.silico.json` 双向同步）。
+- **Web 端一站式控制**：在任意工作区（`Agent 工作台` / `Library` / `个人管家` / `邮件`）点击顶部导航栏最右侧的 **⚙ 设置**，即可在 **「外观与偏好」** 快捷开关桌面悬浮栏，或在 **「桌面悬浮助手」** 页一站式完成启动/退出、悬浮栏热显隐、随工作台自动拉起、全局快捷键、`⌥X` 唤出方式、独立浮窗置顶、权限设置跳转以及一键重新构建重启（经本地认证回环接口 `/api/siling.clipper` ↔ `RecorderBridgeServer` `/assistant/*` 与 `~/.siling.json` 双向同步）。
 - **默认跟随 DeepSeek Harness 生命周期**：由 `code/dsh-workspace/launch.py` 自动在后台拉起并绑定对应的 `dsh` PID 与端口（若在 Web 设置中关闭了「随工作台启动自动拉起桌面悬浮助手」，`launch.py` 会自动跳过）；**关闭 DeepSeek Harness 后自动退出**（若正在会议录音中则保护不中断，停录后再跟随退出）。
 - 传 `python3 launch.py --no-clipper` 可临时跳过拉起。
 - 菜单栏同样可随时勾选「显示桌面悬浮栏」或「跟随 DeepSeek Harness 退出」，与 Web 设置实时互通。
@@ -41,7 +41,7 @@ cd code/mac-clipper
 ./build_app.sh
 ```
 
-`./build_app.sh` 会自动将应用安装到 **`/Applications/Silico.app`**（若 `/Applications` 不可写则回退至 `~/Applications/Silico.app`），并在 `Info.plist` 写入解析好的 `SilicoPythonExecutable` 与 `SilicoSourceFingerprint` 源码指纹。`launch.py` 与工作台设置会自动比对源码指纹：当 `code/mac-clipper` 源码有更新且未处于会议录音中时可一键重新构建替换。
+`./build_app.sh` 会自动将应用安装到 **`/Applications/Siling.app`**（若 `/Applications` 不可写则回退至 `~/Applications/Siling.app`），并在 `Info.plist` 写入解析好的 `SilingPythonExecutable` 与 `SilingSourceFingerprint` 源码指纹。`launch.py` 与工作台设置会自动比对源码指纹：当 `code/mac-clipper` 源码有更新且未处于会议录音中时可一键重新构建替换。
 
 ## 权限说明
 
@@ -50,7 +50,7 @@ cd code/mac-clipper
 3. **辅助功能（Accessibility，可选）**：用于一键「划词」静默抓取当前窗口选区；不授权时仍可使用零权限的「剪贴板」按钮（`⌥V`）与会议录音全部功能。
    - **为什么重新编译后明明勾着却依然弹窗？** 若本机没有代码签名证书，macOS 会使用临时签名（ad-hoc `CDHash`）；每次重新编译都会改变 `CDHash`，而系统设置里直接开关已有条目**不会刷新旧签名缓存**。
    - **修复方式**：
-     - `./build_app.sh` 在检测到 ad-hoc `CDHash` 变化时会自动执行 `tccutil reset Accessibility com.silico.app` 清理失效记录；
+     - `./build_app.sh` 在检测到 ad-hoc `CDHash` 变化时会自动执行 `tccutil reset Accessibility com.siling.app` 清理失效记录；
      - 应用菜单栏与偏好设置中均内置了 **「重置旧签名缓存」** 一键入口；
-     - 如希望今后每次重新编译都自动保留权限而无需重新勾选，可在「钥匙串访问 → 证书助理 → 创建证书」中创建一个名为 `Silico Local` 的自签名「代码签名」证书，`./build_app.sh` 会自动识别并使用它（也可通过环境变量 `SILICO_CODESIGN_IDENTITY` 指定）。
+     - 如希望今后每次重新编译都自动保留权限而无需重新勾选，可在「钥匙串访问 → 证书助理 → 创建证书」中创建一个名为 `Siling Local` 的自签名「代码签名」证书，`./build_app.sh` 会自动识别并使用它（也可通过环境变量 `SILING_CODESIGN_IDENTITY` 指定）。
 4. **自动化（可选）**：允许后可自动复用 Chrome / Arc / Safari / Edge 中已打开的工作台标签页，拒绝时降级为直接打开默认浏览器。

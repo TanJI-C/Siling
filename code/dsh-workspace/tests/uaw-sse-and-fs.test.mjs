@@ -6,15 +6,30 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  execWorkspaceCommand,
   getGitCommitDetail,
   getGitFileDiff,
+  gitCheckoutBranch,
+  gitCommitStaged,
+  gitDiscardFiles,
+  gitStageFiles,
+  gitUnstageFiles,
+  grepWorkspaceFiles,
   inspectGitWorkspace,
   listWorkspaceDirs,
+  listWorkspaceEntries,
   readFilePreview,
   readUploadedAsset,
   saveUploadedAttachment,
   searchWorkspaceFiles,
 } from '../agent-hub/workspace-fs.mjs'
+import {
+  extractSessionArtifacts,
+  extractSessionCommands,
+  extractSessionPlan,
+  formatReviewCommentPrompt,
+  formatTerminalQuotePrompt,
+} from '../workspace/uaw-inspector-helpers.mjs'
 import { shellQuote } from '../agent-hub/jsonrpc.mjs'
 import { parseFileLocation } from '../workspace/uaw-api.mjs'
 
@@ -555,4 +570,190 @@ test('searchWorkspaceFiles, readFilePreview, and attachment upload/read round-tr
   } finally {
     await rm(temp, { recursive: true, force: true })
   }
+})
+
+test('git lifecycle mutations (stage, unstage, discard, commit, checkout) operate safely within repo root', async () => {
+  const repo = await mkdtemp(join(tmpdir(), 'uaw-git-mut-'))
+  const git = (args) =>
+    execFileSync('git', args, {
+      cwd: repo,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'UAW Tester',
+        GIT_AUTHOR_EMAIL: 'tester@example.com',
+        GIT_COMMITTER_NAME: 'UAW Tester',
+        GIT_COMMITTER_EMAIL: 'tester@example.com',
+      },
+    }).trim()
+
+  try {
+    git(['init', '-b', 'main'])
+    await writeFile(join(repo, 'app.js'), 'const v = 1\n')
+    git(['add', 'app.js'])
+    git(['commit', '-m', 'chore: init'])
+
+    git(['checkout', '-b', 'feat/review'])
+    await writeFile(join(repo, 'app.js'), 'const v = 2\n')
+    await writeFile(join(repo, 'scratch.txt'), 'temp\n')
+
+    // Stage single file -> verify -> unstage -> re-stage -> commit
+    await gitStageFiles({ cwd: repo, paths: ['app.js'] })
+    let info = await inspectGitWorkspace(repo)
+    assert.ok(info.stagedFiles.some((f) => f.path === 'app.js'))
+
+    await gitUnstageFiles({ cwd: repo, paths: ['app.js'] })
+    info = await inspectGitWorkspace(repo)
+    assert.ok(!info.stagedFiles.some((f) => f.path === 'app.js'))
+    assert.ok(info.unstagedFiles.some((f) => f.path === 'app.js'))
+
+    // Discard tracked modification
+    await gitDiscardFiles({ cwd: repo, paths: ['app.js'], untracked: false })
+    info = await inspectGitWorkspace(repo)
+    assert.equal(info.unstagedFiles.length, 0)
+
+    // Safety: refuse to delete a tracked file when untracked:true is passed, and refuse path traversal
+    await assert.rejects(() => gitDiscardFiles({ cwd: repo, paths: ['app.js'], untracked: true }))
+    await assert.rejects(() => gitDiscardFiles({ cwd: repo, paths: ['../outside.txt'], untracked: true }))
+
+    // Delete verified untracked file safely
+    await gitDiscardFiles({ cwd: repo, paths: ['scratch.txt'], untracked: true })
+    info = await inspectGitWorkspace(repo)
+    assert.equal(info.untrackedFiles.length, 0)
+
+    // Stage + Commit
+    await writeFile(join(repo, 'app.js'), 'const v = 3\n')
+    await gitStageFiles({ cwd: repo, all: true })
+    const committed = await gitCommitStaged({ cwd: repo, message: 'feat: bump v to 3' })
+    assert.equal(committed.ok, true)
+    assert.equal(committed.subject, 'feat: bump v to 3')
+    assert.ok(committed.hash.length >= 7)
+
+    // Safe branch checkout + invalid ref rejection
+    const switched = await gitCheckoutBranch({ cwd: repo, branch: 'main' })
+    assert.equal(switched.branch, 'main')
+    info = await inspectGitWorkspace(repo)
+    assert.equal(info.branch, 'main')
+    await assert.rejects(() => gitCheckoutBranch({ cwd: repo, branch: '--force' }))
+    await assert.rejects(() => gitCheckoutBranch({ cwd: repo, branch: 'main;rm -rf /' }))
+  } finally {
+    await rm(repo, { recursive: true, force: true })
+  }
+})
+
+test('listWorkspaceEntries, grepWorkspaceFiles, and execWorkspaceCommand support tree, grep, and terminal', async () => {
+  const temp = await mkdtemp(join(tmpdir(), 'uaw-insp-v3-'))
+  try {
+    await mkdir(join(temp, 'src'), { recursive: true })
+    await mkdir(join(temp, 'node_modules', 'pkg'), { recursive: true })
+    await writeFile(join(temp, 'README.md'), '# Siling Inspector\nHello World\n')
+    await writeFile(join(temp, 'src', 'index.js'), 'export const MAGIC_TOKEN = "siling-v3"\n')
+    await writeFile(join(temp, 'node_modules', 'pkg', 'ignored.js'), 'MAGIC_TOKEN\n')
+
+    const entries = await listWorkspaceEntries(temp)
+    assert.deepEqual(
+      entries.dirs.map((d) => d.name),
+      ['src'],
+    )
+    assert.deepEqual(
+      entries.files.map((f) => f.name),
+      ['README.md'],
+    )
+    assert.equal(entries.files[0].language, 'markdown')
+
+    const grepRes = await grepWorkspaceFiles({ cwd: temp, query: 'MAGIC_TOKEN', caseSensitive: true })
+    assert.equal(grepRes.matches.length, 1)
+    assert.equal(grepRes.matches[0].path, 'src/index.js')
+    assert.equal(grepRes.matches[0].line, 1)
+
+    const cdRes = await execWorkspaceCommand({ command: 'cd src', cwd: temp })
+    assert.equal(cdRes.exitCode, 0)
+    assert.equal(cdRes.nextCwd, resolve(join(temp, 'src')))
+
+    const echoRes = await execWorkspaceCommand({ command: 'echo hello-terminal', cwd: cdRes.nextCwd })
+    assert.equal(echoRes.exitCode, 0)
+    assert.match(echoRes.stdout, /hello-terminal/)
+  } finally {
+    await rm(temp, { recursive: true, force: true })
+  }
+})
+
+test('uaw-inspector-helpers extract commands, plans, artifacts, and format review/terminal prompts', () => {
+  const session = {
+    turns: [
+      {
+        items: [
+          {
+            id: 'p1',
+            type: 'plan',
+            title: 'Inspector Upgrade',
+            steps: [
+              { title: 'Add RPCs', status: 'completed' },
+              { title: 'Build UI', status: 'in_progress' },
+              { title: 'Run tests', status: 'pending' },
+            ],
+          },
+          {
+            id: 'c1',
+            type: 'command_execution',
+            command: 'npm test',
+            cwd: '/repo',
+            status: 'failed',
+            exitCode: 1,
+            output: 'Error: boom',
+            durationMs: 420,
+          },
+          {
+            id: 'f1',
+            type: 'file_change',
+            changes: [
+              { path: '/repo/docs/SPEC.md', kind: 'add', additions: 40, deletions: 0 },
+              { path: '/repo/src/app.js', kind: 'modify', additions: 5, deletions: 2 },
+            ],
+          },
+          {
+            id: 'i1',
+            type: 'image_output',
+            path: '/repo/out/chart.png',
+            caption: 'Result chart',
+          },
+        ],
+      },
+    ],
+  }
+
+  const cmds = extractSessionCommands(session)
+  assert.equal(cmds.length, 1)
+  assert.equal(cmds[0].failed, true)
+  assert.equal(cmds[0].exitCode, 1)
+
+  const plan = extractSessionPlan(session)
+  assert.equal(plan.completed, 1)
+  assert.equal(plan.inProgress, 1)
+  assert.equal(plan.total, 3)
+
+  const arts = extractSessionArtifacts(session, '/repo', '/repo')
+  assert.equal(arts.length, 3)
+  assert.equal(arts[0].category, 'image')
+  assert.equal(arts[1].category, 'doc')
+  assert.equal(arts[1].isMarkdown, true)
+  assert.equal(arts[2].category, 'code')
+
+  const reviewText = formatReviewCommentPrompt({
+    filePath: 'src/app.js',
+    line: 12,
+    comment: '请补充边界检查',
+  })
+  assert.match(reviewText, /src\/app\.js:12/)
+  assert.match(reviewText, /请补充边界检查/)
+
+  const termText = formatTerminalQuotePrompt({
+    command: 'npm test',
+    cwd: '/repo',
+    exitCode: 1,
+    output: 'AssertionError',
+  })
+  assert.match(termText, /\$ npm test/)
+  assert.match(termText, /exit 1/)
+  assert.match(termText, /AssertionError/)
 })

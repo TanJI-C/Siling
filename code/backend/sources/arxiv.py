@@ -165,17 +165,17 @@ class ArxivConfig:
     timeout_seconds: float = 30.0
     max_retries: int = 3
     request_delay_seconds: float = 3.0
-    user_agent: str = "silico/1.0 (arXiv source)"
+    user_agent: str = "siling/1.0 (arXiv source)"
 
     @classmethod
     def from_environment(cls) -> "ArxivConfig":
-        raw_categories = os.getenv("SILICO_ARXIV_CATEGORIES", "cs.DB")
+        raw_categories = os.getenv("SILING_ARXIV_CATEGORIES", "cs.DB")
         categories = tuple(dict.fromkeys(
             category.strip()
             for category in raw_categories.split(",")
             if category.strip()
         )) or ("cs.DB",)
-        raw_lookback = os.getenv("SILICO_ARXIV_LOOKBACK_DAYS", "7")
+        raw_lookback = os.getenv("SILING_ARXIV_LOOKBACK_DAYS", "7")
         if raw_lookback.strip().lower() in {"all", "none", "0"}:
             lookback_days = None
         else:
@@ -185,16 +185,16 @@ class ArxivConfig:
                 lookback_days = 7.0
         return cls(
             categories=categories,
-            endpoint=os.getenv("SILICO_ARXIV_API_URL", cls.endpoint),
+            endpoint=os.getenv("SILING_ARXIV_API_URL", cls.endpoint),
             lookback_days=lookback_days,
-            page_size=_env_int("SILICO_ARXIV_PAGE_SIZE", 100, 1, 2000),
-            max_pages=_env_int("SILICO_ARXIV_MAX_PAGES", 20, 1, 1000),
-            timeout_seconds=_env_float("SILICO_ARXIV_TIMEOUT", 30.0, 1.0, 600.0),
-            max_retries=_env_int("SILICO_ARXIV_MAX_RETRIES", 3, 0, 10),
-            request_delay_seconds=_env_float("SILICO_ARXIV_REQUEST_DELAY", 3.0, 0.0, 60.0),
+            page_size=_env_int("SILING_ARXIV_PAGE_SIZE", 100, 1, 2000),
+            max_pages=_env_int("SILING_ARXIV_MAX_PAGES", 20, 1, 1000),
+            timeout_seconds=_env_float("SILING_ARXIV_TIMEOUT", 30.0, 1.0, 600.0),
+            max_retries=_env_int("SILING_ARXIV_MAX_RETRIES", 3, 0, 10),
+            request_delay_seconds=_env_float("SILING_ARXIV_REQUEST_DELAY", 3.0, 0.0, 60.0),
             user_agent=os.getenv(
-                "SILICO_ARXIV_USER_AGENT",
-                "silico/1.0 (arXiv source)",
+                "SILING_ARXIV_USER_AGENT",
+                "siling/1.0 (arXiv source)",
             ),
         )
 
@@ -305,7 +305,7 @@ class ArxivSource:
 
 def configured_sources() -> tuple[PaperSource, ...]:
     """Return the default source set for the background worker."""
-    enabled = os.getenv("SILICO_ARXIV_ENABLED", "true").lower()
+    enabled = os.getenv("SILING_ARXIV_ENABLED", "true").lower()
     if enabled in {"0", "false", "no", "off"}:
         return ()
     return (ArxivSource.from_environment(),)

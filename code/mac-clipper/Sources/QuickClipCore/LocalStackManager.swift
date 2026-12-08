@@ -28,7 +28,7 @@ public struct BackendServiceStatus: Equatable, Sendable {
 
 /// Self-contained macOS backend environment hydrator and process lifecycle controller.
 ///
-/// Enables the standalone macOS App (`Silico.app`) to launch cleanly from Finder, Spotlight,
+/// Enables the standalone macOS App (`Siling.app`) to launch cleanly from Finder, Spotlight,
 /// Dock, or Login Items without needing a terminal or external launcher script:
 /// - Hydrates the user's login shell `PATH` (Conda/Miniconda, Homebrew, Node, Codex, Antigravity).
 /// - Resolves a working `python3` executable (embedded Info.plist hint -> Conda -> Homebrew -> PATH).
@@ -38,7 +38,7 @@ public enum LocalStackManager {
 
     public static var launcherLogURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/Silico/backend-launcher.log")
+            .appendingPathComponent("Library/Logs/Siling/backend-launcher.log")
     }
 
     private static let envLock = NSLock()
@@ -110,10 +110,10 @@ public enum LocalStackManager {
     ) -> String {
         let fm = FileManager.default
         var candidates: [String] = []
-        if let envPy = env["SILICO_PYTHON"], !envPy.isEmpty {
+        if let envPy = env["SILING_PYTHON"], !envPy.isEmpty {
             candidates.append(envPy)
         }
-        if let plistPy = bundleInfo?["SilicoPythonExecutable"] as? String, !plistPy.isEmpty {
+        if let plistPy = bundleInfo?["SilingPythonExecutable"] as? String, !plistPy.isEmpty {
             candidates.append(plistPy)
         }
         candidates.append(contentsOf: [
@@ -291,7 +291,7 @@ public enum LocalStackManager {
 
         let logURL = launcherLogURL
         try? FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let header = "=== Silico Backend Launcher (\(ISO8601DateFormatter().string(from: Date()))) ===\n"
+        let header = "=== Siling Backend Launcher (\(ISO8601DateFormatter().string(from: Date()))) ===\n"
             + "python: \(py)\n"
             + "args: \(args.joined(separator: " "))\n\n"
 

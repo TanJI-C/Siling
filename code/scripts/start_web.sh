@@ -17,8 +17,8 @@ case "${1:-}" in
         ;;
 esac
 
-HOST=${1:-${SILICO_WEB_HOST:-127.0.0.1}}
-PORT=${2:-${SILICO_WEB_PORT:-8787}}
+HOST=${1:-${SILING_WEB_HOST:-127.0.0.1}}
+PORT=${2:-${SILING_WEB_PORT:-8787}}
 PYTHON_BIN=${PYTHON_BIN:-python3}
 
 case "$PORT" in

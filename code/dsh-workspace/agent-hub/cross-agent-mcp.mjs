@@ -297,8 +297,8 @@ export async function discoverCompanionConnection(env = process.env, options = {
   // Priority 3: known default worktree & user runtime locations
   addCandidate(join(worktreeRoot, 'data', 'runtime', 'dsh-worktree-3083', 'harness', 'uaw', 'companion-runtime.json'), 3)
   addCandidate(join(worktreeRoot, 'data', 'runtime', 'dsh-worktree-3083', 'uaw', 'companion-runtime.json'), 3)
-  addCandidate(join(worktreeRoot, 'data', 'runtime', 'dsh-silico', 'harness', 'uaw', 'companion-runtime.json'), 3)
-  addCandidate(join(worktreeRoot, 'data', 'runtime', 'dsh-silico', 'uaw', 'companion-runtime.json'), 3)
+  addCandidate(join(worktreeRoot, 'data', 'runtime', 'dsh-siling', 'harness', 'uaw', 'companion-runtime.json'), 3)
+  addCandidate(join(worktreeRoot, 'data', 'runtime', 'dsh-siling', 'uaw', 'companion-runtime.json'), 3)
   addCandidate(join(worktreeRoot, 'data', 'runtime', 'uaw', 'companion-runtime.json'), 3)
   addCandidate(join(homeDir, '.dsh', 'uaw', 'companion-runtime.json'), 3)
 
@@ -308,7 +308,7 @@ export async function discoverCompanionConnection(env = process.env, options = {
     try {
       const entries = await readdir(runtimeDir, { withFileTypes: true })
       for (const entry of entries) {
-        if (entry.isDirectory() && (entry.name.startsWith('dsh-worktree-') || entry.name.startsWith('dsh-silico'))) {
+        if (entry.isDirectory() && (entry.name.startsWith('dsh-worktree-') || entry.name.startsWith('dsh-siling'))) {
           addCandidate(join(runtimeDir, entry.name, 'harness', 'uaw', 'companion-runtime.json'), 3)
           addCandidate(join(runtimeDir, entry.name, 'uaw', 'companion-runtime.json'), 3)
         }

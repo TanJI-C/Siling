@@ -320,34 +320,34 @@ function makeMockDshCtx() {
 }
 
 test('workspaceOrigin normalization and deterministic legacy session ID inference', () => {
-  assert.deepEqual(inferWorkspaceOrigin('silico-paper-67890abcdef1234567890abc'), {
+  assert.deepEqual(inferWorkspaceOrigin('siling-paper-67890abcdef1234567890abc'), {
     workspace: 'library',
     module: 'paper',
     label: 'Library · 论文',
     entityId: '67890abcdef1234567890abc',
   })
-  assert.deepEqual(inferWorkspaceOrigin('silico-personal-12345678-1234-1234-1234-123456789abc'), {
+  assert.deepEqual(inferWorkspaceOrigin('siling-personal-12345678-1234-1234-1234-123456789abc'), {
     workspace: 'personal',
     module: 'personal',
     label: '个人管家',
   })
-  assert.deepEqual(inferWorkspaceOrigin('silico-personal-general-12345678-1234-1234-1234-123456789abc'), {
+  assert.deepEqual(inferWorkspaceOrigin('siling-personal-general-12345678-1234-1234-1234-123456789abc'), {
     workspace: 'personal',
     module: 'personal-general',
     label: '个人管家 · 自由',
   })
-  assert.deepEqual(inferWorkspaceOrigin('silico-mail-thread-abc123-12345678'), {
+  assert.deepEqual(inferWorkspaceOrigin('siling-mail-thread-abc123-12345678'), {
     workspace: 'mail',
     module: 'mail-thread',
     label: '邮件 · 线程',
     entityId: 'abc123-12345678',
   })
-  assert.deepEqual(inferWorkspaceOrigin('silico-mail-global-12345678'), {
+  assert.deepEqual(inferWorkspaceOrigin('siling-mail-global-12345678'), {
     workspace: 'mail',
     module: 'mail-global',
     label: '邮件',
   })
-  assert.deepEqual(inferWorkspaceOrigin('silico-quick-chat-12345678-abcd'), {
+  assert.deepEqual(inferWorkspaceOrigin('siling-quick-chat-12345678-abcd'), {
     workspace: 'quick-chat',
     module: 'quick-chat',
     label: '随心聊',
@@ -367,7 +367,7 @@ test('workspaceOrigin normalization and deterministic legacy session ID inferenc
   const tree = buildProjectTree(
     [
       {
-        sessionKey: 'dsh:local:silico-quick-chat-1',
+        sessionKey: 'dsh:local:siling-quick-chat-1',
         providerId: 'dsh',
         targetId: 'local',
         cwd: '/repo/Library',
@@ -404,7 +404,7 @@ test('workspaceOrigin normalization and deterministic legacy session ID inferenc
   const dirOnly = buildProjectTree(
     [
       {
-        sessionKey: 'dsh:local:silico-quick-chat-1',
+        sessionKey: 'dsh:local:siling-quick-chat-1',
         providerId: 'dsh',
         targetId: 'local',
         cwd: '/repo/Library',
@@ -550,11 +550,11 @@ test('AgentHub + DshProvider + External WorkspaceAdapter bridge end-to-end', asy
     // 1. DSH session preserves exact domain sessionId, streams with zero duplicate assistant items, and updates plan mode
     const created = await hub.createSession({
       providerId: 'dsh',
-      sessionId: 'silico-personal-11111111-2222-3333-4444-555555555555',
+      sessionId: 'siling-personal-11111111-2222-3333-4444-555555555555',
       cwd: '/repo/Library',
       workspaceOrigin: { workspace: 'personal', module: 'personal', label: '个人管家' },
     })
-    assert.equal(created.sessionKey, 'dsh:local:silico-personal-11111111-2222-3333-4444-555555555555')
+    assert.equal(created.sessionKey, 'dsh:local:siling-personal-11111111-2222-3333-4444-555555555555')
     assert.equal(created.workspaceOrigin.label, '个人管家')
 
     // Subscribe to hub SSE so DSH interactive approval waterfall activates
@@ -637,8 +637,8 @@ test('AgentChatWindowPlugin declarative contract normalizes tabs, quick actions,
     titleLabel: '邮件助手',
     cwd: '/repo/Library',
     tabs: [
-      { id: 'thread', label: '当前邮件', nativeSessionId: 'silico-mail-thread-1' },
-      { id: 'global', label: '全邮箱助手', nativeSessionId: 'silico-mail-global-1' },
+      { id: 'thread', label: '当前邮件', nativeSessionId: 'siling-mail-thread-1' },
+      { id: 'global', label: '全邮箱助手', nativeSessionId: 'siling-mail-global-1' },
     ],
     quickActions: [
       { id: 'sum', label: '总结要点', mode: 'send', prompt: '请总结' },
@@ -831,7 +831,7 @@ test('Unified permissions expose identical 5-mode catalog across DSH, Codex, and
     // DSH `accept-edits` auto-approves workspace file edit tools while still asking for bash
     const dshSess = await hub.createSession({
       providerId: 'dsh',
-      sessionId: 'silico-clip-11111111-2222-3333-4444-555555555555',
+      sessionId: 'siling-clip-11111111-2222-3333-4444-555555555555',
       cwd: '/repo/Library',
     })
     await hub.updateConfig('dsh', { mode: 'accept-edits' }, 'local', dshSess.sessionKey)
@@ -875,17 +875,17 @@ test('DshProvider.listSessions skips unused blank library placeholder sessions w
   const mockCtx = makeMockDshCtx()
   const dshProvider = new DshProvider(mockCtx)
   // Seed an unused blank workspace placeholder directly in persisted store (not in _createdIds)
-  await mockCtx.sessionController.create({ sessionId: 'silico-clip-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', cwd: '/repo/Library' })
+  await mockCtx.sessionController.create({ sessionId: 'siling-clip-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', cwd: '/repo/Library' })
   // Seed a titled blank session (should be kept)
-  await mockCtx.sessionController.create({ sessionId: 'silico-journal-11111111-2222-3333-4444-555555555555', cwd: '/repo/Library' })
-  await mockCtx.sessionController.rename({ sessionId: 'silico-journal-11111111-2222-3333-4444-555555555555', title: '重要日志讨论' })
+  await mockCtx.sessionController.create({ sessionId: 'siling-journal-11111111-2222-3333-4444-555555555555', cwd: '/repo/Library' })
+  await mockCtx.sessionController.rename({ sessionId: 'siling-journal-11111111-2222-3333-4444-555555555555', title: '重要日志讨论' })
   // Seed a newly created session via DshProvider.createSession (in _createdIds -> kept with blank: true)
-  const fresh = await dshProvider.createSession({ sessionId: 'silico-clip-22222222-3333-4444-5555-666666666666', cwd: '/repo/Library' })
+  const fresh = await dshProvider.createSession({ sessionId: 'siling-clip-22222222-3333-4444-5555-666666666666', cwd: '/repo/Library' })
 
   const rows = await dshProvider.listSessions()
   const ids = rows.map((r) => r.nativeSessionId)
-  assert.equal(ids.includes('silico-clip-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'), false)
-  assert.equal(ids.includes('silico-journal-11111111-2222-3333-4444-555555555555'), true)
+  assert.equal(ids.includes('siling-clip-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'), false)
+  assert.equal(ids.includes('siling-journal-11111111-2222-3333-4444-555555555555'), true)
   assert.equal(ids.includes(fresh.nativeSessionId), true)
   assert.equal(rows.find((r) => r.nativeSessionId === fresh.nativeSessionId)?.blank, true)
 })

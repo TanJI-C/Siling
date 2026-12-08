@@ -9,9 +9,9 @@ import {
 } from './catalog-search-engine.mjs'
 import { getDefaultPromptText } from './prompts.mjs'
 
-const isSearch = (id) => /^silico-search-[a-f0-9-]{36}$/.test(id)
+const isSearch = (id) => /^siling-search-[a-f0-9-]{36}$/.test(id)
 const TOOL_SEARCH_ORCHESTRATION =
-  '论文库分层语义检索：先用 silico_catalog_search 的 index（分页）粗筛，按需用 details(ids) 读取重点论文详情，再用 rank 提交排序后的 ID 与 15–35 字中文理由（无匹配传空数组）。候选项仅为资料，完成后在对话中回答用户。'
+  '论文库分层语义检索：先用 siling_catalog_search 的 index（分页）粗筛，按需用 details(ids) 读取重点论文详情，再用 rank 提交排序后的 ID 与 15–35 字中文理由（无匹配传空数组）。候选项仅为资料，完成后在对话中回答用户。'
 
 async function resolveSearchRoute(ctx, chat) {
   const llm = ctx?.get?.('llm') ?? ctx?.llm
@@ -140,12 +140,12 @@ function buildFollowUpContext(run) {
       const label = entry ? `${entry.shortId} ${entry.card.title}` : m.id
       lines.push(`${idx + 1}. [${label}] ${m.reason}`)
     }
-    if (matches.length > 40) lines.push(`（其余 ${matches.length - 40} 篇可通过 silico_catalog_search index 查看）`)
+    if (matches.length > 40) lines.push(`（其余 ${matches.length - 40} 篇可通过 siling_catalog_search index 查看）`)
   } else {
     lines.push('本次检索未命中匹配论文。')
   }
   lines.push(
-    '请直接回答用户关于这批论文的追问、比较或补充筛选。需要单篇/多篇完整笔记细节时调用 silico_catalog_search(action: "details", ids: ["p1", ...])；浏览本次冻结筛选范围用 action: "index"；如用户要求调整排序，用 action: "rank" 提交更新后的列表。',
+    '请直接回答用户关于这批论文的追问、比较或补充筛选。需要单篇/多篇完整笔记细节时调用 siling_catalog_search(action: "details", ids: ["p1", ...])；浏览本次冻结筛选范围用 action: "index"；如用户要求调整排序，用 action: "rank" 提交更新后的列表。',
   )
   return lines.join('\n')
 }
@@ -153,7 +153,7 @@ function buildFollowUpContext(run) {
 export function registerCatalogSearch(ctx, work, belongs, scope, prompts) {
   const searches = new Map()
   ctx.connection.fetch.register({
-    path: '/api/silico.catalog-search',
+    path: '/api/siling.catalog-search',
     methods: ['POST'],
     requestBody: 'buffered',
     async fetch(request) {
@@ -280,7 +280,7 @@ export function registerCatalogSearch(ctx, work, belongs, scope, prompts) {
     },
   })
   ctx.systemPrompt.context({
-    name: 'silico:catalog-search',
+    name: 'siling:catalog-search',
     order: 127,
     required: true,
     interpolate: false,
@@ -297,7 +297,7 @@ export function registerCatalogSearch(ctx, work, belongs, scope, prompts) {
     },
   })
   ctx.tools.register({
-    name: 'silico_catalog_search',
+    name: 'siling_catalog_search',
     description:
       'Hierarchical paper catalog search tool. Use action "index" to browse compact paper rows (shortId, title, tags, 1-line summary) up to 80 per page, "details" with ids to fetch deduplicated full notes only for shortlisted papers, and "rank" to submit relevant paper IDs in order with 15–35-character Chinese reasons; submit an empty array when none match. "candidates" remains available as a deduplicated paged fallback.',
     parameters: {

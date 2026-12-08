@@ -66,7 +66,7 @@ class Mem0Adapter:
 
     @classmethod
     def from_environment(cls) -> "Mem0Adapter | None":
-        if os.getenv("SILICO_MEM0_ENABLED", "").lower() not in {"1", "true", "yes"}:
+        if os.getenv("SILING_MEM0_ENABLED", "").lower() not in {"1", "true", "yes"}:
             return None
         try:
             from mem0 import Memory
@@ -74,15 +74,15 @@ class Mem0Adapter:
             raise IntegrationUnavailable(
                 "Mem0 mirror requested but the optional 'mem0' package is not installed"
             ) from exc
-        config_text = os.getenv("SILICO_MEM0_CONFIG")
+        config_text = os.getenv("SILING_MEM0_CONFIG")
         if config_text:
             try:
                 client = Memory.from_config(json.loads(config_text))
             except (TypeError, ValueError, json.JSONDecodeError) as exc:
-                raise IntegrationUnavailable("SILICO_MEM0_CONFIG is not valid JSON") from exc
+                raise IntegrationUnavailable("SILING_MEM0_CONFIG is not valid JSON") from exc
         else:
             client = Memory()
-        return cls(client, user_id=os.getenv("SILICO_MEM0_USER_ID", "default"))
+        return cls(client, user_id=os.getenv("SILING_MEM0_USER_ID", "default"))
 
 
 @dataclass
@@ -94,7 +94,7 @@ class GraphitiAdapter:
     """
 
     client: Any
-    group_id: str = "silico"
+    group_id: str = "siling"
     name: str = "graphiti"
 
     def sync(self, memory: MemoryItem) -> None:
@@ -109,7 +109,7 @@ class GraphitiAdapter:
 
     @classmethod
     def from_environment(cls) -> "GraphitiAdapter | None":
-        if os.getenv("SILICO_GRAPHITI_ENABLED", "").lower() not in {"1", "true", "yes"}:
+        if os.getenv("SILING_GRAPHITI_ENABLED", "").lower() not in {"1", "true", "yes"}:
             return None
         try:
             from graphiti_core import Graphiti
@@ -117,14 +117,14 @@ class GraphitiAdapter:
             raise IntegrationUnavailable(
                 "Graphiti mirror requested but the optional 'graphiti-core' package is not installed"
             ) from exc
-        uri = os.getenv("SILICO_GRAPHITI_URI")
-        user = os.getenv("SILICO_GRAPHITI_USER")
-        password = os.getenv("SILICO_GRAPHITI_PASSWORD")
+        uri = os.getenv("SILING_GRAPHITI_URI")
+        user = os.getenv("SILING_GRAPHITI_USER")
+        password = os.getenv("SILING_GRAPHITI_PASSWORD")
         if not uri or not user or not password:
             raise IntegrationUnavailable(
-                "Graphiti mirror requires SILICO_GRAPHITI_URI, SILICO_GRAPHITI_USER, and SILICO_GRAPHITI_PASSWORD"
+                "Graphiti mirror requires SILING_GRAPHITI_URI, SILING_GRAPHITI_USER, and SILING_GRAPHITI_PASSWORD"
             )
-        return cls(Graphiti(uri, user, password), os.getenv("SILICO_GRAPHITI_GROUP", "silico"))
+        return cls(Graphiti(uri, user, password), os.getenv("SILING_GRAPHITI_GROUP", "siling"))
 
 
 def build_mirrors_from_env() -> tuple[MemoryMirror, ...]:

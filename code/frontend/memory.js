@@ -317,7 +317,7 @@
       if (deleteButton) deletePreference(deleteButton.dataset.deletePreference);
     });
     RL.$("#memoryReload").addEventListener("click", load);
-    window.addEventListener("silico:refresh", load);
+    window.addEventListener("siling:refresh", load);
     load();
   }
 

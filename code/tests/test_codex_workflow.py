@@ -22,7 +22,7 @@ class CodexWorkflowTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.db = self.root / "silico.db"
+        self.db = self.root / "siling.db"
         self.config = LibraryConfig(root=self.root, data_dir=self.root / "data", memory_path=self.root / "memory.md")
         self.store = SQLiteStore(self.db)
         self.addCleanup(self.store.close)

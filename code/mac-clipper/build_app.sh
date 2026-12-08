@@ -2,8 +2,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-APP_NAME="Silico"
-BUNDLE_ID="com.silico.app"
+APP_NAME="Siling"
+BUNDLE_ID="com.siling.app"
 BUILD_ROOT="$SCRIPT_DIR/build"
 OBJ_DIR="$BUILD_ROOT/obj"
 BUNDLE_DIR="$BUILD_ROOT/${APP_NAME}.app"
@@ -16,23 +16,23 @@ for arg in "$@"; do
     --no-install) INSTALL_CANONICAL=0 ;;
   esac
 done
-if [[ "${SILICO_CLIPPER_NO_INSTALL:-0}" == "1" ]]; then
+if [[ "${SILING_CLIPPER_NO_INSTALL:-0}" == "1" ]]; then
   INSTALL_CANONICAL=0
 fi
 
 CHECKOUT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-SILICO_ROOT="$CHECKOUT_ROOT"
+SILING_ROOT="$CHECKOUT_ROOT"
 if command -v git >/dev/null 2>&1; then
   GIT_COMMON="$(git -C "$CHECKOUT_ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
   if [[ -n "$GIT_COMMON" ]]; then
     CANDIDATE_ROOT="$(dirname "$GIT_COMMON")"
     if [[ -d "$CANDIDATE_ROOT/code/backend" ]]; then
-      SILICO_ROOT="$CANDIDATE_ROOT"
+      SILING_ROOT="$CANDIDATE_ROOT"
     fi
   fi
 fi
 
-INSTALL_DIR="${SILICO_CLIPPER_INSTALL_DIR:-/Applications}"
+INSTALL_DIR="${SILING_CLIPPER_INSTALL_DIR:-/Applications}"
 if [[ "$INSTALL_CANONICAL" == "1" && ! -w "$INSTALL_DIR" ]]; then
   INSTALL_DIR="$HOME/Applications"
 fi
@@ -40,8 +40,8 @@ INSTALL_APP="$INSTALL_DIR/${APP_NAME}.app"
 
 resolve_python() {
   local candidates=()
-  if [[ -n "${SILICO_PYTHON:-}" ]]; then
-    candidates+=("$SILICO_PYTHON")
+  if [[ -n "${SILING_PYTHON:-}" ]]; then
+    candidates+=("$SILING_PYTHON")
   fi
   candidates+=(
     "$HOME/miniconda3/bin/python3"
@@ -59,7 +59,7 @@ resolve_python() {
   local py
   for py in "${candidates[@]}"; do
     [[ -x "$py" ]] || continue
-    if PYTHONPATH="$SILICO_ROOT/code" "$py" -c 'import backend.web, backend.documents.service' >/dev/null 2>&1; then
+    if PYTHONPATH="$SILING_ROOT/code" "$py" -c 'import backend.web, backend.documents.service' >/dev/null 2>&1; then
       printf '%s\n' "$py"
       return 0
     fi
@@ -227,7 +227,7 @@ fi
 
 ICON_GEN_SRC="$CHECKOUT_ROOT/code/dsh-workspace/macos-launcher/Sources/generate_icon.swift"
 if [[ ! -f "$ICON_GEN_SRC" ]]; then
-  ICON_GEN_SRC="$SILICO_ROOT/code/dsh-workspace/macos-launcher/Sources/generate_icon.swift"
+  ICON_GEN_SRC="$SILING_ROOT/code/dsh-workspace/macos-launcher/Sources/generate_icon.swift"
 fi
 if [[ -f "$ICON_GEN_SRC" ]] && command -v iconutil >/dev/null 2>&1; then
   echo "==> Generating AppIcon.icns for native Mac window..."
@@ -251,17 +251,17 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
   <key>CFBundleDevelopmentRegion</key>
   <string>zh_CN</string>
   <key>CFBundleDisplayName</key>
-  <string>Silico</string>
+  <string>Siling</string>
   <key>CFBundleExecutable</key>
-  <string>Silico</string>
+  <string>Siling</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
-  <string>com.silico.app</string>
+  <string>com.siling.app</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>Silico</string>
+  <string>Siling</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -278,13 +278,13 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <true/>
   </dict>
   <key>NSDocumentsFolderUsageDescription</key>
-  <string>Silico 需要访问本地研究目录以启动本地论文库 API、工作台后端与管理笔记资料。</string>
+  <string>Siling 需要访问本地研究目录以启动本地论文库 API、工作台后端与管理笔记资料。</string>
   <key>NSAppleEventsUsageDescription</key>
-  <string>Silico 需要读取浏览器当前标签页 URL，以便在收集的讨论片段中保留来源链接。</string>
+  <string>Siling 需要读取浏览器当前标签页 URL，以便在收集的讨论片段中保留来源链接。</string>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Silico 需要访问麦克风，用于录制您在会议讨论中的发言音轨。</string>
+  <string>Siling 需要访问麦克风，用于录制您在会议讨论中的发言音轨。</string>
   <key>NSAudioCaptureUsageDescription</key>
-  <string>Silico 需要系统音频录制权限，用于免虚拟声卡抓取线上会议对方的语音音轨。</string>
+  <string>Siling 需要系统音频录制权限，用于免虚拟声卡抓取线上会议对方的语音音轨。</string>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>
@@ -293,17 +293,17 @@ PLIST
 
 SOURCE_FINGERPRINT="$(compute_source_fingerprint "$SCRIPT_DIR")"
 if command -v plutil >/dev/null 2>&1; then
-  plutil -replace SilicoDefaultCheckout -string "$CHECKOUT_ROOT" "$CONTENTS_DIR/Info.plist"
-  plutil -replace SilicoDefaultRoot -string "$SILICO_ROOT" "$CONTENTS_DIR/Info.plist"
-  plutil -replace SilicoPythonExecutable -string "$PYTHON_BIN" "$CONTENTS_DIR/Info.plist"
+  plutil -replace SilingDefaultCheckout -string "$CHECKOUT_ROOT" "$CONTENTS_DIR/Info.plist"
+  plutil -replace SilingDefaultRoot -string "$SILING_ROOT" "$CONTENTS_DIR/Info.plist"
+  plutil -replace SilingPythonExecutable -string "$PYTHON_BIN" "$CONTENTS_DIR/Info.plist"
   if [[ -n "$SOURCE_FINGERPRINT" ]]; then
-    plutil -replace SilicoSourceFingerprint -string "$SOURCE_FINGERPRINT" "$CONTENTS_DIR/Info.plist"
+    plutil -replace SilingSourceFingerprint -string "$SOURCE_FINGERPRINT" "$CONTENTS_DIR/Info.plist"
   fi
 fi
 
-SIGN_IDENTITY="${SILICO_CODESIGN_IDENTITY:-}"
+SIGN_IDENTITY="${SILING_CODESIGN_IDENTITY:-}"
 if [[ -z "$SIGN_IDENTITY" ]] && command -v security >/dev/null 2>&1; then
-  for candidate in "Silico Local" "Silico"; do
+  for candidate in "Siling Local" "Siling"; do
     if security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"$candidate\""; then
       SIGN_IDENTITY="$candidate"
       break
@@ -350,7 +350,7 @@ if [[ "$INSTALL_CANONICAL" == "1" ]]; then
     "$LSREGISTER" -f "$INSTALL_APP" >/dev/null 2>&1 || true
   fi
 
-  if [[ "$SIGN_IDENTITY" == "-" && "${SILICO_CLIPPER_NO_TCC_RESET:-0}" != "1" && -n "$NEW_CDHASH" && "$OLD_CDHASH" != "$NEW_CDHASH" ]]; then
+  if [[ "$SIGN_IDENTITY" == "-" && "${SILING_CLIPPER_NO_TCC_RESET:-0}" != "1" && -n "$NEW_CDHASH" && "$OLD_CDHASH" != "$NEW_CDHASH" ]]; then
     if command -v tccutil >/dev/null 2>&1; then
       echo "==> Resetting stale Accessibility entry for ${BUNDLE_ID} (ad-hoc CDHash changed)..."
       tccutil reset Accessibility "$BUNDLE_ID" >/dev/null 2>&1 || true

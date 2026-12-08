@@ -424,6 +424,39 @@ async function dispatchRpc(hub, op, body = {}) {
         hash: body.hash,
         targetId: body.targetId || 'local',
       })
+    case 'git.stage':
+      return hub.stageGitFiles({
+        cwd: body.cwd,
+        paths: body.paths,
+        all: Boolean(body.all),
+        targetId: body.targetId || 'local',
+      })
+    case 'git.unstage':
+      return hub.unstageGitFiles({
+        cwd: body.cwd,
+        paths: body.paths,
+        all: Boolean(body.all),
+        targetId: body.targetId || 'local',
+      })
+    case 'git.discard':
+      return hub.discardGitFiles({
+        cwd: body.cwd,
+        paths: body.paths,
+        untracked: Boolean(body.untracked),
+        targetId: body.targetId || 'local',
+      })
+    case 'git.commit':
+      return hub.commitGitStaged({
+        cwd: body.cwd,
+        message: body.message,
+        targetId: body.targetId || 'local',
+      })
+    case 'git.checkout':
+      return hub.checkoutGitBranch({
+        cwd: body.cwd,
+        branch: body.branch,
+        targetId: body.targetId || 'local',
+      })
     case 'git.worktrees.list':
       return hub.listWorktrees({ cwd: body.cwd || '', targetId: body.targetId || 'local' })
     case 'git.worktrees.create':
@@ -489,8 +522,35 @@ async function dispatchRpc(hub, op, body = {}) {
       return { items: await hub.searchFiles(body.cwd, body.query || '', body.targetId || 'local') }
     case 'files.listDirs':
       return hub.listDirs({ path: body.path || '' })
+    case 'files.listEntries':
+      return hub.listEntries({
+        path: body.path || '',
+        showHidden: Boolean(body.showHidden),
+        targetId: body.targetId || 'local',
+      })
+    case 'files.grep':
+      return hub.grepFiles({
+        cwd: body.cwd || '',
+        query: body.query || '',
+        caseSensitive: Boolean(body.caseSensitive),
+        limit: body.limit,
+        targetId: body.targetId || 'local',
+      })
     case 'files.preview':
       return hub.previewFile(body)
+    case 'files.reveal':
+      return hub.revealFile({
+        filePath: body.filePath || '',
+        cwd: body.cwd || '',
+        targetId: body.targetId || 'local',
+      })
+    case 'terminal.exec':
+      return hub.execTerminalCommand({
+        command: body.command || '',
+        cwd: body.cwd || '',
+        timeoutMs: body.timeoutMs,
+        targetId: body.targetId || 'local',
+      })
     case 'targets.list':
       return { targets: await hub.listTargets() }
     case 'targets.save':

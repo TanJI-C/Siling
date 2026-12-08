@@ -168,7 +168,7 @@ export function MailWorkspace({
   const contextSeqRef = useRef(0)
   const [chatLayout, setChatLayout] = useState({ open: false, mode: 'floating', docked: false, dockWidth: 440 })
   const [chatMode, setChatMode] = useState('global')
-  const [globalSessionId, setGlobalSessionId] = useState(() => `silico-mail-global-${crypto.randomUUID()}`)
+  const [globalSessionId, setGlobalSessionId] = useState(() => `siling-mail-global-${crypto.randomUUID()}`)
   const [threadSessions, setThreadSessions] = useState({})
   const [excerpts, setExcerpts] = useState([])
 
@@ -185,7 +185,7 @@ export function MailWorkspace({
     if (!activeThread?.threadId) return ''
     if (threadSessions[activeThread.threadId]) return threadSessions[activeThread.threadId]
     const clean = activeThread.threadId.replace(/[^a-z0-9]/gi, '').slice(0, 16) || 't'
-    return `silico-mail-thread-${clean}-${crypto.randomUUID()}`
+    return `siling-mail-thread-${clean}-${crypto.randomUUID()}`
   }, [activeThread?.threadId, threadSessions])
 
   useEffect(() => {
@@ -808,7 +808,7 @@ export function MailWorkspace({
       )
     } else if (intent === 'draft_reply') {
       void chatWinRef.current?.sendPrompt(
-        `请基于「${message.subject}」的上下文，调用 \`silico_mail\` 的 \`create_draft\`（mode="reply", replyToMessageId="${message.id}"）为我起草一封清晰礼貌的回复草稿，供我审阅后手动发送。`,
+        `请基于「${message.subject}」的上下文，调用 \`siling_mail\` 的 \`create_draft\`（mode="reply", replyToMessageId="${message.id}"）为我起草一封清晰礼貌的回复草稿，供我审阅后手动发送。`,
         { tabId: 'thread' },
       )
     }
@@ -1524,7 +1524,7 @@ export function MailWorkspace({
           if (providerId === 'dsh') {
             if (tabId === 'thread' && activeThread?.threadId) {
               const clean = activeThread.threadId.replace(/[^a-z0-9]/gi, '').slice(0, 16) || 't'
-              const nextId = `silico-mail-thread-${clean}-${crypto.randomUUID()}`
+              const nextId = `siling-mail-thread-${clean}-${crypto.randomUUID()}`
               setThreadSessions((prev) => ({ ...prev, [activeThread.threadId]: nextId }))
               const created = await uawRpc('sessions.create', {
                 providerId: 'dsh',
@@ -1541,7 +1541,7 @@ export function MailWorkspace({
               })
               return { sessionKey: created.sessionKey }
             }
-            const nextGlobal = `silico-mail-global-${crypto.randomUUID()}`
+            const nextGlobal = `siling-mail-global-${crypto.randomUUID()}`
             setGlobalSessionId(nextGlobal)
             const created = await uawRpc('sessions.create', {
               providerId: 'dsh',

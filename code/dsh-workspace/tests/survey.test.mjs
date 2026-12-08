@@ -88,7 +88,7 @@ test('resolvePaperUrls identifies downloadable targets across arXiv, OpenReview,
 })
 
 test('registerSurvey handles lifecycle, catalog enrichment, one-click download/queue/ensure, agent tool, and exports', async (t) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'silico-survey-')))
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'siling-survey-')))
   t.after(() => rm(root, { recursive: true, force: true }))
 
   await mkdir(join(root, 'docs'), { recursive: true })
@@ -222,8 +222,8 @@ test('registerSurvey handles lifecycle, catalog enrichment, one-click download/q
   })
 
   const post = async (op, body = {}) => {
-    const res = await routes['/api/silico.survey'].fetch(
-      new Request('http://local/api/silico.survey', {
+    const res = await routes['/api/siling.survey'].fetch(
+      new Request('http://local/api/siling.survey', {
         method: 'POST',
         body: JSON.stringify({ session: 'browser', op, ...body }),
       }),
@@ -259,10 +259,10 @@ test('registerSurvey handles lifecycle, catalog enrichment, one-click download/q
   assert.equal(stop1.data.canceled, true)
   assert.deepEqual(canceled, [{ kind: 'user' }])
 
-  // 3. Start second run and publish via silico_survey Agent tool
+  // 3. Start second run and publish via siling_survey Agent tool
   const run2 = await post('begin', { id: surveyId })
   const agentExec = (args) =>
-    tools.silico_survey.execute(args, { agent: { session: { id: sid, cwd: root } } }).then(JSON.parse)
+    tools.siling_survey.execute(args, { agent: { session: { id: sid, cwd: root } } }).then(JSON.parse)
 
   const skillRes = await agentExec({ op: 'skill' })
   assert.match(skillRes.guide, /Research Landscape Guide/)

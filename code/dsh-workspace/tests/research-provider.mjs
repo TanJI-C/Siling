@@ -199,7 +199,7 @@ class TestResearch extends LlmAdapter {
     } else if (!prompt.includes('相关工作'))
       text = '这是一个待验证的问题。需要核对不同环境的任务难度与成功标准。'
     if (call) {
-      const name = search ? 'silico_catalog_search' : 'silico_research'
+      const name = search ? 'siling_catalog_search' : 'siling_research'
       const args = JSON.stringify(call),
         id = 'research-' + i + '-' + step
       yield { type: 'block-start', index: 0, blockType: 'tool-call' }

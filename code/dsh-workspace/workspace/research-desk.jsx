@@ -70,7 +70,7 @@ async function retainPaper(ctx, id, root, call) {
   }
 }
 async function api(session, op, payload = {}, signal) {
-  const res = await fetch('api/silico.research', {
+  const res = await fetch('api/siling.research', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ session, op, ...payload }),
@@ -320,7 +320,7 @@ function NoteEditor({ d, call, mutate, action, asset }) {
     () => (version ? call('note', { version }) : Promise.resolve({ body: '' })),
     [call, version, d.latestRevision],
   )
-  const buffer = 'silico.review.' + draft?.id
+  const buffer = 'siling.review.' + draft?.id
   const [body, setBody] = useState(() => sessionStorage.getItem(buffer) ?? draft?.body ?? ''),
     [mode, setMode] = useState('预览'),
     [saving, setSaving] = useState(false)
@@ -911,7 +911,7 @@ function Reading({
   openNotes,
   back,
 }) {
-  const sid = paperChat || 'silico-paper-' + id
+  const sid = paperChat || 'siling-paper-' + id
   const call = useCallback((op, opts = {}) => api(binding, op, { ...opts, paper: id, chat: sid }), [binding, id, sid])
   const [d, setD] = useState(null),
     [error, setError] = useState(''),
@@ -923,8 +923,8 @@ function Reading({
   const pendingRef = useRef(null),
     triggerRef = useRef(null),
     cancelRequestedRef = useRef(false)
-  const excerptsKey = 'silico.paper.' + id + '.excerpts'
-  const [quoteMode, setQuoteMode] = useState(() => localStorage.getItem('silico.paper.quoteMode') || 'auto'),
+  const excerptsKey = 'siling.paper.' + id + '.excerpts'
+  const [quoteMode, setQuoteMode] = useState(() => localStorage.getItem('siling.paper.quoteMode') || 'auto'),
     [excerpts, setExcerpts] = useState(() => readStoredJson(excerptsKey, [])),
     [picked, setPicked] = useState({ text: '', page: null, block: null }),
     [quotesOpen, setQuotesOpen] = useState(false),
@@ -962,7 +962,7 @@ function Reading({
     quoteMode === 'auto' && picked.text && !alreadyPinned && picked.text.length <= PAPER_EXCERPT_LIMIT ? picked : null
   function changeQuoteMode(next) {
     setQuoteMode(next)
-    localStorage.setItem('silico.paper.quoteMode', next)
+    localStorage.setItem('siling.paper.quoteMode', next)
     setQuoteError('')
   }
   function updateExcerpts(next) {
@@ -1095,7 +1095,7 @@ function Reading({
   useEffect(() => {
     syncContextNow().catch((e) => setError(e.message))
   }, [syncContextNow])
-  const asset = 'api/silico.paper-asset?' + new URLSearchParams({ session: binding, paper: id })
+  const asset = 'api/siling.paper-asset?' + new URLSearchParams({ session: binding, paper: id })
   const pdfAssetUrl = d?.src?.pdfPath
     ? asset + '&v=' + encodeURIComponent(d.src.pdfPath)
     : asset
@@ -1824,27 +1824,27 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
     [query, setQuery] = useState(''),
     [limit, setLimit] = useState(35),
     [selected, setSelected] = useState([])
-  const [id, setId] = useState(sessionStorage.getItem('silico.currentPaper') || ''),
-    [tab, setTab] = useState(() => sessionStorage.getItem('silico.currentTab') || '速览')
+  const [id, setId] = useState(sessionStorage.getItem('siling.currentPaper') || ''),
+    [tab, setTab] = useState(() => sessionStorage.getItem('siling.currentTab') || '速览')
   const readPaperChat = useCallback((paperId) => {
     if (!paperId) return ''
-    return sessionStorage.getItem('silico.paperChat.' + paperId) || 'silico-paper-' + paperId
+    return sessionStorage.getItem('siling.paperChat.' + paperId) || 'siling-paper-' + paperId
   }, [])
-  const [paperChat, setPaperChat] = useState(() => readPaperChat(sessionStorage.getItem('silico.currentPaper') || ''))
-  const areaKey = 'silico.area.' + workspaceSession
+  const [paperChat, setPaperChat] = useState(() => readPaperChat(sessionStorage.getItem('siling.currentPaper') || ''))
+  const areaKey = 'siling.area.' + workspaceSession
   const listPosition = useRef(0)
   const returnFocus = useRef(null)
   useEffect(() => { setLimit(35) }, [query, stage])
-  const fromJournal = /^silico-journal-[a-f0-9-]{36}$/.test(workspaceSession)
-  const fromNotes = /^silico-notes-[a-f0-9-]{36}$/.test(workspaceSession)
-  const fromNews = /^silico-news-[a-f0-9-]{36}$/.test(workspaceSession)
-  const fromClip = /^silico-clip-[a-f0-9-]{36}$/.test(workspaceSession)
-  const fromMeeting = /^silico-meeting-[a-f0-9-]{36}$/.test(workspaceSession)
-  const fromSurvey = /^silico-survey-([a-f0-9-]{36})$/.exec(workspaceSession)
+  const fromJournal = /^siling-journal-[a-f0-9-]{36}$/.test(workspaceSession)
+  const fromNotes = /^siling-notes-[a-f0-9-]{36}$/.test(workspaceSession)
+  const fromNews = /^siling-news-[a-f0-9-]{36}$/.test(workspaceSession)
+  const fromClip = /^siling-clip-[a-f0-9-]{36}$/.test(workspaceSession)
+  const fromMeeting = /^siling-meeting-[a-f0-9-]{36}$/.test(workspaceSession)
+  const fromSurvey = /^siling-survey-([a-f0-9-]{36})$/.exec(workspaceSession)
   const [section, setSection] = useState(() => {
-    const pendingSection = sessionStorage.getItem('silico.pendingSection')
+    const pendingSection = sessionStorage.getItem('siling.pendingSection')
     if (pendingSection) {
-      sessionStorage.removeItem('silico.pendingSection')
+      sessionStorage.removeItem('siling.pendingSection')
       return pendingSection
     }
     if (window.location.hash === '#section=clip') {
@@ -1871,9 +1871,9 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
     if (fromSurvey) return 'survey'
     const storedArea = sessionStorage.getItem(areaKey)
     if (storedArea) return storedArea
-    if (sessionStorage.getItem('silico.currentPaper')) return 'papers'
+    if (sessionStorage.getItem('siling.currentPaper')) return 'papers'
     try {
-      const last = localStorage.getItem('silico.workspace.lastSection')
+      const last = localStorage.getItem('siling.workspace.lastSection')
       if (last && ['papers', 'journal', 'notes', 'clip', 'meeting', 'news', 'survey', 'prompts'].includes(last)) return last
     } catch {
       // ignore storage error
@@ -1889,8 +1889,8 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
         setClipEnabled(cfg.enabled)
       }
     }
-    window.addEventListener('silico:clip-config-changed', onClipCfg)
-    return () => window.removeEventListener('silico:clip-config-changed', onClipCfg)
+    window.addEventListener('siling:clip-config-changed', onClipCfg)
+    return () => window.removeEventListener('siling:clip-config-changed', onClipCfg)
   }, [])
   const [meetingRecState, setMeetingRecState] = useState({ recording: false, elapsedMs: 0 })
   const [clipChatOverride, setClipChatOverride] = useState(() => (fromClip ? workspaceSession : ''))
@@ -1899,7 +1899,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
   const [activeMeetingChat, setActiveMeetingChat] = useState(() => (fromMeeting ? workspaceSession : ''))
   const [selectedSurveyId, setSelectedSurveyId] = useState(() => fromSurvey?.[1] || '')
   const [activeSurveyId, setActiveSurveyId] = useState(
-    () => fromSurvey?.[1] || sessionStorage.getItem('silico.survey.active') || '',
+    () => fromSurvey?.[1] || sessionStorage.getItem('siling.survey.active') || '',
   )
   const lastClipFocusSeq = useRef(null)
   const lastMeetingFocusSeq = useRef(null)
@@ -1913,21 +1913,21 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
   const [newsChat, setNewsChat] = useState(() => {
     if (fromNews) return workspaceSession
     const key = areaKey + '.newsChat'
-    const value = sessionStorage.getItem(key) || 'silico-news-' + crypto.randomUUID()
+    const value = sessionStorage.getItem(key) || 'siling-news-' + crypto.randomUUID()
     sessionStorage.setItem(key, value)
     return value
   })
   const [chat, setJournalChat] = useState(() => {
     if (fromJournal) return workspaceSession
     const key = areaKey + '.chat'
-    const value = sessionStorage.getItem(key) || 'silico-journal-' + crypto.randomUUID()
+    const value = sessionStorage.getItem(key) || 'siling-journal-' + crypto.randomUUID()
     sessionStorage.setItem(key, value)
     return value
   })
   const [notesChat, setNotesChat] = useState(() => {
     if (fromNotes) return workspaceSession
     const key = areaKey + '.notesChat'
-    const value = sessionStorage.getItem(key) || 'silico-notes-' + crypto.randomUUID()
+    const value = sessionStorage.getItem(key) || 'siling-notes-' + crypto.randomUUID()
     sessionStorage.setItem(key, value)
     return value
   })
@@ -1945,9 +1945,9 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
   const search = useCatalogSearch({ ctx, binding, folder, registerSearchChat })
   const inspector = usePromptInspector()
   const [promptFocus, setPromptFocus] = useState(() => {
-    const pendingId = sessionStorage.getItem('silico.pendingPrompt')
+    const pendingId = sessionStorage.getItem('siling.pendingPrompt')
     if (pendingId) {
-      sessionStorage.removeItem('silico.pendingPrompt')
+      sessionStorage.removeItem('siling.pendingPrompt')
       return { id: pendingId, tab: 'Prompt 编辑', seq: Date.now() }
     }
     return null
@@ -1955,18 +1955,18 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
   function area(value) {
     sessionStorage.setItem(areaKey, value)
     try {
-      localStorage.setItem('silico.workspace.lastSection', value)
+      localStorage.setItem('siling.workspace.lastSection', value)
     } catch {
       // ignore storage error
     }
     setSection(value)
   }
   function openJournal(documentId) {
-    if (documentId) sessionStorage.setItem('silico.journal.' + chat + '.id',documentId)
+    if (documentId) sessionStorage.setItem('siling.journal.' + chat + '.id',documentId)
     area('journal')
   }
   function openNotes(documentId) {
-    if (documentId) sessionStorage.setItem('silico.notes.' + notesChat + '.id', documentId)
+    if (documentId) sessionStorage.setItem('siling.notes.' + notesChat + '.id', documentId)
     area('notes')
   }
   const refresh = useCallback(
@@ -1985,7 +1985,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
   useEffect(() => {
     if (cards && id && !cards.some((c) => c.id === id)) {
       setId('')
-      sessionStorage.removeItem('silico.currentPaper')
+      sessionStorage.removeItem('siling.currentPaper')
     }
   }, [cards, id])
   useEffect(() => {
@@ -2007,8 +2007,8 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
             if (lastClipFocusSeq.current !== null && res.focusSeq > lastClipFocusSeq.current) {
               area('clip')
               setTimeout(() => {
-                window.dispatchEvent(new CustomEvent('silico:clip-updated'))
-                window.dispatchEvent(new CustomEvent('silico:clip-focus-input'))
+                window.dispatchEvent(new CustomEvent('siling:clip-updated'))
+                window.dispatchEvent(new CustomEvent('siling:clip-focus-input'))
               }, 80)
             }
             lastClipFocusSeq.current = res.focusSeq
@@ -2029,8 +2029,8 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
           // ignore
         }
         setTimeout(() => {
-          window.dispatchEvent(new CustomEvent('silico:clip-updated'))
-          window.dispatchEvent(new CustomEvent('silico:clip-focus-input'))
+          window.dispatchEvent(new CustomEvent('siling:clip-updated'))
+          window.dispatchEvent(new CustomEvent('siling:clip-focus-input'))
         }, 80)
       }
       if (window.location.hash === '#section=meeting') {
@@ -2041,7 +2041,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
           // ignore
         }
         setTimeout(() => {
-          window.dispatchEvent(new CustomEvent('silico:meeting-updated'))
+          window.dispatchEvent(new CustomEvent('siling:meeting-updated'))
         }, 80)
       }
     }
@@ -2058,7 +2058,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
           if (typeof st.focusSeq === 'number') {
             if (lastMeetingFocusSeq.current !== null && st.focusSeq > lastMeetingFocusSeq.current) {
               area('meeting')
-              setTimeout(() => window.dispatchEvent(new CustomEvent('silico:meeting-updated')), 80)
+              setTimeout(() => window.dispatchEvent(new CustomEvent('siling:meeting-updated')), 80)
             }
             lastMeetingFocusSeq.current = st.focusSeq
           }
@@ -2069,7 +2069,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
     const meetingTimer = setInterval(() => {
       if (!document.hidden) loadMeetingMeta()
     }, 3000)
-    window.addEventListener('silico:clip-updated', loadClipMeta)
+    window.addEventListener('siling:clip-updated', loadClipMeta)
     window.addEventListener('focus', loadClipMeta)
     window.addEventListener('focus', loadMeetingMeta)
     window.addEventListener('hashchange', onHash)
@@ -2077,7 +2077,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
       alive = false
       clearInterval(timer)
       clearInterval(meetingTimer)
-      window.removeEventListener('silico:clip-updated', loadClipMeta)
+      window.removeEventListener('siling:clip-updated', loadClipMeta)
       window.removeEventListener('focus', loadClipMeta)
       window.removeEventListener('focus', loadMeetingMeta)
       window.removeEventListener('hashchange', onHash)
@@ -2086,17 +2086,17 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
   const open = (nextId, nextTab, explicitChat) => {
     area('papers')
     setId(nextId)
-    sessionStorage.setItem('silico.currentPaper', nextId)
+    sessionStorage.setItem('siling.currentPaper', nextId)
     const nextChat = explicitChat || readPaperChat(nextId)
-    sessionStorage.setItem('silico.paperChat.' + nextId, nextChat)
+    sessionStorage.setItem('siling.paperChat.' + nextId, nextChat)
     setPaperChat(nextChat)
     const resolvedTab = nextTab || (cards?.find((c) => c.id === nextId)?.hasPdf ? 'PDF' : '速览')
     setTab(resolvedTab)
-    sessionStorage.setItem('silico.currentTab', resolvedTab)
+    sessionStorage.setItem('siling.currentTab', resolvedTab)
   }
   const updateTab = useCallback((nextTab) => {
     setTab(nextTab)
-    sessionStorage.setItem('silico.currentTab', nextTab)
+    sessionStorage.setItem('siling.currentTab', nextTab)
   }, [])
   const home = (f) => {
     if (f !== stage) listPosition.current = 0
@@ -2104,7 +2104,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
     setStage(f)
     setId('')
     setPaperChat('')
-    sessionStorage.removeItem('silico.currentPaper')
+    sessionStorage.removeItem('siling.currentPaper')
   }
   useEffect(() => {
     const meta = journal
@@ -2131,7 +2131,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
                 }
             : survey
               ? {
-                  sessionId: activeSurveyId ? 'silico-survey-' + activeSurveyId : '',
+                  sessionId: activeSurveyId ? 'siling-survey-' + activeSurveyId : '',
                   kind: 'survey',
                   paperId: '',
                   scopeLabel: '仅调研对话',
@@ -2139,7 +2139,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
                 }
               : section === 'papers' && id
                 ? {
-                    sessionId: paperChat || 'silico-paper-' + id,
+                    sessionId: paperChat || 'siling-paper-' + id,
                     kind: 'paper',
                     paperId: id,
                     scopeLabel: '仅本篇论文',
@@ -2149,31 +2149,31 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
     registerPrimary(meta, {
       onNewSession() {
         if (journal) {
-          const next = 'silico-journal-' + crypto.randomUUID()
+          const next = 'siling-journal-' + crypto.randomUUID()
           sessionStorage.setItem(areaKey + '.chat', next)
           setJournalChat(next)
           return
         }
         if (notes) {
-          const next = 'silico-notes-' + crypto.randomUUID()
+          const next = 'siling-notes-' + crypto.randomUUID()
           sessionStorage.setItem(areaKey + '.notesChat', next)
           setNotesChat(next)
           return
         }
         if (news) {
-          const next = 'silico-news-' + crypto.randomUUID()
+          const next = 'siling-news-' + crypto.randomUUID()
           sessionStorage.setItem(areaKey + '.newsChat', next)
           setNewsChat(next)
           return
         }
         if (clip) {
-          const next = 'silico-clip-' + crypto.randomUUID()
+          const next = 'siling-clip-' + crypto.randomUUID()
           setClipChatOverride(next)
           setActiveClipChat(next)
           return
         }
         if (meeting) {
-          const next = 'silico-meeting-' + crypto.randomUUID()
+          const next = 'siling-meeting-' + crypto.randomUUID()
           setMeetingChatOverride(next)
           setActiveMeetingChat(next)
           return
@@ -2183,8 +2183,8 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
           return
         }
         if (section === 'papers' && id) {
-          const next = 'silico-paper-' + id + '-' + crypto.randomUUID()
-          sessionStorage.setItem('silico.paperChat.' + id, next)
+          const next = 'siling-paper-' + id + '-' + crypto.randomUUID()
+          sessionStorage.setItem('siling.paperChat.' + id, next)
           setPaperChat(next)
           return
         }
@@ -2227,7 +2227,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
           return
         }
         if (itemMeta.kind === 'survey' && itemMeta.surveyId) {
-          sessionStorage.setItem('silico.survey.active', itemMeta.surveyId)
+          sessionStorage.setItem('siling.survey.active', itemMeta.surveyId)
           setSelectedSurveyId(itemMeta.surveyId)
           setActiveSurveyId(itemMeta.surveyId)
           area('survey')

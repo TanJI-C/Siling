@@ -2,15 +2,15 @@
 set -euo pipefail
 
 # Out-of-session physical migration script:
-#   /Users/tanji/Documents/Document/Work/Research/Library -> /Users/tanji/Documents/Document/Work/Research/Silico
+#   /Users/tanji/Documents/Document/Work/Research/Library -> /Users/tanji/Documents/Document/Work/Research/Siling
 #
 # Default mode is DRY-RUN (prints every planned action without mutating anything).
 # Run from OUTSIDE the repository directory (e.g., `cd ~`) with `--apply`:
-#   bash /Users/tanji/Documents/Document/Work/Research/Library/code/scripts/migrate_to_silico.sh --apply
+#   bash /Users/tanji/Documents/Document/Work/Research/Library/code/scripts/migrate_to_siling.sh --apply
 
 OLD_DIR="/Users/tanji/Documents/Document/Work/Research/Library"
-NEW_DIR="/Users/tanji/Documents/Document/Work/Research/Silico"
-NEW_REMOTE="https://github.com/TanJI-C/Silico.git"
+NEW_DIR="/Users/tanji/Documents/Document/Work/Research/Siling"
+NEW_REMOTE="https://github.com/TanJI-C/Siling.git"
 
 APPLY=0
 UPDATE_REMOTE=0
@@ -19,15 +19,15 @@ STOP_RUNNING=0
 
 usage() {
   cat <<'EOF'
-Usage: migrate_to_silico.sh [options]
+Usage: migrate_to_siling.sh [options]
 
 Options:
   --apply          Actually perform the migration (default: dry-run preview)
-  --stop-running   Gracefully stop running Silico.app / DSH / Silico API processes before moving
-  --update-remote  Also run `git remote set-url origin https://github.com/TanJI-C/Silico.git`
-  --migrate-pssd   Also rename `/Volumes/PSSD/.../Library` -> `.../Silico` and update offload symlinks (if mounted)
+  --stop-running   Gracefully stop running Siling.app / DSH / Siling API processes before moving
+  --update-remote  Also run `git remote set-url origin https://github.com/TanJI-C/Siling.git`
+  --migrate-pssd   Also rename `/Volumes/PSSD/.../Library` -> `.../Siling` and update offload symlinks (if mounted)
   --old-dir PATH   Override source repo path (default: /Users/tanji/Documents/Document/Work/Research/Library)
-  --new-dir PATH   Override target repo path (default: /Users/tanji/Documents/Document/Work/Research/Silico)
+  --new-dir PATH   Override target repo path (default: /Users/tanji/Documents/Document/Work/Research/Siling)
   -h, --help       Show this help
 EOF
 }
@@ -55,7 +55,7 @@ run() {
   fi
 }
 
-echo "=== Silico Physical Directory & Runtime Migration ==="
+echo "=== Siling Physical Directory & Runtime Migration ==="
 echo "Mode:    $( [[ "$APPLY" == "1" ]] && echo "APPLY" || echo "DRY-RUN (pass --apply to execute)" )"
 echo "Old dir: $OLD_DIR"
 echo "New dir: $NEW_DIR"
@@ -96,19 +96,19 @@ PY
 fi
 
 # 3. Stop running services if requested (or warn if still running in apply mode)
-if pgrep -f "/Applications/Silico.app/Contents/MacOS/Silico|$OLD_DIR/code/dsh-workspace|$OLD_DIR/code/backend" >/dev/null 2>&1; then
+if pgrep -f "/Applications/Siling.app/Contents/MacOS/Siling|$OLD_DIR/code/dsh-workspace|$OLD_DIR/code/backend" >/dev/null 2>&1; then
   if [[ "$STOP_RUNNING" == "1" ]]; then
-    run osascript -e 'tell application "Silico" to quit' || true
+    run osascript -e 'tell application "Siling" to quit' || true
     run sleep 1
     run pkill -TERM -f "$OLD_DIR/code/dsh-workspace" || true
     run pkill -TERM -f "backend.cli web" || true
     run sleep 1
   elif [[ "$APPLY" == "1" ]]; then
-    echo "ERROR: Silico / DSH / backend API processes are still running." >&2
-    echo "Quit Silico (⌘Q) first, or re-run with --stop-running --apply." >&2
+    echo "ERROR: Siling / DSH / backend API processes are still running." >&2
+    echo "Quit Siling (⌘Q) first, or re-run with --stop-running --apply." >&2
     exit 1
   else
-    echo "[dry-run] Note: Silico / backend processes are currently running; quit Silico or pass --stop-running with --apply."
+    echo "[dry-run] Note: Siling / backend processes are currently running; quit Siling or pass --stop-running with --apply."
   fi
 fi
 
@@ -118,17 +118,17 @@ if [[ ! -d "$OLD_DIR" && -d "$NEW_DIR" ]]; then
   ACTIVE_REPO="$NEW_DIR"
 fi
 
-if [[ -f "$ACTIVE_REPO/data/runtime/library.db" && ! -f "$ACTIVE_REPO/data/runtime/silico.db" ]]; then
-  run mv "$ACTIVE_REPO/data/runtime/library.db" "$ACTIVE_REPO/data/runtime/silico.db"
+if [[ -f "$ACTIVE_REPO/data/runtime/library.db" && ! -f "$ACTIVE_REPO/data/runtime/siling.db" ]]; then
+  run mv "$ACTIVE_REPO/data/runtime/library.db" "$ACTIVE_REPO/data/runtime/siling.db"
   for suffix in -wal -shm; do
     if [[ -f "$ACTIVE_REPO/data/runtime/library.db${suffix}" ]]; then
-      run mv "$ACTIVE_REPO/data/runtime/library.db${suffix}" "$ACTIVE_REPO/data/runtime/silico.db${suffix}"
+      run mv "$ACTIVE_REPO/data/runtime/library.db${suffix}" "$ACTIVE_REPO/data/runtime/siling.db${suffix}"
     fi
   done
 fi
 
-if [[ -d "$ACTIVE_REPO/data/runtime/dsh-library" && ! -d "$ACTIVE_REPO/data/runtime/dsh-silico" ]]; then
-  run mv "$ACTIVE_REPO/data/runtime/dsh-library" "$ACTIVE_REPO/data/runtime/dsh-silico"
+if [[ -d "$ACTIVE_REPO/data/runtime/dsh-library" && ! -d "$ACTIVE_REPO/data/runtime/dsh-siling" ]]; then
+  run mv "$ACTIVE_REPO/data/runtime/dsh-library" "$ACTIVE_REPO/data/runtime/dsh-siling"
 fi
 
 # 5. Move physical repo directory
@@ -163,9 +163,9 @@ if [[ -d "$NEW_DIR/.worktrees" || "$APPLY" == "0" ]]; then
   fi
 fi
 
-# 7. Migrate ~/.silico.json & ~/.silico-pets and rewrite repo paths inside ~/.silico.json
+# 7. Migrate ~/.siling.json & ~/.siling-pets and rewrite repo paths inside ~/.siling.json
 OLD_CFG="$HOME/.library-quick-clip.json"
-NEW_CFG="$HOME/.silico.json"
+NEW_CFG="$HOME/.siling.json"
 if [[ -f "$OLD_CFG" && ! -f "$NEW_CFG" ]]; then
   run cp "$OLD_CFG" "$NEW_CFG"
 fi
@@ -193,15 +193,15 @@ else
   echo "[dry-run] Update workspaceCheckout/libraryRoot in $NEW_CFG: $OLD_DIR -> $NEW_DIR"
 fi
 
-if [[ -d "$HOME/.library-pets" && ! -d "$HOME/.silico-pets" ]]; then
-  run mv "$HOME/.library-pets" "$HOME/.silico-pets"
+if [[ -d "$HOME/.library-pets" && ! -d "$HOME/.siling-pets" ]]; then
+  run mv "$HOME/.library-pets" "$HOME/.siling-pets"
 fi
 
 # 8. Optional Git remote update (run after renaming repo on GitHub)
 if [[ "$UPDATE_REMOTE" == "1" ]]; then
   run git -C "$NEW_DIR" remote set-url origin "$NEW_REMOTE"
 else
-  echo "Note: After renaming the GitHub repo to Silico, run:"
+  echo "Note: After renaming the GitHub repo to Siling, run:"
   echo "  git -C \"$NEW_DIR\" remote set-url origin \"$NEW_REMOTE\""
 fi
 
@@ -220,7 +220,7 @@ old_target = Path(cfg.get("target_root", ""))
 if not old_target or old_target.name != "Library":
     print(f"Skipping PSSD target rename (target_root={old_target})")
     sys.exit(0)
-new_target = old_target.parent / "Silico"
+new_target = old_target.parent / "Siling"
 if not old_target.parent.exists():
     print(f"PSSD mount not available at {old_target.parent}; skipping PSSD migration.")
     sys.exit(0)
@@ -247,12 +247,12 @@ for sub in ("data/output", "data/tmp"):
 print(f"Updated {cfg_path} and relinked {relinked} PSSD symlinks.")
 PY
     else
-      echo "[dry-run] Rename PSSD offload target .../Library -> .../Silico, update $OFFLOAD_CFG, and relink symlinks under data/output & data/tmp"
+      echo "[dry-run] Rename PSSD offload target .../Library -> .../Siling, update $OFFLOAD_CFG, and relink symlinks under data/output & data/tmp"
     fi
   fi
 fi
 
-# 10. Rebuild & reinstall /Applications/Silico.app against NEW_DIR
+# 10. Rebuild & reinstall /Applications/Siling.app against NEW_DIR
 run bash "$NEW_DIR/code/mac-clipper/build_app.sh"
 
 # 11. Remove stale LaunchAgent plist if present
@@ -265,7 +265,7 @@ fi
 echo
 echo "=== Done ==="
 echo "Post-migration reminders:"
-echo "  1. Launch Silico from /Applications/Silico.app (or Spotlight)."
-echo "  2. Mail Keychain service changed to 'silico-mail-workspace': re-enter mail credentials once in 邮件 -> 账号设置."
-echo "  3. If you enabled Launch at Login before moving, toggle it off/on once in Silico 设置 so LaunchAgent stays synced."
+echo "  1. Launch Siling from /Applications/Siling.app (or Spotlight)."
+echo "  2. Mail Keychain service is now 'siling-mail-workspace' (legacy 'library-mail-workspace' entries automatically fall back and migrate on read)."
+echo "  3. If you enabled Launch at Login before moving, toggle it off/on once in Siling 设置 so LaunchAgent stays synced."
 echo "  4. Update any external Codex automations or IDE bookmarks that still point to $OLD_DIR."

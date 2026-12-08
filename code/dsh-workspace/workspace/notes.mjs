@@ -55,7 +55,7 @@ export async function saveNote(root, draft, storage = {}) {
       state: 'draft',
       paper_ids: draft.paperIds,
       sources: draft.sources.map((path) => ({ kind: 'file', path: join(root, path), label: path })),
-      origin: { channel: 'dsh-silico', capture: 'reviewed_draft' },
+      origin: { channel: 'dsh-siling', capture: 'reviewed_draft' },
       authorship: 'user_reviewed',
     })
   const receipt = await notesCli(

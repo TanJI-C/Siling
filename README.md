@@ -1,4 +1,4 @@
-# Silico
+# Siling
 
 This directory contains a local paper corpus and the backend for a continuously
 evolving research assistant.
@@ -6,7 +6,7 @@ evolving research assistant.
 ## DeepSeek Harness
 
 The DeepSeek Harness source is pinned as a Git submodule under
-`code/deepseek-harness/`. To check out the pinned version after cloning Silico,
+`code/deepseek-harness/`. To check out the pinned version after cloning Siling,
 run this command from the repository root:
 
 ```bash
@@ -78,7 +78,7 @@ python3 -m backend.cli feedback --paper-id demo-paper --event liked
 python3 -m backend.cli recommend --limit 10
 ```
 
-If `SILICO_LLM_API_KEY` and `SILICO_LLM_MODEL` are configured, explicit
+If `SILING_LLM_API_KEY` and `SILING_LLM_MODEL` are configured, explicit
 feedback also produces auditable memory proposals. The model never writes a
 profile directly: proposals are validated, stored, and either reviewed or
 auto-accepted after repeated support.
@@ -102,18 +102,18 @@ startup and is ignored by Git; an existing process environment value takes
 precedence.
 
 ```text
-SILICO_LLM_API_KEY
-SILICO_LLM_MODEL
-SILICO_LLM_BASE_URL       # defaults to https://api.openai.com/v1
-SILICO_LLM_TIMEOUT        # seconds, defaults to 60
-SILICO_LLM_MODEL_EFFORT   # optional reasoning_effort value, e.g. max
-SILICO_LLM_MAX_RETRIES    # transient TLS/5xx retries, defaults to 2
-SILICO_LLM_RETRY_BACKOFF   # initial retry delay in seconds, defaults to 0.75
-SILICO_MEMORY_MIN_SUPPORT # defaults to 2 independent feedback events
-SILICO_MEMORY_AUTO_ACCEPT_CONFIDENCE # defaults to 0.85
+SILING_LLM_API_KEY
+SILING_LLM_MODEL
+SILING_LLM_BASE_URL       # defaults to https://api.openai.com/v1
+SILING_LLM_TIMEOUT        # seconds, defaults to 60
+SILING_LLM_MODEL_EFFORT   # optional reasoning_effort value, e.g. max
+SILING_LLM_MAX_RETRIES    # transient TLS/5xx retries, defaults to 2
+SILING_LLM_RETRY_BACKOFF   # initial retry delay in seconds, defaults to 0.75
+SILING_MEMORY_MIN_SUPPORT # defaults to 2 independent feedback events
+SILING_MEMORY_AUTO_ACCEPT_CONFIDENCE # defaults to 0.85
 ```
 
-When `SILICO_LLM_MODEL_EFFORT` is set, the OpenAI-compatible client sends it
+When `SILING_LLM_MODEL_EFFORT` is set, the OpenAI-compatible client sends it
 as `reasoning_effort`. The client retries without optional provider-specific
 fields when a compatible endpoint rejects JSON mode, effort, or temperature.
 
@@ -128,8 +128,8 @@ python3 code/scripts/llm_request.py --stream
 ```
 
 Mem0 and Graphiti are optional mirrors, never the local source of truth. They
-are enabled explicitly with `SILICO_MEM0_ENABLED=true` or
-`SILICO_GRAPHITI_ENABLED=true` and require their respective packages and
+are enabled explicitly with `SILING_MEM0_ENABLED=true` or
+`SILING_GRAPHITI_ENABLED=true` and require their respective packages and
 credentials.
 
 The document parser remains the local default unless explicitly selected.
@@ -139,7 +139,7 @@ chunks, and keeps the existing parser as a failure-safe fallback only when a
 paper is explicitly reprocessed with that parser.
 
 ```text
-SILICO_DOCUMENT_PARSER=default  # set to mineru to enable MinerU
+SILING_DOCUMENT_PARSER=default  # set to mineru to enable MinerU
 MINERU_BACKEND=pipeline
 MINERU_TIMEOUT=120
 # For the hosted API, set MINERU_API_TOKEN in the local .env or process environment.
@@ -217,22 +217,22 @@ python3 -m backend.cli worker --once --no-arxiv
 Environment variables for the source:
 
 ```text
-SILICO_ARXIV_ENABLED=true
-SILICO_ARXIV_CATEGORIES=cs.DB
-SILICO_DAILY_WINDOW_DAYS=3        # use 10 for the wider daily window
-SILICO_ARXIV_LOOKBACK_DAYS=3      # overrides daily window; use all for history
-SILICO_ARXIV_PAGE_SIZE=100
-SILICO_ARXIV_MAX_PAGES=20
-SILICO_ARXIV_REQUEST_DELAY=3       # seconds between API pages
-SILICO_ARXIV_TIMEOUT=30
-SILICO_ARXIV_MAX_RETRIES=3
-SILICO_ARXIV_USER_AGENT=...        # identify the client responsibly
-SILICO_AUTO_DOWNLOAD=true
-SILICO_AUTO_ANALYSIS=true
-SILICO_ARXIV_RETENTION_DAYS=7      # PDF/artifact retention, not report retention
-SILICO_WORKER_SCHEDULE_TIME=05:00
-SILICO_WORKER_SCHEDULE_ENABLED=true
-SILICO_DAILY_REPORT_DIR=data/output/daily_reports
+SILING_ARXIV_ENABLED=true
+SILING_ARXIV_CATEGORIES=cs.DB
+SILING_DAILY_WINDOW_DAYS=3        # use 10 for the wider daily window
+SILING_ARXIV_LOOKBACK_DAYS=3      # overrides daily window; use all for history
+SILING_ARXIV_PAGE_SIZE=100
+SILING_ARXIV_MAX_PAGES=20
+SILING_ARXIV_REQUEST_DELAY=3       # seconds between API pages
+SILING_ARXIV_TIMEOUT=30
+SILING_ARXIV_MAX_RETRIES=3
+SILING_ARXIV_USER_AGENT=...        # identify the client responsibly
+SILING_AUTO_DOWNLOAD=true
+SILING_AUTO_ANALYSIS=true
+SILING_ARXIV_RETENTION_DAYS=7      # PDF/artifact retention, not report retention
+SILING_WORKER_SCHEDULE_TIME=05:00
+SILING_WORKER_SCHEDULE_ENABLED=true
+SILING_DAILY_REPORT_DIR=data/output/daily_reports
 ```
 
 The worker reports source failures in `source_errors` and still runs local

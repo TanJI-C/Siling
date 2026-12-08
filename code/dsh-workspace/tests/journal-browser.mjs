@@ -47,7 +47,7 @@ export async function journalFixture(temp, library, dsh) {
     adapter
       .replace(
         "name='library_reading_queue',argsJson=JSON.stringify(call)",
-        "name='silico_journal',argsJson=JSON.stringify({action:'propose',text:'助手待验证的假设'})",
+        "name='siling_journal',argsJson=JSON.stringify({action:'propose',text:'助手待验证的假设'})",
       )
       .replace(
         'for(const [index,call] of calls.entries())',
@@ -164,7 +164,7 @@ export async function journalBrowser(page, root, f) {
     const main = root.locator('[data-conversation-kind="main"]')
     await main.locator('.lw-chat-body:not([inert]) [data-composer-input]').waitFor({ state: 'attached' })
     const session = await main.locator('[data-conversation-session]').getAttribute('data-conversation-session')
-    const response = await page.request.post(new URL('api/silico.test-journal', page.url()).href, { data: { session } })
+    const response = await page.request.post(new URL('api/siling.test-journal', page.url()).href, { data: { session } })
     assert.ok(response.ok())
     return response.json()
   }
@@ -314,7 +314,7 @@ export async function journalBrowser(page, root, f) {
   await confirmation.getByRole('button', { name: '取消' }).click()
   const savedBody = await readFile(todayFile, 'utf8')
   await button('删除日志').click()
-  const deletion = page.waitForResponse((r) => r.url().endsWith('api/silico.journal') && r.request().postDataJSON()?.op === 'delete')
+  const deletion = page.waitForResponse((r) => r.url().endsWith('api/siling.journal') && r.request().postDataJSON()?.op === 'delete')
   await confirmation.getByRole('button', { name: '确认删除' }).click()
   const { trashPath } = await (await deletion).json()
   await reader.getByRole('heading', { name: '2025-11-26', exact: true }).waitFor()

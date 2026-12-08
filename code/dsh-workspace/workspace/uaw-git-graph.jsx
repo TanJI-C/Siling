@@ -13,19 +13,26 @@
  *                  non-wrapping "在此新建" action button and ellipsized path tooltips.
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { formatRelativeTime, uawRpc } from './uaw-api.mjs'
+import { formatReviewCommentPrompt } from './uaw-inspector-helpers.mjs'
 import {
   CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
+  CloseIcon,
   CopyIcon,
   EditIcon,
   ExternalLinkIcon,
   FileDiffIcon,
   GitBranchIcon,
+  GitCommitIcon,
+  MessageSquareIcon,
   PlusIcon,
   RefreshIcon,
+  RotateCcwIcon,
+  SearchIcon,
+  TerminalIcon,
   TrashIcon,
 } from './uaw-icons.jsx'
 import { WORKTREE_STATUS_META, WORKTREE_STATUS_ORDER } from './uaw-worktree-modals.jsx'
@@ -459,8 +466,19 @@ function parseDiffLines(diffText = '') {
   return parsed
 }
 
-function UnifiedDiffDrawer({ diff = '', loading = false, error = '', truncated = false, onOpenFile, filePath = '' }) {
+function UnifiedDiffDrawer({
+  diff = '',
+  loading = false,
+  error = '',
+  truncated = false,
+  onOpenFile,
+  onInsertToComposer,
+  filePath = '',
+  relPath = '',
+}) {
   const [copied, setCopied] = useState(false)
+  const [commentOpen, setCommentOpen] = useState(false)
+  const [commentText, setCommentText] = useState('')
   const lines = useMemo(() => parseDiffLines(diff), [diff])
 
   const handleCopy = () => {
@@ -474,11 +492,35 @@ function UnifiedDiffDrawer({ diff = '', loading = false, error = '', truncated =
       .catch(() => {})
   }
 
+  const handleSubmitComment = (e) => {
+    e?.preventDefault?.()
+    if (!commentText.trim() || !onInsertToComposer) return
+    onInsertToComposer(
+      formatReviewCommentPrompt({
+        filePath: relPath || filePath,
+        comment: commentText.trim(),
+      }),
+    )
+    setCommentText('')
+    setCommentOpen(false)
+  }
+
   return (
     <div className="uaw-git-diff-drawer">
       <div className="uaw-git-diff-bar">
         <span className="uaw-git-diff-label">Unified Diff</span>
         <div className="uaw-git-diff-bar-acts">
+          {onInsertToComposer && (relPath || filePath) && (
+            <button
+              type="button"
+              className={'uaw-tiny-btn' + (commentOpen ? ' is-accent' : '')}
+              title="针对此文件差异写审阅批注并插入对话输入框"
+              onClick={() => setCommentOpen((v) => !v)}
+            >
+              <MessageSquareIcon size={11} />
+              <span>批注</span>
+            </button>
+          )}
           {diff && (
             <button type="button" className="uaw-tiny-btn" onClick={handleCopy}>
               {copied ? <CheckIcon size={11} /> : <CopyIcon size={11} />}
@@ -493,6 +535,35 @@ function UnifiedDiffDrawer({ diff = '', loading = false, error = '', truncated =
           )}
         </div>
       </div>
+
+      {commentOpen && (
+        <form className="uaw-git-review-box" onSubmit={handleSubmitComment}>
+          <textarea
+            className="uaw-git-review-input"
+            rows={2}
+            autoFocus
+            placeholder={`对 ${relPath || filePath} 写审阅意见，发送后会填入对话输入框…`}
+            value={commentText}
+            onChange={(e) => setCommentText(e.target.value)}
+            onKeyDown={(e) => {
+              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                e.preventDefault()
+                handleSubmitComment()
+              } else if (e.key === 'Escape') {
+                setCommentOpen(false)
+              }
+            }}
+          />
+          <div className="uaw-git-review-acts">
+            <button type="button" className="uaw-tiny-btn" onClick={() => setCommentOpen(false)}>
+              取消
+            </button>
+            <button type="submit" className="uaw-tiny-btn is-accent" disabled={!commentText.trim()}>
+              插入到对话 (⌘↵)
+            </button>
+          </div>
+        </form>
+      )}
 
       {loading ? (
         <div className="uaw-git-diff-state">
@@ -516,7 +587,18 @@ function UnifiedDiffDrawer({ diff = '', loading = false, error = '', truncated =
               ) : (
                 <div key={idx} className={'uaw-git-diff-line is-' + ln.kind}>
                   <span className="uaw-git-diff-ln">{ln.oldNo}</span>
-                  <span className="uaw-git-diff-ln">{ln.newNo}</span>
+                  {ln.newNo && onOpenFile && filePath ? (
+                    <button
+                      type="button"
+                      className="uaw-git-diff-ln is-jump"
+                      title={`跳转到第 ${ln.newNo} 行`}
+                      onClick={() => onOpenFile({ filePath, line: Number(ln.newNo) })}
+                    >
+                      {ln.newNo}
+                    </button>
+                  ) : (
+                    <span className="uaw-git-diff-ln">{ln.newNo}</span>
+                  )}
                   <span className="uaw-git-diff-sign">{ln.sign}</span>
                   <span className="uaw-git-diff-code">{ln.text || ' '}</span>
                 </div>
@@ -620,29 +702,33 @@ function ChangeSection({
   totalDel = 0,
   defaultOpen = true,
   accent = '',
+  actions = null,
   children,
 }) {
   const [open, setOpen] = useState(defaultOpen)
   return (
     <section className="uaw-git-section">
-      <button
-        type="button"
-        className="uaw-git-sec-head"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <span className="uaw-git-sec-chev">
-          {open ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
-        </span>
-        <span className={'uaw-git-sec-title' + (accent ? ` is-${accent}` : '')}>{title}</span>
-        <span className="uaw-git-sec-count">{count}</span>
-        {(totalAdd > 0 || totalDel > 0) && (
-          <span className="uaw-git-sec-stats">
-            {totalAdd > 0 && <span className="uaw-stat-add">+{totalAdd}</span>}
-            {totalDel > 0 && <span className="uaw-stat-del">-{totalDel}</span>}
+      <div className="uaw-git-sec-head-wrap">
+        <button
+          type="button"
+          className="uaw-git-sec-head"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+        >
+          <span className="uaw-git-sec-chev">
+            {open ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
           </span>
-        )}
-      </button>
+          <span className={'uaw-git-sec-title' + (accent ? ` is-${accent}` : '')}>{title}</span>
+          <span className="uaw-git-sec-count">{count}</span>
+          {(totalAdd > 0 || totalDel > 0) && (
+            <span className="uaw-git-sec-stats">
+              {totalAdd > 0 && <span className="uaw-stat-add">+{totalAdd}</span>}
+              {totalDel > 0 && <span className="uaw-stat-del">-{totalDel}</span>}
+            </span>
+          )}
+        </button>
+        {actions && <div className="uaw-git-sec-actions">{actions}</div>}
+      </div>
       {open && <div className="uaw-git-sec-body">{children}</div>}
     </section>
   )
@@ -665,6 +751,7 @@ function ChangeFileRow({
   expanded = false,
   onToggle,
   onOpenFile,
+  actions = null,
   children,
 }) {
   const pill = normalizeStatusPill(statusRaw)
@@ -692,20 +779,23 @@ function ChangeFileRow({
             </span>
           )}
         </button>
-        {onOpenFile && (
-          <button
-            type="button"
-            className="uaw-ghost-icon is-sm uaw-git-open-btn"
-            title="在文件视图中打开预览"
-            aria-label={`打开文件 ${fileName}`}
-            onClick={(e) => {
-              e.stopPropagation()
-              onOpenFile({ filePath: fullPath })
-            }}
-          >
-            <ExternalLinkIcon size={12} />
-          </button>
-        )}
+        <div className="uaw-git-row-acts">
+          {actions}
+          {onOpenFile && (
+            <button
+              type="button"
+              className="uaw-ghost-icon is-sm uaw-git-open-btn"
+              title="在文件视图中打开预览"
+              aria-label={`打开文件 ${fileName}`}
+              onClick={(e) => {
+                e.stopPropagation()
+                onOpenFile({ filePath: fullPath })
+              }}
+            >
+              <ExternalLinkIcon size={12} />
+            </button>
+          )}
+        </div>
       </div>
       {expanded && children}
     </div>
@@ -720,16 +810,30 @@ export function UawGitPanel({
   targetId = 'local',
   onRefreshGit,
   onOpenFile,
+  onInsertToComposer,
+  onOpenTerminalInCwd,
   onNewSessionInCwd,
   onCreateWorktree,
   onDeleteWorktree,
   onUpdateWorktreeMeta,
 }) {
   const [subTab, setSubTab] = useState('changes') // 'changes' | 'graph' | 'worktrees'
+  const [changeScope, setChangeScope] = useState('all') // 'all' | 'session' | 'working'
+  const [changeFilter, setChangeFilter] = useState('')
   const [expandedFileKey, setExpandedFileKey] = useState('')
   const [diffCache, setDiffCache] = useState({}) // key -> { loading, diff, truncated, error }
   const [editingWtPath, setEditingWtPath] = useState('')
   const [wtCommentDraft, setWtCommentDraft] = useState('')
+
+  // Interactive Git lifecycle state (stage/unstage/discard/commit/branch)
+  const [gitBusyKey, setGitBusyKey] = useState('')
+  const [gitActionNotice, setGitActionNotice] = useState(null) // { tone: 'ok' | 'err', text: string }
+  const [confirmDiscardKey, setConfirmDiscardKey] = useState('')
+  const [commitMessage, setCommitMessage] = useState('')
+  const [commitBoxOpen, setCommitBoxOpen] = useState(false)
+  const [branchMenuOpen, setBranchMenuOpen] = useState(false)
+  const [branchQuery, setBranchQuery] = useState('')
+  const branchWrapRef = useRef(null)
 
   const [selectedCommitHash, setSelectedCommitHash] = useState('')
   const [commitDetails, setCommitDetails] = useState({}) // hash -> { loading, data, error }
@@ -740,6 +844,17 @@ export function UawGitPanel({
   const effectiveCwd = cwd || session?.cwd || gitInfo?.cwd || ''
   const repoRoot = gitInfo?.repoRoot || effectiveCwd
 
+  useEffect(() => {
+    if (!branchMenuOpen) return
+    const onDocDown = (ev) => {
+      if (branchWrapRef.current && !branchWrapRef.current.contains(ev.target)) {
+        setBranchMenuOpen(false)
+      }
+    }
+    document.addEventListener('pointerdown', onDocDown)
+    return () => document.removeEventListener('pointerdown', onDocDown)
+  }, [branchMenuOpen])
+
   // Reset diff/commit caches when repository root changes
   useEffect(() => {
     setExpandedFileKey('')
@@ -748,6 +863,8 @@ export function UawGitPanel({
     setCommitDetails({})
     setExpandedCommitFile('')
     setShowFullCommitPatch(false)
+    setConfirmDiscardKey('')
+    setBranchMenuOpen(false)
   }, [repoRoot, targetId])
 
   const sessionChanges = useMemo(
@@ -887,6 +1004,76 @@ export function UawGitPanel({
       .catch(() => {})
   }
 
+  const runGitMutation = useCallback(
+    async (busyKey, op, payload, okMessage = '') => {
+      if (!effectiveCwd || gitBusyKey) return
+      setGitBusyKey(busyKey)
+      setGitActionNotice(null)
+      try {
+        const res = await uawRpc(op, {
+          cwd: repoRoot || effectiveCwd,
+          targetId,
+          ...payload,
+        })
+        setDiffCache({})
+        setConfirmDiscardKey('')
+        if (okMessage) {
+          setGitActionNotice({ tone: 'ok', text: okMessage })
+          setTimeout(() => setGitActionNotice((prev) => (prev?.text === okMessage ? null : prev)), 2600)
+        }
+        onRefreshGit?.()
+        return res
+      } catch (err) {
+        setGitActionNotice({ tone: 'err', text: err?.message || 'Git 操作失败' })
+        return null
+      } finally {
+        setGitBusyKey('')
+      }
+    },
+    [effectiveCwd, repoRoot, targetId, gitBusyKey, onRefreshGit],
+  )
+
+  const handleCommit = async (e) => {
+    e?.preventDefault?.()
+    const msg = commitMessage.trim()
+    if (!msg) return
+    const res = await runGitMutation('commit', 'git.commit', { message: msg }, '已提交暂存更改')
+    if (res?.ok) {
+      setCommitMessage('')
+      setCommitBoxOpen(false)
+    }
+  }
+
+  const normalizedFilter = changeFilter.trim().toLowerCase()
+  const matchesFilter = useCallback(
+    (p = '') => !normalizedFilter || String(p).toLowerCase().includes(normalizedFilter),
+    [normalizedFilter],
+  )
+
+  const visibleSessionChanges = useMemo(
+    () => (changeScope === 'working' ? [] : sessionChanges.filter((c) => matchesFilter(c.relPath || c.path))),
+    [changeScope, sessionChanges, matchesFilter],
+  )
+  const visibleStagedFiles = useMemo(
+    () => (changeScope === 'session' ? [] : stagedFiles.filter((f) => matchesFilter(f.path))),
+    [changeScope, stagedFiles, matchesFilter],
+  )
+  const visibleUnstagedFiles = useMemo(
+    () => (changeScope === 'session' ? [] : unstagedFiles.filter((f) => matchesFilter(f.path))),
+    [changeScope, unstagedFiles, matchesFilter],
+  )
+  const visibleUntrackedFiles = useMemo(
+    () => (changeScope === 'session' ? [] : untrackedFiles.filter((f) => matchesFilter(f.path))),
+    [changeScope, untrackedFiles, matchesFilter],
+  )
+
+  const branches = useMemo(() => (Array.isArray(gitInfo?.branches) ? gitInfo.branches : []), [gitInfo?.branches])
+  const filteredBranches = useMemo(() => {
+    const q = branchQuery.trim().toLowerCase()
+    if (!q) return branches
+    return branches.filter((b) => String(b?.name || '').toLowerCase().includes(q))
+  }, [branches, branchQuery])
+
   const ahead = typeof gitInfo?.ahead === 'number' ? gitInfo.ahead : 0
   const behind = typeof gitInfo?.behind === 'number' ? gitInfo.behind : 0
   const svgWidth = Math.max(26, graphLayout.maxCols * LANE_STEP + LANE_PAD_X * 2 - 4)
@@ -903,15 +1090,75 @@ export function UawGitPanel({
 
   return (
     <div className="uaw-git-panel" data-uaw-git-panel>
-      {/* Compact Repo Status Strip */}
+      {/* Compact Repo Status Strip with Interactive Branch Switcher */}
       <div className="uaw-git-status-strip">
-        <div className="uaw-git-status-left">
+        <div className="uaw-git-status-left" ref={branchWrapRef}>
           {gitInfo?.isGitRepo ? (
             <>
-              <span className="uaw-git-branch-chip" title={gitInfo.upstream ? `${gitInfo.branch} → ${gitInfo.upstream}` : gitInfo.branch || 'detached'}>
-                <GitBranchIcon size={12} />
-                <span>{gitInfo.branch || 'detached'}</span>
-              </span>
+              <div className="uaw-git-branch-wrap">
+                <button
+                  type="button"
+                  className={'uaw-git-branch-chip is-interactive' + (branchMenuOpen ? ' is-open' : '')}
+                  data-uaw-git-branch-btn
+                  title={
+                    gitInfo.upstream
+                      ? `${gitInfo.branch} → ${gitInfo.upstream}（点击切换分支）`
+                      : `${gitInfo.branch || 'detached'}（点击切换分支）`
+                  }
+                  onClick={() => {
+                    setBranchMenuOpen((v) => !v)
+                    setBranchQuery('')
+                  }}
+                >
+                  <GitBranchIcon size={12} />
+                  <span>{gitInfo.branch || 'detached'}</span>
+                  {branches.length > 1 && <ChevronDownIcon size={11} className="uaw-git-branch-chev" />}
+                </button>
+                {branchMenuOpen && branches.length > 0 && (
+                  <div className="uaw-git-branch-pop" role="listbox" aria-label="切换本地分支">
+                    {branches.length > 6 && (
+                      <div className="uaw-git-branch-search">
+                        <SearchIcon size={11} />
+                        <input
+                          type="text"
+                          placeholder="搜索分支…"
+                          value={branchQuery}
+                          onChange={(e) => setBranchQuery(e.target.value)}
+                          autoFocus
+                        />
+                      </div>
+                    )}
+                    <div className="uaw-git-branch-list">
+                      {filteredBranches.map((b) => (
+                        <button
+                          key={b.name}
+                          type="button"
+                          role="option"
+                          aria-selected={Boolean(b.current)}
+                          disabled={Boolean(gitBusyKey) || b.current}
+                          className={'uaw-git-branch-opt' + (b.current ? ' is-current' : '')}
+                          onClick={async () => {
+                            setBranchMenuOpen(false)
+                            await runGitMutation(
+                              `checkout:${b.name}`,
+                              'git.checkout',
+                              { branch: b.name },
+                              `已切换到分支 ${b.name}`,
+                            )
+                          }}
+                        >
+                          <GitBranchIcon size={11} />
+                          <span className="uaw-git-branch-opt-name">{b.name}</span>
+                          {b.current && <CheckIcon size={12} />}
+                        </button>
+                      ))}
+                      {filteredBranches.length === 0 && (
+                        <div className="uaw-git-branch-empty">无匹配分支</div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
               {(ahead > 0 || behind > 0) && (
                 <span
                   className="uaw-git-sync-chip uaw-tabular"
@@ -935,18 +1182,44 @@ export function UawGitPanel({
           )}
         </div>
 
-        {onRefreshGit && (
-          <button
-            type="button"
-            className={'uaw-ghost-icon is-sm' + (gitLoading ? ' is-spinning' : '')}
-            title="刷新 Git 状态与提交图"
-            aria-label="刷新 Git 状态"
-            onClick={() => onRefreshGit()}
-          >
-            <RefreshIcon size={13} />
-          </button>
-        )}
+        <div className="uaw-git-status-right">
+          {gitInfo?.isGitRepo && workingTreeCount > 0 && (
+            <button
+              type="button"
+              className={'uaw-tiny-btn' + (commitBoxOpen ? ' is-accent' : '')}
+              data-uaw-git-commit-toggle
+              title="展开/收起快捷提交框"
+              onClick={() => {
+                setSubTab('changes')
+                setCommitBoxOpen((v) => !v)
+              }}
+            >
+              <GitCommitIcon size={11} />
+              <span>提交</span>
+            </button>
+          )}
+          {onRefreshGit && (
+            <button
+              type="button"
+              className={'uaw-ghost-icon is-sm' + (gitLoading ? ' is-spinning' : '')}
+              title="刷新 Git 状态与提交图"
+              aria-label="刷新 Git 状态"
+              onClick={() => onRefreshGit()}
+            >
+              <RefreshIcon size={13} />
+            </button>
+          )}
+        </div>
       </div>
+
+      {gitActionNotice && (
+        <div className={'uaw-git-action-toast is-' + gitActionNotice.tone} role="status">
+          <span>{gitActionNotice.text}</span>
+          <button type="button" className="uaw-ghost-icon is-sm" onClick={() => setGitActionNotice(null)}>
+            <CloseIcon size={11} />
+          </button>
+        </div>
+      )}
 
       {/* Sub-view Segmented Bar */}
       <div className="uaw-git-subtabs" role="tablist" aria-label="Git 视图切换">
@@ -972,9 +1245,116 @@ export function UawGitPanel({
 
       {/* Sub-view Body */}
       <div className="uaw-git-body">
-        {/* SUB-VIEW 1: CHANGES (Session + Working Tree) */}
+        {/* SUB-VIEW 1: CHANGES (Session + Working Tree + Stage/Commit/Review) */}
         {subTab === 'changes' && (
           <div className="uaw-git-changes-stack">
+            {/* Inline Commit Drawer (when toggled or when staged files exist and toggled) */}
+            {gitInfo?.isGitRepo && (commitBoxOpen || stagedFiles.length > 0) && workingTreeCount > 0 && (
+              <form className="uaw-git-commit-card" onSubmit={handleCommit} data-uaw-git-commit-box>
+                <textarea
+                  className="uaw-git-commit-input"
+                  rows={2}
+                  placeholder={
+                    stagedFiles.length > 0
+                      ? `提交说明（将提交 ${stagedFiles.length} 个已暂存文件）…`
+                      : '输入提交说明（请先点击「暂存全部」或逐个暂存文件）…'
+                  }
+                  value={commitMessage}
+                  disabled={Boolean(gitBusyKey)}
+                  onChange={(e) => setCommitMessage(e.target.value)}
+                  onKeyDown={(e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && stagedFiles.length > 0 && commitMessage.trim()) {
+                      e.preventDefault()
+                      void handleCommit()
+                    }
+                  }}
+                />
+                <div className="uaw-git-commit-foot">
+                  {stagedFiles.length === 0 ? (
+                    <button
+                      type="button"
+                      className="uaw-tiny-btn"
+                      disabled={Boolean(gitBusyKey)}
+                      onClick={() =>
+                        void runGitMutation('stage-all', 'git.stage', { all: true }, '已暂存全部更改')
+                      }
+                    >
+                      <PlusIcon size={11} />
+                      <span>暂存全部 ({workingTreeCount})</span>
+                    </button>
+                  ) : (
+                    <span className="uaw-git-commit-hint uaw-tabular">
+                      已暂存 {stagedFiles.length} 项
+                    </span>
+                  )}
+                  <button
+                    type="submit"
+                    className="uaw-mini-btn is-primary"
+                    disabled={Boolean(gitBusyKey) || stagedFiles.length === 0 || !commitMessage.trim()}
+                  >
+                    <GitCommitIcon size={11} />
+                    <span>{gitBusyKey === 'commit' ? '提交中…' : `提交 (${stagedFiles.length})`}</span>
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* Filter & Scope Toolbar */}
+            {totalChangesCount > 0 && (
+              <div className="uaw-git-changes-toolbar">
+                <div className="uaw-files-mode-bar">
+                  <button
+                    type="button"
+                    className={'uaw-files-mode-pill' + (changeScope === 'all' ? ' is-active' : '')}
+                    onClick={() => setChangeScope('all')}
+                  >
+                    全部
+                  </button>
+                  {sessionChanges.length > 0 && (
+                    <button
+                      type="button"
+                      className={'uaw-files-mode-pill' + (changeScope === 'session' ? ' is-active' : '')}
+                      onClick={() => setChangeScope('session')}
+                    >
+                      本会话 ({sessionChanges.length})
+                    </button>
+                  )}
+                  {workingTreeCount > 0 && (
+                    <button
+                      type="button"
+                      className={'uaw-files-mode-pill' + (changeScope === 'working' ? ' is-active' : '')}
+                      onClick={() => setChangeScope('working')}
+                    >
+                      工作区 ({workingTreeCount})
+                    </button>
+                  )}
+                </div>
+                {totalChangesCount >= 5 && (
+                  <div className="uaw-files-search-box uaw-git-filter-box">
+                    <SearchIcon size={12} className="uaw-files-search-ic" />
+                    <input
+                      type="text"
+                      className="uaw-files-search-input"
+                      placeholder="筛选路径…"
+                      aria-label="筛选更改文件"
+                      value={changeFilter}
+                      onChange={(e) => setChangeFilter(e.target.value)}
+                    />
+                    {changeFilter && (
+                      <button
+                        type="button"
+                        className="uaw-ghost-icon is-sm"
+                        aria-label="清除筛选"
+                        onClick={() => setChangeFilter('')}
+                      >
+                        <CloseIcon size={11} />
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
             {totalChangesCount === 0 ? (
               <div className="uaw-git-empty-card">
                 <span className="uaw-git-clean-check">
@@ -983,18 +1363,26 @@ export function UawGitPanel({
                 <strong>工作区干净</strong>
                 <p>当前没有未提交的工作区更改或会话代码修改。</p>
               </div>
+            ) : visibleSessionChanges.length === 0 &&
+              visibleStagedFiles.length === 0 &&
+              visibleUnstagedFiles.length === 0 &&
+              visibleUntrackedFiles.length === 0 ? (
+              <div className="uaw-git-empty-card">
+                <strong>无匹配文件</strong>
+                <p>没有路径匹配「{changeFilter.trim()}」的更改文件。</p>
+              </div>
             ) : (
               <>
-                {/* Session File Changes (User Feedback #7) */}
-                {sessionChanges.length > 0 && (
+                {/* Session File Changes */}
+                {visibleSessionChanges.length > 0 && (
                   <ChangeSection
                     title="本会话变更"
-                    count={sessionChanges.length}
-                    totalAdd={sessionChanges.reduce((acc, c) => acc + (c.additions || 0), 0)}
-                    totalDel={sessionChanges.reduce((acc, c) => acc + (c.deletions || 0), 0)}
+                    count={visibleSessionChanges.length}
+                    totalAdd={visibleSessionChanges.reduce((acc, c) => acc + (c.additions || 0), 0)}
+                    totalDel={visibleSessionChanges.reduce((acc, c) => acc + (c.deletions || 0), 0)}
                     accent="session"
                   >
-                    {sessionChanges.map((ch) => {
+                    {visibleSessionChanges.map((ch) => {
                       const key = `session:${ch.key}`
                       const isExpanded = expandedFileKey === key
                       const cache = diffCache[key]
@@ -1017,7 +1405,9 @@ export function UawGitPanel({
                             error={cache?.error || ''}
                             truncated={Boolean(cache?.truncated)}
                             filePath={ch.path}
+                            relPath={ch.relPath}
                             onOpenFile={onOpenFile}
+                            onInsertToComposer={onInsertToComposer}
                           />
                         </ChangeFileRow>
                       )
@@ -1026,15 +1416,28 @@ export function UawGitPanel({
                 )}
 
                 {/* Staged Working Tree Changes */}
-                {stagedFiles.length > 0 && (
+                {visibleStagedFiles.length > 0 && (
                   <ChangeSection
                     title="已暂存更改"
-                    count={stagedFiles.length}
-                    totalAdd={stagedFiles.reduce((acc, f) => acc + (f.additions || 0), 0)}
-                    totalDel={stagedFiles.reduce((acc, f) => acc + (f.deletions || 0), 0)}
+                    count={visibleStagedFiles.length}
+                    totalAdd={visibleStagedFiles.reduce((acc, f) => acc + (f.additions || 0), 0)}
+                    totalDel={visibleStagedFiles.reduce((acc, f) => acc + (f.deletions || 0), 0)}
                     accent="staged"
+                    actions={
+                      <button
+                        type="button"
+                        className="uaw-tiny-btn"
+                        disabled={Boolean(gitBusyKey)}
+                        title="取消暂存全部文件"
+                        onClick={() =>
+                          void runGitMutation('unstage-all', 'git.unstage', { all: true }, '已取消全部暂存')
+                        }
+                      >
+                        全部撤回
+                      </button>
+                    }
                   >
-                    {stagedFiles.map((f) => {
+                    {visibleStagedFiles.map((f) => {
                       const disp = formatDisplayPath(f.path, repoRoot, effectiveCwd)
                       const key = `staged:${f.path}`
                       const isExpanded = expandedFileKey === key
@@ -1052,6 +1455,21 @@ export function UawGitPanel({
                           expanded={isExpanded}
                           onToggle={() => void toggleWorkingFileDiff(key, f.path, true)}
                           onOpenFile={onOpenFile}
+                          actions={
+                            <button
+                              type="button"
+                              className="uaw-ghost-icon is-sm uaw-git-act-btn"
+                              disabled={Boolean(gitBusyKey)}
+                              title="取消暂存此文件 (git restore --staged)"
+                              aria-label={`取消暂存 ${disp.fileName}`}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                void runGitMutation(`unstage:${f.path}`, 'git.unstage', { paths: [f.path] })
+                              }}
+                            >
+                              <span className="uaw-git-minus-ic">−</span>
+                            </button>
+                          }
                         >
                           <UnifiedDiffDrawer
                             diff={cache?.diff || ''}
@@ -1059,7 +1477,9 @@ export function UawGitPanel({
                             error={cache?.error || ''}
                             truncated={Boolean(cache?.truncated)}
                             filePath={absPath}
+                            relPath={disp.relPath}
                             onOpenFile={onOpenFile}
+                            onInsertToComposer={onInsertToComposer}
                           />
                         </ChangeFileRow>
                       )
@@ -1068,19 +1488,38 @@ export function UawGitPanel({
                 )}
 
                 {/* Unstaged Working Tree Changes */}
-                {unstagedFiles.length > 0 && (
+                {visibleUnstagedFiles.length > 0 && (
                   <ChangeSection
                     title="未暂存更改"
-                    count={unstagedFiles.length}
-                    totalAdd={unstagedFiles.reduce((acc, f) => acc + (f.additions || 0), 0)}
-                    totalDel={unstagedFiles.reduce((acc, f) => acc + (f.deletions || 0), 0)}
+                    count={visibleUnstagedFiles.length}
+                    totalAdd={visibleUnstagedFiles.reduce((acc, f) => acc + (f.additions || 0), 0)}
+                    totalDel={visibleUnstagedFiles.reduce((acc, f) => acc + (f.deletions || 0), 0)}
+                    actions={
+                      <button
+                        type="button"
+                        className="uaw-tiny-btn"
+                        disabled={Boolean(gitBusyKey)}
+                        title="暂存全部未暂存文件"
+                        onClick={() =>
+                          void runGitMutation(
+                            'stage-unstaged',
+                            'git.stage',
+                            { paths: visibleUnstagedFiles.map((f) => f.path) },
+                            `已暂存 ${visibleUnstagedFiles.length} 个文件`,
+                          )
+                        }
+                      >
+                        全部暂存
+                      </button>
+                    }
                   >
-                    {unstagedFiles.map((f) => {
+                    {visibleUnstagedFiles.map((f) => {
                       const disp = formatDisplayPath(f.path, repoRoot, effectiveCwd)
                       const key = `unstaged:${f.path}`
                       const isExpanded = expandedFileKey === key
                       const cache = diffCache[key]
                       const absPath = resolveRepoFilePath(f.path, repoRoot)
+                      const confirmingDiscard = confirmDiscardKey === key
                       return (
                         <ChangeFileRow
                           key={key}
@@ -1093,6 +1532,55 @@ export function UawGitPanel({
                           expanded={isExpanded}
                           onToggle={() => void toggleWorkingFileDiff(key, f.path, false)}
                           onOpenFile={onOpenFile}
+                          actions={
+                            <>
+                              {confirmingDiscard ? (
+                                <button
+                                  type="button"
+                                  className="uaw-tiny-btn is-danger"
+                                  disabled={Boolean(gitBusyKey)}
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    void runGitMutation(
+                                      `discard:${f.path}`,
+                                      'git.discard',
+                                      { paths: [f.path], untracked: false },
+                                      `已撤销 ${disp.fileName} 的更改`,
+                                    )
+                                  }}
+                                >
+                                  确认撤销
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="uaw-ghost-icon is-sm uaw-git-act-btn"
+                                  disabled={Boolean(gitBusyKey)}
+                                  title="撤销此文件未暂存修改 (二次点击确认)"
+                                  aria-label={`撤销 ${disp.fileName}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    setConfirmDiscardKey(key)
+                                  }}
+                                >
+                                  <RotateCcwIcon size={11} />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="uaw-ghost-icon is-sm uaw-git-act-btn"
+                                disabled={Boolean(gitBusyKey)}
+                                title="暂存此文件 (git add)"
+                                aria-label={`暂存 ${disp.fileName}`}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  void runGitMutation(`stage:${f.path}`, 'git.stage', { paths: [f.path] })
+                                }}
+                              >
+                                <PlusIcon size={12} />
+                              </button>
+                            </>
+                          }
                         >
                           <UnifiedDiffDrawer
                             diff={cache?.diff || ''}
@@ -1100,7 +1588,9 @@ export function UawGitPanel({
                             error={cache?.error || ''}
                             truncated={Boolean(cache?.truncated)}
                             filePath={absPath}
+                            relPath={disp.relPath}
                             onOpenFile={onOpenFile}
+                            onInsertToComposer={onInsertToComposer}
                           />
                         </ChangeFileRow>
                       )
@@ -1109,14 +1599,36 @@ export function UawGitPanel({
                 )}
 
                 {/* Untracked Files */}
-                {untrackedFiles.length > 0 && (
-                  <ChangeSection title="未跟踪文件" count={untrackedFiles.length}>
-                    {untrackedFiles.map((f) => {
+                {visibleUntrackedFiles.length > 0 && (
+                  <ChangeSection
+                    title="未跟踪文件"
+                    count={visibleUntrackedFiles.length}
+                    actions={
+                      <button
+                        type="button"
+                        className="uaw-tiny-btn"
+                        disabled={Boolean(gitBusyKey)}
+                        title="暂存全部未跟踪文件"
+                        onClick={() =>
+                          void runGitMutation(
+                            'stage-untracked',
+                            'git.stage',
+                            { paths: visibleUntrackedFiles.map((f) => f.path) },
+                            `已暂存 ${visibleUntrackedFiles.length} 个未跟踪文件`,
+                          )
+                        }
+                      >
+                        全部暂存
+                      </button>
+                    }
+                  >
+                    {visibleUntrackedFiles.map((f) => {
                       const disp = formatDisplayPath(f.path, repoRoot, effectiveCwd)
                       const key = `untracked:${f.path}`
                       const isExpanded = expandedFileKey === key
                       const cache = diffCache[key]
                       const absPath = resolveRepoFilePath(f.path, repoRoot)
+                      const confirmingDiscard = confirmDiscardKey === key
                       return (
                         <ChangeFileRow
                           key={key}
@@ -1127,6 +1639,55 @@ export function UawGitPanel({
                           expanded={isExpanded}
                           onToggle={() => void toggleWorkingFileDiff(key, f.path, false)}
                           onOpenFile={onOpenFile}
+                          actions={
+                            <>
+                              {confirmingDiscard ? (
+                                <button
+                                  type="button"
+                                  className="uaw-tiny-btn is-danger"
+                                  disabled={Boolean(gitBusyKey)}
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    void runGitMutation(
+                                      `discard-untracked:${f.path}`,
+                                      'git.discard',
+                                      { paths: [f.path], untracked: true },
+                                      `已删除未跟踪文件 ${disp.fileName}`,
+                                    )
+                                  }}
+                                >
+                                  确认删除
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="uaw-ghost-icon is-sm uaw-git-act-btn"
+                                  disabled={Boolean(gitBusyKey)}
+                                  title="删除未跟踪文件 (二次点击确认)"
+                                  aria-label={`删除 ${disp.fileName}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    setConfirmDiscardKey(key)
+                                  }}
+                                >
+                                  <TrashIcon size={11} />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="uaw-ghost-icon is-sm uaw-git-act-btn"
+                                disabled={Boolean(gitBusyKey)}
+                                title="暂存此文件 (git add)"
+                                aria-label={`暂存 ${disp.fileName}`}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  void runGitMutation(`stage:${f.path}`, 'git.stage', { paths: [f.path] })
+                                }}
+                              >
+                                <PlusIcon size={12} />
+                              </button>
+                            </>
+                          }
                         >
                           <UnifiedDiffDrawer
                             diff={cache?.diff || ''}
@@ -1134,7 +1695,9 @@ export function UawGitPanel({
                             error={cache?.error || ''}
                             truncated={Boolean(cache?.truncated)}
                             filePath={absPath}
+                            relPath={disp.relPath}
                             onOpenFile={onOpenFile}
+                            onInsertToComposer={onInsertToComposer}
                           />
                         </ChangeFileRow>
                       )
@@ -1416,6 +1979,17 @@ export function UawGitPanel({
                             >
                               <span className="uaw-wt-status-dot" />
                               <span>{stMeta.label}</span>
+                            </button>
+                          )}
+                          {onOpenTerminalInCwd && (
+                            <button
+                              type="button"
+                              className="uaw-ghost-icon is-sm"
+                              title="在右侧终端面板打开此工作树目录"
+                              aria-label={`在终端中打开 ${branchLabel}`}
+                              onClick={() => onOpenTerminalInCwd(wt.path)}
+                            >
+                              <TerminalIcon size={12} />
                             </button>
                           )}
                           <button

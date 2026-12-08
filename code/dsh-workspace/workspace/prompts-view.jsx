@@ -64,7 +64,7 @@ export function PromptsView({ binding, focusRequest, onLocateSlot, onStartInspec
 
   const call = useCallback(
     async (op, payload = {}, signal) => {
-      const res = await fetch('api/silico.prompts', {
+      const res = await fetch('api/siling.prompts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ session: binding, op, ...payload }),
@@ -76,7 +76,7 @@ export function PromptsView({ binding, focusRequest, onLocateSlot, onStartInspec
         value = text ? JSON.parse(text) : null
       } catch {
         if (res.status === 404) {
-          throw Error('工作台后端尚未加载 /api/silico.prompts 接口，请重启 DSH 工作台服务后刷新页面。')
+          throw Error('工作台后端尚未加载 /api/siling.prompts 接口，请重启 DSH 工作台服务后刷新页面。')
         }
         throw Error(`接口返回非 JSON 响应（HTTP ${res.status}）：${text.slice(0, 120)}`)
       }

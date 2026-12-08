@@ -7,7 +7,7 @@ import Foundation
 /// works reliably across ad-hoc, self-signed, and release builds, appears transparently
 /// in macOS System Settings -> Login Items, and supports `--from-login-item` silent startup.
 public struct LoginItemManager: Sendable {
-    public static let defaultLabel = "com.silico.app"
+    public static let defaultLabel = "com.siling.app"
     public static let legacyLabels: [String] = []
 
     public let launchAgentsDir: URL
@@ -90,15 +90,15 @@ public struct LoginItemManager: Sendable {
     }
 
     /// Resolves the best stable `.app` bundle path to register for Launch-at-Login
-    /// (preferring `/Applications/Silico.app`, then `~/Applications/Silico.app`, then current bundle).
+    /// (preferring `/Applications/Siling.app`, then `~/Applications/Siling.app`, then current bundle).
     public static func preferredInstalledAppPath(
         currentBundlePath: String = Bundle.main.bundlePath,
         homeDir: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) -> String {
         let fm = FileManager.default
         let candidates = [
-            "/Applications/Silico.app",
-            "\(homeDir)/Applications/Silico.app",
+            "/Applications/Siling.app",
+            "\(homeDir)/Applications/Siling.app",
             currentBundlePath,
         ]
         for candidate in candidates {

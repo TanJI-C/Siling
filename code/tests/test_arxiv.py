@@ -164,7 +164,7 @@ class ArxivSourceTests(unittest.TestCase):
             sleep=lambda _seconds: None,
         )
         with tempfile.TemporaryDirectory() as directory:
-            with SQLiteStore(Path(directory) / "silico.db") as store:
+            with SQLiteStore(Path(directory) / "siling.db") as store:
                 first = run_once(store.db_path, sources=(source,), limit=1)
                 self.assertEqual(first["ingested"], 1)
                 self.assertEqual(first["source_errors"], [])

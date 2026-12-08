@@ -14,7 +14,7 @@ private final class ClipNSPanel: NSPanel {
 }
 
 final class FloatingClipController: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
-    private static let frameDefaultsKey = "Silico.panelFrame"
+    private static let frameDefaultsKey = "Siling.panelFrame"
 
     private let client: DshClient
     private let panel: ClipNSPanel
@@ -38,7 +38,7 @@ final class FloatingClipController: NSObject, WKNavigationDelegate, WKUIDelegate
 
         super.init()
 
-        panel.title = "Silico · 随手剪藏"
+        panel.title = "Siling · 随手剪藏"
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
@@ -114,7 +114,7 @@ final class FloatingClipController: NSObject, WKNavigationDelegate, WKUIDelegate
         DispatchQueue.main.async { [weak self] in
             guard let self, self.loadedPort == self.client.config.port else { return }
             self.webView.evaluateJavaScript(
-                "window.dispatchEvent(new CustomEvent('silico:clip-updated'));",
+                "window.dispatchEvent(new CustomEvent('siling:clip-updated'));",
                 completionHandler: nil
             )
         }
@@ -123,7 +123,7 @@ final class FloatingClipController: NSObject, WKNavigationDelegate, WKUIDelegate
     func notifyFocusInput() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
             self?.webView.evaluateJavaScript(
-                "window.dispatchEvent(new CustomEvent('silico:clip-focus-input'));",
+                "window.dispatchEvent(new CustomEvent('siling:clip-focus-input'));",
                 completionHandler: nil
             )
         }
@@ -150,7 +150,7 @@ final class FloatingClipController: NSObject, WKNavigationDelegate, WKUIDelegate
             } catch {
                 await MainActor.run {
                     self.showStatusHTML(
-                        title: "尚未连接到 Silico 工作台",
+                        title: "尚未连接到 Siling 工作台",
                         detail: "\(error.localizedDescription)\n\n可先运行 code/dsh-workspace/launch.py，或点击菜单栏「重新连接浮窗」。离线划词片段已安全暂存在本地队列中。"
                     )
                 }

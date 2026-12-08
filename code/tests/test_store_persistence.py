@@ -12,7 +12,7 @@ from backend.evolution.store import SQLiteStore
 class StorePersistenceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tempdir = tempfile.TemporaryDirectory()
-        self.store = SQLiteStore(Path(self.tempdir.name) / "silico.db")
+        self.store = SQLiteStore(Path(self.tempdir.name) / "siling.db")
 
     def tearDown(self) -> None:
         self.store.close()

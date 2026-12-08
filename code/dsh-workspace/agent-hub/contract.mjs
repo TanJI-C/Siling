@@ -204,31 +204,31 @@ export function normalizeWorkspaceOrigin(raw) {
 export function inferWorkspaceOrigin(nativeSessionId = '') {
   const id = String(nativeSessionId || '').trim()
   if (!id) return null
-  if (/^silico-personal-general-[a-f0-9-]+$/i.test(id)) {
+  if (/^siling-personal-general-[a-f0-9-]+$/i.test(id)) {
     return normalizeWorkspaceOrigin({ workspace: 'personal', module: 'personal-general' })
   }
-  if (/^silico-personal-[a-f0-9-]+$/i.test(id)) {
+  if (/^siling-personal-[a-f0-9-]+$/i.test(id)) {
     return normalizeWorkspaceOrigin({ workspace: 'personal', module: 'personal' })
   }
-  const mailThread = id.match(/^silico-mail-thread-([a-z0-9_-]+)/i)
+  const mailThread = id.match(/^siling-mail-thread-([a-z0-9_-]+)/i)
   if (mailThread) {
     return normalizeWorkspaceOrigin({ workspace: 'mail', module: 'mail-thread', entityId: mailThread[1] })
   }
-  if (/^silico-mail-/i.test(id)) {
+  if (/^siling-mail-/i.test(id)) {
     return normalizeWorkspaceOrigin({ workspace: 'mail', module: 'mail-global' })
   }
-  const paper = id.match(/^silico-paper-([a-z0-9._-]+?)(?:-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?$/i)
+  const paper = id.match(/^siling-paper-([a-z0-9._-]+?)(?:-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?$/i)
   if (paper) {
     return normalizeWorkspaceOrigin({ workspace: 'library', module: 'paper', entityId: paper[1] })
   }
-  const survey = id.match(/^silico-survey-([a-z0-9._-]+)/i)
+  const survey = id.match(/^siling-survey-([a-z0-9._-]+)/i)
   if (survey) {
     return normalizeWorkspaceOrigin({ workspace: 'library', module: 'survey', entityId: survey[1] })
   }
-  if (/^silico-quick-chat-/i.test(id)) {
+  if (/^siling-quick-chat-/i.test(id)) {
     return normalizeWorkspaceOrigin({ workspace: 'quick-chat', module: 'quick-chat', label: '随心聊' })
   }
-  const generic = id.match(/^silico-(catalog|journal|notes|news|clip|meeting|search|add|organize|general)-/i)
+  const generic = id.match(/^siling-(catalog|journal|notes|news|clip|meeting|search|add|organize|general)-/i)
   if (generic) {
     return normalizeWorkspaceOrigin({ workspace: 'library', module: generic[1].toLowerCase() })
   }

@@ -12,7 +12,7 @@ import { apply } from '../workspace/index.mjs'
 const structured =
   '---\ntitle: Attention Planner\nretrieval_keywords: [latency, caches]\n---\n## 1. First Impression\n**Core Idea**\n\nCompare tokens.\n\n**Research Delta**\n\nA measured gain.\n\n## 2. Key Insights\nOnlyDeepTerm is excluded from the light index.'
 async function fixture(t) {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'silico-workspace-test-')))
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'siling-workspace-test-')))
   t.after(() => rm(root, { recursive: true, force: true }))
   async function file(rel, content) {
     const path = join(root, rel)
@@ -107,7 +107,7 @@ test('session-scoped agent and GUI share operations, review and restart state', 
   apply(host)
   const gui = async (session, op, body = {}) => {
     const r = await route.fetch(
-      new Request('http://localhost/api/silico.workspace', {
+      new Request('http://localhost/api/siling.workspace', {
         method: 'POST',
         body: JSON.stringify({ op, session, ...body }),
       }),
@@ -125,7 +125,7 @@ test('session-scoped agent and GUI share operations, review and restart state', 
   const ids = index.search().items.map((r) => r.id)
   await gui('A', 'act', { action: 'select', ids, expected: a.state.revision })
   assert.equal(JSON.parse(context.text({ agent }).split('\n').at(-1)).selected.length, 2)
-  const general = { session: { id: 'silico-general-' + crypto.randomUUID(), cwd: root } }
+  const general = { session: { id: 'siling-general-' + crypto.randomUUID(), cwd: root } }
   await tool.execute({ action: 'search', query: 'caches' }, { ...exec, agent: general })
   assert.equal(context.text({ agent: general }), '')
   await tool.execute({ action: 'compare', ids }, exec)

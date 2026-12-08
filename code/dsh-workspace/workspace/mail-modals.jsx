@@ -90,7 +90,7 @@ export function AccountModal({
   useEffect(() => {
     if (!open) return
     const onMsg = (e) => {
-      if (e.data?.type === 'silico-mail-oauth') {
+      if (e.data?.type === 'siling-mail-oauth') {
         setOauthBusy(false)
         if (e.data.ok) {
           setTestResult({ ok: true, message: 'OAuth 授权已完成并自动保存令牌，可以开始同步！' })
@@ -252,7 +252,7 @@ export function AccountModal({
         clientId: oauthClientId.trim(),
         clientSecret: oauthClientSecret,
       })
-      window.open(res.authUrl, 'silico-mail-oauth', 'width=560,height=680,noopener=no')
+      window.open(res.authUrl, 'siling-mail-oauth', 'width=560,height=680,noopener=no')
     } catch (err) {
       setOauthBusy(false)
       setError(err.message || '启动 OAuth 授权失败')

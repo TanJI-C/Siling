@@ -108,7 +108,7 @@ class OpenAICompatibleEmbeddingProvider:
     """Lazy OpenAI-compatible HTTP embedding client.
 
     Construction does not require an API key and does not make a network
-    request.  Set ``SILICO_EMBEDDING_PROVIDER=openai`` to use the environment
+    request.  Set ``SILING_EMBEDDING_PROVIDER=openai`` to use the environment
     factory, or instantiate this class explicitly with a configured endpoint.
     """
 
@@ -126,10 +126,10 @@ class OpenAICompatibleEmbeddingProvider:
     ) -> None:
         self.api_key = api_key
         self.model = model or os.getenv(
-            "SILICO_EMBEDDING_MODEL", "text-embedding-3-small"
+            "SILING_EMBEDDING_MODEL", "text-embedding-3-small"
         )
         self.base_url = base_url or os.getenv(
-            "SILICO_EMBEDDING_BASE_URL", "https://api.openai.com/v1"
+            "SILING_EMBEDDING_BASE_URL", "https://api.openai.com/v1"
         )
         self.timeout_seconds = max(1.0, float(timeout_seconds))
         self.max_retries = max(0, int(max_retries))
@@ -154,11 +154,11 @@ class OpenAICompatibleEmbeddingProvider:
                 return default
 
         return cls(
-            api_key=os.getenv("SILICO_EMBEDDING_API_KEY"),
-            model=os.getenv("SILICO_EMBEDDING_MODEL"),
-            base_url=os.getenv("SILICO_EMBEDDING_BASE_URL"),
-            timeout_seconds=env_float("SILICO_EMBEDDING_TIMEOUT", 30.0),
-            max_retries=env_int("SILICO_EMBEDDING_MAX_RETRIES", 2),
+            api_key=os.getenv("SILING_EMBEDDING_API_KEY"),
+            model=os.getenv("SILING_EMBEDDING_MODEL"),
+            base_url=os.getenv("SILING_EMBEDDING_BASE_URL"),
+            timeout_seconds=env_float("SILING_EMBEDDING_TIMEOUT", 30.0),
+            max_retries=env_int("SILING_EMBEDDING_MAX_RETRIES", 2),
         )
 
     def _endpoint(self) -> str:
@@ -166,10 +166,10 @@ class OpenAICompatibleEmbeddingProvider:
         return base if base.endswith("/embeddings") else f"{base}/embeddings"
 
     def embed(self, text: str) -> list[float]:
-        api_key = self.api_key or os.getenv("SILICO_EMBEDDING_API_KEY")
+        api_key = self.api_key or os.getenv("SILING_EMBEDDING_API_KEY")
         if not api_key:
             raise EmbeddingError(
-                "SILICO_EMBEDDING_API_KEY is required for the OpenAI-compatible provider"
+                "SILING_EMBEDDING_API_KEY is required for the OpenAI-compatible provider"
             )
         if not text.strip():
             raise EmbeddingError("cannot embed empty text")
@@ -223,7 +223,7 @@ class OpenAICompatibleEmbeddingProvider:
 def build_default_embedding_provider() -> EmbeddingProvider:
     """Select a provider at runtime; deterministic is the safe default."""
 
-    kind = os.getenv("SILICO_EMBEDDING_PROVIDER", "deterministic").strip().lower()
+    kind = os.getenv("SILING_EMBEDDING_PROVIDER", "deterministic").strip().lower()
     if kind in {"openai", "openai-compatible", "openai_compatible"}:
         return OpenAICompatibleEmbeddingProvider.from_environment()
     return DeterministicEmbeddingProvider()

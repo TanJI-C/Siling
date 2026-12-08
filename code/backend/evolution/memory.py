@@ -79,9 +79,9 @@ class MemoryService:
             extractor=extractor,
             mirrors=mirrors,
             auto_accept_confidence=_env_float(
-                "SILICO_MEMORY_AUTO_ACCEPT_CONFIDENCE", 0.85, 0.0, 1.0
+                "SILING_MEMORY_AUTO_ACCEPT_CONFIDENCE", 0.85, 0.0, 1.0
             ),
-            min_support=_env_int("SILICO_MEMORY_MIN_SUPPORT", 2, 2, 20),
+            min_support=_env_int("SILING_MEMORY_MIN_SUPPORT", 2, 2, 20),
             warnings=warnings,
         )
 
@@ -248,7 +248,7 @@ class MemoryService:
 
             path = Path(
                 os.getenv(
-                    "SILICO_MEMORY_PATH",
+                    "SILING_MEMORY_PATH",
                     str(Path(__file__).resolve().parents[3] / "data" / "user" / "memory.md"),
                 )
             )

@@ -17,7 +17,8 @@ import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
-const SERVICE_NAME = 'silico-mail-workspace'
+const SERVICE_NAME = 'siling-mail-workspace'
+const LEGACY_SERVICE_NAMES = Object.freeze(['library-mail-workspace'])
 
 export function maskSecret(value) {
   const s = String(value || '').trim()
@@ -41,11 +42,38 @@ async function atomicWrite(filePath, content, mode = 0o600) {
 
 export class CredentialStore {
   /**
-   * @param {{ dataDir: string, backend?: 'auto' | 'keychain' | 'file', serviceName?: string }} options
+   * @param {{
+   *   dataDir: string,
+   *   backend?: 'auto' | 'keychain' | 'file',
+   *   serviceName?: string,
+   *   legacyServiceNames?: string[],
+   *   cacheTtlMs?: number,
+   *   execFileImpl?: typeof execFileAsync,
+   *   platform?: string,
+   * }} options
    */
-  constructor({ dataDir, backend, serviceName = SERVICE_NAME, cacheTtlMs = 60_000 }) {
+  constructor({
+    dataDir,
+    backend,
+    serviceName = SERVICE_NAME,
+    legacyServiceNames = serviceName === SERVICE_NAME ? LEGACY_SERVICE_NAMES : [],
+    cacheTtlMs = 60_000,
+    execFileImpl = execFileAsync,
+    platform = process.platform,
+  }) {
     this.dataDir = dataDir
     this.serviceName = serviceName
+    this.legacyServiceNames = Array.isArray(legacyServiceNames)
+      ? [
+          ...new Set(
+            legacyServiceNames
+              .map((name) => String(name || '').trim())
+              .filter((name) => name && name !== this.serviceName),
+          ),
+        ]
+      : []
+    this.execFileImpl = execFileImpl
+    this.platform = platform
     this.vaultPath = join(dataDir, 'credentials.vault.json')
     this.keyPath = join(dataDir, '.vault.key')
     const envBackend = process.env.MAIL_CREDENTIAL_BACKEND
@@ -80,8 +108,8 @@ export class CredentialStore {
 
   _resolveBackend() {
     if (this.requestedBackend === 'file') return 'file'
-    if (this.requestedBackend === 'keychain') return process.platform === 'darwin' ? 'keychain' : 'file'
-    return process.platform === 'darwin' ? 'keychain' : 'file'
+    if (this.requestedBackend === 'keychain') return this.platform === 'darwin' ? 'keychain' : 'file'
+    return this.platform === 'darwin' ? 'keychain' : 'file'
   }
 
   _accountKey(accountId) {
@@ -153,12 +181,12 @@ export class CredentialStore {
     await atomicWrite(this.vaultPath, JSON.stringify(enc, null, 2) + '\n', 0o600)
   }
 
-  async _keychainGet(accountId) {
+  async _keychainGet(accountId, serviceName = this.serviceName) {
     try {
-      const { stdout } = await execFileAsync('/usr/bin/security', [
+      const { stdout } = await this.execFileImpl('/usr/bin/security', [
         'find-generic-password',
         '-s',
-        this.serviceName,
+        serviceName,
         '-a',
         this._accountKey(accountId),
         '-w',
@@ -179,13 +207,13 @@ export class CredentialStore {
     }
   }
 
-  async _keychainSet(accountId, payload) {
+  async _keychainSet(accountId, payload, serviceName = this.serviceName) {
     const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64')
-    await execFileAsync('/usr/bin/security', [
+    await this.execFileImpl('/usr/bin/security', [
       'add-generic-password',
       '-U',
       '-s',
-      this.serviceName,
+      serviceName,
       '-a',
       this._accountKey(accountId),
       '-w',
@@ -193,12 +221,12 @@ export class CredentialStore {
     ])
   }
 
-  async _keychainDelete(accountId) {
+  async _keychainDelete(accountId, serviceName = this.serviceName) {
     try {
-      await execFileAsync('/usr/bin/security', [
+      await this.execFileImpl('/usr/bin/security', [
         'delete-generic-password',
         '-s',
-        this.serviceName,
+        serviceName,
         '-a',
         this._accountKey(accountId),
       ])
@@ -208,13 +236,47 @@ export class CredentialStore {
     }
   }
 
-  async _loadUncached(accountId) {
+  async _migrateLegacyToPrimary(accountId, legacyValue, expectedVersion) {
+    const run = async () => {
+      if (this.activeBackend !== 'keychain') return
+      if ((this._cacheVersions.get(accountId) || 0) !== expectedVersion) return
+      const existingPrimary = await this._keychainGet(accountId, this.serviceName)
+      if (existingPrimary) return
+      await this._keychainSet(accountId, legacyValue, this.serviceName)
+    }
+    const queued = this._writeQueue.then(run, run)
+    this._writeQueue = queued.catch(() => {})
+    try {
+      await queued
+    } catch {
+      // Best-effort copy into primary service; keep legacy read working even if write is denied.
+    }
+  }
+
+  async _loadUncached(accountId, { migrateLegacy = true, expectedVersion = 0 } = {}) {
     if (this.activeBackend === 'keychain') {
       try {
-        const res = await this._keychainGet(accountId)
+        const res = await this._keychainGet(accountId, this.serviceName)
         if (res) return { ...res }
       } catch {
         this.activeBackend = 'file'
+      }
+      if (this.activeBackend === 'keychain') {
+        for (const legacyService of this.legacyServiceNames) {
+          let legacyRes = null
+          try {
+            legacyRes = await this._keychainGet(accountId, legacyService)
+          } catch {
+            // Legacy item unavailable/denied — try remaining legacy services without downgrading backend.
+            continue
+          }
+          if (legacyRes) {
+            if (migrateLegacy) {
+              await this._migrateLegacyToPrimary(accountId, legacyRes, expectedVersion)
+            }
+            return { ...legacyRes }
+          }
+        }
       }
     }
     const map = await this._readFileVault()
@@ -224,7 +286,7 @@ export class CredentialStore {
   /**
    * Read secret object `{ password, oauthClientSecret, oauthAccessToken, oauthRefreshToken, oauthExpiresAt }`.
    */
-  async get(accountId, { bypassCache = false } = {}) {
+  async get(accountId, { bypassCache = false, migrateLegacy = true } = {}) {
     if (!accountId) return {}
     if (!bypassCache && this.cacheTtlMs > 0) {
       const cached = this._cache.get(accountId)
@@ -239,7 +301,10 @@ export class CredentialStore {
     }
 
     const versionAtStart = this._cacheVersions.get(accountId) || 0
-    const loadPromise = this._loadUncached(accountId).then((val) => {
+    const loadPromise = this._loadUncached(accountId, {
+      migrateLegacy,
+      expectedVersion: versionAtStart,
+    }).then((val) => {
       if (this.cacheTtlMs > 0 && (this._cacheVersions.get(accountId) || 0) === versionAtStart) {
         this._cache.set(accountId, { value: { ...val }, fetchedAt: Date.now() })
       }
@@ -265,7 +330,7 @@ export class CredentialStore {
   async set(accountId, patch = {}, { clearFields = [] } = {}) {
     if (!accountId) throw new Error('缺少账号 ID')
     const run = async () => {
-      const existing = await this.get(accountId, { bypassCache: true })
+      const existing = await this.get(accountId, { bypassCache: true, migrateLegacy: false })
       const next = { ...existing }
       const allowed = [
         'password',
@@ -320,10 +385,12 @@ export class CredentialStore {
       this._bumpVersion(accountId)
       this._cache.delete(accountId)
       if (this.activeBackend === 'keychain') {
-        try {
-          await this._keychainDelete(accountId)
-        } catch {
-          // fall through to clean any file backup
+        for (const svc of [this.serviceName, ...this.legacyServiceNames]) {
+          try {
+            await this._keychainDelete(accountId, svc)
+          } catch {
+            // fall through to clean remaining services / file backup
+          }
         }
       }
       const map = await this._readFileVault()

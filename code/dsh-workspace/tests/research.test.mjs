@@ -148,8 +148,8 @@ test('registerResearch cancel op aborts the live agent and marks the task cancel
   registerResearch(mockCtx, index, () => true, () => {}, undefined, { work })
   const post = async (op, args = {}) =>
     (
-      await routes['/api/silico.research'].fetch(
-        new Request('http://local/api/silico.research', {
+      await routes['/api/siling.research'].fetch(
+        new Request('http://local/api/siling.research', {
           method: 'POST',
           body: JSON.stringify({ session: 'browser', op, paper: paperId, ...args }),
         }),
@@ -182,9 +182,9 @@ test('registerResearch supports multiple paper session threads per paper', async
   const extraSid = `${primarySid}-11111111-2222-3333-4444-555555555555`
   assert.equal(paperIdFromSession(primarySid), paperId)
   assert.equal(paperIdFromSession(extraSid), paperId)
-  assert.equal(paperIdFromSession('silico-general-11111111-2222-3333-4444-555555555555'), '')
+  assert.equal(paperIdFromSession('siling-general-11111111-2222-3333-4444-555555555555'), '')
   assert.equal(resolvePaperSession(paperId, extraSid), extraSid)
-  assert.equal(resolvePaperSession(paperId, 'silico-paper-000000000000000000000000'), primarySid)
+  assert.equal(resolvePaperSession(paperId, 'siling-paper-000000000000000000000000'), primarySid)
 
   const routes = {}
   const contexts = {}
@@ -227,8 +227,8 @@ test('registerResearch supports multiple paper session threads per paper', async
 
   const post = async (op, args = {}) =>
     (
-      await routes['/api/silico.research'].fetch(
-        new Request('http://local/api/silico.research', {
+      await routes['/api/siling.research'].fetch(
+        new Request('http://local/api/siling.research', {
           method: 'POST',
           body: JSON.stringify({ session: 'browser', op, paper: paperId, ...args }),
         }),
@@ -246,11 +246,11 @@ test('registerResearch supports multiple paper session threads per paper', async
   await post('cancel', { run: started.run, chat: extraSid })
   assert.deepEqual(canceled, [{ sid: extraSid, reason: { kind: 'user' } }])
 
-  const promptText = contexts['silico:paper'].text({ agent: { session: { id: extraSid } } })
+  const promptText = contexts['siling:paper'].text({ agent: { session: { id: extraSid } } })
   assert.match(promptText, new RegExp(paperId))
 
   const toolOut = JSON.parse(
-    await tools.silico_research.execute({ op: 'discussion' }, { agent: { session: { id: extraSid } } }),
+    await tools.siling_research.execute({ op: 'discussion' }, { agent: { session: { id: extraSid } } }),
   )
   assert.equal(toolOut.items[0].text, 'extra thread question')
 })

@@ -12,7 +12,7 @@
     processed: "已处理论文",
   };
   const pageSizes = [20, 30, 50];
-  const collapseStorageKey = "silico:collapsed-groups";
+  const collapseStorageKey = "siling:collapsed-groups";
   const validSorts = ["recent", "published", "title", "domain"];
   const validDays = ["all", "30", "90", "365"];
   const state = {
@@ -387,7 +387,7 @@
       if (state.hasMore) changePage(state.page + 1);
     });
     RL.$("#libraryReload").addEventListener("click", load);
-    window.addEventListener("silico:refresh", load);
+    window.addEventListener("siling:refresh", load);
     load();
   }
 

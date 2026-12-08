@@ -120,7 +120,7 @@ export function ReadingList({ binding, request, Markdown }) {
                               s.file && (
                                 <a
                                   href={
-                                    'api/silico.queue-file?' +
+                                    'api/siling.queue-file?' +
                                     new URLSearchParams({
                                       id: row.id,
                                       group: name === '主读材料' ? 'primary' : 'related',

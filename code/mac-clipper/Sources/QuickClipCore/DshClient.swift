@@ -122,7 +122,7 @@ public enum DshClientError: LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .workspaceOffline:
-            return "Silico 工作台未运行"
+            return "Siling 工作台未运行"
         case .authFailed(let msg):
             return "工作台认证失败：\(msg)"
         case .apiError(let msg):
@@ -304,7 +304,7 @@ public final class DshClient: @unchecked Sendable {
         useExtendedTimeout: Bool = false
     ) async throws -> [String: Any] {
         try await postJsonRaw(
-            path: "api/silico.clip",
+            path: "api/siling.clip",
             body: body,
             retryAuth: retryAuth,
             useExtendedTimeout: useExtendedTimeout
@@ -312,7 +312,7 @@ public final class DshClient: @unchecked Sendable {
     }
 
     private func postMeetingRaw(body: [String: Any], retryAuth: Bool = true) async throws -> [String: Any] {
-        try await postJsonRaw(path: "api/silico.meeting", body: body, retryAuth: retryAuth)
+        try await postJsonRaw(path: "api/siling.meeting", body: body, retryAuth: retryAuth)
     }
 
     private func postMailRaw(body: [String: Any], retryAuth: Bool = true) async throws -> [String: Any] {

@@ -37,8 +37,8 @@ final class WorkspaceWindowController: NSObject,
         let onOpenPreferences: () -> Void
     }
 
-    private static let frameDefaultsKey = "Silico.mainWindowFrame"
-    private static let zoomDefaultsKey = "Silico.mainWindowZoom"
+    private static let frameDefaultsKey = "Siling.mainWindowFrame"
+    private static let zoomDefaultsKey = "Siling.mainWindowZoom"
     private static let messageHandlerName = "nativeWorkspace"
     private static let mergedTopBarHeight: CGFloat = 44
 
@@ -73,7 +73,7 @@ final class WorkspaceWindowController: NSObject,
         let earlyFlagScript = WKUserScript(
             source: """
             (() => {
-              window.__SILICO_NATIVE_MAC_APP__ = true;
+              window.__SILING_NATIVE_MAC_APP__ = true;
               const apply = () => {
                 const root = document.documentElement;
                 if (!root) return;
@@ -109,7 +109,7 @@ final class WorkspaceWindowController: NSObject,
         let bridgeScript = WKUserScript(
             source: """
             (() => {
-              window.__SILICO_NATIVE_MAC_APP__ = true;
+              window.__SILING_NATIVE_MAC_APP__ = true;
               document.documentElement.dataset.nativeMacApp = '1';
               const postMsg = (payload) => {
                 try {
@@ -162,7 +162,7 @@ final class WorkspaceWindowController: NSObject,
 
         contentController.add(self, name: Self.messageHandlerName)
 
-        window.title = "Silico"
+        window.title = "Siling"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.minSize = NSSize(width: 900, height: 600)
@@ -317,7 +317,7 @@ final class WorkspaceWindowController: NSObject,
         isPageLoaded = false
 
         showStatusHTML(
-            title: "正在启动 Silico…",
+            title: "正在启动 Siling…",
             detail: "正在连接本地服务 127.0.0.1:\(port)（若服务尚未启动，将自动在后台拉起）",
             showActions: false
         )
@@ -355,7 +355,7 @@ final class WorkspaceWindowController: NSObject,
             return
         }
         webView.evaluateJavaScript(
-            "(() => { const el = document.getElementById('silico-status-step'); if (el) el.textContent = \(literal); })();",
+            "(() => { const el = document.getElementById('siling-status-step'); if (el) el.textContent = \(literal); })();",
             completionHandler: nil
         )
     }
@@ -416,19 +416,19 @@ final class WorkspaceWindowController: NSObject,
         currentHash = hash
         let lower = hash.lowercased()
         if lower.contains("workspace=agents") {
-            window.title = "Silico · Agent 工作台"
+            window.title = "Siling · Agent 工作台"
         } else if lower.contains("workspace=mail") {
-            window.title = "Silico · 邮件"
+            window.title = "Siling · 邮件"
         } else if lower.contains("workspace=personal") {
-            window.title = "Silico · 个人管家"
+            window.title = "Siling · 个人管家"
         } else if lower.contains("section=clip") {
-            window.title = "Silico · 随手剪藏"
+            window.title = "Siling · 随手剪藏"
         } else if lower.contains("section=meeting") {
-            window.title = "Silico · 会议语音"
+            window.title = "Siling · 会议语音"
         } else if lower.contains("workspace=library") {
-            window.title = "Silico · Library"
+            window.title = "Siling · Library"
         } else {
-            window.title = "Silico"
+            window.title = "Siling"
         }
     }
 
@@ -450,7 +450,7 @@ final class WorkspaceWindowController: NSObject,
               </div>
               """
             : """
-              <div class="spinner-row"><span class="spinner"></span><span id="silico-status-step">正在建立本地认证连接…</span></div>
+              <div class="spinner-row"><span class="spinner"></span><span id="siling-status-step">正在建立本地认证连接…</span></div>
               """
         let html = """
         <!doctype html>

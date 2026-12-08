@@ -149,8 +149,8 @@ test('PDF auto-binding, manual bind/upload, PyMuPDF bbox index, excerpts context
 
   const post = async (op, args = {}) =>
     (
-      await routes['/api/silico.research'].fetch(
-        new Request('http://local/api/silico.research', {
+      await routes['/api/siling.research'].fetch(
+        new Request('http://local/api/siling.research', {
           method: 'POST',
           body: JSON.stringify({ session: 'b', op, paper: pid, ...args }),
         }),
@@ -163,7 +163,7 @@ test('PDF auto-binding, manual bind/upload, PyMuPDF bbox index, excerpts context
   assert.equal(detail.src.pdf, true)
   assert.equal(detail.src.pdfSource, 'auto')
   assert.equal(detail.src.pdfPath, 'papers/systems/01_MapReduce_2504.99999v2.pdf')
-  assert.ok(detail.chatPrompts.read.includes('silico_research(op: "skill", kind: "deep")'))
+  assert.ok(detail.chatPrompts.read.includes('siling_research(op: "skill", kind: "deep")'))
   assert.ok(!detail.chatPrompts.read.includes('pdf.local/cite'))
 
   // 2. Agent source read returns [p1-bY] indexed text for exact citation grounding
@@ -189,8 +189,8 @@ test('PDF auto-binding, manual bind/upload, PyMuPDF bbox index, excerpts context
 
   // 5. Upload PDF route validates %PDF- magic header and binds uploaded copy
   const sampleBytes = await readFile(autoPdf)
-  const uploadRes = await routes['/api/silico.paper-pdf-upload'].fetch(
-    new Request(`http://local/api/silico.paper-pdf-upload?session=b&paper=${pid}&name=UploadedPaper.pdf`, {
+  const uploadRes = await routes['/api/siling.paper-pdf-upload'].fetch(
+    new Request(`http://local/api/siling.paper-pdf-upload?session=b&paper=${pid}&name=UploadedPaper.pdf`, {
       method: 'POST',
       body: sampleBytes,
     }),
@@ -217,7 +217,7 @@ test('PDF auto-binding, manual bind/upload, PyMuPDF bbox index, excerpts context
   assert.equal(ctx1.ok, true)
   const stale = await post('context', { view: 'PDF', selection: 'stale', contextVersion: 5 })
   assert.equal(stale.superseded, true)
-  const injected = contexts['silico:paper'].text({
+  const injected = contexts['siling:paper'].text({
     agent: { session: { id: sessionFor(pid), cwd: root } },
   })
   assert.match(injected, /MapReduce is a programming model/)
@@ -225,8 +225,8 @@ test('PDF auto-binding, manual bind/upload, PyMuPDF bbox index, excerpts context
   assert.match(injected, /pdf\.local\/cite/)
 
   // 7. pdfjs-asset route serves worker
-  const assetRes = await routes['/api/silico.pdfjs-asset'].fetch(
-    new Request('http://local/api/silico.pdfjs-asset?session=b&kind=worker&file=pdf.worker.min.mjs'),
+  const assetRes = await routes['/api/siling.pdfjs-asset'].fetch(
+    new Request('http://local/api/siling.pdfjs-asset?session=b&kind=worker&file=pdf.worker.min.mjs'),
   )
   assert.equal(assetRes.status, 200)
   assert.ok((await assetRes.text()).length > 1000)

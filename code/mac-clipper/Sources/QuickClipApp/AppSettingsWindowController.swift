@@ -2,7 +2,7 @@ import AppKit
 import ApplicationServices
 import QuickClipCore
 
-/// Native macOS Preferences window (`⌘,`) for configuring Silico as a first-class desktop app:
+/// Native macOS Preferences window (`⌘,`) for configuring Siling as a first-class desktop app:
 /// Launch-at-Login, silent background boot, backend lifecycle (auto-start / stop-on-quit / restart),
 /// window hibernation, floating pet/dock toggles, and live service/permission diagnostics.
 final class AppSettingsWindowController: NSObject, NSWindowDelegate {
@@ -75,7 +75,7 @@ final class AppSettingsWindowController: NSObject, NSWindowDelegate {
         )
         super.init()
 
-        window.title = "Silico 偏好设置"
+        window.title = "Siling 偏好设置"
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
@@ -299,14 +299,14 @@ final class AppSettingsWindowController: NSObject, NSWindowDelegate {
         let (container, stack) = makeStackContainer()
 
         addFullWidth(makeSwitchRow(
-            title: "登录 macOS 时自动启动 Silico",
-            subtitle: "写入 ~/Library/LaunchAgents/com.silico.app.plist，开机后自动就绪（可在系统设置「登录项」中随时查看）。",
+            title: "登录 macOS 时自动启动 Siling",
+            subtitle: "写入 ~/Library/LaunchAgents/com.siling.app.plist，开机后自动就绪（可在系统设置「登录项」中随时查看）。",
             toggle: launchAtLoginSwitch
         ), to: stack)
 
         addFullWidth(makeSwitchRow(
             title: "开机自启时静默驻留后台",
-            subtitle: "开机自启只拉起本地服务、顶部菜单栏与桌面伙伴，不主动弹出主窗口打扰；手动点击 Silico 图标始终打开主窗口。",
+            subtitle: "开机自启只拉起本地服务、顶部菜单栏与桌面伙伴，不主动弹出主窗口打扰；手动点击 Siling 图标始终打开主窗口。",
             toggle: launchSilentSwitch
         ), to: stack)
 
@@ -314,13 +314,13 @@ final class AppSettingsWindowController: NSObject, NSWindowDelegate {
 
         addFullWidth(makeSwitchRow(
             title: "打开应用时自动启动本地后台服务",
-            subtitle: "双击 /Applications/Silico.app 自动拉起 Library API (8787) 与轻量 DSH Host，无需打开终端。",
+            subtitle: "双击 /Applications/Siling.app 自动拉起 Library API (8787) 与轻量 DSH Host，无需打开终端。",
             toggle: autoStartBackendSwitch
         ), to: stack)
 
         addFullWidth(makeSwitchRow(
             title: "退出应用（⌘Q）时一并停止本地后台服务",
-            subtitle: "退出 Silico 时同步关闭 API 与 DSH 进程释放全部内存（会议录音期间自动受保护，不会误停）。",
+            subtitle: "退出 Siling 时同步关闭 API 与 DSH 进程释放全部内存（会议录音期间自动受保护，不会误停）。",
             toggle: stopBackendOnQuitSwitch
         ), to: stack)
 
@@ -472,7 +472,7 @@ final class AppSettingsWindowController: NSObject, NSWindowDelegate {
         stack.addArrangedSubview(permRow)
 
         let signTip = NSTextField(
-            wrappingLabelWithString: "提示：若希望今后每次重新编译更新 Silico.app 后不再需要重新勾选辅助功能权限，可在「钥匙串访问 → 证书助理 → 创建证书」创建一个名为 “Silico Local” 的自签名「代码签名」证书，build_app.sh 会自动识别并使用。"
+            wrappingLabelWithString: "提示：若希望今后每次重新编译更新 Siling.app 后不再需要重新勾选辅助功能权限，可在「钥匙串访问 → 证书助理 → 创建证书」创建一个名为 “Siling Local” 的自签名「代码签名」证书，build_app.sh 会自动识别并使用。"
         )
         signTip.font = .systemFont(ofSize: 11.5)
         signTip.textColor = .secondaryLabelColor
