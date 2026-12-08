@@ -18,8 +18,8 @@ import {
 import { applySilingAccent, readSilingAccent, SILING_ACCENT_EVENT } from './siling-brand.jsx'
 
 const ACCENT_OPTIONS = [
-  { id: 'crimson', label: '司灵绯红（默认）', desc: 'Logo 同源 #E02424 点缀 · 45° 菱钻呼吸' },
-  { id: 'blue', label: '原生科技蓝', desc: '恢复 DeepSeek Harness 默认强调色' },
+  { id: 'crimson', label: '司灵绯红（默认）', desc: 'Logo 同源 #E02424 绯红主色 · 45° 菱钻呼吸' },
+  { id: 'blue', label: '原生科技蓝', desc: '恢复 DeepSeek Harness 默认蓝色强调色' },
 ]
 
 const THEME_OPTIONS = [

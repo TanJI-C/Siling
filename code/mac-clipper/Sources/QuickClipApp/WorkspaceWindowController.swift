@@ -484,12 +484,12 @@ final class WorkspaceWindowController: NSObject,
             border-radius: 9px; padding: 8px 15px; font-size: 13px; font-weight: 500; cursor: pointer;
           }
           button:hover { background: #eaeef2; }
-          button.primary { background: #2563eb; border-color: #2563eb; color: #ffffff; }
-          button.primary:hover { background: #1d4ed8; }
+          button.primary { background: #E02424; border-color: #E02424; color: #F8F7F4; }
+          button.primary:hover { background: #C81E1E; }
           .spinner-row { display: flex; align-items: center; gap: 10px; margin-top: 18px; font-size: 12.5px; color: #59636e; }
           .spinner {
             width: 14px; height: 14px; border-radius: 50%;
-            border: 2px solid rgba(37,99,235,0.25); border-top-color: #2563eb;
+            border: 2px solid rgba(224,36,36,0.25); border-top-color: #E02424;
             animation: spin 0.8s linear infinite;
           }
           @keyframes spin { to { transform: rotate(360deg); } }

@@ -37,7 +37,7 @@ import {
 } from './uaw-icons.jsx'
 import { WORKTREE_STATUS_META, WORKTREE_STATUS_ORDER } from './uaw-worktree-modals.jsx'
 
-export const LANE_COLORS = ['#5b8def', '#3fb950', '#a371f7', '#f0883e', '#e85d75', '#2dd4bf']
+export const LANE_COLORS = ['#e02424', '#f0883e', '#3fb950', '#c084fc', '#f43f5e', '#2dd4bf']
 
 const ROW_HEIGHT = 46
 const ROW_HEIGHT_REFS = 66

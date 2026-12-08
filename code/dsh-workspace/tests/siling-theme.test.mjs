@@ -1,29 +1,39 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import fs from 'node:fs'
+import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { dirname, join } from 'node:path'
 
-const root = dirname(dirname(fileURLToPath(import.meta.url)))
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const ROOT = path.resolve(__dirname, '..')
+const REPO_ROOT = path.resolve(ROOT, '../..')
 
-test('siling-theme.css uses exact Logo crimson #E02424 and clean crimson/blue accent scoping', async () => {
-  const css = await readFile(join(root, 'workspace/siling-theme.css'), 'utf8')
-  const logoSvg = await readFile(join(root, '../mac-clipper/Assets/brand/siling-app-icon-dark.svg'), 'utf8')
-
-  assert.match(logoSvg, /#E02424/i, 'brand logo SVG should define exact #E02424 crimson')
-  assert.match(css, /--siling-crimson:\s*#E02424/i, 'theme token must match exact Logo crimson #E02424')
-  assert.match(css, /:root:not\(\[data-siling-accent='blue'\]\)/, 'crimson theme must be cleanly opt-out via data-siling-accent=blue')
-  assert.match(css, /\.siling-ws-brand/, 'topbar brand emblem styles present')
-  assert.match(css, /@keyframes siling-diamond-breathe/, '45-degree breathing diamond spinner present')
-  assert.match(css, /\.uaw-session-row\.is-active::before/, 'active sidebar crimson silk ribbon present')
-  assert.match(css, /\.uaw-send-btn/, 'send button crimson seal styling present')
-  assert.match(css, /\.uaw-hero-badge::before/, 'hero badge 45-degree diamond dot present')
+test('Siling crimson theme uses the exact #E02424 brand logo red and overrides core DSH blue tokens', () => {
+  const themeCss = fs.readFileSync(path.join(ROOT, 'workspace/siling-theme.css'), 'utf8')
+  const logoSvg = fs.readFileSync(path.join(REPO_ROOT, 'code/mac-clipper/Assets/brand/siling-app-icon-dark.svg'), 'utf8')
+  assert.match(logoSvg, /#E02424/i, 'brand SVG should define #E02424')
+  assert.match(themeCss, /--siling-crimson:\s*#E02424;/i, 'theme CSS should define exact --siling-crimson: #E02424')
+  assert.match(themeCss, /--dsw-alias-state-business-primary:\s*#E02424;/i, 'light mode should override DSH business primary token')
+  assert.match(themeCss, /body\[data-ds-dark-theme\][\s\S]*--dsw-alias-state-business-primary:\s*#F04444;/i, 'dark mode should override DSH business primary token')
+  assert.match(themeCss, /--dsw-alias-link:/, 'theme CSS should override DSH link token')
+  assert.match(themeCss, /\.uaw-code-loc[\s\S]*\.uaw-file-link/, 'main chat file/code chips should use Siling crimson')
+  assert.match(themeCss, /\.uaw-resize-handle:hover::after/, 'resize handle hover glow should use Siling crimson')
+  assert.match(themeCss, /\.uaw-insp-tab-badge/, 'inspector tab badges should use Siling crimson')
+  assert.match(themeCss, /\.uaw-art-ic\.is-doc/, 'inspector doc artifact icons should use Siling crimson')
+  assert.match(themeCss, /\.uaw-files-mode-pill\.is-active/, 'inspector active filter pills should use Siling crimson')
+  assert.match(themeCss, /@keyframes siling-diamond-breathe/, 'theme CSS should include 45° breathing diamond spinner')
+  assert.match(themeCss, /:not\(\[data-siling-accent='blue'\]\)/, 'theme rules should remain switchable to native blue')
 })
 
-test('built client.js bundles Siling theme CSS, favicon, brand mark, and Appearance accent toggle', async () => {
-  const bundle = await readFile(join(root, 'workspace/client.js'), 'utf8')
-  assert.match(bundle, /--siling-crimson:\s*#e02424/i, 'bundled CSS should include #E02424 token')
-  assert.match(bundle, /data-siling-favicon/, 'bundled JS should install Siling SVG favicon')
-  assert.match(bundle, /data-settings-accent/, 'bundled JS should expose accent toggle in Appearance settings')
-  assert.match(bundle, /siling-ws-brand/, 'bundled JS should include topbar Siling brand mark')
+test('built client.js bundles Siling crimson tokens, favicon installer, and appearance accent toggle', () => {
+  const clientJs = fs.readFileSync(path.join(ROOT, 'workspace/client.js'), 'utf8')
+  assert.match(clientJs, /--siling-crimson:\s*#e02424/i, 'built client.js should bundle --siling-crimson')
+  assert.match(clientJs, /--dsw-alias-state-business-primary:\s*#e02424/i, 'built client.js should bundle DSH token remap')
+  assert.match(clientJs, /uaw-resize-handle:hover::?after/, 'built client.js should bundle crimson resize glow')
+  assert.match(clientJs, /uaw-insp-tab-badge/, 'built client.js should bundle crimson inspector badges')
+  assert.match(clientJs, /uaw-art-ic\.is-doc/, 'built client.js should bundle crimson doc icons')
+  assert.match(clientJs, /siling\.theme\.accent/, 'built client.js should persist accent preference')
+  assert.match(clientJs, /data-siling-favicon/, 'built client.js should inject the Siling SVG favicon')
+  assert.match(clientJs, /data-settings-accent/, 'built client.js should render the accent selector in Appearance settings')
+  assert.match(clientJs, /司灵绯红|\\u53F8\\u7075\\u7EEF\\u7EA2/i, 'built client.js should expose the crimson accent option in Appearance settings')
 })

@@ -6,6 +6,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import DOMPurify from 'dompurify'
+import { readSilingAccent } from './siling-brand.jsx'
 import { Markdown } from './markdown.jsx'
 import {
   formatAddr,
@@ -51,7 +52,7 @@ function buildSandboxedSrcDoc(rawSafeHtml) {
     color: #64748b;
     font-size: 12px;
   }
-  a { color: #2563eb; }
+  a { color: ${readSilingAccent() === 'blue' ? '#2563eb' : '#C41C1C'}; }
   pre, code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
   pre { background: #f4f4f5; padding: 10px 12px; border-radius: 6px; overflow-x: auto; }
   blockquote {

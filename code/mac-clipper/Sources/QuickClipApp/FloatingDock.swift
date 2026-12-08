@@ -1,6 +1,11 @@
 import AppKit
 import QuickClipCore
 
+private extension NSColor {
+    /// Exact Siling Logo Crimson (#E02424) for native floating dock accents & borders.
+    static let silingCrimson = NSColor(srgbRed: 224.0 / 255.0, green: 36.0 / 255.0, blue: 36.0 / 255.0, alpha: 1.0)
+}
+
 private final class DockPanel: NSPanel {
     var allowsKeyFocus: Bool = false
     var onLeftMouseDown: ((NSEvent) -> Bool)?
@@ -189,11 +194,11 @@ private final class GlassSurfaceView: NSView {
             } else if isDragging {
                 borderLayer.lineWidth = 1.5
                 borderLayer.lineDashPattern = nil
-                borderLayer.strokeColor = NSColor.controlAccentColor.withAlphaComponent(0.85).cgColor
+                borderLayer.strokeColor = NSColor.silingCrimson.withAlphaComponent(0.88).cgColor
             } else if isAlerting {
                 borderLayer.lineWidth = 1.35
                 borderLayer.lineDashPattern = nil
-                borderLayer.strokeColor = NSColor.systemBlue.withAlphaComponent(0.75).cgColor
+                borderLayer.strokeColor = NSColor.silingCrimson.withAlphaComponent(0.78).cgColor
             } else {
                 borderLayer.lineWidth = 0.85
                 borderLayer.lineDashPattern = nil
@@ -756,7 +761,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
 
         statusBubbleDot.wantsLayer = true
         statusBubbleDot.layer?.cornerRadius = 3.5
-        statusBubbleDot.layer?.backgroundColor = NSColor.systemBlue.cgColor
+        statusBubbleDot.layer?.backgroundColor = NSColor.silingCrimson.cgColor
         statusBubbleDot.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             statusBubbleDot.widthAnchor.constraint(equalToConstant: 7),
@@ -790,7 +795,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             symbol: "envelope.fill",
             symbolSize: 9.5,
             tooltip: "有未读邮件，点击展开预览或一键设为已读",
-            style: .pillBadge(.systemBlue),
+            style: .pillBadge(.silingCrimson),
             height: 20,
             horizontalPadding: 6
         )
@@ -885,7 +890,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             symbol: "scissors",
             symbolSize: 11,
             tooltip: "静默收集当前选中片段（⌥C）",
-            style: .softAccent(.systemBlue),
+            style: .softAccent(.silingCrimson),
             height: 24,
             horizontalPadding: 5
         )
@@ -1073,7 +1078,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             symbol: "scissors",
             symbolSize: 11,
             tooltip: "不抢焦点直接静默收集当前选中片段（⌥C）",
-            style: .softAccent(.systemBlue),
+            style: .softAccent(.silingCrimson),
             height: 26,
             horizontalPadding: 8
         )
@@ -1112,7 +1117,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             symbol: "envelope.badge.fill",
             symbolSize: 10.5,
             tooltip: "有未读邮件，点击展开预览或设为已读",
-            style: .pillBadge(.systemBlue),
+            style: .pillBadge(.silingCrimson),
             height: 22,
             horizontalPadding: 7
         )
@@ -1187,10 +1192,10 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         mailAlertTopRow.translatesAutoresizingMaskIntoConstraints = false
 
         mailAlertBadgeLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
-        mailAlertBadgeLabel.textColor = .systemBlue
+        mailAlertBadgeLabel.textColor = .silingCrimson
         mailAlertBadgeLabel.wantsLayer = true
         mailAlertBadgeLabel.layer?.cornerRadius = 6
-        mailAlertBadgeLabel.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.14).cgColor
+        mailAlertBadgeLabel.layer?.backgroundColor = NSColor.silingCrimson.withAlphaComponent(0.14).cgColor
         mailAlertBadgeLabel.setContentHuggingPriority(.required, for: .horizontal)
         mailAlertBadgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         mailAlertBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -1222,7 +1227,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         mailAlertOpenBtn.configure(
             title: "查看",
             tooltip: "在邮件工作台打开此邮件",
-            style: .softAccent(.systemBlue),
+            style: .softAccent(.silingCrimson),
             height: 23,
             horizontalPadding: 7
         )
@@ -1585,7 +1590,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             case .review: dotColor = .systemGreen
             case .failed: dotColor = .systemRed
             case .recording: dotColor = .systemRed
-            case .neutral: dotColor = .systemBlue
+            case .neutral: dotColor = .silingCrimson
             }
             statusBubbleDot.layer?.backgroundColor = dotColor.cgColor
             statusBubbleBtn.title = nextText
@@ -1786,7 +1791,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         let isAlerting = activeMailAlert != nil
         let hasUnread = mailUnreadCount > 0
         let badgeText = mailUnreadCount > 99 ? "99+" : "\(mailUnreadCount)"
-        let accentTint: NSColor = isAlerting ? .systemOrange : .systemBlue
+        let accentTint: NSColor = isAlerting ? .systemOrange : .silingCrimson
 
         var tip = hasUnread
             ? "有 \(mailUnreadCount) 封未读邮件 · 点击展开预览/设为已读（再次点击或右键打开工作台）"
