@@ -60,7 +60,7 @@ export async function researchFixture(temp, library, dsh) {
 }
 export async function restoreLegacyWorkspace(page, root) {
   // Model a tab saved by an older version and exercise the existing restore path.
-  await page.evaluate(() => sessionStorage.setItem('library.legacy', 'true'))
+  await page.evaluate(() => sessionStorage.setItem('silico.legacy', 'true'))
   await page.reload()
   await root.getByRole('navigation', { name: '研究工作区' }).waitFor()
 }
@@ -78,7 +78,7 @@ export async function researchBrowser(page, root, f, library) {
     assert.deepEqual(error.filter(Boolean), [])
   }
   const caption = 'Self-Evolving Evaluation Environments for Computer-Use Agents'
-  const snaps = join(library, 'data/output/dsh-library/research-workspace')
+  const snaps = join(library, 'data/output/dsh-silico/research-workspace')
   await mkdir(snaps, { recursive: true })
   const snap = (name) => root.screenshot({ path: join(snaps, name + '.png') })
   const openCurrent = () => main.getByRole('button', { name: new RegExp(caption) }).click()
@@ -375,7 +375,7 @@ export async function researchBrowser(page, root, f, library) {
   await chat.getByRole('button', { name: '会话列表', exact: true }).click()
   const sessionDrawer = chat.getByRole('region', { name: '研究助手会话列表' })
   await sessionDrawer.waitFor()
-  await sessionDrawer.locator('[data-library-session-item="' + catalogChat + '"] .lw-session-item-main').click()
+  await sessionDrawer.locator('[data-silico-session-item="' + catalogChat + '"] .lw-session-item-main').click()
   await chat.getByRole('button', { name: '论文库对话', pressed: true }).waitFor()
   await catalog.getByText(catalogQuestion, { exact: true }).first().waitFor()
   assert.equal(
@@ -384,7 +384,7 @@ export async function researchBrowser(page, root, f, library) {
   )
   await chat.getByRole('button', { name: '会话列表', exact: true }).click()
   await sessionDrawer.waitFor()
-  await sessionDrawer.locator('[data-library-session-item="' + generalChat + '"] .lw-session-item-main').click()
+  await sessionDrawer.locator('[data-silico-session-item="' + generalChat + '"] .lw-session-item-main').click()
   await generalPane.getByText(generalQuestion, { exact: true }).first().waitFor()
   assert.equal(await generalTab.getAttribute('aria-pressed'), 'true')
   // Create a second independent discussion thread for this paper directly inside Agent Chat.

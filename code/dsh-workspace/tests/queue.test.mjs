@@ -73,7 +73,7 @@ test('paper notes link to catalog IDs, ignore secondary papers, retain external 
   const { root, temp, run } = await setup(t)
   await cp(join(source, 'code/backend'), join(root, 'code/backend'), { recursive: true })
   await mkdir(join(root, 'data/runtime'), { recursive: true })
-  const db = join(root, 'data/runtime/library.db')
+  const db = join(root, 'data/runtime/silico.db')
   execFileSync(
     'python3',
     ['-m', 'backend.cli', '--db', db, 'ingest', '--id', 'arxiv:2401.00001', '--title', 'Existing'],
@@ -124,7 +124,7 @@ test('Agent task uses the user-provided file path, rejects unrelated files and o
   const provided = join(temp, 'user paper.pdf')
   await writeFile(provided, 'user-selected')
   const session = {
-    id: 'library-add-00000000-0000-4000-8000-000000000000',
+    id: 'silico-add-00000000-0000-4000-8000-000000000000',
     deriveMessages: () => [
       {
         role: 'user',

@@ -39,7 +39,7 @@ import { FlatListIcon } from './uaw-icons.jsx'
 const Agent = createContext(null)
 const InsidePrimaryContext = createContext(false)
 
-export const libraryChatKind = (id) => /^library-(catalog|general|add|organize|search)-[a-f0-9-]{36}$/.exec(id)?.[1]
+export const libraryChatKind = (id) => /^silico-(catalog|general|add|organize|search)-[a-f0-9-]{36}$/.exec(id)?.[1]
 
 const TAB_QUICK_ACTIONS = {
   catalog: [
@@ -270,7 +270,7 @@ export function AgentWorkspace({
 
   useEffect(() => {
     if (!layout.open || current !== 'catalog' || !page.root || sessions.catalog) return
-    const catalog = { id: 'library-catalog-' + crypto.randomUUID(), root: page.root }
+    const catalog = { id: 'silico-catalog-' + crypto.randomUUID(), root: page.root }
     setSessions((old) => (old.catalog ? old : { ...old, catalog }))
   }, [layout.open, current, page.root, sessions.catalog, setSessions])
 
@@ -389,7 +389,7 @@ export function AgentWorkspace({
           primaryHandlersRef.current.onOpenSession(nativeId, {
             kind: mod || (isPersonal ? 'personal' : 'catalog'),
             paperId: entityId,
-            surveyId: mod === 'survey' ? entityId || nativeId.replace(/^library-survey-/, '') : '',
+            surveyId: mod === 'survey' ? entityId || nativeId.replace(/^silico-survey-/, '') : '',
             sessionKey: row.sessionKey,
             providerId,
           })

@@ -95,7 +95,7 @@ export function UnifiedSettingsHost({
     hasRemoteConnectionSection(ctx),
   )
 
-  // macOS Desktop Floating Assistant (`LibraryQuickClip`) state
+  // macOS Desktop Floating Assistant (`Silico`) state
   const [clipperState, setClipperState] = useState({
     status: null,
     loading: false,
@@ -172,7 +172,7 @@ export function UnifiedSettingsHost({
   const refreshClipper = useCallback(async () => {
     setClipperState((prev) => ({ ...prev, loading: true, error: '' }))
     try {
-      const status = await postJson('api/library.clipper', { op: 'status' })
+      const status = await postJson('api/silico.clipper', { op: 'status' })
       setClipperState((prev) => ({ ...prev, status, loading: false }))
       return status
     } catch (err) {
@@ -188,7 +188,7 @@ export function UnifiedSettingsHost({
   const runClipperOp = useCallback(async (payload, fallbackNotice = '') => {
     setClipperState((prev) => ({ ...prev, busy: true, error: '', notice: '' }))
     try {
-      const res = await postJson('api/library.clipper', payload)
+      const res = await postJson('api/silico.clipper', payload)
       setClipperState((prev) => ({
         ...prev,
         status: res,
@@ -196,7 +196,7 @@ export function UnifiedSettingsHost({
         notice: res.notice || fallbackNotice || '',
       }))
       try {
-        window.dispatchEvent(new CustomEvent('library:clipper-updated', { detail: res }))
+        window.dispatchEvent(new CustomEvent('silico:clipper-updated', { detail: res }))
       } catch {
         // ignore
       }
@@ -219,20 +219,20 @@ export function UnifiedSettingsHost({
       try {
         if (wsKind === 'library') {
           const [clipRes, meetingRes] = await Promise.all([
-            postJson('api/library.clip', { session: guest, op: 'view' }).catch(() => null),
-            postJson('api/library.meeting', { session: guest, op: 'view' }).catch(() => null),
+            postJson('api/silico.clip', { session: guest, op: 'view' }).catch(() => null),
+            postJson('api/silico.meeting', { session: guest, op: 'view' }).catch(() => null),
           ])
           if (wsSeqRef.current !== seq) return
           setWsState((prev) => ({
             ...prev,
             loading: false,
             library: {
-              clipConfig: clipRes?.config || prev.library.clipConfig,
-              meetingConfig: meetingRes?.config || prev.library.meetingConfig,
+              clipConfig: clipRes?.config || prev.silico.clipConfig,
+              meetingConfig: meetingRes?.config || prev.silico.meetingConfig,
             },
           }))
         } else if (wsKind === 'personal') {
-          const res = await postJson('api/library.personal', { session: guest, op: 'view' })
+          const res = await postJson('api/silico.personal', { session: guest, op: 'view' })
           if (wsSeqRef.current !== seq) return
           setWsState((prev) => ({
             ...prev,
@@ -438,15 +438,15 @@ export function UnifiedSettingsHost({
       wsSeqRef.current += 1
       setWsState((prev) => ({ ...prev, saving: true, error: '', savedMsg: '' }))
       try {
-        const res = await postJson('api/library.clip', { session: guest, op: 'config', config: patch })
+        const res = await postJson('api/silico.clip', { session: guest, op: 'config', config: patch })
         setWsState((prev) => ({
           ...prev,
           saving: false,
           savedMsg: '随手剪藏设置已保存',
-          library: { ...prev.library, clipConfig: res.config || prev.library.clipConfig },
+          library: { ...prev.library, clipConfig: res.config || prev.silico.clipConfig },
         }))
         try {
-          window.dispatchEvent(new CustomEvent('library:clip-config-changed', { detail: res.config }))
+          window.dispatchEvent(new CustomEvent('silico:clip-config-changed', { detail: res.config }))
         } catch {
           // ignore
         }
@@ -462,15 +462,15 @@ export function UnifiedSettingsHost({
       wsSeqRef.current += 1
       setWsState((prev) => ({ ...prev, saving: true, error: '', savedMsg: '' }))
       try {
-        const res = await postJson('api/library.meeting', { session: guest, op: 'config', config: patch })
+        const res = await postJson('api/silico.meeting', { session: guest, op: 'config', config: patch })
         setWsState((prev) => ({
           ...prev,
           saving: false,
           savedMsg: '会议转写与外置盘归档设置已保存',
-          library: { ...prev.library, meetingConfig: res.config || prev.library.meetingConfig },
+          library: { ...prev.library, meetingConfig: res.config || prev.silico.meetingConfig },
         }))
         try {
-          window.dispatchEvent(new CustomEvent('library:meeting-config-changed', { detail: res.config }))
+          window.dispatchEvent(new CustomEvent('silico:meeting-config-changed', { detail: res.config }))
         } catch {
           // ignore
         }
@@ -486,7 +486,7 @@ export function UnifiedSettingsHost({
       wsSeqRef.current += 1
       setWsState((prev) => ({ ...prev, saving: true, error: '', savedMsg: '' }))
       try {
-        const res = await postJson('api/library.personal', {
+        const res = await postJson('api/silico.personal', {
           session: guest,
           op: 'updateSettings',
           settings: patch,
@@ -499,7 +499,7 @@ export function UnifiedSettingsHost({
           personal: { settings: nextSettings },
         }))
         try {
-          window.dispatchEvent(new CustomEvent('library:personal-settings-changed', { detail: nextSettings }))
+          window.dispatchEvent(new CustomEvent('silico:personal-settings-changed', { detail: nextSettings }))
         } catch {
           // ignore
         }

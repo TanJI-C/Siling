@@ -27,7 +27,7 @@ export const DEFAULT_CLIP_CONFIG = {
 const MAX_BASKETS = 30
 const MAX_ITEMS_PER_BASKET = 60
 const MAX_CLIP_CHARS = 120_000
-const CLIP_SESSION_RE = /^library-clip-[a-f0-9-]{36}$/
+const CLIP_SESSION_RE = /^silico-clip-[a-f0-9-]{36}$/
 const dateFmt = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' })
 const timeFmt = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai',
@@ -77,7 +77,7 @@ function createEmptyBasket(config) {
     updatedAt: ts,
     target: config.defaultTarget,
     group: config.defaultGroup,
-    chatSessionId: 'library-clip-' + randomUUID(),
+    chatSessionId: 'silico-clip-' + randomUUID(),
     items: [],
     proposal: null,
     savedLinks: [],
@@ -1015,7 +1015,7 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
   }
 
   ctx.connection.fetch.register({
-    path: '/api/library.clip',
+    path: '/api/silico.clip',
     methods: ['POST'],
     requestBody: 'buffered',
     async fetch(request) {
@@ -1194,7 +1194,7 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
   })
 
   ctx.connection.fetch.register({
-    path: '/api/library.clip.attachment',
+    path: '/api/silico.clip.attachment',
     methods: ['GET'],
     async fetch(request) {
       try {
@@ -1483,7 +1483,7 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
   }
 
   ctx.systemPrompt.context({
-    name: 'library:clip',
+    name: 'silico:clip',
     order: 129,
     required: true,
     interpolate: false,
@@ -1499,7 +1499,7 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
   })
 
   ctx.tools.register({
-    name: 'library_clip',
+    name: 'silico_clip',
     description:
       'Read the clip basket, manage basket metadata, search/read notes across notes, journal and research-notes, propose a new or revised note for GUI Diff review (propose), or directly create and place a new note in the target notebook (save_note, create-only) when explicitly requested by the user.',
     parameters: {

@@ -403,7 +403,7 @@ test('MailHub syncs Gmail + University + QQ accounts, groups threads, runs FTS5 
     assert.equal(hub.listThreads({ folderRole: 'all', query: 'from:zhang' }).total, 1)
 
     // System prompt context fences untrusted email data against prompt injection
-    const sessionId = 'library-mail-thread-abc-11111111-1111-1111-1111-111111111111'
+    const sessionId = 'silico-mail-thread-abc-11111111-1111-1111-1111-111111111111'
     hub.setChatContext(sessionId, {
       version: 1,
       accountId: u.id,

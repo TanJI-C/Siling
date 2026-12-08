@@ -37,7 +37,7 @@ function Collection({ task, health }) {
 
 let sequence = 0
 export function NewsView({ binding, chat, folder, ctx, SessionProvider, renderSlot, primaryVisible, existing, discuss }) {
-  const key = 'library.news.' + chat
+  const key = 'silico.news.' + chat
   const [tab, setTab] = useState('日报')
   const [catalog, setCatalog] = useState(null)
   const [error, setError] = useState('')
@@ -55,7 +55,7 @@ export function NewsView({ binding, chat, folder, ctx, SessionProvider, renderSl
   const [indexOpen, setIndexOpen] = useState(false)
   const serial = useRef(0)
   const call = useCallback(async (op, data = {}, signal) => {
-    const r = await fetch('api/library.news', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    const r = await fetch('api/silico.news', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ session: binding, op, ...data }), signal })
     const value = await r.json()
     if (!r.ok) throw Error(value.error || '资讯读取失败')

@@ -5,7 +5,7 @@
  * - unified-agent-hub
  * - unified-agent-codex (real codex app-server)
  * - unified-agent-antigravity (real agy acp + agy usage)
- * - library-paper-index + library-research-workspace
+ * - silico-paper-index + silico-workspace
  *
  * Drives the real UI in Playwright Chromium, tests live streaming, native session
  * loading, Markdown/KaTeX/code-location click-to-preview, cross-agent handoff,
@@ -26,7 +26,7 @@ import { library } from './library-root.mjs'
 const pluginDir = fileURLToPath(new URL('..', import.meta.url))
 const worktreeRoot = fileURLToPath(new URL('../../..', import.meta.url))
 function resolveDshDir() {
-  if (process.env.LIBRARY_DSH_CHECKOUT) return process.env.LIBRARY_DSH_CHECKOUT
+  if (process.env.SILICO_DSH_CHECKOUT) return process.env.SILICO_DSH_CHECKOUT
   const direct = join(library, 'code', 'deepseek-harness')
   if (existsSync(join(direct, 'apps/web/package.json'))) return direct
   const common = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
@@ -55,12 +55,12 @@ await writeFile(
     {
       insert: [
         {
-          id: 'library-paper-index',
+          id: 'silico-paper-index',
           name: join(pluginDir, 'paper-index/index.mjs'),
           config: { root: library },
         },
         {
-          id: 'library-research-workspace',
+          id: 'silico-workspace',
           name: join(pluginDir, 'workspace/index.mjs'),
         },
         {

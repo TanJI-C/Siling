@@ -87,7 +87,7 @@ export function WorkspaceSettingsButton({
   workspace = 'agents',
   tab = 'general',
   className = 'lw-top-icon-btn',
-  title = '工作台设置（外观、悬浮助手、运行时与当前工作区设置）',
+  title = 'Silico 设置（开机自启、外观、桌面应用与运行时设置）',
   onClick,
 }) {
   return (

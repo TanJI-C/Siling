@@ -11,7 +11,7 @@
 
 import { execFile } from 'node:child_process'
 import { access, readFile, stat } from 'node:fs/promises'
-import { constants as fsConstants, existsSync } from 'node:fs'
+import { constants as fsConstants, existsSync, watch as fsWatch } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -386,6 +386,69 @@ export class AntigravityProvider {
     return !target || target.kind === 'local'
   }
 
+  _canUseLocalSessionDbFastPath(targetId) {
+    if (targetId !== 'local' || this.binaryOverride || this.appDataDir) {
+      return false
+    }
+    const target = this.hostApi?.getTarget?.(targetId)
+    return !target || target.kind === 'local'
+  }
+
+  watchSessions(onChange) {
+    if (typeof onChange !== 'function' || this.binaryOverride || this.appDataDir) return () => {}
+    const agyDir = join(homedir(), '.gemini', 'antigravity')
+    if (!existsSync(agyDir)) return () => {}
+    let watcher = null
+    let debounceTimer = null
+    let maxWaitTimer = null
+    let closed = false
+
+    const fire = () => {
+      if (debounceTimer) {
+        clearTimeout(debounceTimer)
+        debounceTimer = null
+      }
+      if (maxWaitTimer) {
+        clearTimeout(maxWaitTimer)
+        maxWaitTimer = null
+      }
+      if (!closed) onChange({ targetId: 'local' })
+    }
+
+    const schedule = () => {
+      if (closed) return
+      if (debounceTimer) clearTimeout(debounceTimer)
+      debounceTimer = setTimeout(fire, 350)
+      debounceTimer.unref?.()
+      if (!maxWaitTimer) {
+        maxWaitTimer = setTimeout(fire, 1000)
+        maxWaitTimer.unref?.()
+      }
+    }
+
+    try {
+      watcher = fsWatch(agyDir, { persistent: false }, (_eventType, filename) => {
+        if (closed) return
+        const name = filename ? String(filename) : ''
+        if (name && !/^conversation_summaries\.db(-wal|-journal)?$/.test(name)) return
+        schedule()
+      })
+      watcher.on?.('error', () => {})
+    } catch {
+      return () => {}
+    }
+
+    return () => {
+      closed = true
+      if (debounceTimer) clearTimeout(debounceTimer)
+      if (maxWaitTimer) clearTimeout(maxWaitTimer)
+      debounceTimer = null
+      maxWaitTimer = null
+      try { watcher?.close() } catch {}
+      watcher = null
+    }
+  }
+
   async _readLocalStatusFast() {
     if (!this.resolvedLocalBinary) {
       this.resolvedLocalBinary = await discoverAgyBinary(this.binaryOverride)
@@ -417,7 +480,7 @@ export class AntigravityProvider {
     }
   }
 
-  async _readLocalSessionsFast() {
+  async _readLocalSessionsFast({ workspacePaths = null } = {}) {
     const dbPath = join(homedir(), '.gemini', 'antigravity', 'conversation_summaries.db')
     if (!existsSync(dbPath)) return null
     let db = null
@@ -426,14 +489,21 @@ export class AntigravityProvider {
       db = new DatabaseSync(dbPath, { readOnly: true })
       const rows = db
         .prepare(`
-          SELECT conversation_id, title, preview, last_modified_time, workspace_uris, status, app_data_dir
+          SELECT conversation_id, title, substr(preview, 1, 260) AS preview,
+                 last_modified_time, workspace_uris, status, app_data_dir
           FROM conversation_summaries
           WHERE (app_data_dir = 'antigravity' OR app_data_dir = '' OR app_data_dir IS NULL)
           ORDER BY last_modified_time DESC
-          LIMIT 200
+          LIMIT 400
         `)
         .all()
-      return rows.map((r) => {
+      const normWorkspaces = Array.isArray(workspacePaths)
+        ? [...new Set(workspacePaths.map((p) => String(p || '').trim().replace(/\/+$/, '')).filter(Boolean))]
+        : []
+      const filterByWorkspaces = Array.isArray(workspacePaths)
+      const home = homedir().replace(/\/+$/, '')
+      const out = []
+      for (const r of rows) {
         let cwd = ''
         if (r.workspace_uris) {
           try {
@@ -452,7 +522,18 @@ export class AntigravityProvider {
           updatedAt = Number.isFinite(ts) ? new Date(ts).toISOString() : String(r.last_modified_time)
         }
         this.sessionMetaCache.set(this._sKey('local', r.conversation_id), { title, cwd, updatedAt })
-        return {
+
+        if (filterByWorkspaces) {
+          const normCwd = String(cwd || '').trim().replace(/\/+$/, '')
+          const matches =
+            !normCwd ||
+            (home && normCwd === home) ||
+            normWorkspaces.some((wp) => normCwd === wp || (wp === '/' ? normCwd.startsWith('/') : normCwd.startsWith(`${wp}/`)))
+          if (!matches) continue
+        }
+
+        const liveState = this.sessions.get(this._sKey('local', r.conversation_id))
+        out.push({
           nativeSessionId: r.conversation_id,
           targetId: 'local',
           title,
@@ -460,11 +541,12 @@ export class AntigravityProvider {
           cwd,
           createdAt: updatedAt,
           updatedAt,
-          status: 'idle',
+          status: liveState?.activeTurnId ? 'running' : 'idle',
           source: 'antigravity-acp',
           archivedNative: false,
-        }
-      })
+        })
+      }
+      return out
     } catch {
       return null
     } finally {
@@ -1029,7 +1111,23 @@ export class AntigravityProvider {
       const conn = await this._ensureConnection(targetId)
       const cachedQuota = this._quotaCache.get(targetId)?.data || null
       let quotaOk = Boolean(cachedQuota && cachedQuota.status === 'SUCCESS')
-      if (!quotaOk && !this.cachedTier) {
+      let localAuthHint = false
+      if (!quotaOk && !this.cachedTier && targetId === 'local') {
+        const agyDir = join(homedir(), '.gemini', 'antigravity')
+        localAuthHint =
+          existsSync(join(agyDir, 'installation_id')) ||
+          existsSync(join(agyDir, 'antigravity_state.pbtxt')) ||
+          existsSync(join(agyDir, 'conversation_summaries.db'))
+        // Refresh quota asynchronously in background so `getRuntimeStatus` never stalls ~9s on `agy usage --json`.
+        if (!localAuthHint) {
+          try {
+            const q = await this.refreshQuota(targetId)
+            quotaOk = Boolean(q && q.status === 'SUCCESS')
+          } catch {
+            quotaOk = false
+          }
+        }
+      } else if (!quotaOk && !this.cachedTier) {
         try {
           const q = await this.refreshQuota(targetId)
           quotaOk = Boolean(q && q.status === 'SUCCESS')
@@ -1037,15 +1135,16 @@ export class AntigravityProvider {
           quotaOk = false
         }
       }
+      const isAuthed = quotaOk || Boolean(this.cachedTier) || localAuthHint
       return {
-        state: quotaOk || this.cachedTier ? 'ready' : 'auth_required',
+        state: isAuthed ? 'ready' : 'auth_required',
         available: true,
-        authenticated: quotaOk || Boolean(this.cachedTier),
+        authenticated: isAuthed,
         version: conn.initResult?.agentInfo?.version || this.localVersion || 'acp',
         binary: conn.binaryUsed,
         account: {
           type: 'google',
-          planType: this.cachedTier?.name || (quotaOk ? 'Google Account (已登录)' : ''),
+          planType: this.cachedTier?.name || (quotaOk ? 'Google Account (已登录)' : localAuthHint ? 'Google Account' : ''),
           tierId: this.cachedTier?.id || '',
           authMethods: (conn.initResult?.authMethods || []).map((m) => m.name || m.id),
         },
@@ -1198,9 +1297,9 @@ export class AntigravityProvider {
     return this.getConfig(targetId, nativeSessionId)
   }
 
-  async listSessions({ targetId = 'local' } = {}) {
-    if (this._canUseLocalDiskFastPath(targetId)) {
-      const fast = await this._readLocalSessionsFast()
+  async listSessions({ targetId = 'local', workspacePaths = null } = {}) {
+    if (this._canUseLocalSessionDbFastPath(targetId)) {
+      const fast = await this._readLocalSessionsFast({ workspacePaths })
       if (fast) return fast
     }
     const conn = await this._ensureConnection(targetId)

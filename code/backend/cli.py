@@ -18,7 +18,7 @@ from backend.worker import _preference_context, run_once, serve_forever
 
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_DB = ROOT / "data" / "runtime" / "library.db"
+DEFAULT_DB = ROOT / "data" / "runtime" / "silico.db"
 
 
 def _csv(value: str) -> tuple[str, ...]:
@@ -513,7 +513,7 @@ def _temporary_worker_environment(args: argparse.Namespace):
     """Make one-run parser flags visible to the env-driven document factory."""
     values = {}
     if args.document_parser is not None:
-        values["LIBRARY_DOCUMENT_PARSER"] = args.document_parser
+        values["SILICO_DOCUMENT_PARSER"] = args.document_parser
     if args.mineru_api_url is not None:
         values["MINERU_API_URL"] = args.mineru_api_url.strip()
     if args.mineru_backend is not None:
@@ -534,7 +534,7 @@ def _temporary_worker_environment(args: argparse.Namespace):
 
 
 def _arxiv_sources(args: argparse.Namespace):
-    enabled = os.getenv("LIBRARY_ARXIV_ENABLED", "true").lower()
+    enabled = os.getenv("SILICO_ARXIV_ENABLED", "true").lower()
     if enabled in {"0", "false", "no", "off"}:
         return ()
     has_override = any(

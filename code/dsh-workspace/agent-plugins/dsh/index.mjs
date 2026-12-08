@@ -8,7 +8,7 @@
  * Design invariants (see docs/AGENT_BASE_WORKSPACE_SPEC.md):
  * - Zero patching of `code/deepseek-harness/`.
  * - Exact `sessionId` preservation so all domain Cordis tools (`library_*`,
- *   `personal_manager`, `library_mail`) and `ctx.systemPrompt.context` entries
+ *   `personal_manager`, `silico_mail`) and `ctx.systemPrompt.context` entries
  *   continue to work natively without regression.
  * - Normalizes DSH live streaming (`agent/assistant-stream` + `session/event`)
  *   and persisted history (`ctx.sessionQuery.observeSession`) into UAW's 10
@@ -476,7 +476,7 @@ export class DshProvider {
     }
     this.syncContract = [
       { field: 'sessions', owner: 'dsh-session-persistence', mode: '双向实时', note: '直接读写 $DSH_HOME/sessions，零迁移' },
-      { field: 'tools', owner: 'dsh-cordis-tools', mode: '进程内直连', note: '全部 library_* / personal_manager / library_mail 工具原生可用' },
+      { field: 'tools', owner: 'dsh-cordis-tools', mode: '进程内直连', note: '全部 library_* / personal_manager / silico_mail 工具原生可用' },
       { field: 'model', owner: 'dsh-llm', mode: '双向同步', note: '与 DSH 设置页模型/API 配置共享真源' },
       { field: 'permissions', owner: 'dsh-permission-presets', mode: '双向同步', note: '同步沙箱、审批策略与 /plan 规划模式' },
     ]
@@ -1285,7 +1285,7 @@ export class DshProvider {
   async createSession({ sessionId, cwd, model, effort, mode, sandbox, permissionProfile, title } = {}) {
     const requestedId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : undefined
 
-    // Idempotent reuse when a workspace asks for an existing explicit sessionId (e.g. library-paper-<id>)
+    // Idempotent reuse when a workspace asks for an existing explicit sessionId (e.g. silico-paper-<id>)
     if (requestedId) {
       const existingLive = this.ctx.sessions.get(requestedId)
       if (existingLive) {

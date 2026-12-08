@@ -187,11 +187,17 @@ test('inspectGitWorkspace, getGitFileDiff, and getGitCommitDetail return rich gr
 })
 
 import {
+  AGENT_WORKSPACE_ID,
   canonicalProjectPath,
+  collectDiscoveredWorkspaces,
   deriveProjectGroups,
+  isSessionInExplicitWorkspaces,
+  matchAllowedWorkspace,
   requiredWatermark,
+  resolveAllowedWorkspacePaths,
   UNGROUPED_KEY,
   watermarkRows,
+  workspaceSectionKey,
 } from '../workspace/uaw-project-tree.mjs'
 import { segmentTurnItems, summarizeProcessRun } from '../workspace/uaw-timeline-groups.mjs'
 
@@ -246,7 +252,7 @@ test('uaw-project-tree folds git worktrees, nests subdirectories, ungroups homeD
     { sessionKey: 'codex:local:d2', providerId: 'codex', targetId: 'local', cwd: '/Users/dev/Codex/2026-12-02/new-chat', title: 'Chat 2', updatedAt: '2026-12-06T07:00:00Z' },
   ]
 
-  const tree = deriveProjectGroups(sessions, { homeDir: home, groupBy: 'workspace-tree', activeSessionKey: 'codex:local:c2' })
+  const tree = deriveProjectGroups(sessions, { homeDir: home, groupBy: 'directory-tree', activeSessionKey: 'codex:local:c2' })
   // Library root contains both AGY Library + CDX Worktree (folded!) AND nests `notes` as a child!
   const lib = tree.roots.find((r) => r.label === 'Library')
   assert.ok(lib)
@@ -263,11 +269,264 @@ test('uaw-project-tree folds git worktrees, nests subdirectories, ungroups homeD
   assert.equal(newChats.length, 2)
   assert.notEqual(newChats[0].disambiguator, newChats[1].disambiguator)
 
+  // Two-tier workspace-tree groups sessions under Agent 工作台 -> directory children
+  const twoTier = deriveProjectGroups(sessions, { homeDir: home, groupBy: 'workspace-tree', activeSessionKey: 'codex:local:c2' })
+  assert.equal(twoTier.roots.length, 1)
+  assert.equal(twoTier.roots[0].isWorkspaceGroup, true)
+  const libUnderAgent = twoTier.roots[0].children.find((r) => r.label === 'Library')
+  assert.ok(libUnderAgent)
+  assert.equal(libUnderAgent.sessions.length, 2)
+  assert.equal(libUnderAgent.children[0].label, 'notes')
+
   // Watermark slicing & auto-raise for active session at index 7
   const many = Array.from({ length: 12 }, (_, i) => ({ sessionKey: `s-${i}`, status: 'idle' }))
   assert.equal(watermarkRows(many, 5).rows.length, 5)
   assert.equal(watermarkRows(many, 5).hiddenCount, 7)
   assert.equal(requiredWatermark(many, 's-7'), 8)
+})
+
+test('uaw-project-tree explicitWorkspacesOnly hides auto-discovered dirs and keeps explicit/default/worktrees/subtrees', () => {
+  const home = '/Users/dev'
+  const library = '/Users/dev/proj/Library'
+  const added = '/Users/dev/proj/SIGKDD'
+  const sessions = [
+    { sessionKey: 'codex:local:l1', providerId: 'codex', targetId: 'local', cwd: library, title: 'Library Chat', updatedAt: '2026-12-08T12:00:00Z' },
+    { sessionKey: 'codex:local:l2', providerId: 'codex', targetId: 'local', cwd: `${library}/.worktrees/feat-a`, title: 'Library WT', updatedAt: '2026-12-08T11:30:00Z' },
+    { sessionKey: 'codex:local:l3', providerId: 'codex', targetId: 'local', cwd: `${library}/notes`, title: 'Library Subdir', updatedAt: '2026-12-08T11:00:00Z' },
+    { sessionKey: 'codex:local:junk1', providerId: 'codex', targetId: 'local', cwd: '/Users/dev/Documents/Codex/2026-12-08/bagn', title: 'Codex Scratch', updatedAt: '2026-12-08T10:30:00Z' },
+    { sessionKey: 'codex:local:unadded', providerId: 'codex', targetId: 'local', cwd: '/Users/dev/proj/OtherRepo', title: 'Unadded Repo', updatedAt: '2026-12-08T10:00:00Z' },
+    { sessionKey: 'codex:local:home', providerId: 'codex', targetId: 'local', cwd: home, title: 'Ungrouped Chat', updatedAt: '2026-12-08T09:00:00Z' },
+    { sessionKey: 'codex:ssh-1:r1', providerId: 'codex', targetId: 'ssh-1', cwd: '/srv/remote-proj', title: 'Remote Chat', updatedAt: '2026-12-08T08:00:00Z' },
+  ]
+
+  // Only defaultCwd (Library) active; Codex scratch & OtherRepo must NOT appear in two-tier workspace-tree!
+  const tree1 = deriveProjectGroups(sessions, {
+    homeDir: home,
+    defaultCwd: library,
+    customWorkspaces: [],
+    hiddenWorkspaces: [],
+    groupBy: 'workspace-tree',
+    explicitWorkspacesOnly: true,
+  })
+  const agentWs = tree1.roots.find((r) => r.isWorkspaceGroup && r.workspaceId === 'agents')
+  assert.ok(agentWs, 'Expected Agent 工作台 workspace group')
+  const dirLabels1 = agentWs.children.map((r) => r.label)
+  assert.ok(dirLabels1.includes('Library'))
+  assert.ok(!dirLabels1.includes('bagn'), 'Codex scratch dir must not be auto-discovered')
+  assert.ok(!dirLabels1.includes('OtherRepo'), 'Unadded local repo must not be auto-discovered')
+  assert.ok(dirLabels1.some((l) => l.includes('remote-proj')), 'Remote target sessions remain visible')
+  assert.equal(agentWs.children[agentWs.children.length - 1].key, UNGROUPED_KEY)
+
+  const libNode = agentWs.children.find((r) => r.label === 'Library')
+  assert.equal(libNode.sessions.length, 2, 'Library folds primary + .worktrees session')
+  assert.equal(libNode.children.length, 1, 'Library nests subdirectory session')
+  assert.equal(libNode.children[0].label, 'notes')
+
+  // In single-tier `directory-tree` mode, the same explicit filter applies at root level
+  const dirTree = deriveProjectGroups(sessions, {
+    homeDir: home,
+    defaultCwd: library,
+    customWorkspaces: [],
+    groupBy: 'directory-tree',
+    explicitWorkspacesOnly: true,
+  })
+  assert.ok(dirTree.roots.some((r) => r.label === 'Library'))
+  assert.ok(!dirTree.roots.some((r) => r.label === 'bagn' || r.label === 'OtherRepo'))
+
+  // In flat-directory `workspace` mode, subdirectory folds into allowed workspace root (no extra folder)
+  const treeFlatWs = deriveProjectGroups(sessions, {
+    homeDir: home,
+    defaultCwd: library,
+    customWorkspaces: [added],
+    groupBy: 'workspace',
+    explicitWorkspacesOnly: true,
+  })
+  const agentFlatWs = treeFlatWs.roots.find((r) => r.isWorkspaceGroup && r.workspaceId === 'agents')
+  assert.ok(agentFlatWs.children.some((r) => r.label === 'SIGKDD' && r.sessions.length === 0))
+  const libFlat = agentFlatWs.children.find((r) => r.label === 'Library')
+  assert.equal(libFlat.sessions.length, 3)
+
+  // Flat session list also filters out unadded local dirs
+  const flatRes = deriveProjectGroups(sessions, {
+    homeDir: home,
+    defaultCwd: library,
+    customWorkspaces: [],
+    groupBy: 'flat',
+    explicitWorkspacesOnly: true,
+  })
+  assert.ok(!flatRes.flat.some((s) => s.sessionKey === 'codex:local:junk1'))
+  assert.ok(!flatRes.flat.some((s) => s.sessionKey === 'codex:local:unadded'))
+  assert.ok(flatRes.flat.some((s) => s.sessionKey === 'codex:local:l1'))
+
+  // Hiding defaultCwd removes it cleanly
+  assert.deepEqual(
+    resolveAllowedWorkspacePaths({ defaultCwd: library, hiddenWorkspaces: [library], homeDir: home }),
+    [],
+  )
+  assert.equal(matchAllowedWorkspace(`${library}/sub`, [library], home).root, library)
+  assert.equal(isSessionInExplicitWorkspaces(sessions[3], { homeDir: home, defaultCwd: library }), false)
+
+  // collectDiscoveredWorkspaces only reports explicitly added workspaces as active
+  const disc = collectDiscoveredWorkspaces(sessions, {
+    homeDir: home,
+    defaultCwd: library,
+    customWorkspaces: [added],
+    hiddenWorkspaces: [],
+    explicitWorkspacesOnly: true,
+  })
+  assert.deepEqual(disc.active.map((w) => w.label).sort(), ['Library', 'SIGKDD'])
+})
+
+test('uaw-project-tree separates app workspaces first, then partitions each workspace by directory tree', () => {
+  const home = '/Users/dev'
+  const library = '/Users/dev/proj/Library'
+  const journalDir = `${library}/具身学习日志`
+  const otherDir = '/Users/dev/proj/OtherRepo'
+
+  const sessions = [
+    {
+      sessionKey: 'antigravity:local:a-lib',
+      providerId: 'antigravity',
+      targetId: 'local',
+      cwd: library,
+      title: '同步主仓库并重启前端',
+      updatedAt: '2026-12-08T12:00:00Z',
+    },
+    {
+      sessionKey: 'dsh:local:mail-1',
+      providerId: 'dsh',
+      targetId: 'local',
+      cwd: library,
+      title: '这封邮件的审稿意见',
+      updatedAt: '2026-12-08T12:30:00Z',
+      workspaceOrigin: { workspace: 'mail', module: 'mail-thread', label: '邮件 · 线程' },
+    },
+    {
+      sessionKey: 'antigravity:local:lib-add',
+      providerId: 'antigravity',
+      targetId: 'local',
+      cwd: library,
+      title: 'Add Reading Paper',
+      updatedAt: '2026-12-08T11:50:00Z',
+      workspaceOrigin: { workspace: 'library', module: 'add', label: 'Library · 待读' },
+    },
+    {
+      sessionKey: 'dsh:local:lib-journal',
+      providerId: 'dsh',
+      targetId: 'local',
+      cwd: journalDir,
+      title: '今日具身学习日志',
+      updatedAt: '2026-12-08T11:40:00Z',
+      workspaceOrigin: { workspace: 'library', module: 'journal', label: 'Library · 日志' },
+    },
+    {
+      sessionKey: 'dsh:local:personal-1',
+      providerId: 'dsh',
+      targetId: 'local',
+      cwd: library,
+      title: '今日日程与承诺',
+      updatedAt: '2026-12-08T11:20:00Z',
+      workspaceOrigin: { workspace: 'personal', module: 'personal', label: '个人管家' },
+    },
+    {
+      sessionKey: 'dsh:local:qc-1',
+      providerId: 'dsh',
+      targetId: 'local',
+      cwd: library,
+      title: '随手问个公式',
+      updatedAt: '2026-12-08T11:10:00Z',
+      workspaceOrigin: { workspace: 'quick-chat', module: 'quick-chat', label: '随心聊' },
+    },
+    {
+      sessionKey: 'codex:local:other',
+      providerId: 'codex',
+      targetId: 'local',
+      cwd: otherDir,
+      title: 'Other Repo Task',
+      updatedAt: '2026-12-08T10:00:00Z',
+    },
+  ]
+
+  const tree = deriveProjectGroups(sessions, {
+    homeDir: home,
+    defaultCwd: library,
+    groupBy: 'workspace-tree',
+    activeSessionKey: 'dsh:local:lib-journal',
+    explicitWorkspacesOnly: true,
+  })
+
+  // Canonical workspace order at Level 1: Agent 工作台 -> Library -> 个人管家 -> 邮件 -> 随心聊
+  assert.deepEqual(
+    tree.roots.map((w) => w.workspaceId),
+    [AGENT_WORKSPACE_ID, 'library', 'personal', 'mail', 'quick-chat'],
+  )
+  assert.equal(tree.roots[0].key, workspaceSectionKey(AGENT_WORKSPACE_ID))
+
+  const [agentsWs, libraryWs, personalWs, mailWs, quickChatWs] = tree.roots
+
+  // Agent 工作台 only contains Agent 工作台 sessions (and explicitWorkspacesOnly filters out unadded OtherRepo)
+  assert.equal(agentsWs.children.length, 1)
+  assert.equal(agentsWs.children[0].key, library)
+  assert.deepEqual(
+    agentsWs.children[0].sessions.map((s) => s.sessionKey),
+    ['antigravity:local:a-lib'],
+  )
+
+  // Library workspace partitions by directory tree (`Library` -> nested `具身学习日志`) with collision-free keys
+  assert.equal(libraryWs.containsCurrentDescendant, true)
+  assert.equal(libraryWs.children.length, 1)
+  const libDirInLibWs = libraryWs.children[0]
+  assert.equal(libDirInLibWs.label, 'Library')
+  assert.notEqual(libDirInLibWs.key, agentsWs.children[0].key, 'Shared cwd across workspaces must use distinct keys')
+  assert.equal(libDirInLibWs.sessions.length, 1)
+  assert.equal(libDirInLibWs.children.length, 1)
+  assert.equal(libDirInLibWs.children[0].label, '具身学习日志')
+  assert.equal(tree.parentOf.get(libDirInLibWs.children[0].key), libDirInLibWs.key)
+  assert.equal(tree.parentOf.get(libDirInLibWs.key), libraryWs.key)
+
+  // Mail / Personal / Quick Chat stay completely isolated from Agent 工作台's Library dir
+  assert.equal(personalWs.children[0].label, 'Library')
+  assert.deepEqual(
+    personalWs.children[0].sessions.map((s) => s.sessionKey),
+    ['dsh:local:personal-1'],
+  )
+  assert.equal(mailWs.children[0].label, 'Library')
+  assert.deepEqual(
+    mailWs.children[0].sessions.map((s) => s.sessionKey),
+    ['dsh:local:mail-1'],
+  )
+  assert.equal(quickChatWs.children[0].label, 'Library')
+  assert.deepEqual(
+    quickChatWs.children[0].sessions.map((s) => s.sessionKey),
+    ['dsh:local:qc-1'],
+  )
+
+  // In flat `workspace` mode, subdirectories inside Library workspace appear as sibling directories
+  const flatDirTree = deriveProjectGroups(sessions, {
+    homeDir: home,
+    defaultCwd: library,
+    groupBy: 'workspace',
+    explicitWorkspacesOnly: true,
+  })
+  const libWsFlat = flatDirTree.roots.find((w) => w.workspaceId === 'library')
+  assert.deepEqual(
+    libWsFlat.children.map((d) => d.label),
+    ['Library', '具身学习日志'],
+  )
+
+  // Hiding Library from Agent 工作台 must NOT drop Library / Mail / Personal / Quick Chat domain workspace sessions
+  const hiddenTree = deriveProjectGroups(sessions, {
+    homeDir: home,
+    defaultCwd: library,
+    hiddenWorkspaces: [library],
+    groupBy: 'workspace-tree',
+    explicitWorkspacesOnly: true,
+  })
+  assert.ok(!hiddenTree.roots.some((w) => w.workspaceId === AGENT_WORKSPACE_ID))
+  assert.deepEqual(
+    hiddenTree.roots.map((w) => w.workspaceId),
+    ['library', 'personal', 'mail', 'quick-chat'],
+  )
 })
 
 test('searchWorkspaceFiles, readFilePreview, and attachment upload/read round-trip safely', async () => {

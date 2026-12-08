@@ -109,8 +109,8 @@ export class CompanionServer {
     this.host = '127.0.0.1'
     if (options.port !== undefined && options.port !== null) {
       this.requestedPort = Number(options.port)
-    } else if (process.env.LIBRARY_UAW_COMPANION_PORT !== undefined && process.env.LIBRARY_UAW_COMPANION_PORT !== '') {
-      this.requestedPort = Number(process.env.LIBRARY_UAW_COMPANION_PORT)
+    } else if (process.env.SILICO_UAW_COMPANION_PORT !== undefined && process.env.SILICO_UAW_COMPANION_PORT !== '') {
+      this.requestedPort = Number(process.env.SILICO_UAW_COMPANION_PORT)
     } else {
       this.requestedPort = DEFAULT_COMPANION_PORT
     }

@@ -27,7 +27,7 @@ const pluginDir = fileURLToPath(new URL('..', import.meta.url))
 const worktreeRoot = fileURLToPath(new URL('../../..', import.meta.url))
 
 function resolveDshDir() {
-  if (process.env.LIBRARY_DSH_CHECKOUT) return process.env.LIBRARY_DSH_CHECKOUT
+  if (process.env.SILICO_DSH_CHECKOUT) return process.env.SILICO_DSH_CHECKOUT
   const direct = join(library, 'code', 'deepseek-harness')
   if (existsSync(join(direct, 'apps/web/package.json'))) return direct
   const common = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
@@ -185,8 +185,8 @@ await writeFile(
     { id: 'ui-settings-models', config: { credentialOnboarding: false } },
     {
       insert: [
-        { id: 'library-paper-index', name: join(pluginDir, 'paper-index/index.mjs'), config: { root: library } },
-        { id: 'library-research-workspace', name: join(pluginDir, 'workspace/index.mjs') },
+        { id: 'silico-paper-index', name: join(pluginDir, 'paper-index/index.mjs'), config: { root: library } },
+        { id: 'silico-workspace', name: join(pluginDir, 'workspace/index.mjs') },
         { id: 'unified-agent-hub', name: join(pluginDir, 'agent-hub/index.mjs'), config: { defaultCwd: demoCwd } },
         { id: 'uaw-e2e-mock-providers', name: mockPluginPath },
       ],

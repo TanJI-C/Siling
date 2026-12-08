@@ -282,7 +282,7 @@ def download_paper(root: Path, payload: dict) -> dict:
 
     meta = {}
     if raw_arxiv and (_is_generic_title(title, raw_arxiv) or not authors):
-        if os.environ.get("LIBRARY_SURVEY_SKIP_ARXIV_META") != "1":
+        if os.environ.get("SILICO_SURVEY_SKIP_ARXIV_META") != "1":
             meta = fetch_arxiv_metadata(raw_arxiv)
     if _is_generic_title(title, raw_arxiv) and meta.get("title"):
         title = meta["title"]
@@ -310,7 +310,7 @@ def download_paper(root: Path, payload: dict) -> dict:
     if not title:
         title = raw_arxiv or pdf_path.stem
 
-    db_path = Path(payload["db"]) if payload.get("db") else root / "data" / "runtime" / "library.db"
+    db_path = Path(payload["db"]) if payload.get("db") else root / "data" / "runtime" / "silico.db"
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
     ingest_args = [

@@ -5,7 +5,7 @@ import { Markdown } from './markdown.jsx'
 import { PromptPin } from './prompt-inspector.jsx'
 import { subscribeWorkspaceUpdates } from './uaw-api.mjs'
 
-const CLIP_ITEM_DRAG_MIME = 'application/x-library-clip-item'
+const CLIP_ITEM_DRAG_MIME = 'application/x-silico-clip-item'
 const PREVIEW_MAX_HEIGHT = 132
 
 const TARGET_OPTIONS = [
@@ -105,7 +105,7 @@ const QUICK_PROMPTS = [
 ]
 
 export async function clipApi(session, op, payload = {}, signal) {
-  const res = await fetch('api/library.clip', {
+  const res = await fetch('api/silico.clip', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ session, op, ...payload }),
@@ -448,7 +448,7 @@ function ClipCard({
             {item.attachment?.kind === 'image' && item.attachment?.storedPath && basketId && (
               <div className={'qc-image-preview' + (!expanded ? ' is-compact' : '')}>
                 <img
-                  src={`api/library.clip.attachment?basketId=${encodeURIComponent(basketId)}&itemId=${encodeURIComponent(item.id)}`}
+                  src={`api/silico.clip.attachment?basketId=${encodeURIComponent(basketId)}&itemId=${encodeURIComponent(item.id)}`}
                   alt={item.attachment.fileName || '图片附件'}
                   loading="lazy"
                   onLoad={() => {
@@ -845,7 +845,7 @@ export function ClipView({
   const draggingItemRef = useRef(null)
   const dragDepthRef = useRef(0)
   const [splitRatio, setSplitRatio] = useState(() => {
-    const saved = Number(localStorage.getItem('library.clip.splitRatio'))
+    const saved = Number(localStorage.getItem('silico.clip.splitRatio'))
     return Number.isFinite(saved) && saved >= 24 && saved <= 76 ? saved : 48
   })
   const knownRevision = useRef(-1)
@@ -893,17 +893,17 @@ export function ClipView({
     const unsubWs = subscribeWorkspaceUpdates({ workspace: 'library', module: 'clip' }, () => {
       sync(true)
     })
-    window.addEventListener('library:clip-updated', onUpdated)
-    window.addEventListener('library:clip-config-changed', onUpdated)
-    window.addEventListener('library:clip-focus-input', onFocusInput)
+    window.addEventListener('silico:clip-updated', onUpdated)
+    window.addEventListener('silico:clip-config-changed', onUpdated)
+    window.addEventListener('silico:clip-focus-input', onFocusInput)
     window.addEventListener('focus', onFocus)
     return () => {
       ac.abort()
       clearInterval(timer)
       unsubWs()
-      window.removeEventListener('library:clip-updated', onUpdated)
-      window.removeEventListener('library:clip-config-changed', onUpdated)
-      window.removeEventListener('library:clip-focus-input', onFocusInput)
+      window.removeEventListener('silico:clip-updated', onUpdated)
+      window.removeEventListener('silico:clip-config-changed', onUpdated)
+      window.removeEventListener('silico:clip-focus-input', onFocusInput)
       window.removeEventListener('focus', onFocus)
     }
   }, [sync])
@@ -1187,7 +1187,7 @@ export function ClipView({
         : ((e.clientY - rect.top) / rect.height) * 100
       const clamped = Math.max(24, Math.min(76, Math.round(pct)))
       setSplitRatio(clamped)
-      localStorage.setItem('library.clip.splitRatio', String(clamped))
+      localStorage.setItem('silico.clip.splitRatio', String(clamped))
     }
     const onUp = () => {
       window.removeEventListener('pointermove', onMove)

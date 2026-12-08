@@ -225,10 +225,14 @@ export class AgentHub {
     this.statusCache = new Map()
     /** @type {Map<string, object>} Cached quota by `${providerId}:${targetId}` */
     this.quotaCache = new Map()
-    /** @type {Map<string, { rows: object[], warning: object|null, updatedAt: number }>} Cached normalized native sessions by `${providerId}:${targetId}` */
+    /** @type {Map<string, { rows: object[], warning: object|null, updatedAt: number, fingerprint?: string }>} Cached normalized native sessions by `${providerId}:${targetId}` */
     this.providerSessionsCache = new Map()
     /** @type {Map<string, { promise: Promise<void>, forced: boolean }>} In-flight background warm tasks by `${providerId}:${targetId}` */
     this._providerWarmPromises = new Map()
+    /** @type {Map<string, { promise: Promise<object[]>, forced: boolean }>} In-flight fast session sync tasks by `${providerId}:${targetId}` */
+    this._sessionSyncPromises = new Map()
+    /** @type {Map<string, Function>} Live local session watchers keyed by providerId */
+    this._providerWatchers = new Map()
     /** @type {Map<string, Promise<void>>} In-flight warmup promise by targetId */
     this._targetWarmPromises = new Map()
     /** @type {Map<string, number>} Last warmup completion timestamp by targetId */
@@ -244,6 +248,9 @@ export class AgentHub {
       typeof options.bootstrapWaitMs === 'number' ? Math.max(0, options.bootstrapWaitMs) : DEFAULT_BOOTSTRAP_WAIT_MS
     this.cacheStaleMs =
       typeof options.cacheStaleMs === 'number' ? Math.max(0, options.cacheStaleMs) : DEFAULT_CACHE_STALE_MS
+    this.statusCacheTtlMs =
+      typeof options.statusCacheTtlMs === 'number' ? Math.max(0, options.statusCacheTtlMs) : 5 * 60_000
+    this.enableSessionWatchers = options.enableSessionWatchers !== false
     this.autoWarmup = Boolean(options.autoWarmup)
     this._pendingDisposals = new Set()
     this._activeConsultSessionKeys = new Set()
@@ -310,6 +317,7 @@ export class AgentHub {
               rows: v.rows,
               warning: v.warning || null,
               updatedAt: Number(v.updatedAt) || 0,
+              fingerprint: this._sessionListFingerprint(v.rows),
             })
           }
         }
@@ -481,7 +489,12 @@ export class AgentHub {
     for (const timer of this._timers) clearTimeout(timer)
     this._timers.clear()
     this._providerWarmPromises.clear()
+    this._sessionSyncPromises.clear()
     this._targetWarmPromises.clear()
+    for (const stop of this._providerWatchers.values()) {
+      try { stop() } catch {}
+    }
+    this._providerWatchers.clear()
     if (this._bridgeStateUnsub) {
       try { this._bridgeStateUnsub() } catch {}
       this._bridgeStateUnsub = null
@@ -519,6 +532,24 @@ export class AgentHub {
     this.providers.set(meta.id, { meta, provider, initPromise })
     this.emitEvent('provider.registered', { provider: meta })
 
+    if (this.enableSessionWatchers && !this.disposed && typeof provider.watchSessions === 'function') {
+      try {
+        const stopWatcher = provider.watchSessions(({ targetId = 'local' } = {}) => {
+          if (this.disposed || this.subscribers.size === 0) return
+          void this.syncProviderSessions(meta.id, targetId, {
+            force: true,
+            emitSessionsSynced: true,
+            onlyIfChanged: true,
+          }).catch(() => {})
+        })
+        if (typeof stopWatcher === 'function') {
+          this._providerWatchers.set(meta.id, stopWatcher)
+        }
+      } catch {
+        // Non-fatal if filesystem watcher cannot attach
+      }
+    }
+
     if (this.autoWarmup && !this.disposed) {
       void initPromise.then(() => {
         if (!this.disposed && this.providers.has(meta.id)) {
@@ -531,6 +562,11 @@ export class AgentHub {
       const entry = this.providers.get(meta.id)
       if (!entry || entry.provider !== provider) return
       this.providers.delete(meta.id)
+      const stopWatcher = this._providerWatchers.get(meta.id)
+      if (stopWatcher) {
+        this._providerWatchers.delete(meta.id)
+        try { stopWatcher() } catch {}
+      }
       const prefix = `${meta.id}:`
       for (const k of this.statusCache.keys()) {
         if (k.startsWith(prefix)) this.statusCache.delete(k)
@@ -543,6 +579,9 @@ export class AgentHub {
       }
       for (const k of this._providerWarmPromises.keys()) {
         if (k.startsWith(prefix)) this._providerWarmPromises.delete(k)
+      }
+      for (const k of this._sessionSyncPromises.keys()) {
+        if (k.startsWith(prefix)) this._sessionSyncPromises.delete(k)
       }
       for (const [reqId, req] of this.pendingRequests.entries()) {
         if (req.providerId === meta.id) this.pendingRequests.delete(reqId)
@@ -1109,11 +1148,159 @@ export class AgentHub {
     }
   }
 
+  getActiveLocalWorkspacePaths() {
+    const home = normalizeWorkspacePath(homedir())
+    const hidden = new Set(
+      this.store
+        .listHiddenWorkspaces()
+        .map((p) => normalizeWorkspacePath(p))
+        .filter(Boolean),
+    )
+    const seen = new Set()
+    const out = []
+    const add = (raw) => {
+      const norm = normalizeWorkspacePath(raw)
+      if (!norm || (home && norm === home) || hidden.has(norm) || seen.has(norm)) return
+      seen.add(norm)
+      out.push(norm)
+    }
+    for (const p of this.store.listCustomWorkspaces()) add(p)
+    const defCwd = this.store.data?.preferences?.defaultCwd || this.defaultCwd
+    if (defCwd) add(defCwd)
+    return out
+  }
+
+  _sessionListFingerprint(rows = []) {
+    if (!Array.isArray(rows) || rows.length === 0) return '0'
+    return `${rows.length}:${rows
+      .map(
+        (r) =>
+          `${r.sessionKey}|${r.updatedAt || ''}|${r.title || ''}|${r.cwd || ''}|${r.archivedNative ? 1 : 0}|${r.status || ''}`,
+      )
+      .join('\n')}`
+  }
+
   /**
-   * Non-blocking background warmup for a single provider (status, quota, and sessions).
-   * Streams `provider.status`, `provider.quota`, and `sessions.synced` SSE events as fresh data arrives.
+   * Fast, independent session-list synchronization for a single provider.
+   * Never blocked by slow runtime status checks or CLI quota calls (e.g. `agy usage --json`).
    */
-  _warmProvider(providerId, targetId = 'local', { force = false, emitSessionsSynced = true } = {}) {
+  syncProviderSessions(
+    providerId,
+    targetId = 'local',
+    { force = false, emitSessionsSynced = true, onlyIfChanged = false } = {},
+  ) {
+    if (this.disposed) return Promise.resolve([])
+    const cacheKey = `${providerId}:${targetId}`
+    const prev = this.providerSessionsCache.get(cacheKey)
+    const isStale = !prev || !prev.updatedAt || Date.now() - prev.updatedAt >= this.cacheStaleMs
+    if (!force && !isStale) {
+      return Promise.resolve(prev.rows || [])
+    }
+
+    const existing = this._sessionSyncPromises.get(cacheKey)
+    if (existing && (!force || existing.forced)) {
+      return existing.promise
+    }
+
+    const task = (async () => {
+      const entry = this.providers.get(providerId)
+      if (!entry || this.disposed) return []
+      const { meta, provider, initPromise } = entry
+      if (initPromise) {
+        await initPromise.catch(() => {})
+      }
+      if (this.disposed || this.providers.get(providerId)?.provider !== provider) return []
+
+      const workspacePaths = targetId === 'local' ? this.getActiveLocalWorkspacePaths() : null
+      try {
+        const rows = await provider.listSessions({ targetId, includeArchived: true, workspacePaths })
+        if (rows === null || this.disposed || this.providers.get(providerId)?.provider !== provider) {
+          return this.providerSessionsCache.get(cacheKey)?.rows || []
+        }
+        const normalized = (Array.isArray(rows) ? rows : [])
+          .map((r) => normalizeProviderSession(meta.id, r.targetId || targetId, r))
+          .filter(Boolean)
+        const fingerprint = this._sessionListFingerprint(normalized)
+        const latestPrev = this.providerSessionsCache.get(cacheKey)
+        const changed = !latestPrev || latestPrev.fingerprint !== fingerprint || Boolean(latestPrev.warning)
+        this.providerSessionsCache.set(cacheKey, {
+          rows: normalized,
+          warning: null,
+          updatedAt: Date.now(),
+          fingerprint,
+        })
+        if (changed) {
+          this._scheduleRuntimeCacheSave()
+        }
+        if (emitSessionsSynced && (!onlyIfChanged || changed)) {
+          const merged = this._buildMergedSessions({ targetId, includeArchived: true })
+          this.emitEvent('sessions.synced', {
+            targetId,
+            providerId,
+            sessions: merged.sessions,
+            warnings: merged.warnings,
+          })
+        }
+        return normalized
+      } catch (err) {
+        if (this.disposed || this.providers.get(providerId)?.provider !== provider) return []
+        const latestPrev = this.providerSessionsCache.get(cacheKey)
+        this.providerSessionsCache.set(cacheKey, {
+          rows: latestPrev?.rows || [],
+          warning: { providerId: meta.id, targetId, error: err?.message || String(err) },
+          updatedAt: Date.now(),
+          fingerprint: latestPrev?.fingerprint || '',
+        })
+        if (emitSessionsSynced) {
+          const merged = this._buildMergedSessions({ targetId, includeArchived: true })
+          this.emitEvent('sessions.synced', {
+            targetId,
+            providerId,
+            sessions: merged.sessions,
+            warnings: merged.warnings,
+          })
+        }
+        return latestPrev?.rows || []
+      }
+    })()
+
+    const record = { promise: task, forced: Boolean(force) }
+    this._sessionSyncPromises.set(cacheKey, record)
+    task.finally(() => {
+      if (this._sessionSyncPromises.get(cacheKey) === record) {
+        this._sessionSyncPromises.delete(cacheKey)
+      }
+    })
+    return task
+  }
+
+  /**
+   * Fast parallel session synchronization across all (or one) provider(s).
+   */
+  async syncSessions({ targetId = 'local', providerId = null, force = true, onlyIfChanged = false } = {}) {
+    await this.store.load()
+    const ids = providerId ? [providerId] : [...this.providers.keys()]
+    await Promise.allSettled(
+      ids.map((pid) =>
+        this.syncProviderSessions(pid, targetId, {
+          force,
+          emitSessionsSynced: true,
+          onlyIfChanged,
+        }),
+      ),
+    )
+    return this._buildMergedSessions({ targetId, providerId, includeArchived: true })
+  }
+
+  /**
+   * Non-blocking background warmup for a single provider (sessions, status, and quota in parallel).
+   * Streams `sessions.synced`, `provider.status`, and `provider.quota` SSE events as fresh data arrives.
+   */
+  _warmProvider(
+    providerId,
+    targetId = 'local',
+    { force = false, emitSessionsSynced = true, skipSessions = false } = {},
+  ) {
     if (this.disposed) return Promise.resolve()
     const cacheKey = `${providerId}:${targetId}`
     const existing = this._providerWarmPromises.get(cacheKey)
@@ -1130,38 +1317,61 @@ export class AgentHub {
       }
       if (this.disposed || this.providers.get(providerId)?.provider !== provider) return
 
-      // 1. Runtime status
-      let status = !force ? this.statusCache.get(cacheKey) : null
-      if (!status) {
-        try {
-          status = await provider.getRuntimeStatus(targetId)
-          if (this.disposed || this.providers.get(providerId)?.provider !== provider) return
-          const stamped = { ...status, updatedAt: new Date().toISOString() }
-          this.statusCache.set(cacheKey, stamped)
-          this._scheduleRuntimeCacheSave()
-          this.emitEvent('provider.status', { providerId, targetId, status: stamped })
-        } catch (err) {
-          if (this.disposed || this.providers.get(providerId)?.provider !== provider) return
-          status = {
-            state: 'unavailable',
-            available: false,
-            authenticated: false,
-            error: err?.message || String(err),
-            updatedAt: new Date().toISOString(),
-          }
-          this.statusCache.set(cacheKey, status)
-          this.emitEvent('provider.status', { providerId, targetId, status })
-        }
-      }
-
-      // 2. Quota + Native Sessions in parallel (never serialize them!)
       const parallelTasks = []
 
+      // 1. Native Sessions (runs immediately — NEVER blocked behind status or slow quota RPCs!)
+      if (!skipSessions) {
+        parallelTasks.push(
+          this.syncProviderSessions(providerId, targetId, {
+            force,
+            emitSessionsSynced,
+            onlyIfChanged: !force && this.providerSessionsCache.has(cacheKey),
+          }),
+        )
+      }
+
+      // 2. Runtime status (respects statusCacheTtlMs so quick restarts don't trigger redundant probes)
+      const cachedStatus = this.statusCache.get(cacheKey) || null
+      const statusAge = cachedStatus?.updatedAt ? Date.now() - Date.parse(cachedStatus.updatedAt) : Infinity
+      const statusStale = !cachedStatus || !Number.isFinite(statusAge) || statusAge >= this.statusCacheTtlMs
+      if (force || statusStale) {
+        parallelTasks.push(
+          Promise.resolve()
+            .then(() => {
+              if (this.disposed || this.providers.get(providerId)?.provider !== provider) return null
+              return provider.getRuntimeStatus(targetId)
+            })
+            .then((status) => {
+              if (!status || this.disposed || this.providers.get(providerId)?.provider !== provider) return
+              const stamped = { ...status, updatedAt: new Date().toISOString() }
+              this.statusCache.set(cacheKey, stamped)
+              this._scheduleRuntimeCacheSave()
+              this.emitEvent('provider.status', { providerId, targetId, status: stamped })
+            })
+            .catch((err) => {
+              if (this.disposed || this.providers.get(providerId)?.provider !== provider) return
+              const stamped = {
+                state: 'unavailable',
+                available: false,
+                authenticated: false,
+                error: err?.message || String(err),
+                updatedAt: new Date().toISOString(),
+              }
+              this.statusCache.set(cacheKey, stamped)
+              this.emitEvent('provider.status', { providerId, targetId, status: stamped })
+            }),
+        )
+      }
+
+      // 3. Quota (independent async task; passive during non-forced warmup)
+      const cachedQuota = this.quotaCache.get(cacheKey) || null
+      const quotaAge = cachedQuota?.updatedAt ? Date.now() - Date.parse(cachedQuota.updatedAt) : Infinity
+      const quotaStale = !cachedQuota || !Number.isFinite(quotaAge) || quotaAge >= this.statusCacheTtlMs
       if (
-        (force || !this.quotaCache.has(cacheKey)) &&
+        (force || quotaStale) &&
         meta.capabilities.quotaTracking &&
         typeof provider.refreshQuota === 'function' &&
-        status?.available
+        cachedStatus?.available !== false
       ) {
         parallelTasks.push(
           Promise.resolve()
@@ -1177,55 +1387,6 @@ export class AgentHub {
               this.emitEvent('provider.quota', { providerId, targetId, quota: stamped })
             })
             .catch(() => {}),
-        )
-      }
-
-      if (force || !this.providerSessionsCache.has(cacheKey)) {
-        parallelTasks.push(
-          Promise.resolve()
-            .then(() => {
-              if (this.disposed || this.providers.get(providerId)?.provider !== provider) return null
-              return provider.listSessions({ targetId, includeArchived: true })
-            })
-            .then((rows) => {
-              if (rows === null || this.disposed || this.providers.get(providerId)?.provider !== provider) return
-              const normalized = (Array.isArray(rows) ? rows : [])
-                .map((r) => normalizeProviderSession(meta.id, r.targetId || targetId, r))
-                .filter(Boolean)
-              this.providerSessionsCache.set(cacheKey, {
-                rows: normalized,
-                warning: null,
-                updatedAt: Date.now(),
-              })
-              this._scheduleRuntimeCacheSave()
-              if (emitSessionsSynced) {
-                const merged = this._buildMergedSessions({ targetId, includeArchived: true })
-                this.emitEvent('sessions.synced', {
-                  targetId,
-                  providerId,
-                  sessions: merged.sessions,
-                  warnings: merged.warnings,
-                })
-              }
-            })
-            .catch((err) => {
-              if (this.disposed || this.providers.get(providerId)?.provider !== provider) return
-              const prev = this.providerSessionsCache.get(cacheKey)
-              this.providerSessionsCache.set(cacheKey, {
-                rows: prev?.rows || [],
-                warning: { providerId: meta.id, targetId, error: err?.message || String(err) },
-                updatedAt: Date.now(),
-              })
-              if (emitSessionsSynced) {
-                const merged = this._buildMergedSessions({ targetId, includeArchived: true })
-                this.emitEvent('sessions.synced', {
-                  targetId,
-                  providerId,
-                  sessions: merged.sessions,
-                  warnings: merged.warnings,
-                })
-              }
-            }),
         )
       }
 
@@ -1245,10 +1406,10 @@ export class AgentHub {
   /**
    * Non-blocking background warmup across all registered providers for `targetId`.
    */
-  warmup(targetId = 'local', { force = false } = {}) {
+  warmup(targetId = 'local', { force = false, skipSessions = false } = {}) {
     if (this.disposed) return Promise.resolve()
     const tasks = [...this.providers.keys()].map((providerId) =>
-      this._warmProvider(providerId, targetId, { force, emitSessionsSynced: true }),
+      this._warmProvider(providerId, targetId, { force, emitSessionsSynced: true, skipSessions }),
     )
     const combined = Promise.allSettled(tasks).then(() => {
       if (!this.disposed) this._lastWarmAt.set(targetId, Date.now())
@@ -1378,15 +1539,29 @@ export class AgentHub {
       )
 
     const lastWarm = this._lastWarmAt.get(targetId) || 0
-    const isStale = !lastWarm || Date.now() - lastWarm > this.cacheStaleMs
+    const anySessionsStale = providerList.some((meta) => {
+      const cached = this.providerSessionsCache.get(`${meta.id}:${targetId}`)
+      return !cached || !cached.updatedAt || Date.now() - cached.updatedAt >= this.cacheStaleMs
+    })
+    const isStale = !lastWarm || Date.now() - lastWarm > this.cacheStaleMs || anySessionsStale
 
-    if (!hasAnyCachedState) {
-      const warmPromise = this.warmup(targetId, { force: Boolean(refresh) })
+    if (refresh) {
+      // Stale-while-revalidate: return cached snapshot immediately (<20ms) while
+      // fast session sync (~15ms) and slower status/quota probes run independently in parallel.
+      void this.syncSessions({ targetId, force: true })
+      void this.warmup(targetId, { force: true, skipSessions: true })
+    } else if (!hasAnyCachedState) {
+      const warmPromise = this.warmup(targetId, { force: false })
       if (this.bootstrapWaitMs > 0) {
         await Promise.race([warmPromise, this._sleep(this.bootstrapWaitMs)])
       }
-    } else if (refresh || isStale) {
-      void this.warmup(targetId, { force: Boolean(refresh) })
+    } else {
+      if (anySessionsStale) {
+        void this.syncSessions({ targetId, force: false, onlyIfChanged: true })
+      }
+      if (isStale) {
+        void this.warmup(targetId, { force: false, skipSessions: true })
+      }
     }
 
     const runtimeSnapshots = providerList.map((meta) => {
@@ -1585,10 +1760,11 @@ export class AgentHub {
       : [...this.providers.values()]
 
     const warnings = []
+    const workspacePaths = targetId === 'local' ? this.getActiveLocalWorkspacePaths() : null
     const rawLists = await Promise.all(
       entries.map(async ({ meta, provider }) => {
         try {
-          const rows = await provider.listSessions({ targetId, includeArchived })
+          const rows = await provider.listSessions({ targetId, includeArchived, workspacePaths })
           const normalized = (Array.isArray(rows) ? rows : [])
             .map((r) => normalizeProviderSession(meta.id, r.targetId || targetId, r))
             .filter(Boolean)
@@ -1597,6 +1773,7 @@ export class AgentHub {
               rows: normalized,
               warning: null,
               updatedAt: Date.now(),
+              fingerprint: this._sessionListFingerprint(normalized),
             })
             this._scheduleRuntimeCacheSave()
           }
@@ -2767,6 +2944,12 @@ export class AgentHub {
       hiddenWorkspaces: res.hiddenWorkspaces,
       recentCwds,
     })
+    if (this.providers.size > 0) {
+      await Promise.race([
+        this.syncSessions({ targetId: 'local', force: true, onlyIfChanged: false }),
+        this._sleep(800),
+      ]).catch(() => {})
+    }
     return { ...res, recentCwds }
   }
 
@@ -2816,6 +2999,9 @@ export class AgentHub {
       hiddenWorkspaces: res.hiddenWorkspaces,
       recentCwds,
     })
+    if (this.providers.size > 0) {
+      void this.syncSessions({ targetId: 'local', force: true, onlyIfChanged: true }).catch(() => {})
+    }
     return {
       path: res.path,
       customWorkspaces: res.customWorkspaces,
@@ -2871,6 +3057,12 @@ export class AgentHub {
       hiddenWorkspaces: res.hiddenWorkspaces,
       recentCwds,
     })
+    if (this.providers.size > 0) {
+      await Promise.race([
+        this.syncSessions({ targetId: 'local', force: true, onlyIfChanged: false }),
+        this._sleep(800),
+      ]).catch(() => {})
+    }
     return {
       path: res.path,
       customWorkspaces: res.customWorkspaces,

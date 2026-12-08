@@ -22,8 +22,8 @@ from .parser import DefaultPDFParser, PDFParser, ParsedContent
 def _configured_parser(root: Path) -> PDFParser:
     """Build the explicitly selected parser without changing the default path."""
     parser_name = os.getenv(
-        "LIBRARY_DOCUMENT_PARSER",
-        os.getenv("LIBRARY_PARSER", "default"),
+        "SILICO_DOCUMENT_PARSER",
+        os.getenv("SILICO_PARSER", "default"),
     ).strip().lower()
     if parser_name in {"mineru", "mineru-api", "mineru_api"}:
         from .mineru_parser import MinerUParser

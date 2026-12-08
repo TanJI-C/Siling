@@ -184,22 +184,22 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     load_env_file(args.env_file)
-    api_key = args.api_key or environment("LIBRARY_LLM_API_KEY", "OPENAI_API_KEY")
-    model = args.model or environment("LIBRARY_LLM_MODEL", "OPENAI_MODEL")
+    api_key = args.api_key or environment("SILICO_LLM_API_KEY", "OPENAI_API_KEY")
+    model = args.model or environment("SILICO_LLM_MODEL", "OPENAI_MODEL")
     base_url = args.base_url or environment(
-        "LIBRARY_LLM_BASE_URL", "OPENAI_BASE_URL", default=DEFAULT_BASE_URL
+        "SILICO_LLM_BASE_URL", "OPENAI_BASE_URL", default=DEFAULT_BASE_URL
     )
     effort = args.effort or environment(
-        "LIBRARY_LLM_MODEL_EFFORT", "OPENAI_REASONING_EFFORT"
+        "SILICO_LLM_MODEL_EFFORT", "OPENAI_REASONING_EFFORT"
     )
     timeout = args.timeout or float(
-        environment("LIBRARY_LLM_TIMEOUT", "OPENAI_TIMEOUT", default="60")
+        environment("SILICO_LLM_TIMEOUT", "OPENAI_TIMEOUT", default="60")
     )
 
     if not api_key or not model:
         print(
-            "请设置 LIBRARY_LLM_API_KEY/OPENAI_API_KEY 和 "
-            "LIBRARY_LLM_MODEL/OPENAI_MODEL。",
+            "请设置 SILICO_LLM_API_KEY/OPENAI_API_KEY 和 "
+            "SILICO_LLM_MODEL/OPENAI_MODEL。",
             file=sys.stderr,
         )
         return 2

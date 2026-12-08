@@ -54,7 +54,7 @@ const QUICK_PROMPTS = [
 ]
 
 export async function meetingApi(session, op, payload = {}, signal) {
-  const res = await fetch('api/library.meeting', {
+  const res = await fetch('api/silico.meeting', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ session, op, ...payload }),
@@ -618,12 +618,12 @@ export function MeetingView({
     const onExternalRefresh = () => {
       void load(selectedId)
     }
-    window.addEventListener('library:meeting-config-changed', onExternalRefresh)
-    window.addEventListener('library:clipper-updated', onExternalRefresh)
+    window.addEventListener('silico:meeting-config-changed', onExternalRefresh)
+    window.addEventListener('silico:clipper-updated', onExternalRefresh)
     return () => {
       ac.abort()
-      window.removeEventListener('library:meeting-config-changed', onExternalRefresh)
-      window.removeEventListener('library:clipper-updated', onExternalRefresh)
+      window.removeEventListener('silico:meeting-config-changed', onExternalRefresh)
+      window.removeEventListener('silico:clipper-updated', onExternalRefresh)
     }
   }, [binding])
 
@@ -667,12 +667,12 @@ export function MeetingView({
     }, interval)
     const onUpdated = () => load(selectedId)
     const unsubWs = subscribeWorkspaceUpdates({ workspace: 'library', module: 'meeting' }, onUpdated)
-    window.addEventListener('library:meeting-updated', onUpdated)
+    window.addEventListener('silico:meeting-updated', onUpdated)
     window.addEventListener('focus', onUpdated)
     return () => {
       clearInterval(timer)
       unsubWs()
-      window.removeEventListener('library:meeting-updated', onUpdated)
+      window.removeEventListener('silico:meeting-updated', onUpdated)
       window.removeEventListener('focus', onUpdated)
     }
   }, [binding, data?.revision, isNativeRecording, meeting?.id, meeting?.status, load, selectedId])
@@ -758,7 +758,7 @@ export function MeetingView({
       setBrowserElapsedMs(0)
       setBrowserRec(true)
       mr.start(1000)
-      setNotice('已启动浏览器麦克风兜底录音（如需同时录线上会议对方声音，请启动 LibraryQuickClip 菜单栏助手）')
+      setNotice('已启动浏览器麦克风兜底录音（如需同时录线上会议对方声音，请启动 Silico 菜单栏助手）')
     } catch (e) {
       setError('无法打开浏览器麦克风：' + e.message)
     }
@@ -787,7 +787,7 @@ export function MeetingView({
         mode,
         ...(meetingId ? { meetingId } : {}),
       })
-      const res = await fetch(`api/library.meeting-upload?${qs.toString()}`, {
+      const res = await fetch(`api/silico.meeting-upload?${qs.toString()}`, {
         method: 'POST',
         body: blobOrFile,
       })
@@ -906,7 +906,7 @@ export function MeetingView({
 
   const audioUrl = useMemo(() => {
     if (!meeting?.id || !meeting.audioStatus?.available) return ''
-    return `api/library.meeting-asset?session=${encodeURIComponent(binding)}&id=${encodeURIComponent(meeting.id)}&v=${encodeURIComponent(meeting.updatedAt || '')}`
+    return `api/silico.meeting-asset?session=${encodeURIComponent(binding)}&id=${encodeURIComponent(meeting.id)}&v=${encodeURIComponent(meeting.updatedAt || '')}`
   }, [binding, meeting?.id, meeting?.audioStatus?.available, meeting?.updatedAt])
 
   const filteredUtterances = useMemo(() => {
@@ -1240,7 +1240,7 @@ export function MeetingView({
 
               {!recorder?.reachable && !(isNativeRecording || browserRec) && (
                 <p className="mv-hint">
-                  提示：未检测到 macOS 桌面悬浮栏助手（<code>LibraryQuickClip</code>）。如需录制线上会议对方声音，可在{' '}
+                  提示：未检测到 macOS 桌面悬浮栏助手（<code>Silico</code>）。如需录制线上会议对方声音，可在{' '}
                   <button
                     type="button"
                     className="mv-inline-link-btn"
@@ -1254,7 +1254,7 @@ export function MeetingView({
 
               {isNativeRecording && recorder?.systemSilentWarning && (
                 <div className="mv-warn-banner">
-                  系统声音轨道持续静音：如果你正在开线上会议且对方在讲话，请前往「系统设置 → 隐私与安全性 → 屏幕与系统音频录制（仅系统音频录制）」勾选 <strong>LibraryQuickClip</strong> 后重启录音。
+                  系统声音轨道持续静音：如果你正在开线上会议且对方在讲话，请前往「系统设置 → 隐私与安全性 → 屏幕与系统音频录制（仅系统音频录制）」勾选 <strong>Silico</strong> 后重启录音。
                 </div>
               )}
 

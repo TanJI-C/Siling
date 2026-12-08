@@ -5,12 +5,16 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
     public var libraryRoot: String
     public var port: Int
     public var hotkeysEnabled: Bool
-    public var openMode: String // "web" (default browser workbench) | "panel" (floating NSPanel)
+    public var openMode: String // "native" (macOS WKWebView main window) | "web" (default browser) | "panel" (floating NSPanel)
     public var alwaysOnTop: Bool
     public var showFloatingDock: Bool
     public var followDshLifecycle: Bool
     public var autoStartWorkspace: Bool
     public var autoLaunchOnWorkspaceStart: Bool
+    public var launchAtLogin: Bool
+    public var launchAtLoginSilently: Bool
+    public var stopBackendOnQuit: Bool
+    public var hibernateOnWindowClose: Bool
     public var mailNotificationsEnabled: Bool
     public var doubleTapThresholdMs: Int
     public var petEnabled: Bool
@@ -24,12 +28,16 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         libraryRoot: String,
         port: Int = 3082,
         hotkeysEnabled: Bool = true,
-        openMode: String = "web",
+        openMode: String = "native",
         alwaysOnTop: Bool = true,
         showFloatingDock: Bool = true,
-        followDshLifecycle: Bool = true,
-        autoStartWorkspace: Bool = false,
+        followDshLifecycle: Bool = false,
+        autoStartWorkspace: Bool = true,
         autoLaunchOnWorkspaceStart: Bool = true,
+        launchAtLogin: Bool = false,
+        launchAtLoginSilently: Bool = true,
+        stopBackendOnQuit: Bool = true,
+        hibernateOnWindowClose: Bool = false,
         mailNotificationsEnabled: Bool = true,
         doubleTapThresholdMs: Int = 420,
         petEnabled: Bool = true,
@@ -48,6 +56,10 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         self.followDshLifecycle = followDshLifecycle
         self.autoStartWorkspace = autoStartWorkspace
         self.autoLaunchOnWorkspaceStart = autoLaunchOnWorkspaceStart
+        self.launchAtLogin = launchAtLogin
+        self.launchAtLoginSilently = launchAtLoginSilently
+        self.stopBackendOnQuit = stopBackendOnQuit
+        self.hibernateOnWindowClose = hibernateOnWindowClose
         self.mailNotificationsEnabled = mailNotificationsEnabled
         self.doubleTapThresholdMs = doubleTapThresholdMs
         self.petEnabled = petEnabled
@@ -60,7 +72,8 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case workspaceCheckout, libraryRoot, port, hotkeysEnabled, openMode,
              alwaysOnTop, showFloatingDock, followDshLifecycle, autoStartWorkspace,
-             autoLaunchOnWorkspaceStart, mailNotificationsEnabled, doubleTapThresholdMs,
+             autoLaunchOnWorkspaceStart, launchAtLogin, launchAtLoginSilently,
+             stopBackendOnQuit, hibernateOnWindowClose, mailNotificationsEnabled, doubleTapThresholdMs,
              petEnabled, petId, petSize, petFollowCursor, petRoamEnabled
     }
 
@@ -70,12 +83,19 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         self.libraryRoot = try c.decode(String.self, forKey: .libraryRoot)
         self.port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 3082
         self.hotkeysEnabled = try c.decodeIfPresent(Bool.self, forKey: .hotkeysEnabled) ?? true
-        self.openMode = try c.decodeIfPresent(String.self, forKey: .openMode) ?? "web"
+        let rawOpenMode = (try c.decodeIfPresent(String.self, forKey: .openMode) ?? "native")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        self.openMode = ["native", "web", "panel"].contains(rawOpenMode) ? rawOpenMode : "web"
         self.alwaysOnTop = try c.decodeIfPresent(Bool.self, forKey: .alwaysOnTop) ?? true
         self.showFloatingDock = try c.decodeIfPresent(Bool.self, forKey: .showFloatingDock) ?? true
-        self.followDshLifecycle = try c.decodeIfPresent(Bool.self, forKey: .followDshLifecycle) ?? true
-        self.autoStartWorkspace = try c.decodeIfPresent(Bool.self, forKey: .autoStartWorkspace) ?? false
+        self.followDshLifecycle = try c.decodeIfPresent(Bool.self, forKey: .followDshLifecycle) ?? false
+        self.autoStartWorkspace = try c.decodeIfPresent(Bool.self, forKey: .autoStartWorkspace) ?? true
         self.autoLaunchOnWorkspaceStart = try c.decodeIfPresent(Bool.self, forKey: .autoLaunchOnWorkspaceStart) ?? true
+        self.launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
+        self.launchAtLoginSilently = try c.decodeIfPresent(Bool.self, forKey: .launchAtLoginSilently) ?? true
+        self.stopBackendOnQuit = try c.decodeIfPresent(Bool.self, forKey: .stopBackendOnQuit) ?? true
+        self.hibernateOnWindowClose = try c.decodeIfPresent(Bool.self, forKey: .hibernateOnWindowClose) ?? false
         self.mailNotificationsEnabled = try c.decodeIfPresent(Bool.self, forKey: .mailNotificationsEnabled) ?? true
         self.doubleTapThresholdMs = try c.decodeIfPresent(Int.self, forKey: .doubleTapThresholdMs) ?? 420
         self.petEnabled = try c.decodeIfPresent(Bool.self, forKey: .petEnabled) ?? true
@@ -92,7 +112,7 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
 
     public static var configFileURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".library-quick-clip.json")
+            .appendingPathComponent(".silico.json")
     }
 
     public var isLinkedWorktree: Bool {
@@ -103,7 +123,7 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
     public var runtimeDirectory: URL {
         let base = URL(fileURLWithPath: workspaceCheckout)
             .appendingPathComponent("data/runtime", isDirectory: true)
-        let dirName = isLinkedWorktree ? "dsh-journal-\(port)" : "dsh-library"
+        let dirName = isLinkedWorktree ? "dsh-worktree-\(port)" : "dsh-silico"
         return base.appendingPathComponent(dirName, isDirectory: true)
     }
 
@@ -153,42 +173,67 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         return cs
     }()
 
+    public var isNativeWindowMode: Bool {
+        openMode == "native"
+    }
+
+    public static let clipSectionFragment = "#section=clip"
+    public static let meetingSectionFragment = "#section=meeting"
+
+    public static func mailWorkspaceFragment(threadId: String = "") -> String {
+        let trimmed = threadId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty,
+           let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: Self.strictQueryValueAllowed) {
+            return "#workspace=mail&thread=\(encoded)"
+        }
+        return "#workspace=mail"
+    }
+
+    public static func agentsWorkspaceFragment(sessionKey: String = "") -> String {
+        let trimmed = sessionKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty,
+           let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: Self.strictQueryValueAllowed) {
+            return "#workspace=agents&session=\(encoded)"
+        }
+        return "#workspace=agents"
+    }
+
+    /// URL for loading the workspace directly inside the native WKWebView (after owner cookies are injected).
+    public func workspaceURL(fragment: String = "") -> URL {
+        let trimmed = fragment.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return URL(string: "http://127.0.0.1:\(port)/") ?? baseOriginURL
+        }
+        let hash = trimmed.hasPrefix("#") ? trimmed : "#\(trimmed)"
+        return URL(string: "http://127.0.0.1:\(port)/\(hash)") ?? baseOriginURL
+    }
+
     /// URL for opening the full Web Library Workspace directly on the Quick Clip tab.
     /// Uses `#section=clip` fragment so DSH's 303 token-exchange redirect preserves it in browsers.
     public func webClipSectionURL(loginURL: URL? = nil) -> URL {
         let base = (loginURL ?? discoverLoginURL() ?? baseOriginURL).absoluteString
         let stripped = base.split(separator: "#", maxSplits: 1).first.map(String.init) ?? base
-        return URL(string: stripped + "#section=clip") ?? baseOriginURL
+        return URL(string: stripped + Self.clipSectionFragment) ?? baseOriginURL
     }
 
     public func webMeetingSectionURL(loginURL: URL? = nil) -> URL {
         let base = (loginURL ?? discoverLoginURL() ?? baseOriginURL).absoluteString
         let stripped = base.split(separator: "#", maxSplits: 1).first.map(String.init) ?? base
-        return URL(string: stripped + "#section=meeting") ?? baseOriginURL
+        return URL(string: stripped + Self.meetingSectionFragment) ?? baseOriginURL
     }
 
     /// URL for opening the Web Mail Workspace (optionally jumping directly to a specific thread).
     public func webMailWorkspaceURL(loginURL: URL? = nil, threadId: String = "") -> URL {
         let base = (loginURL ?? discoverLoginURL() ?? baseOriginURL).absoluteString
         let stripped = base.split(separator: "#", maxSplits: 1).first.map(String.init) ?? base
-        let trimmed = threadId.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty,
-           let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: Self.strictQueryValueAllowed) {
-            return URL(string: stripped + "#workspace=mail&thread=\(encoded)") ?? baseOriginURL
-        }
-        return URL(string: stripped + "#workspace=mail") ?? baseOriginURL
+        return URL(string: stripped + Self.mailWorkspaceFragment(threadId: threadId)) ?? baseOriginURL
     }
 
     /// URL for opening Agent 工作台 (optionally jumping directly to a specific Quick Chat / Agent session).
     public func webAgentsWorkspaceURL(loginURL: URL? = nil, sessionKey: String = "") -> URL {
         let base = (loginURL ?? discoverLoginURL() ?? baseOriginURL).absoluteString
         let stripped = base.split(separator: "#", maxSplits: 1).first.map(String.init) ?? base
-        let trimmed = sessionKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty,
-           let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: Self.strictQueryValueAllowed) {
-            return URL(string: stripped + "#workspace=agents&session=\(encoded)") ?? baseOriginURL
-        }
-        return URL(string: stripped + "#workspace=agents") ?? baseOriginURL
+        return URL(string: stripped + Self.agentsWorkspaceFragment(sessionKey: sessionKey)) ?? baseOriginURL
     }
 
     public static func discover(executablePath: String? = nil) -> ClipperConfig {
@@ -208,9 +253,22 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
     public static func parseCLIArgs(
         _ args: [String],
         base: ClipperConfig
-    ) -> (config: ClipperConfig, dshPid: pid_t?) {
+    ) -> (
+        config: ClipperConfig,
+        dshPid: pid_t?,
+        openWorkspaceOnLaunch: Bool,
+        initialWorkspaceFragment: String?,
+        launchedFromLoginItem: Bool,
+        explicitFollowerMode: Bool,
+        openSettingsOnLaunch: Bool
+    ) {
         var cfg = base
         var dshPid: pid_t?
+        var openWorkspaceOnLaunch = false
+        var initialWorkspaceFragment: String?
+        var launchedFromLoginItem = false
+        var explicitFollowerMode = false
+        var openSettingsOnLaunch = false
         var i = 1
         while i < args.count {
             let arg = args[i]
@@ -238,13 +296,26 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
             case "--follow-dsh":
                 cfg.followDshLifecycle = true
                 cfg.autoStartWorkspace = false
+                explicitFollowerMode = true
             case "--standalone":
                 cfg.followDshLifecycle = false
             case "--mode":
-                if i + 1 < args.count, ["web", "panel"].contains(args[i + 1]) {
+                if i + 1 < args.count, ["native", "web", "panel"].contains(args[i + 1]) {
                     cfg.openMode = args[i + 1]
                     i += 1
                 }
+            case "--open-workspace":
+                openWorkspaceOnLaunch = true
+            case "--workspace-hash":
+                if i + 1 < args.count {
+                    initialWorkspaceFragment = args[i + 1]
+                    openWorkspaceOnLaunch = true
+                    i += 1
+                }
+            case "--from-login-item":
+                launchedFromLoginItem = true
+            case "--open-settings":
+                openSettingsOnLaunch = true
             case "--show-dock":
                 cfg.showFloatingDock = true
             case "--hide-dock":
@@ -254,7 +325,15 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
             }
             i += 1
         }
-        return (cfg, dshPid)
+        return (
+            cfg,
+            dshPid,
+            openWorkspaceOnLaunch,
+            initialWorkspaceFragment,
+            launchedFromLoginItem,
+            explicitFollowerMode,
+            openSettingsOnLaunch
+        )
     }
 
     public static func loadSavedConfig(from url: URL = configFileURL) -> ClipperConfig? {
@@ -292,10 +371,10 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         }
 
         if foundCheckout == nil, let info = bundleInfo {
-            if let fallbackCheckout = info["LibraryDefaultCheckout"] as? String,
+            if let fallbackCheckout = info["SilicoDefaultCheckout"] as? String,
                !fallbackCheckout.isEmpty,
                fm.fileExists(atPath: URL(fileURLWithPath: fallbackCheckout).appendingPathComponent("code/dsh-workspace/launch.py").path) {
-                let fallbackLib = (info["LibraryDefaultRoot"] as? String).flatMap { path in
+                let fallbackLib = (info["SilicoDefaultRoot"] as? String).flatMap { path in
                     !path.isEmpty && fm.fileExists(atPath: URL(fileURLWithPath: path).appendingPathComponent("code/backend").path)
                         ? path
                         : nil
@@ -307,7 +386,7 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
                     )
                 }
                 foundCheckout = URL(fileURLWithPath: fallbackCheckout)
-            } else if let fallbackLib = info["LibraryDefaultRoot"] as? String,
+            } else if let fallbackLib = info["SilicoDefaultRoot"] as? String,
                       !fallbackLib.isEmpty,
                       fm.fileExists(atPath: URL(fileURLWithPath: fallbackLib).appendingPathComponent("code/backend").path) {
                 let libPath = URL(fileURLWithPath: fallbackLib).standardizedFileURL.path
@@ -356,11 +435,11 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         let candidates: [URL] = [
             runtimeDirectory.appendingPathComponent(filename),
             URL(fileURLWithPath: libraryRoot)
-                .appendingPathComponent("data/runtime/dsh-library/\(filename)"),
+                .appendingPathComponent("data/runtime/dsh-silico/\(filename)"),
             URL(fileURLWithPath: libraryRoot)
-                .appendingPathComponent("data/runtime/dsh-journal-\(port)/\(filename)"),
+                .appendingPathComponent("data/runtime/dsh-worktree-\(port)/\(filename)"),
             URL(fileURLWithPath: workspaceCheckout)
-                .appendingPathComponent("data/runtime/dsh-library/\(filename)"),
+                .appendingPathComponent("data/runtime/dsh-silico/\(filename)"),
         ]
         var seen = Set<String>()
         return candidates.filter { seen.insert($0.standardizedFileURL.path).inserted }

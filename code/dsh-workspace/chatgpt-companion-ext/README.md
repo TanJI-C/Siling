@@ -1,6 +1,6 @@
-# UAW · ChatGPT 网页伴随扩展（v0.4.0 方式 B · 双向 DOM 桥接）
+# Silico · ChatGPT 网页伴随扩展（v0.4.0 方式 B · 双向 DOM 桥接）
 
-将您 Chrome 中已登录的 ChatGPT 网页与本地 **Unified Agent Workspace (UAW)** 双向连接：既可以一键同步现有网页对话（Markdown、代码块、表格、KaTeX 公式），也可以直接在 UAW 中向 ChatGPT 网页发消息、实时流式接收回复，或让 Codex CLI / Antigravity 通过 MCP 咨询 ChatGPT 网页优化 Prompt。
+将您 Chrome 中已登录的 ChatGPT 网页与本地 **Silico（Unified Agent Workspace）** 双向连接：既可以一键同步现有网页对话（Markdown、代码块、表格、KaTeX 公式），也可以直接在 Silico 中向 ChatGPT 网页发消息、实时流式接收回复，或让 Codex CLI / Antigravity 通过 MCP 咨询 ChatGPT 网页优化 Prompt。
 
 ## 3 步安装 / 升级指南（Chrome / Edge / Arc）
 

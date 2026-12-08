@@ -62,7 +62,7 @@ class PaperWorkspaceTests(unittest.TestCase):
         self.root = Path(self.tempdir.name)
         self.source = self.root / "source.pdf"
         self.source.write_bytes(b"fixture pdf")
-        self.store = SQLiteStore(self.root / "library.db")
+        self.store = SQLiteStore(self.root / "silico.db")
         self.paper = PaperRecord(
             paper_id="arxiv:workspace",
             title="Workspace Paper",

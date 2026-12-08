@@ -90,7 +90,7 @@ def qa_payload(
 class PaperAnalysisTests(unittest.TestCase):
     def setUp(self) -> None:
         self.directory = tempfile.TemporaryDirectory()
-        self.db_path = Path(self.directory.name) / "library.db"
+        self.db_path = Path(self.directory.name) / "silico.db"
         self.store = SQLiteStore(self.db_path)
         self.store.add_paper(
             PaperRecord(

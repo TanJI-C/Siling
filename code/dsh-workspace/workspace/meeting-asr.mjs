@@ -510,7 +510,7 @@ export async function callDoubaoFlashChunk({
   if (language) audioObj.language = language
 
   const body = {
-    user: { uid: 'library-meeting-workspace' },
+    user: { uid: 'silico-meeting-workspace' },
     audio: audioObj,
     request: reqObj,
   }
@@ -812,7 +812,7 @@ export async function transcribeMeetingAudio({
   onProgress = () => {},
 }) {
   if (!audioPath) throw Error('缺少待转写的音频文件')
-  const workDir = await mkdtemp(join(tmpdir(), 'library-meeting-asr-'))
+  const workDir = await mkdtemp(join(tmpdir(), 'silico-meeting-asr-'))
   try {
     const totalDurationMs = await probeAudioDurationMs(audioPath)
     if (engine === 'doubao-flash') {

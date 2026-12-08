@@ -563,7 +563,7 @@ export function createLibraryWorkspaceAdapter({
         promptGuide: guide,
         summaryText: JSON.stringify(summaryObj),
         availableActions,
-        bridgeSessionId: paperId ? `library-paper-${paperId}` : sessionId || '',
+        bridgeSessionId: paperId ? `silico-paper-${paperId}` : sessionId || '',
       }
     }
     if (mod === 'add' || mod === 'organize') {

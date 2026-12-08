@@ -2,8 +2,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-APP_NAME="LibraryQuickClip"
-BUNDLE_ID="com.library.quickclip"
+APP_NAME="Silico"
+BUNDLE_ID="com.silico.app"
 BUILD_ROOT="$SCRIPT_DIR/build"
 OBJ_DIR="$BUILD_ROOT/obj"
 BUNDLE_DIR="$BUILD_ROOT/${APP_NAME}.app"
@@ -16,24 +16,64 @@ for arg in "$@"; do
     --no-install) INSTALL_CANONICAL=0 ;;
   esac
 done
-if [[ "${LIBRARY_CLIPPER_NO_INSTALL:-0}" == "1" ]]; then
+if [[ "${SILICO_CLIPPER_NO_INSTALL:-0}" == "1" ]]; then
   INSTALL_CANONICAL=0
 fi
 
 CHECKOUT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-LIBRARY_ROOT="$CHECKOUT_ROOT"
+SILICO_ROOT="$CHECKOUT_ROOT"
 if command -v git >/dev/null 2>&1; then
   GIT_COMMON="$(git -C "$CHECKOUT_ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
   if [[ -n "$GIT_COMMON" ]]; then
     CANDIDATE_ROOT="$(dirname "$GIT_COMMON")"
     if [[ -d "$CANDIDATE_ROOT/code/backend" ]]; then
-      LIBRARY_ROOT="$CANDIDATE_ROOT"
+      SILICO_ROOT="$CANDIDATE_ROOT"
     fi
   fi
 fi
 
-INSTALL_DIR="${LIBRARY_CLIPPER_INSTALL_DIR:-$HOME/Applications}"
+INSTALL_DIR="${SILICO_CLIPPER_INSTALL_DIR:-/Applications}"
+if [[ "$INSTALL_CANONICAL" == "1" && ! -w "$INSTALL_DIR" ]]; then
+  INSTALL_DIR="$HOME/Applications"
+fi
 INSTALL_APP="$INSTALL_DIR/${APP_NAME}.app"
+
+resolve_python() {
+  local candidates=()
+  if [[ -n "${SILICO_PYTHON:-}" ]]; then
+    candidates+=("$SILICO_PYTHON")
+  fi
+  candidates+=(
+    "$HOME/miniconda3/bin/python3"
+    "$HOME/anaconda3/bin/python3"
+    "$HOME/miniforge3/bin/python3"
+    "$HOME/mambaforge/bin/python3"
+    "/opt/homebrew/bin/python3"
+    "/usr/local/bin/python3"
+  )
+  local which_py
+  which_py="$(command -v python3 2>/dev/null || true)"
+  if [[ -n "$which_py" ]]; then
+    candidates+=("$which_py")
+  fi
+  local py
+  for py in "${candidates[@]}"; do
+    [[ -x "$py" ]] || continue
+    if PYTHONPATH="$SILICO_ROOT/code" "$py" -c 'import backend.web, backend.documents.service' >/dev/null 2>&1; then
+      printf '%s\n' "$py"
+      return 0
+    fi
+  done
+  for py in "${candidates[@]}"; do
+    if [[ -x "$py" ]]; then
+      printf '%s\n' "$py"
+      return 0
+    fi
+  done
+  printf '%s\n' "/usr/bin/python3"
+}
+
+PYTHON_BIN="$(resolve_python)"
 
 read_cdhash() {
   local target="$1"
@@ -114,6 +154,8 @@ fi
 
 CORE_SOURCES=(
   "$SCRIPT_DIR/Sources/QuickClipCore/Config.swift"
+  "$SCRIPT_DIR/Sources/QuickClipCore/LoginItemManager.swift"
+  "$SCRIPT_DIR/Sources/QuickClipCore/LocalStackManager.swift"
   "$SCRIPT_DIR/Sources/QuickClipCore/DoubleTapDetector.swift"
   "$SCRIPT_DIR/Sources/QuickClipCore/DockDragGestureTracker.swift"
   "$SCRIPT_DIR/Sources/QuickClipCore/DockDropParser.swift"
@@ -128,6 +170,8 @@ CORE_SOURCES=(
 APP_SOURCES=(
   "$SCRIPT_DIR/Sources/QuickClipApp/HotKeyManager.swift"
   "$SCRIPT_DIR/Sources/QuickClipApp/ToastHUD.swift"
+  "$SCRIPT_DIR/Sources/QuickClipApp/WorkspaceWindowController.swift"
+  "$SCRIPT_DIR/Sources/QuickClipApp/AppSettingsWindowController.swift"
   "$SCRIPT_DIR/Sources/QuickClipApp/FloatingPanel.swift"
   "$SCRIPT_DIR/Sources/QuickClipApp/QuickChatPanel.swift"
   "$SCRIPT_DIR/Sources/QuickClipApp/PetSpriteView.swift"
@@ -177,6 +221,25 @@ if [[ -d "$SCRIPT_DIR/Resources" ]]; then
   rm -rf "$CONTENTS_DIR/Resources"
   mkdir -p "$CONTENTS_DIR/Resources"
   ditto "$SCRIPT_DIR/Resources" "$CONTENTS_DIR/Resources"
+else
+  mkdir -p "$CONTENTS_DIR/Resources"
+fi
+
+ICON_GEN_SRC="$CHECKOUT_ROOT/code/dsh-workspace/macos-launcher/Sources/generate_icon.swift"
+if [[ ! -f "$ICON_GEN_SRC" ]]; then
+  ICON_GEN_SRC="$SILICO_ROOT/code/dsh-workspace/macos-launcher/Sources/generate_icon.swift"
+fi
+if [[ -f "$ICON_GEN_SRC" ]] && command -v iconutil >/dev/null 2>&1; then
+  echo "==> Generating AppIcon.icns for native Mac window..."
+  ICON_GEN_BIN="$OBJ_DIR/generate_icon"
+  ICONSET_DIR="$OBJ_DIR/AppIcon.iconset"
+  if swiftc -O -target "$TARGET" -sdk "$SDK_PATH" "${VFS_FLAGS[@]}" "$ICON_GEN_SRC" -framework AppKit -framework CoreGraphics -o "$ICON_GEN_BIN" && \
+     "$ICON_GEN_BIN" "$ICONSET_DIR" && \
+     iconutil -c icns "$ICONSET_DIR" -o "$CONTENTS_DIR/Resources/AppIcon.icns"; then
+    true
+  else
+    echo "Warning: failed to generate AppIcon.icns; continuing without custom Dock icon." >&2
+  fi
 fi
 
 echo "==> Writing Info.plist..."
@@ -188,36 +251,40 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
   <key>CFBundleDevelopmentRegion</key>
   <string>zh_CN</string>
   <key>CFBundleDisplayName</key>
-  <string>Library 悬浮助手</string>
+  <string>Silico</string>
   <key>CFBundleExecutable</key>
-  <string>LibraryQuickClip</string>
+  <string>Silico</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
-  <string>com.library.quickclip</string>
+  <string>com.silico.app</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>LibraryQuickClip</string>
+  <string>Silico</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>1.0.0</string>
   <key>CFBundleVersion</key>
   <string>1</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.productivity</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.2</string>
-  <key>LSUIElement</key>
-  <true/>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsLocalNetworking</key>
     <true/>
   </dict>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>Silico 需要访问本地研究目录以启动本地论文库 API、工作台后端与管理笔记资料。</string>
   <key>NSAppleEventsUsageDescription</key>
-  <string>Library 悬浮助手需要读取浏览器当前标签页 URL，以便在收集的讨论片段中保留来源链接。</string>
+  <string>Silico 需要读取浏览器当前标签页 URL，以便在收集的讨论片段中保留来源链接。</string>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Library 悬浮助手需要访问麦克风，用于录制您在会议讨论中的发言音轨。</string>
+  <string>Silico 需要访问麦克风，用于录制您在会议讨论中的发言音轨。</string>
   <key>NSAudioCaptureUsageDescription</key>
-  <string>Library 悬浮助手需要系统音频录制权限，用于免虚拟声卡抓取线上会议对方的语音音轨。</string>
+  <string>Silico 需要系统音频录制权限，用于免虚拟声卡抓取线上会议对方的语音音轨。</string>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>
@@ -226,16 +293,17 @@ PLIST
 
 SOURCE_FINGERPRINT="$(compute_source_fingerprint "$SCRIPT_DIR")"
 if command -v plutil >/dev/null 2>&1; then
-  plutil -replace LibraryDefaultCheckout -string "$CHECKOUT_ROOT" "$CONTENTS_DIR/Info.plist"
-  plutil -replace LibraryDefaultRoot -string "$LIBRARY_ROOT" "$CONTENTS_DIR/Info.plist"
+  plutil -replace SilicoDefaultCheckout -string "$CHECKOUT_ROOT" "$CONTENTS_DIR/Info.plist"
+  plutil -replace SilicoDefaultRoot -string "$SILICO_ROOT" "$CONTENTS_DIR/Info.plist"
+  plutil -replace SilicoPythonExecutable -string "$PYTHON_BIN" "$CONTENTS_DIR/Info.plist"
   if [[ -n "$SOURCE_FINGERPRINT" ]]; then
-    plutil -replace LibrarySourceFingerprint -string "$SOURCE_FINGERPRINT" "$CONTENTS_DIR/Info.plist"
+    plutil -replace SilicoSourceFingerprint -string "$SOURCE_FINGERPRINT" "$CONTENTS_DIR/Info.plist"
   fi
 fi
 
-SIGN_IDENTITY="${LIBRARY_CODESIGN_IDENTITY:-}"
+SIGN_IDENTITY="${SILICO_CODESIGN_IDENTITY:-}"
 if [[ -z "$SIGN_IDENTITY" ]] && command -v security >/dev/null 2>&1; then
-  for candidate in "LibraryQuickClip Local" "LibraryQuickClip"; do
+  for candidate in "Silico Local" "Silico"; do
     if security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"$candidate\""; then
       SIGN_IDENTITY="$candidate"
       break
@@ -282,7 +350,7 @@ if [[ "$INSTALL_CANONICAL" == "1" ]]; then
     "$LSREGISTER" -f "$INSTALL_APP" >/dev/null 2>&1 || true
   fi
 
-  if [[ "$SIGN_IDENTITY" == "-" && "${LIBRARY_CLIPPER_NO_TCC_RESET:-0}" != "1" && -n "$NEW_CDHASH" && "$OLD_CDHASH" != "$NEW_CDHASH" ]]; then
+  if [[ "$SIGN_IDENTITY" == "-" && "${SILICO_CLIPPER_NO_TCC_RESET:-0}" != "1" && -n "$NEW_CDHASH" && "$OLD_CDHASH" != "$NEW_CDHASH" ]]; then
     if command -v tccutil >/dev/null 2>&1; then
       echo "==> Resetting stale Accessibility entry for ${BUNDLE_ID} (ad-hoc CDHash changed)..."
       tccutil reset Accessibility "$BUNDLE_ID" >/dev/null 2>&1 || true

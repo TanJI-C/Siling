@@ -142,15 +142,15 @@ export const PROMPT_DEFINITIONS = [
     summary: '点击论文详情页「First Impression」按钮时注入，生成可独立检索的 Layer 1 论文第一印象。',
     editable: true,
     defaultPrompt:
-      '为当前论文生成可独立检索的 First Impression。通过 library_research(op: "skill", kind: "impression") 获取规范，仅按 docs/PAPER_NOTE_GUIDE.md 的 Layer 1 与模板输出，不生成完整笔记。',
+      '为当前论文生成可独立检索的 First Impression。通过 silico_research(op: "skill", kind: "impression") 获取规范，仅按 docs/PAPER_NOTE_GUIDE.md 的 Layer 1 与模板输出，不生成完整笔记。',
     injections: [
       {
         feature: '论文详情页 →「First Impression」按钮 / 聊天触发 begin(impression)',
         channel: 'systemPrompt.context + begin 工具返回值',
-        contextName: 'library:paper',
+        contextName: 'silico:paper',
         mode: 'auto',
-        codeRef: 'code/dsh-workspace/workspace/research.mjs → begin / library:paper',
-        note: '发起动作后自动写入 planned.instruction，经 library:paper 注入当前论文会话上下文',
+        codeRef: 'code/dsh-workspace/workspace/research.mjs → begin / silico:paper',
+        note: '发起动作后自动写入 planned.instruction，经 silico:paper 注入当前论文会话上下文',
       },
     ],
     linkedSkills: [
@@ -180,15 +180,15 @@ export const PROMPT_DEFINITIONS = [
     summary: '点击「生成研究笔记」或「更新研究笔记」时注入，产出符合 Layer 0/1/2 规范的完整 Markdown 精读草稿。',
     editable: true,
     defaultPrompt:
-      '生成或更新当前论文的完整研究笔记。通过 library_research(op: "skill", kind: "note") 获取规范；读取原文、相关讨论（分页至结束）、旧笔记、洞察及相关工作，按规范提交完整 Markdown 草稿，而非仅提交修改片段。',
+      '生成或更新当前论文的完整研究笔记。通过 silico_research(op: "skill", kind: "note") 获取规范；读取原文、相关讨论（分页至结束）、旧笔记、洞察及相关工作，按规范提交完整 Markdown 草稿，而非仅提交修改片段。',
     injections: [
       {
         feature: '论文详情页 →「生成研究笔记 / 更新研究笔记」按钮 / begin(note)',
         channel: 'systemPrompt.context + begin 工具返回值',
-        contextName: 'library:paper',
+        contextName: 'silico:paper',
         mode: 'auto',
-        codeRef: 'code/dsh-workspace/workspace/research.mjs → begin / library:paper',
-        note: '同时在 library_research(op: "skill", kind: "note") 中返回 paper-reading Skill + docs/PAPER_NOTE_GUIDE.md + docs/PAPER_READING_GUIDE.md + docs/PAPER_NOTE_TEMPLATE.md + docs/NOTE_METADATA_SPEC.md',
+        codeRef: 'code/dsh-workspace/workspace/research.mjs → begin / silico:paper',
+        note: '同时在 silico_research(op: "skill", kind: "note") 中返回 paper-reading Skill + docs/PAPER_NOTE_GUIDE.md + docs/PAPER_READING_GUIDE.md + docs/PAPER_NOTE_TEMPLATE.md + docs/NOTE_METADATA_SPEC.md',
       },
     ],
     linkedSkills: [
@@ -217,15 +217,15 @@ export const PROMPT_DEFINITIONS = [
     summary: '在「比较」页点击「生成比较笔记」时注入，产出 type: synthesis 的跨论文综合比较笔记。',
     editable: true,
     defaultPrompt:
-      '结合当前比较矩阵、各论文原文、讨论与已有洞察，生成可独立阅读的跨论文综合笔记。通过 library_research(op: "skill", kind: "comparisonNote") 获取规范与 SYNTHESIS_NOTE_TEMPLATE，按 docs/PAPER_NOTE_GUIDE.md 的比较规则成稿（type: synthesis）。',
+      '结合当前比较矩阵、各论文原文、讨论与已有洞察，生成可独立阅读的跨论文综合笔记。通过 silico_research(op: "skill", kind: "comparisonNote") 获取规范与 SYNTHESIS_NOTE_TEMPLATE，按 docs/PAPER_NOTE_GUIDE.md 的比较规则成稿（type: synthesis）。',
     injections: [
       {
         feature: '论文比较页 →「生成比较笔记」按钮 / begin(comparisonNote)',
         channel: 'systemPrompt.context + begin 工具返回值',
-        contextName: 'library:paper',
+        contextName: 'silico:paper',
         mode: 'auto',
-        codeRef: 'code/dsh-workspace/workspace/research.mjs → begin / library:paper',
-        note: '同时在 library_research(op: "skill", kind: "comparisonNote") 中返回 paper-reading Skill、SYNTHESIS_NOTE_TEMPLATE、docs/PAPER_NOTE_GUIDE.md 与 docs/NOTE_METADATA_SPEC.md',
+        codeRef: 'code/dsh-workspace/workspace/research.mjs → begin / silico:paper',
+        note: '同时在 silico_research(op: "skill", kind: "comparisonNote") 中返回 paper-reading Skill、SYNTHESIS_NOTE_TEMPLATE、docs/PAPER_NOTE_GUIDE.md 与 docs/NOTE_METADATA_SPEC.md',
       },
     ],
     linkedSkills: [
@@ -254,20 +254,20 @@ export const PROMPT_DEFINITIONS = [
     summary: '点击「深度解读」（结构化发布）或右侧 Chat「论文导读」快捷按钮（对话内直接回复）时共用注入，遵循 5 段式科研导读框架。',
     editable: true,
     defaultPrompt:
-      '从科研人员视角深入理解当前论文。通过 library_research(op: "skill", kind: "deep") 获取 docs/PAPER_READING_GUIDE.md，按其导读框架展开；若用户针对选区或特定问题追问，则聚焦该问题。',
+      '从科研人员视角深入理解当前论文。通过 silico_research(op: "skill", kind: "deep") 获取 docs/PAPER_READING_GUIDE.md，按其导读框架展开；若用户针对选区或特定问题追问，则聚焦该问题。',
     injections: [
       {
         feature: '论文详情页 →「深度解读」按钮 / begin(deep)',
         channel: 'systemPrompt.context + begin 工具返回值',
-        contextName: 'library:paper',
+        contextName: 'silico:paper',
         mode: 'auto',
-        codeRef: 'code/dsh-workspace/workspace/research.mjs → begin / library:paper',
-        note: '结果发布到论文详情的原文分析区，并通过 library_research(op: "skill", kind: "deep") 返回 paper-reading Skill 与 docs/PAPER_READING_GUIDE.md',
+        codeRef: 'code/dsh-workspace/workspace/research.mjs → begin / silico:paper',
+        note: '结果发布到论文详情的原文分析区，并通过 silico_research(op: "skill", kind: "deep") 返回 paper-reading Skill 与 docs/PAPER_READING_GUIDE.md',
       },
       {
         feature: '论文详情页 → 右侧 Chat 窗口快捷条「论文导读」按钮',
         channel: 'Chat 快捷发送（复用 paper.deep 正文，附直接对话回复指示）',
-        contextName: 'library:paper',
+        contextName: 'silico:paper',
         mode: 'auto',
         codeRef: 'code/dsh-workspace/workspace/research-desk.jsx → sendChatPrompt',
         note: '复用本槽位正文直接在当前对话流回复（不走 begin/publish），PDF 引用协议由 paper.session 统一维护',
@@ -304,9 +304,9 @@ export const PROMPT_DEFINITIONS = [
       {
         feature: '论文详情页 →「核验依据」按钮 / begin(verify)',
         channel: 'systemPrompt.context + begin 工具返回值',
-        contextName: 'library:paper',
+        contextName: 'silico:paper',
         mode: 'auto',
-        codeRef: 'code/dsh-workspace/workspace/research.mjs → begin / library:paper',
+        codeRef: 'code/dsh-workspace/workspace/research.mjs → begin / silico:paper',
         note: '核验结论发布到原文/核验视图；亦用于右侧 Chat 快捷「核验依据」',
       },
     ],
@@ -341,9 +341,9 @@ export const PROMPT_DEFINITIONS = [
       {
         feature: '论文详情页 → 洞察 Tab「提取洞察」按钮 / begin(insight)',
         channel: 'systemPrompt.context + begin 工具返回值',
-        contextName: 'library:paper',
+        contextName: 'silico:paper',
         mode: 'auto',
-        codeRef: 'code/dsh-workspace/workspace/research.mjs → begin / library:paper',
+        codeRef: 'code/dsh-workspace/workspace/research.mjs → begin / silico:paper',
         note: '结果经 publish 写入该论文的结构化洞察列表',
       },
     ],
@@ -378,9 +378,9 @@ export const PROMPT_DEFINITIONS = [
       {
         feature: '论文比较页 →「研究增量分析 / 更新该维度」按钮 / begin(delta)',
         channel: 'systemPrompt.context + begin 工具返回值',
-        contextName: 'library:paper',
+        contextName: 'silico:paper',
         mode: 'auto',
-        codeRef: 'code/dsh-workspace/workspace/research.mjs → begin / library:paper',
+        codeRef: 'code/dsh-workspace/workspace/research.mjs → begin / silico:paper',
         note: '逐格写入论文比较矩阵 cells',
       },
     ],
@@ -415,7 +415,7 @@ export const PROMPT_DEFINITIONS = [
       {
         feature: 'PDF 划词浮条「解释这段」/ 右侧 Chat 窗口快捷条「解释选区」',
         channel: 'Chat 快捷发送（paper.chatExplain）',
-        contextName: 'library:paper',
+        contextName: 'silico:paper',
         mode: 'auto',
         codeRef: 'code/dsh-workspace/workspace/research-desk.jsx → sendChatPrompt',
         note: '携带当前 PDF 划词选区或手动引用列表，直接在论文对话流中精讲；PDF 引用格式由 paper.session 统一维护',
@@ -446,14 +446,14 @@ export const PROMPT_DEFINITIONS = [
     summary: '打开任意论文的浮动研究助手时持续注入的基础系统上下文说明（唯一维护 PDF 可点击引用协议）。',
     editable: true,
     defaultPrompt:
-      '使用 library_research 读取当前论文、选区、笔记、洞察及讨论。page.selection 为临时选区，page.excerpts 为用户追加的带来源片段，均仅作讨论上下文。当用户要求把讨论结论整理成论文笔记、提取洞察或更新比较矩阵时，直接通过 propose_note / edit_draft / insight / matrix / begin+publish 同步到论文工作区界面，不要只停留在对话里。已有本地 PDF 时，关键原文引用使用 `[第 X 页](https://pdf.local/cite?p=X&b=Y)`；Y 取自 source 返回的 `[pX-bY]`，支持 `b=Y1,Y2` 或 `&q=原文短句`，块号未知时仅用 `?p=X`。',
+      '使用 silico_research 读取当前论文、选区、笔记、洞察及讨论。page.selection 为临时选区，page.excerpts 为用户追加的带来源片段，均仅作讨论上下文。当用户要求把讨论结论整理成论文笔记、提取洞察或更新比较矩阵时，直接通过 propose_note / edit_draft / insight / matrix / begin+publish 同步到论文工作区界面，不要只停留在对话里。已有本地 PDF 时，关键原文引用使用 `[第 X 页](https://pdf.local/cite?p=X&b=Y)`；Y 取自 source 返回的 `[pX-bY]`，支持 `b=Y1,Y2` 或 `&q=原文短句`，块号未知时仅用 `?p=X`。',
     injections: [
       {
-        feature: '论文详情页 → 浮动「研究助手」论文对话（library-paper-*）',
+        feature: '论文详情页 → 浮动「研究助手」论文对话（silico-paper-*）',
         channel: 'systemPrompt.context',
-        contextName: 'library:paper',
+        contextName: 'silico:paper',
         mode: 'auto',
-        codeRef: 'code/dsh-workspace/workspace/research.mjs → ctx.systemPrompt.context(library:paper)',
+        codeRef: 'code/dsh-workspace/workspace/research.mjs → ctx.systemPrompt.context(silico:paper)',
         note: '每轮论文会话自动注入，位于动态 JSON 状态（当前页、选区、手动引用、正在执行的 action）之后',
       },
     ],
@@ -531,33 +531,33 @@ export const PROMPT_DEFINITIONS = [
     id: 'notes.chat',
     name: '日志与普通笔记 · 对话助手上下文指令',
     category: '学习日志与元信息',
-    summary: '在「具身学习日志」与「普通笔记」打开浮动对话助手时共用注入，运行时按会话注入当前工作区与准确工具名（library_journal / library_notes）。',
+    summary: '在「具身学习日志」与「普通笔记」打开浮动对话助手时共用注入，运行时按会话注入当前工作区与准确工具名（silico_journal / silico_notes）。',
     editable: true,
     defaultPrompt:
       '使用当前会话提供的笔记工具检索和阅读文档。id 为当前文档，selection 为临时选区，excerpts 为用户追加的带来源片段。按 docs/NOTE_METADATA_SPEC.md 整理内容；用户要求补充、润色或保存时，不要只停留在对话里输出文本：先核对目标正文，修改/追加已有文档用 propose（append 或 edit）提交界面 Diff 审阅，要求新建独立笔记时用 create 直接放入对应目录，元信息由工作台维护。',
     injections: [
       {
-        feature: '具身学习日志页 → 浮动「日志对话」（library-journal-*）',
+        feature: '具身学习日志页 → 浮动「日志对话」（silico-journal-*）',
         channel: 'systemPrompt.context',
-        contextName: 'library:journal',
+        contextName: 'silico:journal',
         mode: 'auto',
-        codeRef: 'code/dsh-workspace/workspace/journal-host.mjs → ctx.systemPrompt.context(library:journal)',
-        note: '运行时自动注入「当前文档类别：具身学习日志；笔记工具：library_journal」，后接 {id, selection, excerpts} JSON',
+        codeRef: 'code/dsh-workspace/workspace/journal-host.mjs → ctx.systemPrompt.context(silico:journal)',
+        note: '运行时自动注入「当前文档类别：具身学习日志；笔记工具：silico_journal」，后接 {id, selection, excerpts} JSON',
       },
       {
-        feature: '普通笔记页 → 浮动「笔记对话」（library-notes-*）',
+        feature: '普通笔记页 → 浮动「笔记对话」（silico-notes-*）',
         channel: 'systemPrompt.context',
-        contextName: 'library:notes',
+        contextName: 'silico:notes',
         mode: 'auto',
-        codeRef: 'code/dsh-workspace/workspace/journal-host.mjs → ctx.systemPrompt.context(library:notes)',
-        note: '运行时自动注入「当前文档类别：普通笔记；笔记工具：library_notes」，后接 {id, selection, excerpts} JSON',
+        codeRef: 'code/dsh-workspace/workspace/journal-host.mjs → ctx.systemPrompt.context(silico:notes)',
+        note: '运行时自动注入「当前文档类别：普通笔记；笔记工具：silico_notes」，后接 {id, selection, excerpts} JSON',
       },
     ],
     linkedSkills: [
       { name: 'research-notes', role: '参考笔记整理、检索与版本规范', autoInjected: false },
       { name: 'source-to-markdown', role: '用于把外部资料与会议材料转成带统一 Layer 0 元信息的 Markdown', autoInjected: false },
     ],
-    runtimeContext: '前缀自动注入当前文档类别与准确工具名（library_journal 或 library_notes），末尾附加 {id, selection, excerpts}。',
+    runtimeContext: '前缀自动注入当前文档类别与准确工具名（silico_journal 或 silico_notes），末尾附加 {id, selection, excerpts}。',
     visual: {
       screen: 'notes',
       screenLabel: '普通笔记与具身日志',
@@ -585,11 +585,11 @@ export const PROMPT_DEFINITIONS = [
       '用 library_reading_queue 的 list 获取清单与附件。识别主读对象并查重，同一论文的 PDF、文章和链接归为一条；每篇分别调用 add。按工具返回逐项报告结果与未解决材料。',
     injections: [
       {
-        feature: '工作台顶栏「＋导入论文」/ 研究助手「新增待读」任务窗口（library-add-*）',
+        feature: '工作台顶栏「＋导入论文」/ 研究助手「新增待读」任务窗口（silico-add-*）',
         channel: 'systemPrompt.context',
-        contextName: 'library:reading-intake',
+        contextName: 'silico:reading-intake',
         mode: 'auto',
-        codeRef: 'code/dsh-workspace/workspace/queue.mjs → ctx.systemPrompt.context(library:reading-intake)',
+        codeRef: 'code/dsh-workspace/workspace/queue.mjs → ctx.systemPrompt.context(silico:reading-intake)',
         note: '独立任务会话自动注入，后附工具边界说明',
       },
     ],
@@ -619,11 +619,11 @@ export const PROMPT_DEFINITIONS = [
       '用 library_reading_queue 的 list 获取清单与附件。按论文读取并整理用户材料，依据 arXiv、DOI、原文链接或题名匹配主读对象；身份有歧义时询问。按 docs/PAPER_NOTE_GUIDE.md 核对已有笔记的结构与缺项，仅在有材料支持时补足，保留原观点和出处。每篇调用 organize 一次，传入题名、原文 URL、完整正文、源文件及已知真实 paperId。按 noteId、matched 与 formatMissing 逐项报告保存、勾选及缺项。',
     injections: [
       {
-        feature: '研究助手 →「整理笔记」任务窗口（library-organize-*）',
+        feature: '研究助手 →「整理笔记」任务窗口（silico-organize-*）',
         channel: 'systemPrompt.context',
-        contextName: 'library:reading-intake',
+        contextName: 'silico:reading-intake',
         mode: 'auto',
-        codeRef: 'code/dsh-workspace/workspace/queue.mjs → ctx.systemPrompt.context(library:reading-intake)',
+        codeRef: 'code/dsh-workspace/workspace/queue.mjs → ctx.systemPrompt.context(silico:reading-intake)',
         note: '独立任务会话自动注入，提交后由 parsePreview 返回 formatMissing 诊断',
       },
     ],
@@ -659,16 +659,16 @@ export const PROMPT_DEFINITIONS = [
       '判断论文是否真正回答查询中的研究问题，或在技术机制上具有可迁移的参考价值。优先直接相关项，其次有明确价值的相邻机制；排除仅关键词重合的条目。不要因待读或笔记较短而忽略明显相关的论文。',
     injections: [
       {
-        feature: '论文库首页 →「Agent 检索」→「开始检索」（直连轻量分层检索 + 按需打开 library-search-* 检索对话）',
-        channel: 'direct ctx.llm（compact/coarse/fine 共享相关性准则）+ systemPrompt.context（library:catalog-search）',
-        contextName: 'library:catalog-search',
+        feature: '论文库首页 →「Agent 检索」→「开始检索」（直连轻量分层检索 + 按需打开 silico-search-* 检索对话）',
+        channel: 'direct ctx.llm（compact/coarse/fine 共享相关性准则）+ systemPrompt.context（silico:catalog-search）',
+        contextName: 'silico:catalog-search',
         mode: 'auto',
-        codeRef: 'code/dsh-workspace/workspace/catalog-agent.mjs → runStructuredSearch / library:catalog-search',
+        codeRef: 'code/dsh-workspace/workspace/catalog-agent.mjs → runStructuredSearch / silico:catalog-search',
         note: '默认正文与用户自定义覆写均传给 compact/coarse/fine 及工具式检索；JSON 协议与工具编排由对应执行层维护',
       },
     ],
     linkedSkills: [],
-    runtimeContext: '直连模式由 catalog-search-engine.mjs 拼装各阶段 JSON 协议；工具对话模式由 library_catalog_search 提供 index/details/rank。',
+    runtimeContext: '直连模式由 catalog-search-engine.mjs 拼装各阶段 JSON 协议；工具对话模式由 silico_catalog_search 提供 index/details/rank。',
     visual: {
       screen: 'catalog',
       screenLabel: '论文库首页与顶栏',
@@ -690,14 +690,14 @@ export const PROMPT_DEFINITIONS = [
     summary: '在「每日资讯」页点击「讨论本期」时自动注入。',
     editable: true,
     defaultPrompt:
-      '基于 library_daily_news 中当前版本讨论资讯，保留原日报的来源和覆盖缺口；新增材料另行核实并标明。用户要求把本期要点存入笔记或把发现的论文加入待读时，直接调用 save_to_note、add_to_queue 或 mark 同步到工作区，不要只停留在对话里。',
+      '基于 silico_daily_news 中当前版本讨论资讯，保留原日报的来源和覆盖缺口；新增材料另行核实并标明。用户要求把本期要点存入笔记或把发现的论文加入待读时，直接调用 save_to_note、add_to_queue 或 mark 同步到工作区，不要只停留在对话里。',
     injections: [
       {
-        feature: '每日资讯页 →「讨论本期」按钮（library-news-*）',
+        feature: '每日资讯页 →「讨论本期」按钮（silico-news-*）',
         channel: 'systemPrompt.context',
-        contextName: 'library:news',
+        contextName: 'silico:news',
         mode: 'auto',
-        codeRef: 'code/dsh-workspace/workspace/news.mjs → ctx.systemPrompt.context(library:news)',
+        codeRef: 'code/dsh-workspace/workspace/news.mjs → ctx.systemPrompt.context(silico:news)',
         note: '前缀自动带入当前正在阅读的日报日期和版本（archive 或时间戳版本）',
       },
     ],
@@ -710,7 +710,7 @@ export const PROMPT_DEFINITIONS = [
       triggerLocation: '每日资讯页 → 日报标题右侧「讨论本期」按钮 / 浮动「资讯对话」',
       assembly: [
         { kind: 'context', label: '当前期号前缀', detail: '正在阅读的日报日期（YYYY-MM-DD）与版本（归档/时间戳）' },
-        { kind: 'prompt', label: '本条 Prompt 指令', detail: '使用 library_daily_news 阅读日报并保留来源与覆盖缺口' },
+        { kind: 'prompt', label: '本条 Prompt 指令', detail: '使用 silico_daily_news 阅读日报并保留来源与覆盖缺口' },
       ],
       channelHuman: '点击「讨论本期」或在「资讯对话」提问时自动注入系统上下文',
       outputTarget: '在右侧浮动「资讯对话」中围绕本期日报回答追问与对比分析',
@@ -727,11 +727,11 @@ export const PROMPT_DEFINITIONS = [
       '将收集篮中的讨论片段整理成可复用笔记，遵循 docs/NOTE_METADATA_SPEC.md，保留有意义的表格、代码和公式。当用户要求根据剪藏内容整理/总结成笔记时，不要只停留在对话里输出文本：若可能补充旧笔记或重复建篇，先用 search_notes、read_note 核对；默认用 propose 提交新建或追加/更新草稿到剪藏界面审阅，若用户明确要求直接新建并保存到对应笔记库则调用 save_note（仅新建，不覆盖已有文档），最后简明汇报落点与结果。',
     injections: [
       {
-        feature: '随手剪藏浮窗 / 工作台「随手剪藏」页（library-clip-*）',
+        feature: '随手剪藏浮窗 / 工作台「随手剪藏」页（silico-clip-*）',
         channel: 'systemPrompt.context',
-        contextName: 'library:clip',
+        contextName: 'silico:clip',
         mode: 'auto',
-        codeRef: 'code/dsh-workspace/workspace/clip.mjs → ctx.systemPrompt.context(library:clip)',
+        codeRef: 'code/dsh-workspace/workspace/clip.mjs → ctx.systemPrompt.context(silico:clip)',
         note: '运行时自动注入当前收集篮所有片段的 Markdown、来源 App/URL、用户批注与偏好落点',
       },
     ],
@@ -760,14 +760,14 @@ export const PROMPT_DEFINITIONS = [
     summary: '在「会议语音」页通过会议助手将带时间戳逐字稿与会中标记整理为结构化会议纪要时自动注入。',
     editable: true,
     defaultPrompt:
-      '用 library_meeting(action: "read_transcript") 分页读完本次逐字稿和 markers，必要时查旧笔记校词或补背景。需要修正标题、发言人名称、参会人或补充时间标记时直接调用 update_meta。按 skills/source-to-markdown/references/meetings.md 整理会议纪要，遵循 docs/NOTE_METADATA_SPEC.md（type: meeting）；用户要求成稿时不要只留在对话中，默认用 propose 提交界面 Diff 审阅，明确要求直接新建归档时调用 save_minutes。',
+      '用 silico_meeting(action: "read_transcript") 分页读完本次逐字稿和 markers，必要时查旧笔记校词或补背景。需要修正标题、发言人名称、参会人或补充时间标记时直接调用 update_meta。按 skills/source-to-markdown/references/meetings.md 整理会议纪要，遵循 docs/NOTE_METADATA_SPEC.md（type: meeting）；用户要求成稿时不要只留在对话中，默认用 propose 提交界面 Diff 审阅，明确要求直接新建归档时调用 save_minutes。',
     injections: [
       {
-        feature: '工作台「会议语音」页 → 会议助手（library-meeting-*）',
+        feature: '工作台「会议语音」页 → 会议助手（silico-meeting-*）',
         channel: 'systemPrompt.context',
-        contextName: 'library:meeting',
+        contextName: 'silico:meeting',
         mode: 'auto',
-        codeRef: 'code/dsh-workspace/workspace/meeting.mjs → ctx.systemPrompt.context(library:meeting)',
+        codeRef: 'code/dsh-workspace/workspace/meeting.mjs → ctx.systemPrompt.context(silico:meeting)',
         note: '运行时自动注入当前会议标题、日期、参会人、会中时间标记、发言人映射、转写统计与待审阅草稿状态',
       },
     ],
@@ -775,7 +775,7 @@ export const PROMPT_DEFINITIONS = [
       { name: 'source-to-markdown', role: '提供会议纪要重组、校词与研究提炼规范（references/meetings.md）', autoInjected: false },
       { name: 'research-notes', role: '研究讨论整理、共识/分歧拆分与行动项沉淀规范', autoInjected: false },
     ],
-    runtimeContext: '运行时自动附带会议 ID、日期、参会人、发言人映射、会中时间标记、热词列表与转写统计；正文通过 library_meeting(action: "read_transcript") 分页读取。',
+    runtimeContext: '运行时自动附带会议 ID、日期、参会人、发言人映射、会中时间标记、热词列表与转写统计；正文通过 silico_meeting(action: "read_transcript") 分页读取。',
     visual: {
       screen: 'notes',
       screenLabel: '普通笔记、随手剪藏与会议语音',
@@ -799,15 +799,15 @@ export const PROMPT_DEFINITIONS = [
     summary: '在「深度调研」页点击「开始深度调研 / 重新调研 / 补充调研」时注入，按 docs/RESEARCH_SURVEY_GUIDE.md 产出领域全景报告与论文清单。',
     editable: true,
     defaultPrompt:
-      '围绕指定研究方向开展系统调研，生成面向科研决策的 Research Landscape & Open Problems Report。先通过 library_survey(op: "skill") 获取并遵循 docs/RESEARCH_SURVEY_GUIDE.md 和元信息规范；按任务范围、焦点与截止日期检索、比较并提交完整报告及结构化论文清单。',
+      '围绕指定研究方向开展系统调研，生成面向科研决策的 Research Landscape & Open Problems Report。先通过 silico_survey(op: "skill") 获取并遵循 docs/RESEARCH_SURVEY_GUIDE.md 和元信息规范；按任务范围、焦点与截止日期检索、比较并提交完整报告及结构化论文清单。',
     injections: [
       {
-        feature: '深度调研页 →「开始深度调研 / 重新调研 / 补充调研」按钮 / library_survey(begin)',
+        feature: '深度调研页 →「开始深度调研 / 重新调研 / 补充调研」按钮 / silico_survey(begin)',
         channel: 'systemPrompt.context + begin 任务指令',
-        contextName: 'library:survey',
+        contextName: 'silico:survey',
         mode: 'auto',
-        codeRef: 'code/dsh-workspace/workspace/survey.mjs → begin / library:survey',
-        note: '发起调研后自动注入当前调研会话（library-survey-*），并由 library_survey(op: "skill") 返回完整七段调研指南与元信息规范',
+        codeRef: 'code/dsh-workspace/workspace/survey.mjs → begin / silico:survey',
+        note: '发起调研后自动注入当前调研会话（silico-survey-*），并由 silico_survey(op: "skill") 返回完整七段调研指南与元信息规范',
       },
     ],
     linkedSkills: [
@@ -823,9 +823,9 @@ export const PROMPT_DEFINITIONS = [
       assembly: [
         { kind: 'prompt', label: '本条 Prompt 指令', detail: '发起 Research Landscape & Open Problems Report 并调用 skill 获取完整规范' },
         { kind: 'context', label: '调研主题与馆藏范围', detail: '主题、重点关注问题、范围设定、时间截止点与当前报告状态' },
-        { kind: 'skill', label: '调研规范与统一元信息', detail: 'library_survey(op: "skill") → RESEARCH_SURVEY_GUIDE.md + NOTE_METADATA_SPEC.md' },
+        { kind: 'skill', label: '调研规范与统一元信息', detail: 'silico_survey(op: "skill") → RESEARCH_SURVEY_GUIDE.md + NOTE_METADATA_SPEC.md' },
       ],
-      channelHuman: '点击后在当前调研专属会话中驱动 Agent 检索馆藏与外部文献，并调用 library_survey(publish) 提交报告与论文清单',
+      channelHuman: '点击后在当前调研专属会话中驱动 Agent 检索馆藏与外部文献，并调用 silico_survey(publish) 提交报告与论文清单',
       outputTarget: '写入「调研报告」正文与「关联论文」联动清单（支持一键下载入库、一键生成笔记与多篇对比）',
       navigateTo: { section: 'survey' },
     },
@@ -837,14 +837,14 @@ export const PROMPT_DEFINITIONS = [
     summary: '在「深度调研」页打开浮动「调研对话」时持续注入的系统指令，用于追问、局部修订与补充检索论文。',
     editable: true,
     defaultPrompt:
-      '使用 library_survey 读取当前报告、检索馆藏（catalog / readPaper）及获取调研规范（skill）。回答追问或补充选区；用户要求修订、补充论文、改元信息或导出为专题笔记时，先核验材料再直接调用 publish、addPapers、updateMeta 或 exportNote 同步到工作区界面，不要只停留在对话文本中。',
+      '使用 silico_survey 读取当前报告、检索馆藏（catalog / readPaper）及获取调研规范（skill）。回答追问或补充选区；用户要求修订、补充论文、改元信息或导出为专题笔记时，先核验材料再直接调用 publish、addPapers、updateMeta 或 exportNote 同步到工作区界面，不要只停留在对话文本中。',
     injections: [
       {
-        feature: '深度调研页 → 浮动「调研对话」（library-survey-*）',
+        feature: '深度调研页 → 浮动「调研对话」（silico-survey-*）',
         channel: 'systemPrompt.context',
-        contextName: 'library:survey',
+        contextName: 'silico:survey',
         mode: 'auto',
-        codeRef: 'code/dsh-workspace/workspace/survey.mjs → ctx.systemPrompt.context(library:survey)',
+        codeRef: 'code/dsh-workspace/workspace/survey.mjs → ctx.systemPrompt.context(silico:survey)',
         note: '每次在调研对话发言时自动注入，并附带当前报告摘要、所在 Tab 与划词选区上下文',
       },
     ],
@@ -879,9 +879,9 @@ export const PROMPT_DEFINITIONS = [
       {
         feature: '个人管理工作区 → 浮动/停靠「个人管家」及日程排期 / 晨间规划 / 晚间收尾 / AI 拆解 / 防偏航体检',
         channel: 'systemPrompt.context',
-        contextName: 'library:personal',
+        contextName: 'silico:personal',
         mode: 'auto',
-        codeRef: 'code/dsh-workspace/workspace/personal.mjs → ctx.systemPrompt.context(library:personal)',
+        codeRef: 'code/dsh-workspace/workspace/personal.mjs → ctx.systemPrompt.context(silico:personal)',
         note: '运行时自动注入今日日程、未来 14 天日历与冲突提醒、聚焦待办、收件箱、承诺与等待雷达、近期续费、主线目标停滞天数、7 天精力节律与 Library 近期笔记活跃度',
       },
     ],
@@ -1152,7 +1152,7 @@ export class PromptRegistry {
         delete overrides[legacyKey]
       }
     }
-    await atomicWriteJson(this.storePath, { schema: 'library.prompts.v1', prompts: overrides })
+    await atomicWriteJson(this.storePath, { schema: 'silico.prompts.v1', prompts: overrides })
     this.cache = overrides
     this.cacheStamp = ''
     return this.snapshot()
@@ -1172,7 +1172,7 @@ export class PromptRegistry {
       }
       nextOverrides = overrides
     }
-    await atomicWriteJson(this.storePath, { schema: 'library.prompts.v1', prompts: nextOverrides })
+    await atomicWriteJson(this.storePath, { schema: 'silico.prompts.v1', prompts: nextOverrides })
     this.cache = nextOverrides
     this.cacheStamp = ''
     return this.snapshot()
@@ -1373,7 +1373,7 @@ export function registerPrompts(ctx, registry, scope) {
   const json = (data, status = 200) =>
     Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } })
   ctx.connection.fetch.register({
-    path: '/api/library.prompts',
+    path: '/api/silico.prompts',
     methods: ['POST'],
     requestBody: 'buffered',
     async fetch(request) {

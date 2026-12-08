@@ -121,7 +121,7 @@ class WorkerScheduler:
         if start and self.config.schedule_enabled:
             self._schedule_thread = threading.Thread(
                 target=self._schedule_loop,
-                name="research-library-scheduler",
+                name="silico-scheduler",
                 daemon=True,
             )
             self._schedule_thread.start()
@@ -166,7 +166,7 @@ class WorkerScheduler:
             self._worker_thread = threading.Thread(
                 target=self._execute,
                 args=(run_id, options),
-                name=f"research-library-worker-{run_id[-8:]}",
+                name=f"silico-worker-{run_id[-8:]}",
                 daemon=True,
             )
             self._worker_thread.start()

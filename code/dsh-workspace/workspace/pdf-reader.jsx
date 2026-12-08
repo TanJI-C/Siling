@@ -19,7 +19,7 @@ const binaryAssetCache = new Map()
 async function fetchWorkerCode(binding) {
   if (!workerCodeCache.has(binding)) {
     const url =
-      'api/library.pdfjs-asset?' +
+      'api/silico.pdfjs-asset?' +
       new URLSearchParams({ session: binding, kind: 'worker', file: 'pdf.worker.min.mjs' })
     const promise = fetch(url)
       .then((res) => {
@@ -41,7 +41,7 @@ function createBinaryDataFactory(binding) {
       const key = `${kind}/${filename}`
       if (!binaryAssetCache.has(key)) {
         const url =
-          'api/library.pdfjs-asset?' +
+          'api/silico.pdfjs-asset?' +
           new URLSearchParams({ session: binding, kind, file: filename })
         const p = fetch(url)
           .then((res) => {
@@ -532,7 +532,7 @@ export function PdfBindDialog({ open, close, call, binding, paperId, src, onBoun
     setError('')
     try {
       const url =
-        'api/library.paper-pdf-upload?' +
+        'api/silico.paper-pdf-upload?' +
         new URLSearchParams({ session: binding, paper: paperId, name: file.name })
       const res = await fetch(url, {
         method: 'POST',

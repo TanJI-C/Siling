@@ -359,25 +359,25 @@ test('workspace plugin: registers all lazy routes at boot and mounts features on
 
     applyWorkspacePlugin(mockCtx)
     for (const p of [
-      '/api/library.workspace',
-      '/api/library.prompts',
-      '/api/library.journal',
-      '/api/library.notes',
-      '/api/library.clip',
-      '/api/library.meeting',
-      '/api/library.personal',
-      '/api/library.news',
-      '/api/library.research',
-      '/api/library.survey',
+      '/api/silico.workspace',
+      '/api/silico.prompts',
+      '/api/silico.journal',
+      '/api/silico.notes',
+      '/api/silico.clip',
+      '/api/silico.meeting',
+      '/api/silico.personal',
+      '/api/silico.news',
+      '/api/silico.research',
+      '/api/silico.survey',
     ]) {
       assert.ok(routes.has(p), `Missing lazy route ${p}`)
     }
-    assert.equal(tools.has('library_meeting'), false)
-    assert.equal(tools.has('library_clip'), false)
-    assert.equal(tools.has('library_workspace'), true)
+    assert.equal(tools.has('silico_meeting'), false)
+    assert.equal(tools.has('silico_clip'), false)
+    assert.equal(tools.has('silico_workspace'), true)
 
-    const res = await routes.get('/api/library.prompts').fetch(
-      new Request('http://127.0.0.1/api/library.prompts', {
+    const res = await routes.get('/api/silico.prompts').fetch(
+      new Request('http://127.0.0.1/api/silico.prompts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ op: 'list', session: 'browse-00000000-0000-0000-0000-000000000000' }),
@@ -386,14 +386,14 @@ test('workspace plugin: registers all lazy routes at boot and mounts features on
     assert.equal(res.status, 200)
     const body = await res.json()
     assert.ok(Array.isArray(body.screens) && body.screens.length > 0)
-    assert.equal(tools.has('library_meeting'), false, 'Prompts request must not eagerly mount meeting')
+    assert.equal(tools.has('silico_meeting'), false, 'Prompts request must not eagerly mount meeting')
 
     await listeners.get('agent/created')({ agent: { session: { id: 'sess-1' } } })
-    assert.equal(tools.has('library_meeting'), true)
-    assert.equal(tools.has('library_clip'), true)
-    assert.equal(tools.has('library_journal'), true)
-    assert.equal(tools.has('library_notes'), true)
-    assert.equal(tools.has('library_survey'), true)
+    assert.equal(tools.has('silico_meeting'), true)
+    assert.equal(tools.has('silico_clip'), true)
+    assert.equal(tools.has('silico_journal'), true)
+    assert.equal(tools.has('silico_notes'), true)
+    assert.equal(tools.has('silico_survey'), true)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

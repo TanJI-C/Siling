@@ -28,7 +28,12 @@ import {
   encodeDshModelId,
   normalizeDshEventsToTurns,
 } from '../agent-plugins/dsh/index.mjs'
-import { buildProjectTree, QUICK_CHAT_KEY } from '../workspace/uaw-project-tree.mjs'
+import {
+  AGENT_WORKSPACE_ID,
+  buildProjectTree,
+  QUICK_CHAT_KEY,
+  workspaceSectionKey,
+} from '../workspace/uaw-project-tree.mjs'
 
 function makeMockDshCtx() {
   const listeners = new Map()
@@ -315,34 +320,34 @@ function makeMockDshCtx() {
 }
 
 test('workspaceOrigin normalization and deterministic legacy session ID inference', () => {
-  assert.deepEqual(inferWorkspaceOrigin('library-paper-67890abcdef1234567890abc'), {
+  assert.deepEqual(inferWorkspaceOrigin('silico-paper-67890abcdef1234567890abc'), {
     workspace: 'library',
     module: 'paper',
     label: 'Library · 论文',
     entityId: '67890abcdef1234567890abc',
   })
-  assert.deepEqual(inferWorkspaceOrigin('library-personal-12345678-1234-1234-1234-123456789abc'), {
+  assert.deepEqual(inferWorkspaceOrigin('silico-personal-12345678-1234-1234-1234-123456789abc'), {
     workspace: 'personal',
     module: 'personal',
     label: '个人管家',
   })
-  assert.deepEqual(inferWorkspaceOrigin('library-personal-general-12345678-1234-1234-1234-123456789abc'), {
+  assert.deepEqual(inferWorkspaceOrigin('silico-personal-general-12345678-1234-1234-1234-123456789abc'), {
     workspace: 'personal',
     module: 'personal-general',
     label: '个人管家 · 自由',
   })
-  assert.deepEqual(inferWorkspaceOrigin('library-mail-thread-abc123-12345678'), {
+  assert.deepEqual(inferWorkspaceOrigin('silico-mail-thread-abc123-12345678'), {
     workspace: 'mail',
     module: 'mail-thread',
     label: '邮件 · 线程',
     entityId: 'abc123-12345678',
   })
-  assert.deepEqual(inferWorkspaceOrigin('library-mail-global-12345678'), {
+  assert.deepEqual(inferWorkspaceOrigin('silico-mail-global-12345678'), {
     workspace: 'mail',
     module: 'mail-global',
     label: '邮件',
   })
-  assert.deepEqual(inferWorkspaceOrigin('library-quick-chat-12345678-abcd'), {
+  assert.deepEqual(inferWorkspaceOrigin('silico-quick-chat-12345678-abcd'), {
     workspace: 'quick-chat',
     module: 'quick-chat',
     label: '随心聊',
@@ -358,11 +363,11 @@ test('workspaceOrigin normalization and deterministic legacy session ID inferenc
   assert.equal(qcBadge.label, '随心聊')
   assert.equal(qcBadge.tone, 'quick-chat')
 
-  // Quick Chat sessions must group into their dedicated collapsible `随心聊` bucket in Agent Base sidebar
+  // Quick Chat sessions must group into their dedicated collapsible `随心聊` workspace section (and directory inside it)
   const tree = buildProjectTree(
     [
       {
-        sessionKey: 'dsh:local:library-quick-chat-1',
+        sessionKey: 'dsh:local:silico-quick-chat-1',
         providerId: 'dsh',
         targetId: 'local',
         cwd: '/repo/Library',
@@ -381,13 +386,36 @@ test('workspaceOrigin normalization and deterministic legacy session ID inferenc
     ],
     { groupBy: 'workspace-tree' },
   )
-  const qcBucket = tree.roots.find((g) => g.key === QUICK_CHAT_KEY)
-  const libBucket = tree.roots.find((g) => g.key === '/repo/Library')
-  assert.ok(qcBucket, 'Quick Chat sessions should be placed in dedicated QUICK_CHAT_KEY bucket')
-  assert.equal(qcBucket.label, '随心聊')
-  assert.equal(qcBucket.isQuickChat, true)
-  assert.equal(qcBucket.sessions.length, 1)
-  assert.equal(libBucket.sessions.length, 1, 'Quick Chat sessions must not clutter regular project directories')
+  const agentsWs = tree.roots.find((g) => g.key === workspaceSectionKey(AGENT_WORKSPACE_ID))
+  const qcWs = tree.roots.find((g) => g.key === workspaceSectionKey('quick-chat'))
+  assert.ok(agentsWs, 'Agent 工作台 should be a top-level workspace section')
+  assert.ok(qcWs, 'Quick Chat sessions should be placed in dedicated 随心聊 workspace section')
+  assert.equal(qcWs.label, '随心聊')
+  assert.equal(qcWs.isWorkspaceGroup, true)
+  assert.equal(qcWs.isQuickChat, true)
+  assert.equal(qcWs.children.length, 1)
+  assert.equal(qcWs.children[0].label, 'Library')
+  assert.equal(qcWs.children[0].sessions.length, 1)
+  const libBucket = agentsWs.children.find((g) => g.key === '/repo/Library')
+  assert.ok(libBucket)
+  assert.equal(libBucket.sessions.length, 1, 'Quick Chat sessions must not clutter Agent 工作台 project directories')
+
+  // In single-tier `directory-tree` mode, Quick Chat still uses QUICK_CHAT_KEY cleanly
+  const dirOnly = buildProjectTree(
+    [
+      {
+        sessionKey: 'dsh:local:silico-quick-chat-1',
+        providerId: 'dsh',
+        targetId: 'local',
+        cwd: '/repo/Library',
+        title: '随口问一个公式',
+        updatedAt: '2026-12-08T10:00:00.000Z',
+        workspaceOrigin: { workspace: 'quick-chat', module: 'quick-chat', label: '随心聊' },
+      },
+    ],
+    { groupBy: 'directory-tree' },
+  )
+  assert.ok(dirOnly.roots.some((g) => g.key === QUICK_CHAT_KEY))
 })
 
 test('DshProvider normalizes DSH events to UAW turns without duplicating streamed assistant messages', async () => {
@@ -522,11 +550,11 @@ test('AgentHub + DshProvider + External WorkspaceAdapter bridge end-to-end', asy
     // 1. DSH session preserves exact domain sessionId, streams with zero duplicate assistant items, and updates plan mode
     const created = await hub.createSession({
       providerId: 'dsh',
-      sessionId: 'library-personal-11111111-2222-3333-4444-555555555555',
+      sessionId: 'silico-personal-11111111-2222-3333-4444-555555555555',
       cwd: '/repo/Library',
       workspaceOrigin: { workspace: 'personal', module: 'personal', label: '个人管家' },
     })
-    assert.equal(created.sessionKey, 'dsh:local:library-personal-11111111-2222-3333-4444-555555555555')
+    assert.equal(created.sessionKey, 'dsh:local:silico-personal-11111111-2222-3333-4444-555555555555')
     assert.equal(created.workspaceOrigin.label, '个人管家')
 
     // Subscribe to hub SSE so DSH interactive approval waterfall activates
@@ -609,8 +637,8 @@ test('AgentChatWindowPlugin declarative contract normalizes tabs, quick actions,
     titleLabel: '邮件助手',
     cwd: '/repo/Library',
     tabs: [
-      { id: 'thread', label: '当前邮件', nativeSessionId: 'library-mail-thread-1' },
-      { id: 'global', label: '全邮箱助手', nativeSessionId: 'library-mail-global-1' },
+      { id: 'thread', label: '当前邮件', nativeSessionId: 'silico-mail-thread-1' },
+      { id: 'global', label: '全邮箱助手', nativeSessionId: 'silico-mail-global-1' },
     ],
     quickActions: [
       { id: 'sum', label: '总结要点', mode: 'send', prompt: '请总结' },
@@ -803,7 +831,7 @@ test('Unified permissions expose identical 5-mode catalog across DSH, Codex, and
     // DSH `accept-edits` auto-approves workspace file edit tools while still asking for bash
     const dshSess = await hub.createSession({
       providerId: 'dsh',
-      sessionId: 'library-clip-11111111-2222-3333-4444-555555555555',
+      sessionId: 'silico-clip-11111111-2222-3333-4444-555555555555',
       cwd: '/repo/Library',
     })
     await hub.updateConfig('dsh', { mode: 'accept-edits' }, 'local', dshSess.sessionKey)
@@ -847,17 +875,17 @@ test('DshProvider.listSessions skips unused blank library placeholder sessions w
   const mockCtx = makeMockDshCtx()
   const dshProvider = new DshProvider(mockCtx)
   // Seed an unused blank workspace placeholder directly in persisted store (not in _createdIds)
-  await mockCtx.sessionController.create({ sessionId: 'library-clip-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', cwd: '/repo/Library' })
+  await mockCtx.sessionController.create({ sessionId: 'silico-clip-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', cwd: '/repo/Library' })
   // Seed a titled blank session (should be kept)
-  await mockCtx.sessionController.create({ sessionId: 'library-journal-11111111-2222-3333-4444-555555555555', cwd: '/repo/Library' })
-  await mockCtx.sessionController.rename({ sessionId: 'library-journal-11111111-2222-3333-4444-555555555555', title: '重要日志讨论' })
+  await mockCtx.sessionController.create({ sessionId: 'silico-journal-11111111-2222-3333-4444-555555555555', cwd: '/repo/Library' })
+  await mockCtx.sessionController.rename({ sessionId: 'silico-journal-11111111-2222-3333-4444-555555555555', title: '重要日志讨论' })
   // Seed a newly created session via DshProvider.createSession (in _createdIds -> kept with blank: true)
-  const fresh = await dshProvider.createSession({ sessionId: 'library-clip-22222222-3333-4444-5555-666666666666', cwd: '/repo/Library' })
+  const fresh = await dshProvider.createSession({ sessionId: 'silico-clip-22222222-3333-4444-5555-666666666666', cwd: '/repo/Library' })
 
   const rows = await dshProvider.listSessions()
   const ids = rows.map((r) => r.nativeSessionId)
-  assert.equal(ids.includes('library-clip-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'), false)
-  assert.equal(ids.includes('library-journal-11111111-2222-3333-4444-555555555555'), true)
+  assert.equal(ids.includes('silico-clip-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'), false)
+  assert.equal(ids.includes('silico-journal-11111111-2222-3333-4444-555555555555'), true)
   assert.equal(ids.includes(fresh.nativeSessionId), true)
   assert.equal(rows.find((r) => r.nativeSessionId === fresh.nativeSessionId)?.blank, true)
 })

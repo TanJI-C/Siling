@@ -22,7 +22,7 @@ import { prefetchMailBootstrap } from './mail-api.mjs'
 import { diffLines } from 'diff'
 
 async function request(session, op, options = {}, signal) {
-  const res = await fetch('api/library.workspace', {
+  const res = await fetch('api/silico.workspace', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ session, op, ...options }),
@@ -579,8 +579,8 @@ function Workbench({ binding, ctx, insertQuestion, connect, chat, connected, mod
               onClick={() => {
                 const prompt =
                   state.selected.length >= 2
-                    ? '请比较当前选中论文的技术路线与研究增量。用 library_workspace 打开对照表，核对原文证据，并列出尚不可比的实验条件。'
-                    : '请围绕当前阅读笔记，在 Library 中找相关工作。用 library_workspace 将候选结果显示在主区，并解释哪些地方值得进一步核对。'
+                    ? '请比较当前选中论文的技术路线与研究增量。用 silico_workspace 打开对照表，核对原文证据，并列出尚不可比的实验条件。'
+                    : '请围绕当前阅读笔记，在 Library 中找相关工作。用 silico_workspace 将候选结果显示在主区，并解释哪些地方值得进一步核对。'
                 if (!insertQuestion(prompt)) setError('输入框正忙，请稍后重试')
               }}
             >
@@ -618,10 +618,10 @@ function Workbench({ binding, ctx, insertQuestion, connect, chat, connected, mod
   )
 }
 const browserId = () => {
-  let id = sessionStorage.getItem('library.browse')
+  let id = sessionStorage.getItem('silico.browse')
   if (!id) {
     id = 'browse-' + crypto.randomUUID()
-    sessionStorage.setItem('library.browse', id)
+    sessionStorage.setItem('silico.browse', id)
   }
   return id
 }
@@ -731,10 +731,10 @@ export function apply(ctx) {
   const agentsPanel = 'unified-agent-workspace'
   const mailPanel = 'mail-workspace'
   const personalPanel = 'personal-workspace'
-  const resumeKey = 'library.workspace.resume'
-  const lastModeKey = 'library.workspace.lastMode'
-  const modeKey = (id) => 'library.workspace.mode.' + id
-  const PAPER_SESSION_RE = /^library-paper-([a-f0-9]{24})(?:-[a-f0-9-]{36})?$/
+  const resumeKey = 'silico.workspace.resume'
+  const lastModeKey = 'silico.workspace.lastMode'
+  const modeKey = (id) => 'silico.workspace.mode.' + id
+  const PAPER_SESSION_RE = /^silico-paper-([a-f0-9]{24})(?:-[a-f0-9-]{36})?$/
   const readLastMode = () => {
     try {
       return localStorage.getItem(lastModeKey)
@@ -754,7 +754,27 @@ export function apply(ctx) {
     if (active) document.documentElement.dataset.libraryWorkspaceActive = 'true'
     else delete document.documentElement.dataset.libraryWorkspaceActive
   }
+  const syncDocumentTitle = (mode) => {
+    if (typeof document === 'undefined') return
+    if (isQuickChatPopup()) {
+      document.title = 'Silico · 随心聊'
+      return
+    }
+    if (isClipPopup()) {
+      document.title = 'Silico · 随手剪藏'
+      return
+    }
+    const titles = {
+      agents: 'Silico · Agent 工作台',
+      library: 'Silico · Library',
+      personal: 'Silico · 个人管家',
+      mail: 'Silico · 邮件',
+      ordinary: 'Silico · 普通对话',
+    }
+    document.title = titles[mode] || 'Silico'
+  }
   const syncWorkspaceHash = (mode) => {
+    syncDocumentTitle(mode)
     if (isStandalonePopup()) return
     try {
       const url = new URL(window.location.href)
@@ -817,6 +837,7 @@ export function apply(ctx) {
               : 'agents'
   const wantsInitialCustom =
     initialMode === 'library' || initialMode === 'personal' || initialMode === 'agents' || initialMode === 'mail'
+  syncDocumentTitle(initialMode)
   let autoRestored = !wantsInitialCustom
 
   // Single unified shell: Library and Personal Manager share one persistent AgentWorkspace
@@ -838,10 +859,10 @@ export function apply(ctx) {
     if (!restore) {
       const paper = PAPER_SESSION_RE.exec(id || '')
       if (paper) {
-        sessionStorage.setItem('library.currentPaper', paper[1])
-        sessionStorage.setItem('library.paperChat.' + paper[1], id)
-      } else sessionStorage.removeItem('library.currentPaper')
-      sessionStorage.setItem('library.legacy', String(localStorage.getItem(modeKey(id)) === 'legacy'))
+        sessionStorage.setItem('silico.currentPaper', paper[1])
+        sessionStorage.setItem('silico.paperChat.' + paper[1], id)
+      } else sessionStorage.removeItem('silico.currentPaper')
+      sessionStorage.setItem('silico.legacy', String(localStorage.getItem(modeKey(id)) === 'legacy'))
     }
     pendingPanelWorkspace = 'library'
     setActiveWorkspace('library')
@@ -935,7 +956,7 @@ export function apply(ctx) {
     pendingPanelWorkspace = null
     ordinaryClickedAt = Date.now()
     sessionStorage.removeItem(resumeKey)
-    sessionStorage.removeItem('library.legacy')
+    sessionStorage.removeItem('silico.legacy')
     saveLastMode('ordinary')
     if (id) localStorage.setItem(modeKey(id), 'chat')
     syncShellChrome(false)
@@ -999,12 +1020,23 @@ export function apply(ctx) {
     const onHashChange = () => {
       const current = ctx.layout.panelInfo.getSnapshot().activePanelId
       const reqAgentSession = getRequestedAgentSessionKey()
+      const reqMailThread = getRequestedMailThreadId()
       if (isAgentsWorkspaceRequest() && (current !== agentsPanel || reqAgentSession)) {
         openAgents({ sessionKey: reqAgentSession })
-      } else if (isMailWorkspaceRequest() && current !== mailPanel) {
-        openMail({ threadId: getRequestedMailThreadId() })
+      } else if (isMailWorkspaceRequest() && (current !== mailPanel || reqMailThread)) {
+        openMail({ threadId: reqMailThread })
       } else if (isPersonalWorkspaceRequest() && (current !== panel || activeWorkspace !== 'personal')) {
         openPersonal(null)
+      } else if (isClipSectionRequest()) {
+        sessionStorage.setItem('silico.pendingSection', 'clip')
+        if (current !== panel || activeWorkspace !== 'library') {
+          openDesk(null, { restore: true })
+        }
+      } else if (isMeetingSectionRequest()) {
+        sessionStorage.setItem('silico.pendingSection', 'meeting')
+        if (current !== panel || activeWorkspace !== 'library') {
+          openDesk(null, { restore: true })
+        }
       } else if (isLibraryWorkspaceRequest() && (current !== panel || activeWorkspace !== 'library')) {
         openDesk(null, { restore: true })
       }
@@ -1027,9 +1059,9 @@ export function apply(ctx) {
   // workspace deep links (?/#workspace=library|personal|agents|mail), or restore the user's last opened workspace.
   if (wantsInitialCustom) {
     if (isClipSectionRequest()) {
-      sessionStorage.setItem('library.pendingSection', 'clip')
+      sessionStorage.setItem('silico.pendingSection', 'clip')
     } else if (isMeetingSectionRequest()) {
-      sessionStorage.setItem('library.pendingSection', 'meeting')
+      sessionStorage.setItem('silico.pendingSection', 'meeting')
     }
     const targetPanel = initialMode === 'agents' ? agentsPanel : initialMode === 'mail' ? mailPanel : panel
     const initialTargetWorkspace = initialMode === 'personal' ? 'personal' : 'library'
@@ -1140,19 +1172,19 @@ export function apply(ctx) {
       {
         name: 'conversation.hero.frame',
         id: 'library-mode',
-        children: { 'library.mode-entry': { kind: 'single', scope: 'session-maybe' } },
+        children: { 'silico.mode-entry': { kind: 'single', scope: 'session-maybe' } },
       },
       ({ hero, children, renderSlot }) => (
         <>
-          {renderSlot('library.mode-entry', { hero })}
+          {renderSlot('silico.mode-entry', { hero })}
           {children}
         </>
       ),
     ),
   )
-  ctx.slots.inject('library.mode-entry', () =>
+  ctx.slots.inject('silico.mode-entry', () =>
     ctx.slots.register(
-      { name: 'library.mode-entry' },
+      { name: 'silico.mode-entry' },
       function ModeEntry({ hero, sessionId, useSessions, usePanelInfo }) {
         const active = usePanelInfo((s) => s.activePanelId)
         const blank = useSessions((s) => (sessionId ? s.byId[sessionId]?.blank : undefined))
@@ -1162,7 +1194,7 @@ export function apply(ctx) {
           if (active !== null) return
           let alive = true
           const checkClipFocus = () => {
-            fetch('api/library.clip', {
+            fetch('api/silico.clip', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ session: guest, op: 'view' }),
@@ -1171,13 +1203,13 @@ export function apply(ctx) {
               .then((res) => {
                 if (!alive || !res || typeof res.focusSeq !== 'number') return
                 if (seenClipFocus.current !== null && res.focusSeq > seenClipFocus.current) {
-                  sessionStorage.setItem('library.pendingSection', 'clip')
+                  sessionStorage.setItem('silico.pendingSection', 'clip')
                   openDesk(sessionId, { restore: true })
                 }
                 seenClipFocus.current = res.focusSeq
               })
               .catch(() => {})
-            fetch('api/library.meeting', {
+            fetch('api/silico.meeting', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ session: guest, op: 'recordStatus' }),
@@ -1186,7 +1218,7 @@ export function apply(ctx) {
               .then((res) => {
                 if (!alive || !res || typeof res.focusSeq !== 'number') return
                 if (seenMeetingFocus.current !== null && res.focusSeq > seenMeetingFocus.current) {
-                  sessionStorage.setItem('library.pendingSection', 'meeting')
+                  sessionStorage.setItem('silico.pendingSection', 'meeting')
                   openDesk(sessionId, { restore: true })
                 }
                 seenMeetingFocus.current = res.focusSeq
@@ -1207,8 +1239,8 @@ export function apply(ctx) {
             return
           }
           if (isStandalonePopup() || isClipSectionRequest() || isMeetingSectionRequest()) {
-            if (isClipSectionRequest()) sessionStorage.setItem('library.pendingSection', 'clip')
-            else if (isMeetingSectionRequest()) sessionStorage.setItem('library.pendingSection', 'meeting')
+            if (isClipSectionRequest()) sessionStorage.setItem('silico.pendingSection', 'clip')
+            else if (isMeetingSectionRequest()) sessionStorage.setItem('silico.pendingSection', 'meeting')
             openDesk(sessionId, { restore: true })
             return
           }
@@ -1230,7 +1262,7 @@ export function apply(ctx) {
           }
           if (!sessionId || blank !== false) return
           const saved = localStorage.getItem(modeKey(sessionId))
-          if (saved === 'personal' || (!saved && /^library-personal-(?:general-)?[a-f0-9-]{36}$/.test(sessionId))) {
+          if (saved === 'personal' || (!saved && /^silico-personal-(?:general-)?[a-f0-9-]{36}$/.test(sessionId))) {
             openPersonal(sessionId)
             return
           }
@@ -1239,7 +1271,7 @@ export function apply(ctx) {
             saved === 'library' ||
             (!saved &&
               (PAPER_SESSION_RE.test(sessionId) ||
-                /^library-(journal|notes|news|clip|meeting|survey)-[a-f0-9-]{36}$/.test(sessionId) ||
+                /^silico-(journal|notes|news|clip|meeting|survey)-[a-f0-9-]{36}$/.test(sessionId) ||
                 libraryChatKind(sessionId)))
           )
             openDesk(sessionId)
@@ -1256,7 +1288,7 @@ export function apply(ctx) {
       ctx.slots.register(
         {
           name: 'shell.overlay',
-          id: 'library-quick-chat-standalone',
+          id: 'silico-quick-chat-standalone',
           order: 200,
         },
         function QuickChatStandaloneOverlay() {
@@ -1279,15 +1311,15 @@ export function apply(ctx) {
         name: 'main',
         key: panel,
         children: {
-          'library.legacy-page': { kind: 'single', scope: 'session-maybe' },
-          'library.agent-chat': { kind: 'single', scope: 'session' },
+          'silico.legacy-page': { kind: 'single', scope: 'session-maybe' },
+          'silico.agent-chat': { kind: 'single', scope: 'session' },
         },
       },
       function LibraryPanel(props) {
         const sessionId = props.useSessions(
           (s) => Object.values(s.byId).find((row) => row.retainedBy?.mainView > 0)?.id,
         )
-        const [legacy, setLegacy] = useState(() => sessionStorage.getItem('library.legacy') === 'true')
+        const [legacy, setLegacy] = useState(() => sessionStorage.getItem('silico.legacy') === 'true')
         const [wsKind, setWsKind] = useState(() => activeWorkspace)
         useEffect(() => {
           setWsKind(activeWorkspace)
@@ -1298,7 +1330,7 @@ export function apply(ctx) {
           sessionStorage.setItem(resumeKey, (wsKind === 'personal' ? 'personal:' : '') + (sessionId || guest))
         }, [sessionId, wsKind])
         const returnToLibrary = () => {
-          sessionStorage.setItem('library.legacy', 'false')
+          sessionStorage.setItem('silico.legacy', 'false')
           if (sessionId && ctx.sessions.list.getSnapshot().byId[sessionId]?.blank === false)
             localStorage.setItem(modeKey(sessionId), 'library')
           setLegacy(false)
@@ -1347,7 +1379,7 @@ export function apply(ctx) {
                   renderSlot={props.renderSlot}
                 />
               ) : legacy ? (
-                props.renderSlot('library.legacy-page', { modern: returnToLibrary })
+                props.renderSlot('silico.legacy-page', { modern: returnToLibrary })
               ) : (
                 <ResearchDesk
                   key={sessionId || guest}
@@ -1595,7 +1627,7 @@ export function apply(ctx) {
       },
     ),
   )
-  for (const name of ['library.agent-chat', 'library.legacy-chat']) {
+  for (const name of ['silico.agent-chat', 'silico.legacy-chat']) {
     ctx.slots.inject(name, () =>
       ctx.slots.register({ name }, (props) =>
         props.renderFactorySlot('conversation.content', {
@@ -1607,11 +1639,11 @@ export function apply(ctx) {
       ),
     )
   }
-  ctx.slots.inject('library.legacy-page', () =>
+  ctx.slots.inject('silico.legacy-page', () =>
     ctx.slots.register(
       {
-        name: 'library.legacy-page',
-        children: { 'library.legacy-chat': { kind: 'single', scope: 'session' } },
+        name: 'silico.legacy-page',
+        children: { 'silico.legacy-chat': { kind: 'single', scope: 'session' } },
       },
       function LegacyPanel(props) {
         const { sessionId, useSessions, useWorkspaces } = props
@@ -1634,7 +1666,7 @@ export function apply(ctx) {
           ctx.uiWorkspace.openSession(target)
           openDesk(target, { restore: true })
         }
-        const chat = connected ? props.renderSlot('library.legacy-chat', {}) : null
+        const chat = connected ? props.renderSlot('silico.legacy-chat', {}) : null
         const insertQuestion = (text) =>
           props.inputActions?.insertText(text, props.inputActions.captureInsertion()) ?? false
         const blank = useSessions((s) => (sessionId ? s.byId[sessionId]?.blank : undefined))

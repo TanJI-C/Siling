@@ -130,7 +130,7 @@ test('htmlToMarkdown keeps partial orphan <li> selections as Markdown bullet ite
 })
 
 test('registerClip manages basket persistence, optional toggles, Agent proposals, and multi-destination saves', async (t) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'library-clip-')))
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'silico-clip-')))
   t.after(() => rm(root, { recursive: true, force: true }))
   await mkdir(join(root, '普通笔记/专题笔记'), { recursive: true })
   await mkdir(join(root, '具身学习日志/专题笔记'), { recursive: true })
@@ -147,9 +147,9 @@ test('registerClip manages basket persistence, optional toggles, Agent proposals
 
   let clipHandler, clipContextFn, clipTool
   const fakeCtx = {
-    connection: { fetch: { register: (r) => { if (r.path === '/api/library.clip') clipHandler = r.fetch } } },
-    systemPrompt: { context: (c) => { if (c.name === 'library:clip') clipContextFn = c.text } },
-    tools: { register: (tool) => { if (tool.name === 'library_clip') clipTool = tool } },
+    connection: { fetch: { register: (r) => { if (r.path === '/api/silico.clip') clipHandler = r.fetch } } },
+    systemPrompt: { context: (c) => { if (c.name === 'silico:clip') clipContextFn = c.text } },
+    tools: { register: (tool) => { if (tool.name === 'silico_clip') clipTool = tool } },
   }
   const storageDir = join(root, 'data/runtime/clips')
   const { store } = registerClip(
@@ -172,7 +172,7 @@ test('registerClip manages basket persistence, optional toggles, Agent proposals
 
   const callApi = async (body, expectedStatus = 200) => {
     const res = await clipHandler(
-      new Request('http://127.0.0.1/api/library.clip', {
+      new Request('http://127.0.0.1/api/silico.clip', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
@@ -289,15 +289,15 @@ test('registerClip manages basket persistence, optional toggles, Agent proposals
 })
 
 test('registerClip saves and appends to real backend.cli research-notes in isolated SQLite storage', async (t) => {
-  const temp = await mkdtemp(join(tmpdir(), 'library-clip-rnotes-'))
+  const temp = await mkdtemp(join(tmpdir(), 'silico-clip-rnotes-'))
   t.after(() => rm(temp, { recursive: true, force: true }))
-  const dbPath = join(temp, 'library.db')
+  const dbPath = join(temp, 'silico.db')
   const notesDir = join(temp, 'notes')
 
   let clipHandler
   registerClip(
     {
-      connection: { fetch: { register: (r) => { if (r.path === '/api/library.clip') clipHandler = r.fetch } } },
+      connection: { fetch: { register: (r) => { if (r.path === '/api/silico.clip') clipHandler = r.fetch } } },
       systemPrompt: { context() {} },
       tools: { register() {} },
     },
@@ -312,7 +312,7 @@ test('registerClip saves and appends to real backend.cli research-notes in isola
 
   const callApi = async (body) => {
     const res = await clipHandler(
-      new Request('http://127.0.0.1/api/library.clip', {
+      new Request('http://127.0.0.1/api/silico.clip', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
@@ -430,13 +430,13 @@ test('registerClip addFiles & uploadFiles ingest Antigravity line slices, PDF, D
     () => 'browse',
     { storageDir: join(dir, 'runtime/clips') },
   )
-  const clipHandler = routes.get('/api/library.clip')
-  const attachmentHandler = routes.get('/api/library.clip.attachment')
+  const clipHandler = routes.get('/api/silico.clip')
+  const attachmentHandler = routes.get('/api/silico.clip.attachment')
   assert.ok(clipHandler && attachmentHandler)
 
   const callApi = async (body) => {
     const res = await clipHandler(
-      new Request('http://127.0.0.1/api/library.clip', {
+      new Request('http://127.0.0.1/api/silico.clip', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
@@ -543,7 +543,7 @@ except Exception:
   assert.ok(pngItem && pngItem.attachment.kind === 'image')
   const imgResp = await attachmentHandler(
     new Request(
-      `http://127.0.0.1/api/library.clip.attachment?basketId=${encodeURIComponent(dirRes.basketId)}&itemId=${encodeURIComponent(pngItem.id)}`,
+      `http://127.0.0.1/api/silico.clip.attachment?basketId=${encodeURIComponent(dirRes.basketId)}&itemId=${encodeURIComponent(pngItem.id)}`,
     ),
   )
   assert.equal(imgResp.status, 200)
@@ -588,7 +588,7 @@ except Exception:
   // Migrated PNG attachment must be served from the destination basketId
   const movedImgResp = await attachmentHandler(
     new Request(
-      `http://127.0.0.1/api/library.clip.attachment?basketId=${encodeURIComponent(targetBasketId)}&itemId=${encodeURIComponent(pngItem.id)}`,
+      `http://127.0.0.1/api/silico.clip.attachment?basketId=${encodeURIComponent(targetBasketId)}&itemId=${encodeURIComponent(pngItem.id)}`,
     ),
   )
   assert.equal(movedImgResp.status, 200)

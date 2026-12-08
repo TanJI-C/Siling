@@ -122,7 +122,7 @@ public enum DshClientError: LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .workspaceOffline:
-            return "Library 工作台未运行"
+            return "Silico 工作台未运行"
         case .authFailed(let msg):
             return "工作台认证失败：\(msg)"
         case .apiError(let msg):
@@ -304,7 +304,7 @@ public final class DshClient: @unchecked Sendable {
         useExtendedTimeout: Bool = false
     ) async throws -> [String: Any] {
         try await postJsonRaw(
-            path: "api/library.clip",
+            path: "api/silico.clip",
             body: body,
             retryAuth: retryAuth,
             useExtendedTimeout: useExtendedTimeout
@@ -312,7 +312,7 @@ public final class DshClient: @unchecked Sendable {
     }
 
     private func postMeetingRaw(body: [String: Any], retryAuth: Bool = true) async throws -> [String: Any] {
-        try await postJsonRaw(path: "api/library.meeting", body: body, retryAuth: retryAuth)
+        try await postJsonRaw(path: "api/silico.meeting", body: body, retryAuth: retryAuth)
     }
 
     private func postMailRaw(body: [String: Any], retryAuth: Bool = true) async throws -> [String: Any] {
@@ -582,12 +582,16 @@ public final class DshClient: @unchecked Sendable {
         return sent
     }
 
-    /// Launches `code/dsh-workspace/launch.py --no-open` in the background if DSH is not running.
-    public func ensureWorkspaceRunning() async throws -> [HTTPCookie] {
+    /// Launches `code/dsh-workspace/launch.py --no-open --no-clipper` via `LocalStackManager`
+    /// (with hydrated login shell PATH and resolved Conda/Homebrew Python) if DSH is not running.
+    public func ensureWorkspaceRunning(
+        forceAutoStart: Bool = false,
+        onProgress: ((String) -> Void)? = nil
+    ) async throws -> [HTTPCookie] {
         if let cookies = try? await ensureAuthenticated(forceRefresh: true) {
             return cookies
         }
-        guard config.autoStartWorkspace else {
+        guard forceAutoStart || config.autoStartWorkspace else {
             throw DshClientError.workspaceOffline
         }
         let script = config.launchScriptURL
@@ -603,34 +607,45 @@ public final class DshClient: @unchecked Sendable {
             return false
         }
 
+        var launchErrorMessage: String?
+        let errorLock = NSLock()
+
         if shouldStart {
             let cfg = config
+            onProgress?("正在初始化本地 Python 与 Node 运行环境…")
             DispatchQueue.global(qos: .userInitiated).async {
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-                proc.arguments = [
-                    "python3",
-                    cfg.launchScriptURL.path,
-                    "--library", cfg.libraryRoot,
-                    "--port", String(cfg.port),
-                    "--no-open",
-                ]
-                proc.currentDirectoryURL = cfg.launchScriptURL.deletingLastPathComponent()
-                proc.standardOutput = Pipe()
-                proc.standardError = Pipe()
-                try? proc.run()
-                proc.waitUntilExit()
+                let result = LocalStackManager.runBackendLauncher(config: cfg, restartDsh: false) { line in
+                    onProgress?(line)
+                }
+                if result.exitCode != 0 {
+                    let tail = result.output
+                        .split(whereSeparator: { $0.isNewline })
+                        .suffix(4)
+                        .joined(separator: " ")
+                    errorLock.withLock {
+                        launchErrorMessage = tail.isEmpty
+                            ? "后台启动退出码 \(result.exitCode)"
+                            : tail
+                    }
+                }
                 self.lock.withLock {
                     self.launching = false
                 }
             }
+        } else {
+            onProgress?("后台服务正在启动中，等待就绪…")
         }
 
-        // Poll until DSH prints its authenticated login URL and responds
-        for _ in 0..<60 {
+        // Poll up to 90s (first cold frontend build + DSH boot can take 10-25s)
+        for _ in 0..<180 {
             try await Task.sleep(nanoseconds: 500_000_000)
             if let cookies = try? await ensureAuthenticated(forceRefresh: true) {
                 return cookies
+            }
+            let failedMsg = errorLock.withLock { launchErrorMessage }
+            let stillLaunching = lock.withLock { self.launching }
+            if !stillLaunching, let msg = failedMsg {
+                throw DshClientError.apiError("后台启动失败：\(msg)")
             }
         }
         throw DshClientError.workspaceOffline

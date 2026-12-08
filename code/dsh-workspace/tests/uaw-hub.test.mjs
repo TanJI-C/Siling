@@ -1118,6 +1118,106 @@ test('Real CodexProvider integration: status, quota, config, and native thread d
   }
 })
 
+test('AgentHub fast session sync: decouples slow quota, refreshes stale disk cache, watches live changes, and syncs on addWorkspace', async () => {
+  const temp = await mkdtemp(join(tmpdir(), 'uaw-fast-sync-'))
+  const projExtra = join(temp, 'extra-proj')
+  await mkdir(projExtra, { recursive: true })
+  const dataDir = join(temp, 'uaw')
+
+  let watchCallback = null
+  let watchStopped = false
+  let remoteRows = [
+    { nativeSessionId: 's-1', title: 'Initial Thread', cwd: temp, updatedAt: '2026-12-08T10:00:00Z' },
+  ]
+  const receivedWorkspacePaths = []
+  let quotaSlowFinished = false
+
+  const fastProvider = {
+    ...createMockProvider('fast', { quotaTracking: true }),
+    async refreshQuota() {
+      await new Promise((r) => setTimeout(r, 600))
+      quotaSlowFinished = true
+      return { buckets: [{ id: 'b1', name: 'Main', remainingPercent: 88 }] }
+    },
+    async listSessions({ workspacePaths = null } = {}) {
+      receivedWorkspacePaths.push(workspacePaths)
+      return remoteRows.map((r) => ({ ...r }))
+    },
+    watchSessions(onChange) {
+      watchCallback = onChange
+      return () => {
+        watchStopped = true
+      }
+    },
+  }
+
+  const hub = new AgentHub({ defaultCwd: temp, dataDir, cacheStaleMs: 50, autoWarmup: false })
+  await hub.init()
+  const dispose = hub.registerProvider(fastProvider)
+  const syncedEvents = []
+  const unsub = hub.subscribe((ev) => {
+    if (ev.type === 'sessions.synced') syncedEvents.push(ev)
+  })
+
+  try {
+    // 1. Explicit bootstrap refresh returns immediately (<50ms) and syncSessions delivers fresh sessions WITHOUT waiting for 600ms slow quota
+    const t0 = performance.now()
+    const [boot, synced] = await Promise.all([
+      hub.getBootstrap({ targetId: 'local', refresh: true }),
+      hub.syncSessions({ targetId: 'local', force: true }),
+    ])
+    const elapsed = performance.now() - t0
+    assert.ok(elapsed < 450, `Expected fast session sync (<450ms), took ${Math.round(elapsed)}ms`)
+    assert.equal(quotaSlowFinished, false, 'Fast session refresh must not block on slow quota CLI')
+    assert.ok(boot)
+    assert.equal(synced.sessions.length, 1)
+    assert.equal(synced.sessions[0].title, 'Initial Thread')
+
+    // 2. Live watcher fires -> immediately syncs and emits sessions.synced ONLY when list changes
+    const eventsBeforeNoop = syncedEvents.length
+    watchCallback?.({ targetId: 'local' })
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(syncedEvents.length, eventsBeforeNoop, 'Unchanged watcher tick must not emit redundant sessions.synced')
+
+    remoteRows = [
+      ...remoteRows,
+      { nativeSessionId: 's-2', title: 'Live External Session', cwd: temp, updatedAt: '2026-12-08T11:00:00Z' },
+    ]
+    watchCallback?.({ targetId: 'local' })
+    await new Promise((r) => setTimeout(r, 60))
+    assert.ok(syncedEvents.length > eventsBeforeNoop, 'Changed watcher tick must emit sessions.synced')
+    assert.ok(syncedEvents.at(-1).payload.sessions.some((s) => s.title === 'Live External Session'))
+
+    // 3. Adding a workspace immediately re-syncs with updated workspacePaths including the new workspace
+    remoteRows = [
+      ...remoteRows,
+      { nativeSessionId: 's-3', title: 'Extra Proj Thread', cwd: projExtra, updatedAt: '2026-12-08T12:00:00Z' },
+    ]
+    await hub.addWorkspace({ path: projExtra })
+    assert.ok(receivedWorkspacePaths.at(-1)?.includes(resolve(projExtra)), 'addWorkspace should pass new path to listSessions')
+    const afterAdd = await hub.getBootstrap({ targetId: 'local', refresh: false })
+    assert.ok(afterAdd.sessions.some((s) => s.title === 'Extra Proj Thread'))
+
+    // 4. Stale cached sessions (> cacheStaleMs) MUST auto-refresh on non-forced getBootstrap()
+    const cachedEntry = hub.providerSessionsCache.get('fast:local')
+    cachedEntry.updatedAt = Date.now() - 10_000 // force stale
+    remoteRows = [
+      ...remoteRows,
+      { nativeSessionId: 's-4', title: 'After Stale Refresh', cwd: temp, updatedAt: '2026-12-08T13:00:00Z' },
+    ]
+    await hub.getBootstrap({ targetId: 'local', refresh: false })
+    await new Promise((r) => setTimeout(r, 60))
+    const merged = hub._buildMergedSessions({ targetId: 'local', includeArchived: true })
+    assert.ok(merged.sessions.some((s) => s.title === 'After Stale Refresh'), 'Stale cache must refresh on non-forced bootstrap')
+  } finally {
+    unsub()
+    dispose()
+    assert.equal(watchStopped, true, 'Disposing provider must stop its session watcher')
+    await hub.dispose()
+    await rm(temp, { recursive: true, force: true })
+  }
+})
+
 test('Real AntigravityProvider integration: status, quota, config, session create, live prompt streaming, and reload', async (t) => {
   const temp = await mkdtemp(join(tmpdir(), 'uaw-agy-real-'))
   const hub = new AgentHub({ defaultCwd: temp, dataDir: join(temp, 'uaw') })

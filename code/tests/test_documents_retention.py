@@ -101,7 +101,7 @@ class DocumentRetentionTests(unittest.TestCase):
     def test_parse_failure_keeps_downloaded_pdf_and_existing_parsed_outputs(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with SQLiteStore(root / "library.db") as store:
+            with SQLiteStore(root / "silico.db") as store:
                 service = DocumentService(
                     store,
                     root=root,
@@ -149,7 +149,7 @@ class DocumentRetentionTests(unittest.TestCase):
     def test_download_failure_does_not_drop_previous_pdf(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with SQLiteStore(root / "library.db") as store:
+            with SQLiteStore(root / "silico.db") as store:
                 service = DocumentService(
                     store,
                     root=root,
@@ -185,7 +185,7 @@ class DocumentRetentionTests(unittest.TestCase):
     def test_protected_event_and_protected_payload_skip_expired_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with SQLiteStore(root / "library.db") as store:
+            with SQLiteStore(root / "silico.db") as store:
                 service = DocumentService(
                     store,
                     root=root,
@@ -219,7 +219,7 @@ class DocumentRetentionTests(unittest.TestCase):
     def test_zero_day_setting_still_has_a_minimum_retention_window(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with SQLiteStore(root / "library.db") as store:
+            with SQLiteStore(root / "silico.db") as store:
                 service = DocumentService(
                     store,
                     root=root,
@@ -245,7 +245,7 @@ class DocumentRetentionTests(unittest.TestCase):
     def test_cancelled_saved_marker_no_longer_protects_expired_artifact(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with SQLiteStore(root / "library.db") as store:
+            with SQLiteStore(root / "silico.db") as store:
                 service = DocumentService(
                     store,
                     root=root,

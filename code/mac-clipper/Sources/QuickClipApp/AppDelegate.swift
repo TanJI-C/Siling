@@ -6,15 +6,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var config: ClipperConfig!
     private var boundDshPid: pid_t?
     private var client: DshClient!
+    private var workspaceWindowController: WorkspaceWindowController!
+    private var settingsWindowController: AppSettingsWindowController!
     private var panelController: FloatingClipController!
     private var quickChatController: QuickChatPanelController!
     private var hotKeyManager: HotKeyManager!
     private let recorder = MeetingRecorder()
+    private let loginItemManager = LoginItemManager()
     private var bridgeServer: RecorderBridgeServer?
     private var dockController: FloatingDockController!
     private let toast = ToastHUD()
     private var statusItem: NSStatusItem!
-    private let diagnosticLogQueue = DispatchQueue(label: "com.library.quickclip.diagnostic-log", qos: .utility)
+    private let diagnosticLogQueue = DispatchQueue(label: "com.silico.app.diagnostic-log", qos: .utility)
+
+    private var launchedAsFollower = false
+    private var skipStopBackendOnQuit = false
+    private var isStoppingBackendForQuit = false
 
     private var watchdogTimer: Timer?
     private var dockRefreshTimer: Timer?
@@ -32,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var isAccessibilityAlertShowing = false
 
     private var statusInfoItem: NSMenuItem!
+    private var workspaceWindowMenuItem: NSMenuItem!
     private var dockToggleItem: NSMenuItem!
     private var petEnabledMenuItem: NSMenuItem!
     private var petFollowCursorMenuItem: NSMenuItem!
@@ -39,6 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var recordMenuItem: NSMenuItem!
     private var mailMenuItem: NSMenuItem!
     private var mailNotifyMenuItem: NSMenuItem!
+    private var openNativeModeItem: NSMenuItem!
     private var openWebModeItem: NSMenuItem!
     private var openPanelModeItem: NSMenuItem!
     private var hotkeysMenuItem: NSMenuItem!
@@ -50,16 +59,89 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var port3082Item: NSMenuItem!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
         terminateDuplicateInstances()
 
         let discovered = ClipperConfig.discover()
         let parsed = ClipperConfig.parseCLIArgs(CommandLine.arguments, base: discovered)
         config = parsed.config
+        launchedAsFollower = parsed.explicitFollowerMode
+        // Reconcile Launch-at-Login state with the actual LaunchAgent plist on disk.
+        config.launchAtLogin = loginItemManager.isEnabled()
+        if config.launchAtLogin {
+            try? loginItemManager.setEnabled(
+                true,
+                appPath: LoginItemManager.preferredInstalledAppPath(),
+                silent: config.launchAtLoginSilently
+            )
+        }
+        // When launched directly by the user (Finder/Applications/Dock/Login Item),
+        // Silico owns the backend lifecycle rather than exiting if DSH isn't running yet.
+        if !launchedAsFollower && config.isNativeWindowMode {
+            config.followDshLifecycle = false
+        }
         boundDshPid = parsed.dshPid ?? config.discoverDshPid()
         lastKnownAccessibilityTrusted = AXIsProcessTrusted()
 
         client = DshClient(config: config)
+        workspaceWindowController = WorkspaceWindowController(
+            client: client,
+            callbacks: WorkspaceWindowController.Callbacks(
+                onVisibilityChanged: { [weak self] _ in
+                    DispatchQueue.main.async {
+                        self?.syncActivationPolicy()
+                        self?.refreshMenuStates()
+                    }
+                },
+                onToast: { [weak self] msg, dur in
+                    DispatchQueue.main.async {
+                        self?.toast.show(msg, duration: dur)
+                    }
+                },
+                onOpenPreferences: { [weak self] in
+                    DispatchQueue.main.async {
+                        self?.openPreferencesAction()
+                    }
+                }
+            )
+        )
+        settingsWindowController = AppSettingsWindowController(
+            callbacks: AppSettingsWindowController.Callbacks(
+                getConfig: { [weak self] in
+                    self?.config ?? ClipperConfig.discover()
+                },
+                applyPatch: { [weak self] patch in
+                    _ = self?.applyAssistantConfigOnMain(patch)
+                },
+                onSelectPort: { [weak self] port in
+                    if port == 3082 {
+                        self?.selectPort3082()
+                    } else {
+                        self?.selectPort3081()
+                    }
+                },
+                onRestartBackend: { [weak self] done in
+                    self?.restartBackendServices(completion: done)
+                },
+                onStopBackend: { [weak self] done in
+                    self?.stopBackendServicesManually(completion: done)
+                },
+                onOpenAccessibility: { [weak self] in
+                    self?.requestAccessibilityPermission()
+                },
+                onResetAccessibility: { [weak self] in
+                    self?.performResetAndReauthorizeAccessibility()
+                },
+                onOpenAudioSettings: { [weak self] in
+                    self?.openAudioPrivacySettings()
+                },
+                onRevealApp: { [weak self] in
+                    self?.revealAppInFinderAction()
+                },
+                onOpenLog: { [weak self] in
+                    self?.openLauncherLogAction()
+                }
+            )
+        )
         panelController = FloatingClipController(client: client)
         quickChatController = QuickChatPanelController(
             client: client,
@@ -131,6 +213,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         startRecorderBridge()
+        setupApplicationMenuBar()
         setupStatusBar()
         if config.hotkeysEnabled {
             hotKeyManager.start()
@@ -138,17 +221,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if config.showFloatingDock {
             dockController.show()
         }
+        let silentLoginBoot = parsed.launchedFromLoginItem && config.launchAtLoginSilently
+        let shouldOpenMainWindow = parsed.openWorkspaceOnLaunch
+            || (!launchedAsFollower && config.isNativeWindowMode && !silentLoginBoot)
+        if shouldOpenMainWindow {
+            workspaceWindowController.show(fragment: parsed.initialWorkspaceFragment)
+        }
+        if parsed.openSettingsOnLaunch {
+            settingsWindowController.show()
+        }
+        syncActivationPolicy()
         refreshMenuStates()
         startLifecycleWatchdog()
         startDockRefreshTimer()
         startMailBadgeSyncTimer()
 
-        let bundleFingerprint = (Bundle.main.object(forInfoDictionaryKey: "LibrarySourceFingerprint") as? String) ?? ""
-        logDiagnostic("launched pid=\(ProcessInfo.processInfo.processIdentifier) port=\(config.port) bridgePort=\(bridgeServer?.boundPort ?? 0) dock=\(config.showFloatingDock) trusted=\(AXIsProcessTrusted()) tapActive=\(hotKeyManager.isTapActive) carbonActive=\(hotKeyManager.isCarbonActive) fp=\(bundleFingerprint.prefix(12)) bundle=\(Bundle.main.bundlePath)")
-        toast.show("✓ Library 悬浮助手已就绪（支持会议双轨录音、划词收集与新邮件提醒）", duration: 2.8)
+        let bundleFingerprint = (Bundle.main.object(forInfoDictionaryKey: "SilicoSourceFingerprint") as? String) ?? ""
+        logDiagnostic("launched pid=\(ProcessInfo.processInfo.processIdentifier) port=\(config.port) bridgePort=\(bridgeServer?.boundPort ?? 0) dock=\(config.showFloatingDock) openMode=\(config.openMode) openWorkspace=\(shouldOpenMainWindow) follower=\(launchedAsFollower) loginItem=\(parsed.launchedFromLoginItem) trusted=\(AXIsProcessTrusted()) tapActive=\(hotKeyManager.isTapActive) carbonActive=\(hotKeyManager.isCarbonActive) fp=\(bundleFingerprint.prefix(12)) bundle=\(Bundle.main.bundlePath)")
+        if !silentLoginBoot {
+            toast.show(
+                shouldOpenMainWindow
+                    ? "✓ Silico 已启动（⌘, 打开偏好设置）"
+                    : "✓ Silico 桌面伙伴已就绪",
+                duration: 2.6
+            )
+        }
 
         Task { [weak self] in
             guard let self else { return }
+            if silentLoginBoot && self.config.autoStartWorkspace {
+                _ = try? await self.client.ensureWorkspaceRunning(forceAutoStart: true)
+            }
             if await self.client.isServerReachable() {
                 self.everObservedWorkspaceAlive = true
                 let flushed = await self.client.flushOfflineQueue()
@@ -159,6 +262,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 await self.refreshAgentActivityFromServer()
             }
         }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if isStoppingBackendForQuit {
+            return .terminateLater
+        }
+        if recorder.snapshot().state != .idle && !skipStopBackendOnQuit {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "当前正在会议录音中"
+            alert.informativeText = "退出 Silico 将立即结束当前会议录音。你可以先返回停止录音，或直接停止并退出。"
+            alert.addButton(withTitle: "继续录音")
+            alert.addButton(withTitle: "停止录音并退出")
+            if alert.runModal() == .alertFirstButtonReturn {
+                return .terminateCancel
+            }
+        }
+
+        let myPid = ProcessInfo.processInfo.processIdentifier
+        let replacedByAnotherInstance = ["com.silico.app"].contains { bid in
+            NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+                .contains { $0.processIdentifier != myPid && !$0.isTerminated }
+        }
+
+        guard config != nil,
+              config.stopBackendOnQuit,
+              !launchedAsFollower,
+              !skipStopBackendOnQuit,
+              !replacedByAnotherInstance else {
+            return .terminateNow
+        }
+
+        isStoppingBackendForQuit = true
+        let cfg = config!
+        toast.show("正在停止本地后台服务并退出 Silico…", duration: 2.0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            LocalStackManager.stopBackendServices(config: cfg, stopApi: true)
+            DispatchQueue.main.async {
+                NSApp.reply(toApplicationShouldTerminate: true)
+            }
+        }
+        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -172,12 +318,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         bridgeServer?.stop()
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        workspaceWindowController?.show()
+        return true
+    }
+
+    private func syncActivationPolicy() {
+        let shouldBeRegular = (workspaceWindowController?.isVisible == true) || (config?.isNativeWindowMode == true)
+        let target: NSApplication.ActivationPolicy = shouldBeRegular ? .regular : .accessory
+        if NSApp.activationPolicy() != target {
+            NSApp.setActivationPolicy(target)
+        }
+        if shouldBeRegular && workspaceWindowController?.isVisible == true {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    private var shouldRouteToNativeWindow: Bool {
+        config.isNativeWindowMode || workspaceWindowController.isVisible
+    }
+
     private func terminateDuplicateInstances() {
-        guard let bundleId = Bundle.main.bundleIdentifier else { return }
         let myPid = ProcessInfo.processInfo.processIdentifier
-        for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleId) {
-            if app.processIdentifier != myPid {
-                app.terminate()
+        var targetBundleIds = Set(["com.silico.app"])
+        if let bundleId = Bundle.main.bundleIdentifier {
+            targetBundleIds.insert(bundleId)
+        }
+        var retiring: [NSRunningApplication] = []
+        for bid in targetBundleIds {
+            for app in NSRunningApplication.runningApplications(withBundleIdentifier: bid) {
+                if app.processIdentifier != myPid {
+                    app.terminate()
+                    retiring.append(app)
+                }
+            }
+        }
+        if !retiring.isEmpty {
+            let deadline = Date().addingTimeInterval(1.2)
+            while Date() < deadline && retiring.contains(where: { !$0.isTerminated }) {
+                Thread.sleep(forTimeInterval: 0.05)
             }
         }
     }
@@ -235,13 +414,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 },
                 onAssistantConfig: { [weak self] patch in
                     guard let self else {
-                        throw NSError(domain: "LibraryQuickClip", code: 1, userInfo: [NSLocalizedDescriptionKey: "悬浮助手未就绪"])
+                        throw NSError(domain: "Silico", code: 1, userInfo: [NSLocalizedDescriptionKey: "悬浮助手未就绪"])
                     }
                     return self.applyAssistantConfigOnMain(patch)
                 },
                 onAssistantAction: { [weak self] action, payload in
                     guard let self else {
-                        throw NSError(domain: "LibraryQuickClip", code: 1, userInfo: [NSLocalizedDescriptionKey: "悬浮助手未就绪"])
+                        throw NSError(domain: "Silico", code: 1, userInfo: [NSLocalizedDescriptionKey: "悬浮助手未就绪"])
                     }
                     return try self.performAssistantActionOnMain(action, payload: payload)
                 },
@@ -292,7 +471,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 "supportsLiveControl": true,
                 "pid": Int(ProcessInfo.processInfo.processIdentifier),
                 "bundlePath": Bundle.main.bundlePath,
-                "sourceFingerprint": (Bundle.main.object(forInfoDictionaryKey: "LibrarySourceFingerprint") as? String) ?? "",
+                "sourceFingerprint": (Bundle.main.object(forInfoDictionaryKey: "SilicoSourceFingerprint") as? String) ?? "",
                 "port": config.port,
                 "workspaceCheckout": config.workspaceCheckout,
                 "libraryRoot": config.libraryRoot,
@@ -302,7 +481,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 "openMode": config.openMode,
                 "alwaysOnTop": config.alwaysOnTop,
                 "followDshLifecycle": config.followDshLifecycle,
+                "autoStartWorkspace": config.autoStartWorkspace,
                 "autoLaunchOnWorkspaceStart": config.autoLaunchOnWorkspaceStart,
+                "launchAtLogin": loginItemManager.isEnabled(),
+                "launchAtLoginSilently": config.launchAtLoginSilently,
+                "stopBackendOnQuit": config.stopBackendOnQuit,
+                "hibernateOnWindowClose": config.hibernateOnWindowClose,
                 "mailNotificationsEnabled": config.mailNotificationsEnabled,
                 "mailUnreadCount": mailUnreadCount,
                 "petEnabled": config.petEnabled,
@@ -315,6 +499,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 "agentState": dockController.currentAgentActivity.state,
                 "agentLabel": dockController.currentAgentActivity.label,
                 "panelVisible": panelController.isVisible,
+                "workspaceWindowVisible": workspaceWindowController.isVisible,
                 "accessibilityTrusted": AXIsProcessTrusted(),
                 "hotkeyStatus": hotKeyManager.statusDescription,
                 "recordingState": rec.state.rawValue,
@@ -353,7 +538,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func openCustomPetsFolder() {
         let dir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".library-pets", isDirectory: true)
+            .appendingPathComponent(".silico-pets", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         NSWorkspace.shared.open(dir)
     }
@@ -395,8 +580,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     hotKeyManager.stop()
                 }
             }
-            if let mode = patch["openMode"] as? String, ["web", "panel"].contains(mode) {
+            if let mode = patch["openMode"] as? String, ["native", "web", "panel"].contains(mode) {
                 config.openMode = mode
+                syncActivationPolicy()
             }
             if let onTop = patch["alwaysOnTop"] as? Bool {
                 config.alwaysOnTop = onTop
@@ -404,11 +590,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             if let follow = patch["followDshLifecycle"] as? Bool {
                 config.followDshLifecycle = follow
-                config.autoStartWorkspace = !follow
+                if patch["autoStartWorkspace"] == nil {
+                    config.autoStartWorkspace = !follow
+                }
                 missedHealthChecks = 0
+            }
+            if let autoStart = patch["autoStartWorkspace"] as? Bool {
+                config.autoStartWorkspace = autoStart
             }
             if let autoLaunch = patch["autoLaunchOnWorkspaceStart"] as? Bool {
                 config.autoLaunchOnWorkspaceStart = autoLaunch
+            }
+            var loginItemChanged = false
+            if let loginOn = patch["launchAtLogin"] as? Bool {
+                config.launchAtLogin = loginOn
+                loginItemChanged = true
+            }
+            if let loginSilent = patch["launchAtLoginSilently"] as? Bool {
+                config.launchAtLoginSilently = loginSilent
+                if config.launchAtLogin {
+                    loginItemChanged = true
+                }
+            }
+            if loginItemChanged {
+                let targetApp = LoginItemManager.preferredInstalledAppPath()
+                do {
+                    try loginItemManager.setEnabled(
+                        config.launchAtLogin,
+                        appPath: targetApp,
+                        silent: config.launchAtLoginSilently
+                    )
+                    toast.show(
+                        config.launchAtLogin
+                            ? (config.launchAtLoginSilently ? "✓ 已开启开机静默自启" : "✓ 已开启开机自动启动 Silico")
+                            : "已关闭开机自动启动",
+                        duration: 2.2
+                    )
+                } catch {
+                    config.launchAtLogin = loginItemManager.isEnabled()
+                    toast.show("设置开机自启失败：\(error.localizedDescription)", duration: 3.2)
+                }
+            }
+            if let stopOnQuit = patch["stopBackendOnQuit"] as? Bool {
+                config.stopBackendOnQuit = stopOnQuit
+            }
+            if let hibernateOnClose = patch["hibernateOnWindowClose"] as? Bool {
+                config.hibernateOnWindowClose = hibernateOnClose
             }
             if let mailNotify = patch["mailNotificationsEnabled"] as? Bool {
                 config.mailNotificationsEnabled = mailNotify
@@ -445,6 +672,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 dockController.updatePetPreference(currentPetPreferenceFromConfig(), catalog: catalog)
             }
             persistConfig()
+            settingsWindowController?.syncFromConfig()
             refreshMenuStates()
             return assistantStatusDictOnMain()
         }
@@ -453,6 +681,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func performAssistantActionOnMain(_ action: String, payload: [String: Any]) throws -> [String: Any] {
         try runOnMain {
             switch action {
+            case "openWorkspace":
+                let fragment = (payload["hash"] as? String) ?? (payload["fragment"] as? String)
+                workspaceWindowController.show(fragment: fragment)
+                return assistantStatusDictOnMain()
+            case "closeWorkspace":
+                workspaceWindowController.hide()
+                return assistantStatusDictOnMain()
+            case "hibernateWorkspace":
+                workspaceWindowController.hibernateAndHide()
+                return assistantStatusDictOnMain()
             case "openPanel":
                 panelController.show(returningFocusTo: nil)
                 return assistantStatusDictOnMain()
@@ -516,15 +754,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case "openPetsFolder":
                 openCustomPetsFolder()
                 return assistantStatusDictOnMain()
+            case "openNativeSettings":
+                settingsWindowController.show()
+                return assistantStatusDictOnMain()
+            case "restartServices":
+                if recorder.snapshot().state != .idle {
+                    throw NSError(
+                        domain: "Silico",
+                        code: 2,
+                        userInfo: [NSLocalizedDescriptionKey: "当前正在会议录音中，请先停止录音后再重启后台服务"]
+                    )
+                }
+                restartBackendServices(completion: nil)
+                return assistantStatusDictOnMain()
+            case "stopServices":
+                if recorder.snapshot().state != .idle {
+                    throw NSError(
+                        domain: "Silico",
+                        code: 2,
+                        userInfo: [NSLocalizedDescriptionKey: "当前正在会议录音中，请先停止录音后再停止后台服务"]
+                    )
+                }
+                stopBackendServicesManually(completion: nil)
+                return assistantStatusDictOnMain()
             case "quit":
                 let force = payload["force"] as? Bool ?? false
                 if recorder.snapshot().state != .idle && !force {
                     throw NSError(
-                        domain: "LibraryQuickClip",
+                        domain: "Silico",
                         code: 2,
-                        userInfo: [NSLocalizedDescriptionKey: "当前正在会议录音中，请先停止录音后再退出悬浮助手"]
+                        userInfo: [NSLocalizedDescriptionKey: "当前正在会议录音中，请先停止录音后再退出应用"]
                     )
                 }
+                let stopBackend = payload["stopBackend"] as? Bool ?? false
+                skipStopBackendOnQuit = !stopBackend
                 var snap = assistantStatusDictOnMain()
                 snap["quitting"] = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
@@ -533,7 +796,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return snap
             default:
                 throw NSError(
-                    domain: "LibraryQuickClip",
+                    domain: "Silico",
                     code: 3,
                     userInfo: [NSLocalizedDescriptionKey: "未知操作: \(action)"]
                 )
@@ -768,6 +1031,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func summonMailWorkspace(threadId: String = "") {
+        if shouldRouteToNativeWindow {
+            let fragment = ClipperConfig.mailWorkspaceFragment(threadId: threadId)
+            workspaceWindowController.show(fragment: fragment)
+            Task { [weak self] in await self?.client.notifyFocusMailTab(threadId: threadId) }
+            return
+        }
         let port = config.port
         Task { [weak self] in
             guard let self else { return }
@@ -905,7 +1174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.dockController.update(snapshot: snap)
                 if snap.systemSilentWarning && !self.warnedSystemSilent {
                     self.warnedSystemSilent = true
-                    self.toast.show("系统音频轨道静音：若在开线上会议，请在「系统设置 → 屏幕与系统音频录制」勾选 LibraryQuickClip", duration: 4.5)
+                    self.toast.show("系统音频轨道静音：若在开线上会议，请在「系统设置 → 屏幕与系统音频录制」勾选 Silico", duration: 4.5)
                 }
             }
         }
@@ -956,6 +1225,126 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // MARK: - Native macOS Application Menu Bar (for WKWebView Editing & Shortcuts)
+
+    private func setupApplicationMenuBar() {
+        let mainMenu = NSMenu(title: "MainMenu")
+
+        // 1. App Menu
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu(title: "Silico")
+        appMenu.addItem(withTitle: "关于 Silico", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        let prefsItem = NSMenuItem(title: "偏好设置…", action: #selector(openPreferencesAction), keyEquivalent: ",")
+        prefsItem.target = self
+        appMenu.addItem(prefsItem)
+        appMenu.addItem(.separator())
+        let restartSvcAppItem = NSMenuItem(title: "重启后台服务（API + DSH）", action: #selector(restartBackendMenuAction), keyEquivalent: "")
+        restartSvcAppItem.target = self
+        appMenu.addItem(restartSvcAppItem)
+        let openInBrowserAppItem = NSMenuItem(title: "在默认浏览器中打开当前页", action: #selector(openCurrentInBrowserAction), keyEquivalent: "B")
+        openInBrowserAppItem.keyEquivalentModifierMask = [.command, .shift]
+        openInBrowserAppItem.target = self
+        appMenu.addItem(openInBrowserAppItem)
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "隐藏 Silico", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthersItem = NSMenuItem(title: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthersItem.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(hideOthersItem)
+        appMenu.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        let quitAppItem = NSMenuItem(title: "退出 Silico", action: #selector(quitAction), keyEquivalent: "q")
+        quitAppItem.target = self
+        appMenu.addItem(quitAppItem)
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        // 2. File / Workspace Menu
+        let fileMenuItem = NSMenuItem()
+        let fileMenu = NSMenu(title: "工作区")
+        let wsAgents = NSMenuItem(title: "Agent 工作台", action: #selector(switchToAgentsMenuAction), keyEquivalent: "1")
+        wsAgents.target = self
+        fileMenu.addItem(wsAgents)
+        let wsLibrary = NSMenuItem(title: "Library（研究与知识库）", action: #selector(switchToLibraryMenuAction), keyEquivalent: "2")
+        wsLibrary.target = self
+        fileMenu.addItem(wsLibrary)
+        let wsPersonal = NSMenuItem(title: "个人管家", action: #selector(switchToPersonalMenuAction), keyEquivalent: "3")
+        wsPersonal.target = self
+        fileMenu.addItem(wsPersonal)
+        let wsMail = NSMenuItem(title: "邮件工作台", action: #selector(switchToMailMenuAction), keyEquivalent: "4")
+        wsMail.target = self
+        fileMenu.addItem(wsMail)
+        fileMenu.addItem(.separator())
+        let hibernateItem = NSMenuItem(title: "休眠主窗口（释放 WebKit 内存）", action: #selector(hibernateWorkspaceAction), keyEquivalent: "w")
+        hibernateItem.keyEquivalentModifierMask = [.command, .option]
+        hibernateItem.target = self
+        fileMenu.addItem(hibernateItem)
+        fileMenu.addItem(withTitle: "关闭窗口（保留后台）", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        fileMenuItem.submenu = fileMenu
+        mainMenu.addItem(fileMenuItem)
+
+        // 3. Edit Menu (essential for native Cmd+C/V/X/A/Z in WKWebView, Milkdown & CodeMirror)
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        let pastePlainItem = NSMenuItem(title: "粘贴并匹配样式", action: #selector(NSTextView.pasteAsPlainText(_:)), keyEquivalent: "V")
+        pastePlainItem.keyEquivalentModifierMask = [.command, .option, .shift]
+        editMenu.addItem(pastePlainItem)
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        // 4. View Menu
+        let viewMenuItem = NSMenuItem()
+        let viewMenu = NSMenu(title: "显示")
+        let reloadItem = NSMenuItem(title: "刷新页面", action: #selector(reloadWorkspaceAction), keyEquivalent: "r")
+        reloadItem.target = self
+        viewMenu.addItem(reloadItem)
+        let forceReloadItem = NSMenuItem(title: "强制重新认证并刷新", action: #selector(forceReloadWorkspaceAction), keyEquivalent: "R")
+        forceReloadItem.keyEquivalentModifierMask = [.command, .shift]
+        forceReloadItem.target = self
+        viewMenu.addItem(forceReloadItem)
+        viewMenu.addItem(.separator())
+        let zoomInItem = NSMenuItem(title: "放大", action: #selector(zoomInWorkspaceAction), keyEquivalent: "+")
+        zoomInItem.target = self
+        viewMenu.addItem(zoomInItem)
+        let zoomOutItem = NSMenuItem(title: "缩小", action: #selector(zoomOutWorkspaceAction), keyEquivalent: "-")
+        zoomOutItem.target = self
+        viewMenu.addItem(zoomOutItem)
+        let zoomResetItem = NSMenuItem(title: "实际大小", action: #selector(resetZoomWorkspaceAction), keyEquivalent: "0")
+        zoomResetItem.target = self
+        viewMenu.addItem(zoomResetItem)
+        viewMenu.addItem(.separator())
+        let fullScreenItem = NSMenuItem(title: "进入全屏", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
+        fullScreenItem.keyEquivalentModifierMask = [.command, .control]
+        viewMenu.addItem(fullScreenItem)
+        viewMenuItem.submenu = viewMenu
+        mainMenu.addItem(viewMenuItem)
+
+        // 5. Window Menu
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        windowMenu.addItem(.separator())
+        let showMainItem = NSMenuItem(title: "显示主工作台窗口", action: #selector(openWorkspaceWindowAction), keyEquivalent: "")
+        showMainItem.target = self
+        windowMenu.addItem(showMainItem)
+        windowMenu.addItem(withTitle: "前置全部窗口", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
+        NSApp.mainMenu = mainMenu
+        NSApp.windowsMenu = windowMenu
+    }
+
     // MARK: - Status Bar Menu
 
     private func setupStatusBar() {
@@ -976,6 +1365,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusInfoItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
         statusInfoItem.isEnabled = false
         menu.addItem(statusInfoItem)
+
+        menu.addItem(.separator())
+
+        workspaceWindowMenuItem = NSMenuItem(title: "打开 Silico 主窗口", action: #selector(openWorkspaceWindowAction), keyEquivalent: "")
+        workspaceWindowMenuItem.target = self
+        menu.addItem(workspaceWindowMenuItem)
+
+        let statusPrefsItem = NSMenuItem(title: "偏好设置…（开机自启 / 服务管理）", action: #selector(openPreferencesAction), keyEquivalent: ",")
+        statusPrefsItem.target = self
+        menu.addItem(statusPrefsItem)
+
+        let statusRestartItem = NSMenuItem(title: "重启后台服务（API + DSH）", action: #selector(restartBackendMenuAction), keyEquivalent: "")
+        statusRestartItem.target = self
+        menu.addItem(statusRestartItem)
 
         menu.addItem(.separator())
 
@@ -1003,7 +1406,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let jumpItem = NSMenuItem(title: "开心跳一下", action: #selector(triggerPetJumpFromMenu), keyEquivalent: "")
         jumpItem.target = self
         petSubmenu.addItem(jumpItem)
-        let openPetsDirItem = NSMenuItem(title: "打开自定义宠物目录（~/.library-pets）…", action: #selector(openCustomPetsFolderFromMenu), keyEquivalent: "")
+        let openPetsDirItem = NSMenuItem(title: "打开自定义宠物目录（~/.silico-pets）…", action: #selector(openCustomPetsFolderFromMenu), keyEquivalent: "")
         openPetsDirItem.target = self
         petSubmenu.addItem(openPetsDirItem)
 
@@ -1044,10 +1447,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
 
         let modeMenu = NSMenu(title: "唤出方式")
+        openNativeModeItem = NSMenuItem(title: "原生 Mac 窗口（系统 WebKit，省内存）", action: #selector(selectNativeMode), keyEquivalent: "")
+        openNativeModeItem.target = self
+        modeMenu.addItem(openNativeModeItem)
         openWebModeItem = NSMenuItem(title: "默认浏览器 Web 工作台（复用已有标签页）", action: #selector(selectWebMode), keyEquivalent: "")
         openWebModeItem.target = self
         modeMenu.addItem(openWebModeItem)
-        openPanelModeItem = NSMenuItem(title: "独立轻量悬浮窗（可跨全屏）", action: #selector(selectPanelMode), keyEquivalent: "")
+        openPanelModeItem = NSMenuItem(title: "独立轻量悬浮窗（仅剪藏，可跨全屏）", action: #selector(selectPanelMode), keyEquivalent: "")
         openPanelModeItem.target = self
         modeMenu.addItem(openPanelModeItem)
 
@@ -1099,7 +1505,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         resetPermissionMenuItem.target = self
         menu.addItem(resetPermissionMenuItem)
 
-        let revealAppItem = NSMenuItem(title: "在访达中显示 LibraryQuickClip.app", action: #selector(revealAppInFinderAction), keyEquivalent: "")
+        let revealAppItem = NSMenuItem(title: "在访达中显示 Silico.app", action: #selector(revealAppInFinderAction), keyEquivalent: "")
         revealAppItem.target = self
         menu.addItem(revealAppItem)
 
@@ -1109,7 +1515,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
-        let quitItem = NSMenuItem(title: "退出 Library 悬浮助手", action: #selector(quitAction), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "退出 Silico", action: #selector(quitAction), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
 
@@ -1124,7 +1530,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Write under ~/Library/Logs rather than ~/Documents/... so diagnostic logging
             // never triggers a blocking macOS Documents-folder TCC prompt on the main thread.
             let logURL = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Logs/LibraryQuickClip/quickclip.log")
+                .appendingPathComponent("Library/Logs/Silico/silico.log")
             try? FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             guard let data = line.data(using: .utf8) else { return }
             if FileManager.default.fileExists(atPath: logURL.path),
@@ -1141,16 +1547,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func refreshMenuStates() {
         let snap = recorder.snapshot()
         let isRec = snap.state != .idle
-        let modeDesc = config.followDshLifecycle ? "跟随工作台退出" : "独立常驻"
+        let modeDesc = config.followDshLifecycle ? "跟随工作台退出" : (config.launchAtLogin ? "独立应用 · 开机自启" : "独立桌面应用")
         statusInfoItem.title = isRec
             ? "● 正在会议录音 · 127.0.0.1:\(config.port)"
-            : "已绑定 127.0.0.1:\(config.port) · \(modeDesc)"
+            : "Silico · 127.0.0.1:\(config.port) · \(modeDesc)"
+        workspaceWindowMenuItem?.title = workspaceWindowController.isVisible
+            ? "前置 Silico 主窗口"
+            : "打开 Silico 主窗口"
         dockToggleItem.state = dockController.isVisible ? .on : .off
         petEnabledMenuItem?.state = config.petEnabled ? .on : .off
         petFollowCursorMenuItem?.state = config.petFollowCursor ? .on : .off
         petRoamMenuItem?.state = config.petRoamEnabled ? .on : .off
         recordMenuItem.title = isRec ? "■ 停止当前会议录音" : "● 开始会议双轨录音"
         mailMenuItem?.title = mailUnreadCount > 0 ? "打开工作台 · 邮件（\(mailUnreadCount) 封未读）" : "打开工作台 · 邮件"
+        openNativeModeItem?.state = config.openMode == "native" ? .on : .off
         openWebModeItem.state = config.openMode == "web" ? .on : .off
         openPanelModeItem.state = config.openMode == "panel" ? .on : .off
         hotkeysMenuItem.state = config.hotkeysEnabled ? .on : .off
@@ -1173,7 +1583,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         permissionMenuItem.title = trusted
             ? "辅助功能权限：已授权 ✓（一键划词可用）"
-            : "打开「辅助功能」设置勾选 LibraryQuickClip（解锁一键划词）↗"
+            : "打开「辅助功能」设置勾选 Silico（解锁一键划词）↗"
         resetPermissionMenuItem?.isHidden = trusted
     }
 
@@ -1241,6 +1651,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func summonAgentsWorkspace(sessionKey: String = "") {
+        if shouldRouteToNativeWindow {
+            let fragment = ClipperConfig.agentsWorkspaceFragment(sessionKey: sessionKey)
+            workspaceWindowController.show(fragment: fragment)
+            Task { [weak self] in await self?.client.notifyFocusAgentsTab(sessionKey: sessionKey) }
+            return
+        }
         let port = config.port
         Task { [weak self] in
             guard let self else { return }
@@ -1467,6 +1883,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func summonMeetingTab() {
+        if shouldRouteToNativeWindow {
+            workspaceWindowController.show(fragment: ClipperConfig.meetingSectionFragment)
+            Task { [weak self] in await self?.client.notifyFocusMeetingTab() }
+            return
+        }
         let port = config.port
         Task { [weak self] in
             guard let self else { return }
@@ -1489,6 +1910,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if config.openMode == "panel" {
             let (frontApp, _) = SourceDetector.captureFrontmost()
             panelController.toggle(returningFocusTo: frontApp)
+            return
+        }
+
+        if shouldRouteToNativeWindow {
+            workspaceWindowController.show(fragment: ClipperConfig.clipSectionFragment)
+            Task { [weak self] in
+                guard let self else { return }
+                await self.client.notifyFocusClipTab()
+                _ = await self.client.flushOfflineQueue()
+            }
             return
         }
 
@@ -1543,7 +1974,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotKeyManager.ensurePermissionMonitoring()
         if !hasPromptedAccessibilityThisSession {
             hasPromptedAccessibilityThisSession = true
-            toast.show("请在「系统设置 → 辅助功能」勾选 LibraryQuickClip（勾选后自动生效；临时可先 ⌘C 再点「剪贴板」）", duration: 3.8)
+            toast.show("请在「系统设置 → 辅助功能」勾选 Silico（勾选后自动生效；临时可先 ⌘C 再点「剪贴板」）", duration: 3.8)
             promptAccessibilityIfNeeded()
             return
         }
@@ -1558,13 +1989,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .informational
-        alert.messageText = "LibraryQuickClip 的辅助功能权限仍未生效"
+        alert.messageText = "Silico 的辅助功能权限仍未生效"
         alert.informativeText = """
         当前运行路径：\(Bundle.main.bundlePath)
 
-        如果「系统设置 → 隐私与安全性 → 辅助功能」中已看到 LibraryQuickClip 处于开启状态但依然弹窗，通常是旧版本或其他工作树的临时签名缓存冲突所致（直接拨动开关不会刷新签名）。
+        如果「系统设置 → 隐私与安全性 → 辅助功能」中已看到 Silico 处于开启状态但依然弹窗，通常是旧版本或其他工作树的临时签名缓存冲突所致（直接拨动开关不会刷新签名）。
 
-        点击「重置旧权限并打开设置」将自动清除失效记录并打开设置，随后重新开启一次 LibraryQuickClip 即可生效；也可直接先 ⌘C 再按 ⌥V 或点击悬浮栏「剪贴板」（免权限）。
+        点击「重置旧权限并打开设置」将自动清除失效记录并打开设置，随后重新开启一次 Silico 即可生效；也可直接先 ⌘C 再按 ⌥V 或点击悬浮栏「剪贴板」（免权限）。
         """
         alert.addButton(withTitle: "重置旧权限并打开设置")
         alert.addButton(withTitle: "在访达中显示应用并打开设置")
@@ -1583,7 +2014,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func performResetAndReauthorizeAccessibility() {
-        let bundleId = Bundle.main.bundleIdentifier ?? "com.library.quickclip"
+        let bundleId = Bundle.main.bundleIdentifier ?? "com.silico.app"
         hotKeyManager.ensurePermissionMonitoring()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let proc = Process()
@@ -1609,7 +2040,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.hasPromptedAccessibilityThisSession = true
                 self.promptAccessibilityIfNeeded()
                 self.openAccessibilityPrivacySettings()
-                self.toast.show("已清除旧权限缓存，请在打开的「辅助功能」中重新开启 LibraryQuickClip", duration: 4.0)
+                self.toast.show("已清除旧权限缓存，请在打开的「辅助功能」中重新开启 Silico", duration: 4.0)
             }
         }
     }
@@ -1673,14 +2104,155 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func clipSelectionAction() { captureSelectionAndSend() }
     @objc private func clipClipboardAction() { captureClipboardNow() }
 
+    @objc private func openPreferencesAction() {
+        settingsWindowController.show()
+    }
+
+    @objc private func restartBackendMenuAction() {
+        restartBackendServices(completion: nil)
+    }
+
+    private func openLauncherLogAction() {
+        let logURL = LocalStackManager.launcherLogURL
+        if FileManager.default.fileExists(atPath: logURL.path) {
+            NSWorkspace.shared.open(logURL)
+        } else {
+            let dir = logURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(dir)
+        }
+    }
+
+    private func restartBackendServices(completion: (() -> Void)?) {
+        if recorder.snapshot().state != .idle {
+            toast.show("当前正在会议录音中，请先停止录音后再重启后台服务", duration: 3.0)
+            completion?()
+            return
+        }
+        let cfg = config!
+        toast.show("正在重启本地 API 与工作台后端…", duration: 2.8)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            LocalStackManager.stopBackendServices(config: cfg, stopApi: true)
+            let result = LocalStackManager.runBackendLauncher(config: cfg, restartDsh: false)
+            DispatchQueue.main.async {
+                guard let self else {
+                    completion?()
+                    return
+                }
+                self.client.clearCookies()
+                self.boundDshPid = self.config.discoverDshPid()
+                self.missedHealthChecks = 0
+                if result.exitCode == 0 {
+                    self.everObservedWorkspaceAlive = true
+                    if self.workspaceWindowController.isVisible {
+                        self.workspaceWindowController.reload(forceReauth: true)
+                    }
+                    self.panelController.reload()
+                    self.quickChatController.reload()
+                    Task { [weak self] in
+                        await self?.refreshMailBadgeFromServer()
+                        await self?.refreshAgentActivityFromServer()
+                    }
+                    self.toast.show("✓ 本地后端服务已重启并重新连接", duration: 2.6)
+                } else {
+                    self.toast.show("后台重启失败（退出码 \(result.exitCode)），可在偏好设置查看日志", duration: 3.6)
+                }
+                self.settingsWindowController?.refreshServiceStatus()
+                completion?()
+            }
+        }
+    }
+
+    private func stopBackendServicesManually(completion: (() -> Void)?) {
+        if recorder.snapshot().state != .idle {
+            toast.show("当前正在会议录音中，请先停止录音后再停止后台服务", duration: 3.0)
+            completion?()
+            return
+        }
+        let cfg = config!
+        toast.show("正在停止本地 API 与工作台后端…", duration: 2.2)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            LocalStackManager.stopBackendServices(config: cfg, stopApi: true)
+            DispatchQueue.main.async {
+                guard let self else {
+                    completion?()
+                    return
+                }
+                self.client.clearCookies()
+                self.boundDshPid = nil
+                self.toast.show("✓ 已停止本地 API 与工作台后端", duration: 2.4)
+                self.settingsWindowController?.refreshServiceStatus()
+                completion?()
+            }
+        }
+    }
+
+    @objc private func openWorkspaceWindowAction() {
+        workspaceWindowController.show()
+    }
+
+    @objc private func hibernateWorkspaceAction() {
+        workspaceWindowController.hibernateAndHide()
+    }
+
+    @objc private func openCurrentInBrowserAction() {
+        workspaceWindowController.openCurrentInDefaultBrowser()
+    }
+
+    @objc private func switchToAgentsMenuAction() {
+        workspaceWindowController.switchWorkspace(fragment: "#workspace=agents")
+    }
+
+    @objc private func switchToLibraryMenuAction() {
+        workspaceWindowController.switchWorkspace(fragment: "#workspace=library")
+    }
+
+    @objc private func switchToPersonalMenuAction() {
+        workspaceWindowController.switchWorkspace(fragment: "#workspace=personal")
+    }
+
+    @objc private func switchToMailMenuAction() {
+        workspaceWindowController.switchWorkspace(fragment: "#workspace=mail")
+    }
+
+    @objc private func reloadWorkspaceAction() {
+        workspaceWindowController.reload(forceReauth: false)
+    }
+
+    @objc private func forceReloadWorkspaceAction() {
+        workspaceWindowController.reload(forceReauth: true)
+    }
+
+    @objc private func zoomInWorkspaceAction() {
+        workspaceWindowController.zoomIn()
+    }
+
+    @objc private func zoomOutWorkspaceAction() {
+        workspaceWindowController.zoomOut()
+    }
+
+    @objc private func resetZoomWorkspaceAction() {
+        workspaceWindowController.resetZoom()
+    }
+
+    @objc private func selectNativeMode() {
+        config.openMode = "native"
+        syncActivationPolicy()
+        persistConfig()
+        workspaceWindowController.show()
+        toast.show("已切换：原生 Mac 窗口模式（WebKit）")
+    }
+
     @objc private func selectWebMode() {
         config.openMode = "web"
+        syncActivationPolicy()
         persistConfig()
         toast.show("已切换：唤出默认浏览器 Web 工作台")
     }
 
     @objc private func selectPanelMode() {
         config.openMode = "panel"
+        syncActivationPolicy()
         persistConfig()
         toast.show("已切换：唤出独立悬浮窗")
     }
@@ -1732,6 +2304,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         boundDshPid = config.discoverDshPid()
         missedHealthChecks = 0
         persistConfig()
+        if workspaceWindowController.isVisible {
+            workspaceWindowController.reload(forceReauth: true)
+        }
         panelController.reload()
         quickChatController.reload()
         Task { [weak self] in await self?.refreshMailBadgeFromServer() }
@@ -1743,6 +2318,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         boundDshPid = config.discoverDshPid()
         missedHealthChecks = 0
         persistConfig()
+        if workspaceWindowController.isVisible {
+            workspaceWindowController.reload(forceReauth: true)
+        }
         panelController.reload()
         quickChatController.reload()
         Task { [weak self] in await self?.refreshMailBadgeFromServer() }

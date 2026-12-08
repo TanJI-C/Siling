@@ -28,7 +28,7 @@ const clamp = (value, low, high) => Math.min(Math.max(value, low), high)
 
 const readStoredDockWidth = () => {
   try {
-    const raw = localStorage.getItem(ACW_DOCK_WIDTH_KEY) || localStorage.getItem('library.chatWidth')
+    const raw = localStorage.getItem(ACW_DOCK_WIDTH_KEY) || localStorage.getItem('silico.chatWidth')
     const n = Number(raw)
     if (Number.isFinite(n) && n >= MIN_DOCK) return clamp(n, MIN_DOCK, MAX_DOCK)
   } catch {}
@@ -37,7 +37,7 @@ const readStoredDockWidth = () => {
 
 const readStoredFloatRect = () => {
   try {
-    const raw = localStorage.getItem(ACW_FLOAT_RECT_KEY) || localStorage.getItem('library.chatFloatRect')
+    const raw = localStorage.getItem(ACW_FLOAT_RECT_KEY) || localStorage.getItem('silico.chatFloatRect')
     const parsed = JSON.parse(raw || 'null')
     if (parsed && ['x', 'y', 'width', 'height'].every((k) => Number.isFinite(parsed[k]))) {
       return parsed

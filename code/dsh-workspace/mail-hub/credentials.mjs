@@ -17,7 +17,7 @@ import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
-const SERVICE_NAME = 'library-mail-workspace'
+const SERVICE_NAME = 'silico-mail-workspace'
 
 export function maskSecret(value) {
   const s = String(value || '').trim()

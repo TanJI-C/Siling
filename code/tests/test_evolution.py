@@ -55,8 +55,8 @@ class EvolutionTests(unittest.TestCase):
         self._llm_env = patch.dict(
             os.environ,
             {
-                "LIBRARY_LLM_API_KEY": "",
-                "LIBRARY_LLM_MODEL": "",
+                "SILICO_LLM_API_KEY": "",
+                "SILICO_LLM_MODEL": "",
                 "OPENAI_API_KEY": "",
             },
             clear=False,
@@ -68,7 +68,7 @@ class EvolutionTests(unittest.TestCase):
 
     def test_feedback_updates_profile_and_is_explainable(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            with SQLiteStore(Path(directory) / "library.db") as store:
+            with SQLiteStore(Path(directory) / "silico.db") as store:
                 store.add_paper(paper("p1", "Robust Query Optimization", ("query optimization",)))
                 result = EvolutionEngine(store).apply_feedback(
                     "p1", "liked", {"topics": ["robust optimization"]}
@@ -81,7 +81,7 @@ class EvolutionTests(unittest.TestCase):
 
     def test_negative_feedback_changes_ranking(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            with SQLiteStore(Path(directory) / "library.db") as store:
+            with SQLiteStore(Path(directory) / "silico.db") as store:
                 store.add_paper(paper("liked", "Learned Query Optimization", ("query optimization",)))
                 store.add_paper(paper("other", "Database Indexing", ("indexing",)))
                 engine = EvolutionEngine(store)
@@ -94,7 +94,7 @@ class EvolutionTests(unittest.TestCase):
 
     def test_worker_runs_without_sources_and_persists_run(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            db = Path(directory) / "library.db"
+            db = Path(directory) / "silico.db"
             with SQLiteStore(db) as store:
                 store.add_paper(paper("p1", "Cardinality Estimation", ("cardinality estimation",)))
                 store.add_paper(paper("p2", "Approximate Nearest Neighbor", ("ann",)))
@@ -105,13 +105,13 @@ class EvolutionTests(unittest.TestCase):
 
     def test_unknown_paper_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            with SQLiteStore(Path(directory) / "library.db") as store:
+            with SQLiteStore(Path(directory) / "silico.db") as store:
                 with self.assertRaisesRegex(ValueError, "unknown paper_id"):
                     EvolutionEngine(store).apply_feedback("missing", "liked")
 
     def test_invalid_llm_output_does_not_create_memory(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            with SQLiteStore(Path(directory) / "library.db") as store:
+            with SQLiteStore(Path(directory) / "silico.db") as store:
                 store.add_paper(paper("p1", "Query Optimization", ("query",)))
                 client = StaticLLMClient({"proposals": [{"confidence": 3}]})
                 service = MemoryService(
@@ -130,7 +130,7 @@ class EvolutionTests(unittest.TestCase):
 
     def test_llm_failure_keeps_deterministic_learning(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            with SQLiteStore(Path(directory) / "library.db") as store:
+            with SQLiteStore(Path(directory) / "silico.db") as store:
                 store.add_paper(paper("p1", "Query Optimization", ("query",)))
                 client = StaticLLMClient(error=RuntimeError("provider unavailable"))
                 service = MemoryService(
@@ -152,7 +152,7 @@ class EvolutionTests(unittest.TestCase):
 
     def test_repeated_support_is_auto_accepted_and_audited(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            with SQLiteStore(Path(directory) / "library.db") as store:
+            with SQLiteStore(Path(directory) / "silico.db") as store:
                 store.add_paper(paper("p1", "Query Optimization", ("query",)))
                 client = StaticLLMClient(proposal_payload())
                 service = MemoryService(
@@ -181,7 +181,7 @@ class EvolutionTests(unittest.TestCase):
 
     def test_conflicting_memory_keeps_old_fact_and_history(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            with SQLiteStore(Path(directory) / "library.db") as store:
+            with SQLiteStore(Path(directory) / "silico.db") as store:
                 store.add_paper(paper("p1", "Query Optimization", ("query",)))
                 first_event = store.record_feedback(FeedbackEvent("p1", "liked"))
                 first = MemoryProposal(
@@ -227,7 +227,7 @@ class EvolutionTests(unittest.TestCase):
 
     def test_active_memory_influences_recommendations(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            with SQLiteStore(Path(directory) / "library.db") as store:
+            with SQLiteStore(Path(directory) / "silico.db") as store:
                 store.add_paper(paper("query", "A paper", ("query optimization",)))
                 store.add_paper(paper("other", "A paper", ("text-to-sql",)))
                 proposal = MemoryProposal(

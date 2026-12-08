@@ -2,10 +2,10 @@
  * Real DeepSeek Harness + Playwright Browser E2E Verification for Mail Workspace.
  *
  * Boots a REAL DeepSeek Harness Web server loading:
- * - library-paper-index
- * - library-research-workspace
+ * - silico-paper-index
+ * - silico-workspace
  * - unified-agent-hub
- * - library-mail-hub (isolated tmpdir, file credential vault, test ingest enabled)
+ * - silico-mail-hub (isolated tmpdir, file credential vault, test ingest enabled)
  *
  * Verifies:
  * 1. Top-level WorkspaceSwitcher includes `邮件` alongside `普通对话 / Library / Agent 工作台`
@@ -33,7 +33,7 @@ const pluginDir = fileURLToPath(new URL('..', import.meta.url))
 const worktreeRoot = fileURLToPath(new URL('../../..', import.meta.url))
 
 function resolveDshDir() {
-  if (process.env.LIBRARY_DSH_CHECKOUT) return process.env.LIBRARY_DSH_CHECKOUT
+  if (process.env.SILICO_DSH_CHECKOUT) return process.env.SILICO_DSH_CHECKOUT
   const direct = join(library, 'code', 'deepseek-harness')
   if (existsSync(join(direct, 'apps/web/package.json'))) return direct
   const common = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
@@ -63,12 +63,12 @@ await writeFile(
     {
       insert: [
         {
-          id: 'library-paper-index',
+          id: 'silico-paper-index',
           name: join(pluginDir, 'paper-index/index.mjs'),
           config: { root: library },
         },
         {
-          id: 'library-research-workspace',
+          id: 'silico-workspace',
           name: join(pluginDir, 'workspace/index.mjs'),
         },
         {
@@ -81,7 +81,7 @@ await writeFile(
           name: join(pluginDir, 'agent-plugins/dsh/index.mjs'),
         },
         {
-          id: 'library-mail-hub',
+          id: 'silico-mail-hub',
           name: join(pluginDir, 'mail-hub/index.mjs'),
           config: {
             libraryRoot: library,

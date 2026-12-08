@@ -55,7 +55,7 @@ Core invariants:
 - **Options Considered**:
   1. *Replace `dsh-agent-loop` with a routing `AgentFactory`*: Would force native Codex/Antigravity threads into DSH's `SessionEvent` schema, collide with DSH's ordinary chat & Library Research Assistant sessions, require translating every native config/quota/approval surface through DSH's narrower `ctx.agents` types, and risk tight coupling to upstream DSH internals.
   2. *Wrap `subagent-codex` / `subagent-acp`*: Those official packages are designed for one-shot, unattended delegation (`permissionMode: never` or auto-reject) under a parent DSH LLM turn—incompatible with interactive top-level multi-turn sessions.
-  3. **Chosen — Peer Cordis Service (`ctx.agentHub`) + Independent Workspace Slot**: Register `unified-agent-hub` as a first-class Cordis service (`ctx.provide('agentHub', hub)`) loaded alongside `library-paper-index` and `library-research-workspace` in the DSH overlay patch. Agent plugins (`unified-agent-codex`, `unified-agent-antigravity`) inject `agentHub` and register providers with reversible `ctx.effect()` teardown.
+  3. **Chosen — Peer Cordis Service (`ctx.agentHub`) + Independent Workspace Slot**: Register `unified-agent-hub` as a first-class Cordis service (`ctx.provide('agentHub', hub)`) loaded alongside `silico-paper-index` and `silico-workspace` in the DSH overlay patch. Agent plugins (`unified-agent-codex`, `unified-agent-antigravity`) inject `agentHub` and register providers with reversible `ctx.effect()` teardown.
 - **Consequences**:
   - Zero patches to `code/deepseek-harness` submodule.
   - Ordinary DSH Chat and Library Workspace remain 100% isolated and unaffected.

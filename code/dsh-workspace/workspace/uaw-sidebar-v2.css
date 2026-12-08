@@ -951,3 +951,200 @@ body[data-ds-dark-theme] .uaw-project-row.is-web-companion .uaw-project-folder.i
 body[data-ds-dark-theme] .uaw-project-row.is-web-companion:hover {
   background: rgba(52, 211, 153, 0.09);
 }
+
+/* ============================================================================
+ * 6. Two-Tier Workspace-First -> Directory-Second Sidebar Sections
+ * ============================================================================ */
+
+.uaw-ws-section {
+  display: flex;
+  flex-direction: column;
+}
+
+.uaw-ws-section + .uaw-ws-section {
+  margin-top: 4px;
+  padding-top: 5px;
+  border-top: 0.5px solid var(--dsw-alias-border-l1, rgba(0, 0, 0, 0.06));
+}
+
+body[data-ds-dark-theme] .uaw-ws-section + .uaw-ws-section {
+  border-top-color: rgba(255, 255, 255, 0.07);
+}
+
+.uaw-ws-section-head {
+  position: relative;
+  height: 29px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 6px;
+  border-radius: 8px;
+  color: var(--dsw-alias-label-secondary, #525760);
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.uaw-ws-section-head:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.055));
+  color: var(--dsw-alias-label-primary, #0f1115);
+}
+
+.uaw-ws-section-head.is-expanded {
+  color: var(--dsw-alias-label-primary, #0f1115);
+}
+
+.uaw-ws-section-head.is-context-open {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.08));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--dsw-alias-state-business-primary, #4176e6) 35%, transparent);
+}
+
+.uaw-ws-section-chev {
+  flex: none;
+  width: 12px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--dsw-alias-label-tertiary, #81858c);
+}
+
+.uaw-ws-section-icon {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--dsw-alias-label-secondary, #61666b);
+}
+
+.uaw-ws-section-icon.is-agents {
+  background: rgba(65, 118, 230, 0.13);
+  color: #3b6fe0;
+}
+
+.uaw-ws-section-icon.is-library {
+  background: rgba(59, 130, 246, 0.13);
+  color: #2563eb;
+}
+
+.uaw-ws-section-icon.is-personal {
+  background: rgba(16, 185, 129, 0.14);
+  color: #059669;
+}
+
+.uaw-ws-section-icon.is-mail {
+  background: rgba(245, 158, 11, 0.16);
+  color: #d97706;
+}
+
+.uaw-ws-section-icon.is-quick-chat {
+  background: rgba(139, 92, 246, 0.15);
+  color: #7c3aed;
+}
+
+body[data-ds-dark-theme] .uaw-ws-section-icon.is-agents {
+  background: rgba(96, 165, 250, 0.18);
+  color: #82b1ff;
+}
+
+body[data-ds-dark-theme] .uaw-ws-section-icon.is-library {
+  background: rgba(59, 130, 246, 0.2);
+  color: #60a5fa;
+}
+
+body[data-ds-dark-theme] .uaw-ws-section-icon.is-personal {
+  background: rgba(16, 185, 129, 0.18);
+  color: #34d399;
+}
+
+body[data-ds-dark-theme] .uaw-ws-section-icon.is-mail {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fbbf24;
+}
+
+body[data-ds-dark-theme] .uaw-ws-section-icon.is-quick-chat {
+  background: rgba(139, 92, 246, 0.2);
+  color: #a78bfa;
+}
+
+.uaw-ws-section-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.uaw-ws-section-resting {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--dsw-alias-label-caption, #adb2b8);
+  font-variant-numeric: tabular-nums;
+}
+
+.uaw-ws-section-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--dsw-specific-selector, rgba(38, 49, 72, 0.06));
+  color: var(--dsw-alias-label-tertiary, #81858c);
+  font-size: 10.5px;
+  font-weight: 550;
+  line-height: 1;
+}
+
+body[data-ds-dark-theme] .uaw-ws-section-count {
+  background: rgba(255, 255, 255, 0.07);
+  color: rgba(255, 255, 255, 0.56);
+}
+
+.uaw-ws-section-actions {
+  flex: none;
+  display: none;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+}
+
+.uaw-ws-section-head:hover .uaw-ws-section-actions,
+.uaw-ws-section-actions:focus-within {
+  display: inline-flex;
+}
+
+.uaw-ws-section-head:has(.uaw-ws-section-actions):hover .uaw-ws-section-resting,
+.uaw-ws-section-head:has(.uaw-ws-section-actions:focus-within) .uaw-ws-section-resting {
+  display: none;
+}
+
+.uaw-ws-section-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 2px;
+  padding-left: 4px;
+}
+
+.uaw-search-result-meta {
+  flex-wrap: wrap;
+}
+
+.uaw-search-result-meta .uaw-origin-badge {
+  font-size: 10px;
+  padding: 0 5px;
+  line-height: 1.4;
+}

@@ -22,7 +22,7 @@ const pluginDir = fileURLToPath(new URL('..', import.meta.url))
 const worktreeRoot = fileURLToPath(new URL('../../..', import.meta.url))
 
 function resolveDshDir() {
-  if (process.env.LIBRARY_DSH_CHECKOUT) return process.env.LIBRARY_DSH_CHECKOUT
+  if (process.env.SILICO_DSH_CHECKOUT) return process.env.SILICO_DSH_CHECKOUT
   const direct = join(library, 'code', 'deepseek-harness')
   if (existsSync(join(direct, 'apps/web/package.json'))) return direct
   const common = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
@@ -63,7 +63,7 @@ await writeFile(
 export const inject = ['agents', 'sessionController', 'tools', 'connection', 'systemPrompt', 'agentHub']
 export function apply(ctx) {
   ctx.connection.fetch.register({
-    path: '/api/library.test-personal-calendar',
+    path: '/api/silico.test-personal-calendar',
     methods: ['POST'],
     requestBody: 'buffered',
     async fetch(request) {
@@ -152,7 +152,7 @@ export function apply(ctx) {
           ],
         })
         const afterAssembly = await ctx.systemPrompt.assemble({ agent, signal: request.signal })
-        const contextText = afterAssembly.contexts.find((c) => c.name === 'library:personal')?.text || ''
+        const contextText = afterAssembly.contexts.find((c) => c.name === 'silico:personal')?.text || ''
         const bridgeRes = await ctx.agentHub.executeWorkspaceAction({
           workspace: 'personal',
           action: 'calendar',
@@ -183,7 +183,7 @@ await writeFile(
     {
       insert: [
         {
-          id: 'library-paper-index',
+          id: 'silico-paper-index',
           name: join(pluginDir, 'paper-index/index.mjs'),
           config: { root: tempLib },
         },
@@ -197,7 +197,7 @@ await writeFile(
           name: join(pluginDir, 'agent-plugins/dsh/index.mjs'),
         },
         {
-          id: 'library-research-workspace',
+          id: 'silico-workspace',
           name: join(pluginDir, 'workspace/index.mjs'),
         },
         {
@@ -392,9 +392,9 @@ try {
   }
   await page.waitForTimeout(400)
 
-  // Read the active personal session ID via /api/library.personal view
+  // Read the active personal session ID via /api/silico.personal view
   const viewRes = await page.evaluate(async () => {
-    const r = await fetch('api/library.personal', {
+    const r = await fetch('api/silico.personal', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ session: 'native-clipper', op: 'view', force: true }),
@@ -402,7 +402,7 @@ try {
     return r.json()
   })
   const personalChatSession = viewRes.chatSessionId
-  assert.match(personalChatSession, /^library-personal-/)
+  assert.match(personalChatSession, /^silico-personal-/)
 
   // Ensure DSH session exists in ctx.agents via uawRpc sessions.create if needed
   await page.evaluate(
@@ -421,7 +421,7 @@ try {
   await page.waitForTimeout(300)
 
   // Invoke real personal_manager tool: schedule (x2 with conflict), calendar query, propose reschedule, context check, AgentHub bridge check
-  const probeResp = await page.request.post(new URL('api/library.test-personal-calendar', page.url()).href, {
+  const probeResp = await page.request.post(new URL('api/silico.test-personal-calendar', page.url()).href, {
     data: { session: personalChatSession, cwd: tempLib, today, tomorrow, nextWeek },
   })
   assert.equal(probeResp.status(), 200, await probeResp.text())
@@ -431,7 +431,7 @@ try {
   assert.equal(probed.sched2.conflicts.length, 1, 'overlapping schedule must report 1 conflict')
   assert.ok(probed.cal.events.length >= 3, 'calendar tool must return scheduled events')
   assert.equal(probed.cal.conflicts.length, 1, 'calendar tool must detect 1 time conflict')
-  assert.equal(probed.hasUpcomingCtx, true, 'library:personal context must inject upcomingCalendar14d')
+  assert.equal(probed.hasUpcomingCtx, true, 'silico:personal context must inject upcomingCalendar14d')
   assert.ok(probed.bridgeEventCount >= 3, 'AgentHub bridge must return calendar events')
 
   // Wait for UI polling to surface Agent-added events, live sync toast, conflict badge, and Proposal card

@@ -159,7 +159,7 @@ const CREPE_OVERLAY_SELECTOR = [
   '.milkdown-image-block .image-resize-handle',
 ].join(', ')
 
-const journalPluginKey = new PluginKey('LIBRARY_JOURNAL_INTEGRATION')
+const journalPluginKey = new PluginKey('SILICO_JOURNAL_INTEGRATION')
 
 function serializeCrepeDoc(ctx, doc, lineBreak) {
   const raw = ctx.get(serializerCtx)(doc)

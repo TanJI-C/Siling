@@ -31,7 +31,7 @@ from backend.contracts import SearchQuery
 
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_DB_PATH = ROOT / "data" / "runtime" / "library.db"
+DEFAULT_DB_PATH = ROOT / "data" / "runtime" / "silico.db"
 DEFAULT_FRONTEND_DIR = ROOT / "code" / "frontend"
 MAX_BODY_BYTES = 2 * 1024 * 1024
 MAX_PAGE_SIZE = 100
@@ -247,7 +247,7 @@ def _construct_service(factory: Callable[..., Any], dependencies: WebDependencie
 
 def _construct_memory(factory: Callable[..., Any], dependencies: WebDependencies) -> Any:
     path = dependencies.memory_path or os.getenv(
-        "LIBRARY_MEMORY_PATH", ROOT / "data" / "user" / "memory.md"
+        "SILICO_MEMORY_PATH", ROOT / "data" / "user" / "memory.md"
     )
     try:
         signature = inspect.signature(factory)
@@ -723,7 +723,7 @@ class LibraryWebApp:
         )
         return {
             "status": "degraded" if degraded else "ok",
-            "service": "research-library-web",
+            "service": "silico-web",
             "profile_id": self.dependencies.profile_id,
             "storage": storage,
             "services": services,
@@ -4824,7 +4824,7 @@ def create_server(
     """Create a server suitable for embedding or ``python -m backend.web``."""
     owns_store = False
     if dependencies is None:
-        actual_db_path = db_path or os.getenv("LIBRARY_DB", DEFAULT_DB_PATH)
+        actual_db_path = db_path or os.getenv("SILICO_DB", DEFAULT_DB_PATH)
         store = _ThreadLocalSQLiteStore(actual_db_path)
         from backend.config import LibraryConfig
         from backend.scheduler import WorkerScheduler

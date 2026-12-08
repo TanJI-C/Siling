@@ -187,7 +187,7 @@
       render({ items: state.papers, total: state.total, has_more: state.hasMore, retrieval: "service" });
     });
     RL.$("#discussionButton").addEventListener("click", runDiscussion);
-    window.addEventListener("library:refresh", load);
+    window.addEventListener("silico:refresh", load);
     load();
   }
 
