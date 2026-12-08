@@ -142,6 +142,7 @@ export const WORKSPACE_ORIGIN_SPECS = Object.freeze({
   library: Object.freeze({ id: 'library', label: 'Library', tone: 'library' }),
   personal: Object.freeze({ id: 'personal', label: '个人管家', tone: 'personal' }),
   mail: Object.freeze({ id: 'mail', label: '邮件', tone: 'mail' }),
+  'quick-chat': Object.freeze({ id: 'quick-chat', label: '随心聊', tone: 'quick-chat' }),
 })
 
 const LIBRARY_MODULE_LABELS = Object.freeze({
@@ -175,6 +176,7 @@ export function defaultWorkspaceOriginLabel(workspace, module = '') {
   if (ws === 'library') return LIBRARY_MODULE_LABELS[mod] || 'Library'
   if (ws === 'personal') return PERSONAL_MODULE_LABELS[mod] || '个人管家'
   if (ws === 'mail') return MAIL_MODULE_LABELS[mod] || '邮件'
+  if (ws === 'quick-chat') return '随心聊'
   return WORKSPACE_ORIGIN_SPECS[ws]?.label || ws
 }
 
@@ -222,6 +224,9 @@ export function inferWorkspaceOrigin(nativeSessionId = '') {
   const survey = id.match(/^library-survey-([a-z0-9._-]+)/i)
   if (survey) {
     return normalizeWorkspaceOrigin({ workspace: 'library', module: 'survey', entityId: survey[1] })
+  }
+  if (/^library-quick-chat-/i.test(id)) {
+    return normalizeWorkspaceOrigin({ workspace: 'quick-chat', module: 'quick-chat', label: '随心聊' })
   }
   const generic = id.match(/^library-(catalog|journal|notes|news|clip|meeting|search|add|organize|general)-/i)
   if (generic) {

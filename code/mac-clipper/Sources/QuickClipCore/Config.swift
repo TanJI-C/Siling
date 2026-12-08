@@ -117,6 +117,16 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         URL(string: "http://127.0.0.1:\(port)/?view=clip")!
     }
 
+    public var quickChatViewURL: URL {
+        URL(string: "http://127.0.0.1:\(port)/?view=quick-chat")!
+    }
+
+    private static let strictQueryValueAllowed: CharacterSet = {
+        var cs = CharacterSet.alphanumerics
+        cs.insert(charactersIn: "-._~")
+        return cs
+    }()
+
     /// URL for opening the full Web Library Workspace directly on the Quick Clip tab.
     /// Uses `#section=clip` fragment so DSH's 303 token-exchange redirect preserves it in browsers.
     public func webClipSectionURL(loginURL: URL? = nil) -> URL {
@@ -137,10 +147,22 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         let stripped = base.split(separator: "#", maxSplits: 1).first.map(String.init) ?? base
         let trimmed = threadId.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty,
-           let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+           let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: Self.strictQueryValueAllowed) {
             return URL(string: stripped + "#workspace=mail&thread=\(encoded)") ?? baseOriginURL
         }
         return URL(string: stripped + "#workspace=mail") ?? baseOriginURL
+    }
+
+    /// URL for opening Agent 工作台 (optionally jumping directly to a specific Quick Chat / Agent session).
+    public func webAgentsWorkspaceURL(loginURL: URL? = nil, sessionKey: String = "") -> URL {
+        let base = (loginURL ?? discoverLoginURL() ?? baseOriginURL).absoluteString
+        let stripped = base.split(separator: "#", maxSplits: 1).first.map(String.init) ?? base
+        let trimmed = sessionKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty,
+           let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: Self.strictQueryValueAllowed) {
+            return URL(string: stripped + "#workspace=agents&session=\(encoded)") ?? baseOriginURL
+        }
+        return URL(string: stripped + "#workspace=agents") ?? baseOriginURL
     }
 
     public static func discover(executablePath: String? = nil) -> ClipperConfig {

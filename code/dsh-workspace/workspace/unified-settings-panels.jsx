@@ -243,11 +243,23 @@ export function DesktopAssistantPanel({
       {st.needsRebuild && (
         <div className="uaw-settings-alert is-warn" role="status">
           <span>
-            当前运行中的 <code>LibraryQuickClip.app</code> 为旧版本，暂不支持从网页实时热切换悬浮栏。点击下方「重新构建并重启」即可升级。
+            {st.running && !st.supportsLiveControl ? (
+              <>
+                当前运行中的 <code>LibraryQuickClip.app</code> 为旧版本，暂不支持从网页实时热切换悬浮栏。点击右侧按钮即可升级。
+              </>
+            ) : st.running ? (
+              <>
+                检测到 <code>code/mac-clipper</code> 源码已有更新，当前运行的 <code>LibraryQuickClip.app</code> 仍为旧构建。点击右侧按钮即可重新编译并重启。
+              </>
+            ) : (
+              <>
+                检测到 <code>code/mac-clipper</code> 源码已有更新，已安装的 <code>LibraryQuickClip.app</code> 为旧构建。点击右侧按钮即可重新编译并启动。
+              </>
+            )}
           </span>
           {st.canBuild && (
             <button type="button" className="uaw-mini-btn is-primary" disabled={busy} onClick={() => onBuild?.()}>
-              {busy ? '构建中…' : '重新构建并重启'}
+              {busy ? '构建中…' : st.running ? '重新构建并重启' : '重新构建并启动'}
             </button>
           )}
         </div>

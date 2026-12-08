@@ -655,6 +655,22 @@ runTest("ClipperConfig mailNotificationsEnabled and webMailWorkspaceURL support 
         base.webMailWorkspaceURL(loginURL: login, threadId: "thr_abc123").absoluteString == "http://127.0.0.1:3081/?token=XYZ#workspace=mail&thread=thr_abc123",
         "thread deep-link mail URL mismatch"
     )
+    check(
+        base.webMailWorkspaceURL(loginURL: login, threadId: "thr_a&b=c").absoluteString == "http://127.0.0.1:3081/?token=XYZ#workspace=mail&thread=thr_a%26b%3Dc",
+        "mail thread ID special characters should be percent-encoded"
+    )
+    check(
+        base.quickChatViewURL.absoluteString == "http://127.0.0.1:3081/?view=quick-chat",
+        "quickChatViewURL mismatch"
+    )
+    check(
+        base.webAgentsWorkspaceURL(loginURL: login).absoluteString == "http://127.0.0.1:3081/?token=XYZ#workspace=agents",
+        "plain agents workspace URL mismatch"
+    )
+    check(
+        base.webAgentsWorkspaceURL(loginURL: login, sessionKey: "dsh:local:library-quick-chat-1").absoluteString == "http://127.0.0.1:3081/?token=XYZ#workspace=agents&session=dsh%3Alocal%3Alibrary-quick-chat-1",
+        "session deep-link agents URL mismatch"
+    )
 }
 
 runTest("RecorderBridgeServer handles POST /mail/notify with token auth") {
@@ -723,6 +739,229 @@ runTest("RecorderBridgeServer handles POST /mail/notify with token auth") {
     check(capturedKind == "new_mail", "expected kind == new_mail, got \(capturedKind)")
     check(capturedUnread == 4, "expected unreadCount == 4, got \(capturedUnread)")
     check(capturedSubject == "ICML 审稿通知", "expected subject mismatch, got \(capturedSubject)")
+}
+
+runTest("DockDropParser parses Antigravity @[path:L72-L86] links, file URLs, IDE URIs, and merges line ranges") {
+    let existingPaths: Set<String> = [
+        "/Users/tanji/Documents/Document/Work/Research/Library/code/mac-clipper/Sources/QuickClipCore/ClipboardSnapshot.swift",
+        "/Users/tanji/Documents/My Paper.pdf",
+        "/Users/tanji/notes/demo.md",
+    ]
+    let exists: (String) -> Bool = { existingPaths.contains($0) }
+
+    // 1. Exact Antigravity link format with line range
+    let agLink = "@[/Users/tanji/Documents/Document/Work/Research/Library/code/mac-clipper/Sources/QuickClipCore/ClipboardSnapshot.swift:L72-L86]"
+    let agRes = DockDropParser.parse(fileURLs: [], text: agLink, homeDirectory: "/Users/tanji", fileExists: exists)
+    if case .files(let refs) = agRes {
+        check(refs.count == 1, "expected 1 Antigravity file ref")
+        check(refs[0].path == "/Users/tanji/Documents/Document/Work/Research/Library/code/mac-clipper/Sources/QuickClipCore/ClipboardSnapshot.swift", "path mismatch")
+        check(refs[0].lineStart == 72 && refs[0].lineEnd == 86, "expected L72-L86, got \(String(describing: refs[0].lineStart))-\(String(describing: refs[0].lineEnd))")
+        check(refs[0].shortLabel == "ClipboardSnapshot.swift (L72-L86)", "shortLabel mismatch: \(refs[0].shortLabel)")
+        check(DockDropParser.previewSummary(for: agRes) == "松手剪藏：ClipboardSnapshot.swift (L72-L86)", "preview summary mismatch")
+    } else {
+        check(false, "expected .files for Antigravity link, got \(agRes)")
+    }
+
+    // 2. Merges line range from Antigravity text when pasteboard ALSO carries a bare fileURL
+    let bareURL = URL(fileURLWithPath: "/Users/tanji/Documents/Document/Work/Research/Library/code/mac-clipper/Sources/QuickClipCore/ClipboardSnapshot.swift")
+    let merged = DockDropParser.parse(fileURLs: [bareURL], text: agLink, homeDirectory: "/Users/tanji", fileExists: exists)
+    if case .files(let refs) = merged {
+        check(refs.count == 1 && refs[0].lineStart == 72 && refs[0].lineEnd == 86, "merged fileURL must retain line range")
+    } else {
+        check(false, "expected merged .files")
+    }
+
+    // 3. Markdown file:// link with percent-encoded space & HTML link chip
+    let mdLink = "[My Paper.pdf](file:///Users/tanji/Documents/My%20Paper.pdf)"
+    let mdRes = DockDropParser.parse(fileURLs: [], text: mdLink, homeDirectory: "/Users/tanji", fileExists: exists)
+    if case .files(let refs) = mdRes {
+        check(refs.count == 1 && refs[0].path == "/Users/tanji/Documents/My Paper.pdf", "Markdown file:// decode failed")
+    } else {
+        check(false, "expected .files for Markdown link")
+    }
+
+    let htmlChip = DockDropParser.parse(
+        fileURLs: [],
+        html: "<a href=\"file:///Users/tanji/notes/demo.md#L10-L20\">demo.md</a>",
+        text: "demo.md",
+        homeDirectory: "/Users/tanji",
+        fileExists: exists
+    )
+    if case .files(let refs) = htmlChip {
+        check(refs.count == 1 && refs[0].path == "/Users/tanji/notes/demo.md" && refs[0].lineStart == 10 && refs[0].lineEnd == 20, "HTML link chip failed")
+    } else {
+        check(false, "expected .files for HTML link chip")
+    }
+
+    // 4. IDE URI + tilde path + multiple refs
+    let multi = """
+    antigravity://file/Users/tanji/notes/demo.md:5-12
+    ~/Documents/My\\ Paper.pdf
+    """
+    let multiRes = DockDropParser.parse(fileURLs: [], text: multi, homeDirectory: "/Users/tanji", fileExists: exists)
+    if case .files(let refs) = multiRes {
+        check(refs.count == 2, "expected 2 refs, got \(refs.count)")
+        check(refs[0].lineStart == 5 && refs[0].lineEnd == 12, "IDE URI line range mismatch")
+        check(refs[1].path == "/Users/tanji/Documents/My Paper.pdf", "tilde + shell unescape mismatch")
+    } else {
+        check(false, "expected .files for multi-line refs")
+    }
+
+    // 5. Ordinary prose mentioning a path must remain .text (never discard prose)
+    let prose = "请参考 /Users/tanji/notes/demo.md 里的第二章，对比实验结果后再决定。"
+    let proseRes = DockDropParser.parse(fileURLs: [], text: prose, homeDirectory: "/Users/tanji", fileExists: exists)
+    if case .text(_, let txt, _) = proseRes {
+        check(txt == prose, "prose should pass through intact")
+    } else {
+        check(false, "expected .text for prose, got \(proseRes)")
+    }
+
+    // 6. Non-existent explicit Antigravity reference surfaces .missingFiles
+    let missing = DockDropParser.parse(fileURLs: [], text: "@[/Users/tanji/does-not-exist.swift:L1-L5]", homeDirectory: "/Users/tanji", fileExists: exists)
+    if case .missingFiles(let paths) = missing {
+        check(paths == ["/Users/tanji/does-not-exist.swift"], "expected missing file path")
+    } else {
+        check(false, "expected .missingFiles, got \(missing)")
+    }
+}
+
+runTest("CapturedClipPayload offline queue round-trips fileRefs safely") {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("quickclip-fileref-queue-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let cfg = ClipperConfig(workspaceCheckout: tempDir.path, libraryRoot: tempDir.path, port: 3098)
+    let client = DshClient(config: cfg)
+    let ref = DroppedFileRef(path: "/tmp/demo.swift", lineStart: 72, lineEnd: 86, rawRef: "@[/tmp/demo.swift:L72-L86]")
+    let payload = CapturedClipPayload(text: ref.shortLabel, appName: "悬浮窗拖入", fileRefs: [ref])
+    try client.enqueueOffline(payload)
+    let readBack = client.readOfflineQueue()
+    check(readBack.count == 1, "expected 1 queued fileRef payload")
+    check(readBack[0].fileRefs == [ref], "fileRefs round-trip mismatch")
+}
+
+runTest("DshClient.markMailThreadRead posts thread.markRead and decodes updated badge summary") {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("quickclip-mail-markread-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let serverScript = """
+    import { createServer } from 'node:http'
+    const token = 'MAIL_TOK_99'
+    const cookieVal = 'dsh_owner=MAIL_COOKIE_99'
+    const server = createServer(async (req, res) => {
+      const url = new URL(req.url, 'http://127.0.0.1')
+      if (req.method === 'GET' && url.pathname === '/' && url.searchParams.get('token') === token) {
+        res.writeHead(303, { Location: './', 'Set-Cookie': cookieVal + '; Path=/; HttpOnly' })
+        res.end()
+        return
+      }
+      if (req.headers.cookie !== cookieVal) {
+        res.writeHead(401)
+        res.end('unauthorized')
+        return
+      }
+      if (req.method === 'POST' && url.pathname === '/api/mail.rpc') {
+        const chunks = []
+        for await (const c of req) chunks.push(c)
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        if (body.op === 'thread.markRead' && body.threadId === 'thr_spam_1' && body.messageId === 'msg_spam_1') {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({
+            ok: true,
+            updated: 1,
+            remotePending: true,
+            badge: {
+              inboxUnread: 1,
+              unreadTotal: 1,
+              latestUnread: {
+                messageId: 'msg_next_2',
+                threadId: 'thr_next_2',
+                accountId: 'acc_1',
+                accountName: 'Gmail',
+                accountEmail: 'me@gmail.com',
+                accountColor: '#2563eb',
+                subject: '下一封未读邮件',
+                fromName: 'Alice',
+                fromAddress: 'alice@example.com',
+                snippet: '这是第二封未读邮件的简介预览',
+                sentAt: 1765180000000
+              },
+              focusSeq: 0,
+              focusThreadId: ''
+            }
+          }))
+          return
+        }
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'unexpected mail rpc payload' }))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    server.listen(0, '127.0.0.1', () => {
+      console.log('PORT:' + server.address().port)
+    })
+    """
+    let scriptURL = tempDir.appendingPathComponent("mock-mail-rpc.mjs")
+    try serverScript.write(to: scriptURL, atomically: true, encoding: .utf8)
+
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+    proc.arguments = ["node", scriptURL.path]
+    let outPipe = Pipe()
+    proc.standardOutput = outPipe
+    proc.standardError = Pipe()
+    try proc.run()
+    defer {
+        if proc.isRunning { proc.terminate() }
+    }
+
+    var port = 0
+    let deadline = Date().addingTimeInterval(5)
+    var buf = Data()
+    while Date() < deadline {
+        let chunk = outPipe.fileHandleForReading.availableData
+        if !chunk.isEmpty {
+            buf.append(chunk)
+            if let text = String(data: buf, encoding: .utf8),
+               let range = text.range(of: "PORT:") {
+                let tail = text[range.upperBound...].split(separator: "\n").first ?? ""
+                if let p = Int(tail.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                    port = p
+                    break
+                }
+            }
+        }
+    }
+    check(port > 0, "mock mail rpc server failed to start")
+
+    let cfg = ClipperConfig(workspaceCheckout: tempDir.path, libraryRoot: tempDir.path, port: port, autoStartWorkspace: false)
+    try FileManager.default.createDirectory(at: cfg.runtimeDirectory, withIntermediateDirectories: true)
+    try "dsh web: http://127.0.0.1:\(port)/?token=MAIL_TOK_99\n".write(to: cfg.webLogURL, atomically: true, encoding: .utf8)
+    let client = DshClient(config: cfg)
+
+    let sema = DispatchSemaphore(value: 0)
+    var markRes: MailMarkReadResponse?
+    var markErr: Error?
+    Task {
+        do {
+            markRes = try await client.markMailThreadRead(threadId: "thr_spam_1", messageId: "msg_spam_1")
+        } catch {
+            markErr = error
+        }
+        sema.signal()
+    }
+    check(sema.wait(timeout: .now() + 6) == .success, "markMailThreadRead timed out")
+    check(markErr == nil, "markMailThreadRead failed: \(String(describing: markErr))")
+    check(markRes?.ok == true && markRes?.updated == 1 && markRes?.remotePending == true, "unexpected markRead response")
+    check(markRes?.badge.inboxUnread == 1, "expected 1 remaining unread")
+    check(markRes?.badge.latestUnread?.threadId == "thr_next_2", "expected next unread thread thr_next_2")
+    check(markRes?.badge.latestUnread?.snippet == "这是第二封未读邮件的简介预览", "expected next unread snippet")
+    check(markRes?.badge.latestUnread?.displaySender == "Alice", "displaySender mismatch")
 }
 
 print("Swift QuickClipCore tests: \(passed) passed, \(failed) failed")

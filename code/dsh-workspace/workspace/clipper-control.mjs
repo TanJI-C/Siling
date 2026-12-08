@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process'
-import { access, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { access, mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
@@ -66,6 +66,71 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms))
 }
 
+async function collectSwiftRelPaths(rootDir, relPrefix = '') {
+  const fullDir = relPrefix ? join(rootDir, relPrefix) : rootDir
+  let entries
+  try {
+    entries = await readdir(fullDir, { withFileTypes: true })
+  } catch {
+    return []
+  }
+  const out = []
+  for (const entry of entries) {
+    const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name
+    if (entry.isDirectory()) {
+      out.push(...(await collectSwiftRelPaths(rootDir, rel)))
+    } else if (entry.isFile() && entry.name.endsWith('.swift')) {
+      out.push(rel)
+    }
+  }
+  return out
+}
+
+export async function computeMacClipperSourceFingerprint(clipperDir) {
+  if (!clipperDir) return ''
+  const relFiles = []
+  if (await pathExists(join(clipperDir, 'build_app.sh'))) {
+    relFiles.push('build_app.sh')
+  }
+  relFiles.push(...(await collectSwiftRelPaths(clipperDir, 'Sources')))
+  if (relFiles.length === 0) return ''
+
+  relFiles.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+  const lines = []
+  for (const rel of relFiles) {
+    const content = await readFile(join(clipperDir, rel))
+    const fileHash = createHash('sha256').update(content).digest('hex')
+    lines.push(`${rel}\t${fileHash}\n`)
+  }
+  return createHash('sha256').update(lines.join(''), 'utf8').digest('hex')
+}
+
+export async function readBundleSourceFingerprint(appPath, execFileImpl = execFileAsync) {
+  if (!appPath) return ''
+  const plistPath = join(appPath, 'Contents/Info.plist')
+  let buf
+  try {
+    buf = await readFile(plistPath)
+  } catch {
+    return ''
+  }
+  if (buf.subarray(0, 6).toString('ascii') === 'bplist') {
+    try {
+      const { stdout = '' } = await execFileImpl(
+        '/usr/bin/plutil',
+        ['-extract', 'LibrarySourceFingerprint', 'raw', '-o', '-', plistPath],
+        { timeout: 3000 },
+      )
+      return String(stdout).trim()
+    } catch {
+      return ''
+    }
+  }
+  const xml = buf.toString('utf8')
+  const match = xml.match(/<key>LibrarySourceFingerprint<\/key>\s*<string>([^<]*)<\/string>/)
+  return match ? match[1].trim() : ''
+}
+
 export function sanitizeClipperPatch(raw = {}) {
   const src = raw && typeof raw === 'object' ? raw : {}
   const out = {}
@@ -89,7 +154,7 @@ export function sanitizeClipperPatch(raw = {}) {
 export class DesktopAssistantController {
   constructor(libraryRoot, options = {}) {
     this.libraryRoot = resolve(libraryRoot)
-    const defaultCheckout = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
+    const defaultCheckout = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
     this.checkoutRoot = resolve(options.checkoutRoot || defaultCheckout)
     this.platform = options.platform || process.platform
     this.homeDir = resolve(options.homeDir || homedir())
@@ -109,7 +174,33 @@ export class DesktopAssistantController {
     return this.checkoutRoot !== this.libraryRoot
   }
 
-  async findAppBundle() {
+  normalizeWorkspaceCheckout(rawCheckout) {
+    if (!rawCheckout || typeof rawCheckout !== 'string') return this.checkoutRoot
+    const normalized = resolve(rawCheckout)
+    // Self-heal legacy bug where defaultCheckout resolved to <libraryRoot>/code instead of <libraryRoot>.
+    if (normalized === join(this.libraryRoot, 'code')) {
+      return this.checkoutRoot
+    }
+    return rawCheckout
+  }
+
+  async findClipperDir() {
+    const candidates = [
+      join(this.checkoutRoot, 'code/mac-clipper'),
+      join(this.libraryRoot, 'code/mac-clipper'),
+    ]
+    for (const candidate of candidates) {
+      if (
+        (await pathExists(join(candidate, 'Sources'))) ||
+        (await pathExists(join(candidate, 'build_app.sh')))
+      ) {
+        return candidate
+      }
+    }
+    return ''
+  }
+
+  async findAppBundle(expectedFingerprint = '') {
     const candidates = this.isLinkedWorktree
       ? [
           join(this.checkoutRoot, 'code/mac-clipper/build/LibraryQuickClip.app'),
@@ -120,12 +211,20 @@ export class DesktopAssistantController {
           join(this.homeDir, 'Applications/LibraryQuickClip.app'),
           join(this.checkoutRoot, 'code/mac-clipper/build/LibraryQuickClip.app'),
         ]
+    const existing = []
     for (const candidate of candidates) {
       if (await pathExists(join(candidate, 'Contents/MacOS/LibraryQuickClip'))) {
-        return candidate
+        existing.push(candidate)
       }
     }
-    return ''
+    if (existing.length === 0) return ''
+    if (expectedFingerprint && existing.length > 1) {
+      for (const candidate of existing) {
+        const fp = await readBundleSourceFingerprint(candidate, this.execFileImpl)
+        if (fp && fp === expectedFingerprint) return candidate
+      }
+    }
+    return existing[0]
   }
 
   async findBuildScript() {
@@ -151,6 +250,7 @@ export class DesktopAssistantController {
     return {
       ...defaults,
       ...raw,
+      workspaceCheckout: this.normalizeWorkspaceCheckout(raw.workspaceCheckout),
       port: Number(raw.port) > 0 ? Number(raw.port) : defaults.port,
       openMode: raw.openMode === 'panel' ? 'panel' : 'web',
       showFloatingDock: typeof raw.showFloatingDock === 'boolean' ? raw.showFloatingDock : true,
@@ -172,7 +272,7 @@ export class DesktopAssistantController {
     const next = {
       ...current,
       ...clean,
-      workspaceCheckout: current.workspaceCheckout || this.checkoutRoot,
+      workspaceCheckout: this.normalizeWorkspaceCheckout(current.workspaceCheckout),
       libraryRoot: current.libraryRoot || this.libraryRoot,
       port: Number(current.port) > 0 ? Number(current.port) : this.dshPort,
     }
@@ -249,8 +349,10 @@ export class DesktopAssistantController {
 
   async status() {
     const supported = this.platform === 'darwin'
+    const clipperDir = supported ? await this.findClipperDir() : ''
+    const sourceFingerprint = clipperDir ? await computeMacClipperSourceFingerprint(clipperDir) : ''
     const [appPath, buildScriptPath, saved, bridge] = await Promise.all([
-      supported ? this.findAppBundle() : Promise.resolve(''),
+      supported ? this.findAppBundle(sourceFingerprint) : Promise.resolve(''),
       supported ? this.findBuildScript() : Promise.resolve(''),
       this.readSavedConfig(),
       supported
@@ -259,6 +361,22 @@ export class DesktopAssistantController {
     ])
 
     const live = bridge.live
+    const installedFingerprint = appPath ? await readBundleSourceFingerprint(appPath, this.execFileImpl) : ''
+    const runningFingerprint = typeof live?.sourceFingerprint === 'string' ? live.sourceFingerprint.trim() : ''
+    const installedOutdated = Boolean(sourceFingerprint && appPath && installedFingerprint !== sourceFingerprint)
+    const runningOutdated = Boolean(
+      bridge.running &&
+        (!bridge.supportsLiveControl || (sourceFingerprint && runningFingerprint !== sourceFingerprint)),
+    )
+    const needsRebuild = Boolean(runningOutdated || (!bridge.running && installedOutdated))
+    const outdatedReason =
+      bridge.running && !bridge.supportsLiveControl
+        ? 'legacy_bridge'
+        : runningOutdated
+          ? 'running_outdated'
+          : installedOutdated
+            ? 'installed_outdated'
+            : ''
     const config = {
       showFloatingDock:
         bridge.supportsLiveControl && typeof live?.showFloatingDock === 'boolean'
@@ -298,7 +416,13 @@ export class DesktopAssistantController {
       canBuild: Boolean(buildScriptPath),
       running: bridge.running,
       supportsLiveControl: bridge.supportsLiveControl,
-      needsRebuild: bridge.running && !bridge.supportsLiveControl,
+      needsRebuild,
+      installedOutdated,
+      runningOutdated,
+      outdatedReason,
+      sourceFingerprint,
+      installedFingerprint,
+      runningFingerprint,
       pid: bridge.running ? Number(live?.pid || bridge.info?.pid || 0) || null : null,
       bundlePath: live?.bundlePath || appPath || '',
       port: Number(live?.port || saved.port || this.dshPort),
@@ -347,10 +471,12 @@ export class DesktopAssistantController {
       return this.status()
     }
 
-    let appPath = await this.findAppBundle()
+    const clipperDir = await this.findClipperDir()
+    const sourceFingerprint = clipperDir ? await computeMacClipperSourceFingerprint(clipperDir) : ''
+    let appPath = await this.findAppBundle(sourceFingerprint)
     if (!appPath && options.buildIfMissing) {
       await this.build({ restart: false })
-      appPath = await this.findAppBundle()
+      appPath = await this.findAppBundle(sourceFingerprint)
     }
     if (!appPath) {
       throw new Error('尚未检测到已构建的 LibraryQuickClip.app，请先点击「一键构建并启动」')
@@ -513,7 +639,8 @@ export class DesktopAssistantController {
     }
 
     if (!this.buildPromise) {
-      this.buildPromise = this.execFileImpl('/bin/bash', [buildScript], {
+      const buildArgs = this.isLinkedWorktree ? [buildScript, '--no-install'] : [buildScript]
+      this.buildPromise = this.execFileImpl('/bin/bash', buildArgs, {
         cwd: dirname(buildScript),
         timeout: 180_000,
         maxBuffer: 4 * 1024 * 1024,

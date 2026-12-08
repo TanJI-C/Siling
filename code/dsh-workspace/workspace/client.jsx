@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react'
 import { Markdown } from './markdown.jsx'
 import { ClipView } from './clip-view.jsx'
+import { QuickChatView } from './quick-chat-view.jsx'
 import { PersonalDesk } from './personal-view.jsx'
 import { ResearchDesk } from './research-desk.jsx'
 import { ReadingList } from './queue-view.jsx'
@@ -632,6 +633,15 @@ const isClipPopup = () => {
     return false
   }
 }
+const isQuickChatPopup = () => {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    return params.get('view') === 'quick-chat'
+  } catch {
+    return false
+  }
+}
+const isStandalonePopup = () => isClipPopup() || isQuickChatPopup()
 const isClipSectionRequest = () => {
   try {
     const params = new URLSearchParams(window.location.search)
@@ -664,10 +674,27 @@ const isLibraryWorkspaceRequest = () => {
     return false
   }
 }
+const getRequestedAgentSessionKey = () => {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('workspace') === 'agents' && params.get('session')) {
+      return params.get('session') || ''
+    }
+    const rawHash = String(window.location.hash || '').replace(/^#/, '')
+    if (rawHash.startsWith('workspace=agents&')) {
+      const hp = new URLSearchParams(rawHash)
+      return hp.get('session') || ''
+    }
+  } catch {
+    // ignore
+  }
+  return ''
+}
 const isAgentsWorkspaceRequest = () => {
   try {
     const params = new URLSearchParams(window.location.search)
-    return params.get('workspace') === 'agents' || window.location.hash === '#workspace=agents'
+    const h = String(window.location.hash || '')
+    return params.get('workspace') === 'agents' || h === '#workspace=agents' || h.startsWith('#workspace=agents&')
   } catch {
     return false
   }
@@ -716,7 +743,7 @@ export function apply(ctx) {
     }
   }
   const saveLastMode = (mode) => {
-    if (isClipPopup()) return
+    if (isStandalonePopup()) return
     try {
       localStorage.setItem(lastModeKey, mode)
     } catch {
@@ -728,7 +755,7 @@ export function apply(ctx) {
     else delete document.documentElement.dataset.libraryWorkspaceActive
   }
   const syncWorkspaceHash = (mode) => {
-    if (isClipPopup()) return
+    if (isStandalonePopup()) return
     try {
       const url = new URL(window.location.href)
       const curHash = url.hash || ''
@@ -777,7 +804,7 @@ export function apply(ctx) {
   const storedLastMode = readLastMode()
   const initialMode = isOrdinaryWorkspaceRequest()
     ? 'ordinary'
-    : isClipPopup() || isClipSectionRequest() || isMeetingSectionRequest() || isLibraryWorkspaceRequest()
+    : isStandalonePopup() || isClipSectionRequest() || isMeetingSectionRequest() || isLibraryWorkspaceRequest()
       ? 'library'
       : isPersonalWorkspaceRequest()
         ? 'personal'
@@ -867,6 +894,13 @@ export function apply(ctx) {
       workspace: workspace || getCurrentWorkspace(),
       tab,
     })
+  }
+
+  const requestedAgentSession = getRequestedAgentSessionKey()
+  if (requestedAgentSession) {
+    try {
+      sessionStorage.setItem('uaw.activeSession', requestedAgentSession)
+    } catch {}
   }
 
   const requestedMailThread = getRequestedMailThreadId()
@@ -964,10 +998,11 @@ export function apply(ctx) {
     })
     const onHashChange = () => {
       const current = ctx.layout.panelInfo.getSnapshot().activePanelId
-      if (isAgentsWorkspaceRequest() && current !== agentsPanel) {
-        openAgents()
+      const reqAgentSession = getRequestedAgentSessionKey()
+      if (isAgentsWorkspaceRequest() && (current !== agentsPanel || reqAgentSession)) {
+        openAgents({ sessionKey: reqAgentSession })
       } else if (isMailWorkspaceRequest() && current !== mailPanel) {
-        openMail()
+        openMail({ threadId: getRequestedMailThreadId() })
       } else if (isPersonalWorkspaceRequest() && (current !== panel || activeWorkspace !== 'personal')) {
         openPersonal(null)
       } else if (isLibraryWorkspaceRequest() && (current !== panel || activeWorkspace !== 'library')) {
@@ -975,7 +1010,7 @@ export function apply(ctx) {
       }
     }
     window.addEventListener('hashchange', onHashChange)
-    const prefetchTimer = isClipPopup()
+    const prefetchTimer = isStandalonePopup()
       ? null
       : setTimeout(() => {
           void prefetchUawBootstrap().catch(() => {})
@@ -1171,7 +1206,7 @@ export function apply(ctx) {
             if (sessionId) localStorage.setItem(modeKey(sessionId), 'chat')
             return
           }
-          if (isClipPopup() || isClipSectionRequest() || isMeetingSectionRequest()) {
+          if (isStandalonePopup() || isClipSectionRequest() || isMeetingSectionRequest()) {
             if (isClipSectionRequest()) sessionStorage.setItem('library.pendingSection', 'clip')
             else if (isMeetingSectionRequest()) sessionStorage.setItem('library.pendingSection', 'meeting')
             openDesk(sessionId, { restore: true })
@@ -1213,6 +1248,31 @@ export function apply(ctx) {
       },
     ),
   )
+  // Standalone Quick Chat popup (`?view=quick-chat`): mount directly in `shell.overlay`
+  // so it renders full-bleed immediately in fresh macOS WKWebViews even before any DSH
+  // workspace is selected, immune to DSH boot session/panel resets and topbar padding.
+  if (isQuickChatPopup()) {
+    ctx.slots.inject('shell.overlay', () =>
+      ctx.slots.register(
+        {
+          name: 'shell.overlay',
+          id: 'library-quick-chat-standalone',
+          order: 200,
+        },
+        function QuickChatStandaloneOverlay() {
+          useEffect(() => {
+            syncShellChrome(true)
+            return () => syncShellChrome(false)
+          }, [])
+          return (
+            <div className="lw-root qchat-popup-root" data-library-workspace data-quick-chat-popup="true">
+              <QuickChatView />
+            </div>
+          )
+        },
+      ),
+    )
+  }
   ctx.slots.inject('main', () =>
     ctx.slots.register(
       {
@@ -1242,6 +1302,9 @@ export function apply(ctx) {
           if (sessionId && ctx.sessions.list.getSnapshot().byId[sessionId]?.blank === false)
             localStorage.setItem(modeKey(sessionId), 'library')
           setLegacy(false)
+        }
+        if (isQuickChatPopup()) {
+          return null
         }
         if (isClipPopup()) {
           return (
@@ -1335,9 +1398,47 @@ export function apply(ctx) {
         )
         const isActive = activePanelId === agentsPanel
         const [everMounted, setEverMounted] = useState(isActive)
+        const seenAgentsFocusRef = useRef(null)
         useEffect(() => {
           if (isActive && !everMounted) setEverMounted(true)
         }, [isActive, everMounted])
+        useEffect(() => {
+          if (isStandalonePopup()) return undefined
+          let alive = true
+          const checkAgentsFocus = () => {
+            fetch('api/uaw.rpc', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ op: 'ui.focusStatus' }),
+            })
+              .then((r) => (r.ok ? r.json() : null))
+              .then((res) => {
+                if (!alive || !res || typeof res.focusSeq !== 'number') return
+                const prev = seenAgentsFocusRef.current
+                const isFreshBootTrigger =
+                  prev === null &&
+                  res.focusSeq > 0 &&
+                  typeof res.focusAt === 'number' &&
+                  Date.now() - res.focusAt < 15_000
+                if ((prev !== null && res.focusSeq > prev) || isFreshBootTrigger) {
+                  openAgents({ sessionKey: res.sessionKey || '' })
+                }
+                seenAgentsFocusRef.current = res.focusSeq
+              })
+              .catch(() => {})
+          }
+          const onVisibility = () => {
+            if (document.visibilityState === 'visible') checkAgentsFocus()
+          }
+          checkAgentsFocus()
+          window.addEventListener('focus', checkAgentsFocus)
+          document.addEventListener('visibilitychange', onVisibility)
+          return () => {
+            alive = false
+            window.removeEventListener('focus', checkAgentsFocus)
+            document.removeEventListener('visibilitychange', onVisibility)
+          }
+        }, [])
         if (!everMounted) return null
         return (
           <div
@@ -1400,6 +1501,7 @@ export function apply(ctx) {
         }, [isActive, everMounted])
         // Listen for desktop floating-dock "open mail" focus triggers without eagerly booting MailHub on cold start
         useEffect(() => {
+          if (isStandalonePopup()) return undefined
           let alive = true
           const onFocusWorkspace = (e) => {
             openMail({ threadId: e?.detail?.threadId || '' })
@@ -1426,12 +1528,17 @@ export function apply(ctx) {
               })
               .catch(() => {})
           }
+          const onVisibility = () => {
+            if (document.visibilityState === 'visible') checkMailFocus()
+          }
           window.addEventListener('mail:focus-workspace', onFocusWorkspace)
           window.addEventListener('focus', checkMailFocus)
+          document.addEventListener('visibilitychange', onVisibility)
           return () => {
             alive = false
             window.removeEventListener('mail:focus-workspace', onFocusWorkspace)
             window.removeEventListener('focus', checkMailFocus)
+            document.removeEventListener('visibilitychange', onVisibility)
           }
         }, [])
         if (!everMounted) return null

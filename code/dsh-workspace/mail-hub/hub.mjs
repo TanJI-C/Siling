@@ -232,12 +232,6 @@ export class MailHub {
       clearTimeout(this._bgSyncStartTimer)
       this._bgSyncStartTimer = null
     }
-    if (this._bgFlagTimer) {
-      clearTimeout(this._bgFlagTimer)
-      this._bgFlagTimer = null
-    }
-    this._bgFlagQueue.clear()
-    this._pendingLocalFlags.clear()
     this._maybeStartBackgroundWatchers()
   }
 
@@ -1426,9 +1420,23 @@ export class MailHub {
     }
   }
 
-  async _writeRemoteFlagBatch(account, folder, items = []) {
+  async _writeRemoteFlagBatch(account, folder, items = [], { retryOnFailure = false } = {}) {
     const warnings = []
     if (!items.length) return warnings
+    const retryItems = []
+    const retryUids = new Set()
+    const maybeScheduleRetry = (failedList, err) => {
+      if (!retryOnFailure || this.disposed) return
+      const info = classifyImapError(err)
+      if (!info.retryable) return
+      for (const it of failedList) {
+        const nextAttempt = (Number(it.retryAttempt) || 0) + 1
+        if (nextAttempt <= 3) {
+          retryItems.push({ ...it, retryAttempt: nextAttempt })
+          retryUids.add(it.uid)
+        }
+      }
+    }
     try {
       if (!this.disposed && account?.enabled && account.imap?.host && folder?.path) {
         // Group items sharing identical flag mutations so they coalesce into a single IMAP STORE batch.
@@ -1458,6 +1466,7 @@ export class MailHub {
               )
             } catch (err) {
               warnings.push(`远端批量状态写回失败 (${grp.items.length} 封): ${err?.message || err}`)
+              maybeScheduleRetry(grp.items, err)
             }
           } else if (typeof this.transport.setFlags === 'function') {
             for (const it of grp.items) {
@@ -1466,6 +1475,7 @@ export class MailHub {
                 await this.transport.setFlags(account, folder.path, it.uid, flags)
               } catch (err) {
                 warnings.push(`远端状态写回失败 (${it.subject}): ${err?.message || err}`)
+                maybeScheduleRetry([it], err)
               }
             }
           }
@@ -1473,16 +1483,24 @@ export class MailHub {
       }
     } finally {
       for (const it of items) {
+        if (retryUids.has(it.uid) && !this.disposed) continue
         this._clearPendingFlag(account?.id || it.accountId, folder?.id || it.folderId, it.uid, {
           isReadSeq: it.isReadSeq,
           isStarredSeq: it.isStarredSeq,
         })
       }
+      if (retryItems.length > 0 && !this.disposed) {
+        const maxAttempt = retryItems.reduce((m, it) => Math.max(m, Number(it.retryAttempt) || 1), 1)
+        const delayMs = Math.min(8000, 1500 * maxAttempt)
+        for (const it of retryItems) {
+          this._enqueueBackgroundFlagWriteback(account?.id || it.accountId, folder?.id || it.folderId, it, { delayMs })
+        }
+      }
     }
     return warnings
   }
 
-  _enqueueBackgroundFlagWriteback(accountId, folderId, item) {
+  _enqueueBackgroundFlagWriteback(accountId, folderId, item, { delayMs = 120 } = {}) {
     if (this.disposed) {
       this._clearPendingFlag(accountId, folderId, item.uid, item)
       return
@@ -1498,6 +1516,7 @@ export class MailHub {
       bucket.items.set(item.uid, {
         ...prev,
         subject: item.subject || prev.subject,
+        retryAttempt: item.retryAttempt ?? 0,
         ...(item.isRead !== undefined ? { isRead: item.isRead, isReadSeq: item.isReadSeq } : {}),
         ...(item.isStarred !== undefined ? { isStarred: item.isStarred, isStarredSeq: item.isStarredSeq } : {}),
       })
@@ -1508,7 +1527,7 @@ export class MailHub {
       this._bgFlagTimer = setTimeout(() => {
         this._bgFlagTimer = null
         void this.flushPendingFlagWritebacks().catch(() => {})
-      }, 120)
+      }, Math.max(20, Number(delayMs) || 120))
       this._bgFlagTimer.unref?.()
     }
   }
@@ -1534,7 +1553,7 @@ export class MailHub {
           }
           const account = this.store.getAccount(bucket.accountId)
           const folder = this.store.getFolder(bucket.folderId)
-          const w = await this._writeRemoteFlagBatch(account, folder, items)
+          const w = await this._writeRemoteFlagBatch(account, folder, items, { retryOnFailure: true })
           warnings.push(...w)
         }
         return warnings
@@ -1593,6 +1612,60 @@ export class MailHub {
     }
 
     return thread
+  }
+
+  /**
+   * Marks all unread messages in a thread (or a single fallback messageId) as read without
+   * loading/rendering full message bodies, and returns the updated unread badge snapshot.
+   */
+  async markThreadRead({ threadId = '', messageId = '', waitForRemote = false } = {}) {
+    const cleanThreadId = String(threadId || '').trim()
+    const cleanMessageId = String(messageId || '').trim()
+    const targetIds = []
+    let resolvedThreadId = cleanThreadId
+
+    if (cleanThreadId) {
+      const thread = this.store.getThread(cleanThreadId, { includeBody: false })
+      if (thread?.messages?.length) {
+        for (const msg of thread.messages) {
+          if (!msg.isRead) targetIds.push(msg.id)
+        }
+      }
+    }
+
+    if (targetIds.length === 0 && cleanMessageId) {
+      const msg = this.store.getMessage(cleanMessageId, { includeBody: false })
+      if (msg) {
+        if (!resolvedThreadId && msg.threadId) resolvedThreadId = msg.threadId
+        if (!msg.isRead) targetIds.push(msg.id)
+      }
+    }
+
+    if (targetIds.length === 0) {
+      return {
+        ok: true,
+        updated: 0,
+        threadId: resolvedThreadId,
+        messageIds: [],
+        warnings: [],
+        remotePending: false,
+        badge: this.getBadgeSummary(),
+      }
+    }
+
+    const res = await this.setMessagesFlags(targetIds, {
+      isRead: true,
+      waitForRemote: Boolean(waitForRemote),
+    })
+    return {
+      ok: true,
+      updated: res.updated,
+      threadId: resolvedThreadId,
+      messageIds: targetIds,
+      warnings: res.warnings || [],
+      remotePending: Boolean(res.remotePending),
+      badge: this.getBadgeSummary(),
+    }
   }
 
   async setMessagesFlags(messageIds = [], { isRead, isStarred, addLabel, removeLabel, waitForRemote = true } = {}) {

@@ -43,6 +43,34 @@ read_cdhash() {
   codesign -dvvv "$target" 2>&1 | awk -F= '/^CDHash=/{print $2; exit}' || true
 }
 
+compute_source_fingerprint() {
+  local root="$1"
+  local rel_list
+  rel_list="$(
+    cd "$root"
+    {
+      if [[ -f "build_app.sh" ]]; then
+        printf '%s\n' "build_app.sh"
+      fi
+      if [[ -d "Sources" ]]; then
+        find Sources -type f -name '*.swift' | sed 's|^\./||'
+      fi
+    } | LC_ALL=C sort
+  )"
+  if [[ -z "$rel_list" ]]; then
+    return 0
+  fi
+  (
+    cd "$root"
+    printf '%s\n' "$rel_list" | while IFS= read -r rel; do
+      [[ -n "$rel" ]] || continue
+      local h
+      h="$(shasum -a 256 "$rel" | awk '{print $1}')"
+      printf '%s\t%s\n' "$rel" "$h"
+    done | shasum -a 256 | awk '{print $1}'
+  )
+}
+
 echo "==> Preparing Swift compiler flags..."
 rm -rf "$OBJ_DIR"
 mkdir -p "$OBJ_DIR" "$MACOS_DIR"
@@ -85,6 +113,7 @@ CORE_SOURCES=(
   "$SCRIPT_DIR/Sources/QuickClipCore/Config.swift"
   "$SCRIPT_DIR/Sources/QuickClipCore/DoubleTapDetector.swift"
   "$SCRIPT_DIR/Sources/QuickClipCore/DockDragGestureTracker.swift"
+  "$SCRIPT_DIR/Sources/QuickClipCore/DockDropParser.swift"
   "$SCRIPT_DIR/Sources/QuickClipCore/SourceDetector.swift"
   "$SCRIPT_DIR/Sources/QuickClipCore/ClipboardSnapshot.swift"
   "$SCRIPT_DIR/Sources/QuickClipCore/DshClient.swift"
@@ -96,6 +125,7 @@ APP_SOURCES=(
   "$SCRIPT_DIR/Sources/QuickClipApp/HotKeyManager.swift"
   "$SCRIPT_DIR/Sources/QuickClipApp/ToastHUD.swift"
   "$SCRIPT_DIR/Sources/QuickClipApp/FloatingPanel.swift"
+  "$SCRIPT_DIR/Sources/QuickClipApp/QuickChatPanel.swift"
   "$SCRIPT_DIR/Sources/QuickClipApp/FloatingDock.swift"
   "$SCRIPT_DIR/Sources/QuickClipApp/AppDelegate.swift"
   "$SCRIPT_DIR/Sources/QuickClipApp/main.swift"
@@ -181,9 +211,13 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+SOURCE_FINGERPRINT="$(compute_source_fingerprint "$SCRIPT_DIR")"
 if command -v plutil >/dev/null 2>&1; then
   plutil -replace LibraryDefaultCheckout -string "$CHECKOUT_ROOT" "$CONTENTS_DIR/Info.plist"
   plutil -replace LibraryDefaultRoot -string "$LIBRARY_ROOT" "$CONTENTS_DIR/Info.plist"
+  if [[ -n "$SOURCE_FINGERPRINT" ]]; then
+    plutil -replace LibrarySourceFingerprint -string "$SOURCE_FINGERPRINT" "$CONTENTS_DIR/Info.plist"
+  fi
 fi
 
 SIGN_IDENTITY="${LIBRARY_CODESIGN_IDENTITY:-}"

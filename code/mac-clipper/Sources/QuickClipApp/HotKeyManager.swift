@@ -5,18 +5,20 @@ import Foundation
 import QuickClipCore
 
 enum HotKeyAction {
-    case clipSelection   // ⌥C（Option + C）：静默收集当前划词
-    case summonWorkbench // ⌥X（Option + X）或授权后 ⌘X×2：唤出 Web 工作台
-    case clipClipboard   // ⌥V（Option + V）：零权限直接收集当前剪贴板
+    case clipSelection           // ⌥C（Option + C）：静默收集当前划词
+    case summonWorkbench         // ⌥X（Option + X）或授权后 ⌘X×2：唤出 Web 工作台
+    case clipClipboard           // ⌥V（Option + V）：零权限直接收集当前剪贴板
+    case quickChatWithSelection  // ⌥S（Option + S）：唤出随心聊并附带当前划词
 }
 
-/// Global shortcut manager combining zero-permission Carbon hotkeys (`⌥C`, `⌥X`, `⌥V`)
+/// Global shortcut manager combining zero-permission Carbon hotkeys (`⌥C`, `⌥X`, `⌥V`, `⌥S`)
 /// with optional `⌘X × 2` double-tap detection when Accessibility permission is granted.
 final class HotKeyManager {
     private static let carbonSignature: OSType = 0x4C51434C // 'LQCL'
     private static let carbonOptionCID: UInt32 = 1
     private static let carbonOptionXID: UInt32 = 2
     private static let carbonOptionVID: UInt32 = 3
+    private static let carbonOptionSID: UInt32 = 4
 
     private let detector: DoubleTapDetector
     private let onAction: (HotKeyAction) -> Void
@@ -35,9 +37,9 @@ final class HotKeyManager {
 
     var statusDescription: String {
         if AXIsProcessTrusted() {
-            return isTapActive ? "完整模式（⌥C 收集 · ⌥X / ⌘X×2 唤出 · ⌥V 收剪贴板）" : "已授权（⌥C · ⌥X · ⌥V）"
+            return isTapActive ? "完整模式（⌥C 收集 · ⌥S 划词随心聊 · ⌥X / ⌘X×2 唤出 · ⌥V 收剪贴板）" : "已授权（⌥C · ⌥S · ⌥X · ⌥V）"
         }
-        return "部分受限（⌥X / ⌥V 零权限可用；⌥C 自动划词需辅助功能权限）"
+        return "部分受限（⌥S / ⌥X / ⌥V 零权限可用；⌥C / ⌥S 自动划词需辅助功能权限）"
     }
 
     init(
@@ -95,7 +97,7 @@ final class HotKeyManager {
         onStatusChange?(false, "已暂停")
     }
 
-    // MARK: - Zero-Permission Carbon Global HotKeys (⌥C / ⌥X / ⌥V)
+    // MARK: - Zero-Permission Carbon Global HotKeys (⌥C / ⌥X / ⌥V / ⌥S)
 
     private func installCarbonHandler() {
         var spec = EventTypeSpec(
@@ -127,6 +129,7 @@ final class HotKeyManager {
                 case HotKeyManager.carbonOptionCID: action = .clipSelection
                 case HotKeyManager.carbonOptionXID: action = .summonWorkbench
                 case HotKeyManager.carbonOptionVID: action = .clipClipboard
+                case HotKeyManager.carbonOptionSID: action = .quickChatWithSelection
                 default: action = nil
                 }
                 if let action {
@@ -151,6 +154,7 @@ final class HotKeyManager {
         registerCarbon(id: Self.carbonOptionCID, keyCode: UInt32(kVK_ANSI_C), modifiers: opt)
         registerCarbon(id: Self.carbonOptionXID, keyCode: UInt32(kVK_ANSI_X), modifiers: opt)
         registerCarbon(id: Self.carbonOptionVID, keyCode: UInt32(kVK_ANSI_V), modifiers: opt)
+        registerCarbon(id: Self.carbonOptionSID, keyCode: UInt32(kVK_ANSI_S), modifiers: opt)
     }
 
     private func registerCarbon(id: UInt32, keyCode: UInt32, modifiers: UInt32) {

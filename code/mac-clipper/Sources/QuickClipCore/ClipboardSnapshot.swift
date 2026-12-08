@@ -9,6 +9,7 @@ public struct CapturedClipPayload: Codable, Equatable, Sendable {
     public var windowTitle: String
     public var url: String
     public var capturedAt: String
+    public var fileRefs: [DroppedFileRef]?
 
     public init(
         html: String = "",
@@ -17,7 +18,8 @@ public struct CapturedClipPayload: Codable, Equatable, Sendable {
         bundleId: String = "",
         windowTitle: String = "",
         url: String = "",
-        capturedAt: String = ISO8601DateFormatter().string(from: Date())
+        capturedAt: String = ISO8601DateFormatter().string(from: Date()),
+        fileRefs: [DroppedFileRef]? = nil
     ) {
         self.html = html
         self.text = text
@@ -26,10 +28,29 @@ public struct CapturedClipPayload: Codable, Equatable, Sendable {
         self.windowTitle = windowTitle
         self.url = url
         self.capturedAt = capturedAt
+        self.fileRefs = fileRefs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case html, text, appName, bundleId, windowTitle, url, capturedAt, fileRefs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.html = try c.decodeIfPresent(String.self, forKey: .html) ?? ""
+        self.text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        self.appName = try c.decodeIfPresent(String.self, forKey: .appName) ?? ""
+        self.bundleId = try c.decodeIfPresent(String.self, forKey: .bundleId) ?? ""
+        self.windowTitle = try c.decodeIfPresent(String.self, forKey: .windowTitle) ?? ""
+        self.url = try c.decodeIfPresent(String.self, forKey: .url) ?? ""
+        self.capturedAt = try c.decodeIfPresent(String.self, forKey: .capturedAt) ?? ISO8601DateFormatter().string(from: Date())
+        self.fileRefs = try c.decodeIfPresent([DroppedFileRef].self, forKey: .fileRefs)
     }
 
     public var isEmpty: Bool {
-        html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        let hasFiles = !(fileRefs ?? []).isEmpty
+        return !hasFiles &&
+            html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }

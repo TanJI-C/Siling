@@ -512,6 +512,12 @@
   color: #d97706;
 }
 
+.acw-origin-tag.is-quick-chat,
+.uaw-origin-badge.is-quick-chat {
+  background: rgba(139, 92, 246, 0.16);
+  color: #8b5cf6;
+}
+
 .acw-origin-tag.is-default,
 .uaw-origin-badge.is-default {
   background: rgba(148, 163, 184, 0.18);

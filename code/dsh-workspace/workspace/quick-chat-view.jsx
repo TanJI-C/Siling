@@ -1,0 +1,788 @@
+/**
+ * QuickChatView — Lightweight standalone floating AI Q&A window (`?view=quick-chat`).
+ *
+ * Designed for the macOS floating dock (`LibraryQuickClip.app` → `QuickChatPanel`):
+ * - Entry A (Dock button): opens cleanly without attaching context.
+ * - Entry C (Global shortcut ⌥S): opens with the current text selection attached as a
+ *   removable context chip + two lightweight quick actions (`解释这段`, `翻译`).
+ * - Defaults to DSH built-in runtime (`dsh`), with compact runtime/model switching.
+ * - Persists conversations into `Agent 工作台` under a dedicated collapsible `随心聊` group
+ *   (`workspaceOrigin: { workspace: 'quick-chat', module: 'quick-chat', label: '随心聊' }`).
+ * - Reuses the latest `quick-chat` session by default, with 1-click `+ 新对话`,
+ *   `↗ 在 Agent 工作台继续`, copy Markdown, and `丢进随手剪藏`.
+ */
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { extractClipContent } from './clip-markdown.mjs'
+import { Markdown } from './markdown.jsx'
+import {
+  applyLiveEventToSession,
+  getCachedBootstrap,
+  prefetchUawBootstrap,
+  subscribeUawStream,
+  uawRpc,
+} from './uaw-api.mjs'
+import { UawComposer } from './uaw-composer.jsx'
+import {
+  ChevronDownIcon,
+  ChevronRightIcon,
+  CloseIcon,
+  ExternalLinkIcon,
+  PlusIcon,
+  RuntimeMark,
+  SparklesIcon,
+} from './uaw-icons.jsx'
+import { UawTimeline } from './uaw-timeline.jsx'
+import { readSharedDetailMode, subscribeSharedDetailMode } from '../agent-chat-window/contract.mjs'
+
+const QUICK_CHAT_ORIGIN = Object.freeze({
+  workspace: 'quick-chat',
+  module: 'quick-chat',
+  label: '随心聊',
+})
+
+const SELECTION_QUICK_ACTIONS = Object.freeze([
+  {
+    id: 'explain',
+    label: '解释这段',
+    prompt: '请用清晰简洁的中文解释上面这段内容的核心含义与关键点。',
+  },
+  {
+    id: 'translate',
+    label: '翻译',
+    prompt: '请将上面这段内容准确自然地翻译成中文（若原文已是中文则译为地道英文），保留关键专业术语。',
+  },
+])
+
+function makeQuickChatNativeId() {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return `library-quick-chat-${crypto.randomUUID()}`
+    }
+  } catch {}
+  return `library-quick-chat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+}
+
+function postNativeQuickChat(payload) {
+  try {
+    const handler = window.webkit?.messageHandlers?.quickChat
+    if (handler && typeof handler.postMessage === 'function') {
+      handler.postMessage(payload)
+      return true
+    }
+  } catch {}
+  return false
+}
+
+function formatQuotedSelectionPrompt(selectionText, instruction) {
+  const cleanSel = String(selectionText || '').trim()
+  const cleanAsk = String(instruction || '').trim()
+  if (!cleanSel) return cleanAsk
+  const quoted = cleanSel
+    .split(/\r?\n/)
+    .map((line) => (line.trim() ? `> ${line}` : '>'))
+    .join('\n')
+  return cleanAsk ? `${quoted}\n\n${cleanAsk}` : quoted
+}
+
+const MAX_SELECTION_CHARS = 120_000
+
+function extractQuickChatSelection(detail) {
+  if (!detail || typeof detail !== 'object') return null
+  const html = typeof detail.html === 'string' ? detail.html.slice(0, MAX_SELECTION_CHARS * 4) : ''
+  const text = typeof detail.text === 'string' ? detail.text.slice(0, MAX_SELECTION_CHARS) : ''
+  if (!html.trim() && !text.trim()) return null
+  const appName = String(detail.sourceApp || detail.appName || '').trim()
+  const bundleId = String(detail.bundleId || '').trim()
+  const windowTitle = String(detail.windowTitle || '').trim()
+  const extracted = extractClipContent({
+    html,
+    text,
+    appName,
+    bundleId,
+    windowTitle,
+  })
+  const markdown = String(extracted.markdown || '').trim().slice(0, MAX_SELECTION_CHARS)
+  if (!markdown) return null
+  return {
+    text: markdown,
+    plainText: String(extracted.plainText || markdown).trim(),
+    strategy: extracted.strategy || 'text',
+    features: Array.isArray(extracted.features) ? extracted.features : [],
+    sourceApp: appName,
+    windowTitle,
+  }
+}
+
+function clipPreviewLine(text, maxChars = 72) {
+  const oneLine = String(text || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (oneLine.length <= maxChars) return oneLine
+  return oneLine.slice(0, maxChars - 1) + '…'
+}
+
+export function QuickChatView() {
+  const cached = getCachedBootstrap()
+  const [providers, setProviders] = useState(() => cached?.providers || [])
+  const [defaultCwd, setDefaultCwd] = useState(() => cached?.defaultCwd || '')
+  const [pendingRequests, setPendingRequests] = useState(() => cached?.pendingRequests || [])
+  const [providerId, setProviderId] = useState('dsh')
+  const [sessionKey, setSessionKey] = useState('')
+  const [session, setSession] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const [draft, setDraft] = useState('')
+  const [config, setConfig] = useState(null)
+  const [configProviderId, setConfigProviderId] = useState('')
+  const [selectedModel, setSelectedModel] = useState('')
+  const [selectedEffort, setSelectedEffort] = useState('')
+  const [selectedMode, setSelectedMode] = useState('')
+  const [selectedSandbox, setSelectedSandbox] = useState('')
+  const [detailMode, setDetailMode] = useState(() => readSharedDetailMode())
+
+  // Selection context (populated ONLY via Entry C shortcut ⌥S; cleared on Entry A dock open or after send)
+  const [selectionCtx, setSelectionCtx] = useState(null) // { text, sourceApp, windowTitle } | null
+  const [selectionExpanded, setSelectionExpanded] = useState(false)
+
+  const inputRef = useRef(null)
+  const activeKeyRef = useRef(sessionKey)
+  activeKeyRef.current = sessionKey
+  const sessionRef = useRef(session)
+  sessionRef.current = session
+  const noticeTimerRef = useRef(null)
+  const isNativeWebView = Boolean(
+    typeof window !== 'undefined' && window.webkit?.messageHandlers?.quickChat,
+  )
+
+  const showNotice = useCallback((msg, duration = 2200) => {
+    setNotice(msg)
+    clearTimeout(noticeTimerRef.current)
+    noticeTimerRef.current = setTimeout(() => setNotice(''), duration)
+  }, [])
+
+  useEffect(() => () => clearTimeout(noticeTimerRef.current), [])
+  useEffect(() => subscribeSharedDetailMode(setDetailMode), [])
+
+  const focusInput = useCallback(() => {
+    requestAnimationFrame(() => {
+      inputRef.current?.focus?.()
+    })
+  }, [])
+
+  const runnableProviders = useMemo(() => {
+    const filtered = (Array.isArray(providers) ? providers : []).filter(
+      (p) => p && !p.capabilities?.readOnly && p.id !== 'chatgpt-web',
+    )
+    // Keep DSH built-in first so Quick Chat's default runtime is immediately obvious
+    const sorted = [...filtered].sort((a, b) => {
+      if (a.id === 'dsh') return -1
+      if (b.id === 'dsh') return 1
+      return 0
+    })
+    return sorted.length ? sorted : [{ id: 'dsh', shortName: 'DSH', name: 'DSH 内置' }]
+  }, [providers])
+
+  const effectiveProviderId = session?.providerId || providerId || 'dsh'
+  const providerMeta = useMemo(
+    () =>
+      providers.find((p) => p.id === effectiveProviderId) ||
+      runnableProviders[0] ||
+      { id: 'dsh', shortName: 'DSH', name: 'DSH 内置' },
+    [providers, runnableProviders, effectiveProviderId],
+  )
+
+  const sessionPendingRequests = useMemo(() => {
+    const key = session?.sessionKey || sessionKey
+    if (!key) return []
+    return (Array.isArray(pendingRequests) ? pendingRequests : []).filter((r) => r.sessionKey === key)
+  }, [pendingRequests, session?.sessionKey, sessionKey])
+
+  const applyConfigSnapshot = useCallback((cfg, fallback = null, ownerProviderId = '') => {
+    if (!cfg) return
+    setConfig(cfg)
+    if (ownerProviderId) setConfigProviderId(ownerProviderId)
+    const cur = cfg.current || cfg
+    setSelectedModel(cur.model || fallback?.model || '')
+    setSelectedEffort(cur.effort || fallback?.effort || '')
+    setSelectedMode(cur.mode || fallback?.mode || '')
+    setSelectedSandbox(cur.sandbox || fallback?.sandbox || '')
+  }, [])
+
+  // Bootstrap UAW + resume latest Quick Chat session by default
+  useEffect(() => {
+    let alive = true
+    const boot = async () => {
+      try {
+        const data = await prefetchUawBootstrap({ force: false })
+        if (!alive || !data) return
+        setProviders(Array.isArray(data.providers) ? data.providers : [])
+        setDefaultCwd(data.defaultCwd || '')
+        setPendingRequests(Array.isArray(data.pendingRequests) ? data.pendingRequests : [])
+        const quickSessions = (Array.isArray(data.sessions) ? data.sessions : [])
+          .filter((s) => s && !s.archivedNative && s.workspaceOrigin?.workspace === 'quick-chat')
+          .sort((a, b) => (Date.parse(b.updatedAt || b.createdAt || 0) || 0) - (Date.parse(a.updatedAt || a.createdAt || 0) || 0))
+        if (quickSessions.length > 0 && !activeKeyRef.current) {
+          const latest = quickSessions[0]
+          setSessionKey(latest.sessionKey)
+          if (latest.providerId) setProviderId(latest.providerId)
+        } else {
+          setLoading(false)
+        }
+      } catch (err) {
+        if (alive) {
+          setError(err?.message || '无法连接 Agent 服务')
+          setLoading(false)
+        }
+      }
+    }
+    void boot()
+    return () => {
+      alive = false
+    }
+  }, [])
+
+  // Load selected Quick Chat session detail
+  useEffect(() => {
+    let alive = true
+    if (!sessionKey) {
+      setSession(null)
+      setLoading(false)
+      return undefined
+    }
+    if (sessionRef.current?.sessionKey === sessionKey) {
+      setLoading(false)
+      return undefined
+    }
+    setLoading(true)
+    setError('')
+    uawRpc('sessions.load', { sessionKey, cwd: defaultCwd || undefined, optional: true })
+      .then((detail) => {
+        if (!alive) return
+        if (!detail || detail.exists === false) {
+          setSession(null)
+          return
+        }
+        setSession(detail)
+        if (detail.providerId) setProviderId(detail.providerId)
+        if (detail.config) {
+          applyConfigSnapshot(detail.config, detail, detail.providerId || effectiveProviderId)
+        }
+      })
+      .catch((err) => {
+        if (!alive) return
+        setError(err?.message || '加载随心聊会话失败')
+      })
+      .finally(() => {
+        if (alive) setLoading(false)
+      })
+    return () => {
+      alive = false
+    }
+  }, [sessionKey, defaultCwd, applyConfigSnapshot])
+
+  // Load runtime model/effort/permission config
+  const providerStatusState = providerMeta?.status?.state || ''
+  useEffect(() => {
+    if (!effectiveProviderId) return undefined
+    let alive = true
+    if (configProviderId && configProviderId !== effectiveProviderId) {
+      setConfig(null)
+      setSelectedModel('')
+      setSelectedEffort('')
+    }
+    uawRpc('config.get', {
+      providerId: effectiveProviderId,
+      targetId: 'local',
+      sessionKey: session?.sessionKey || null,
+    })
+      .then((cfg) => {
+        if (!alive || !cfg) return
+        applyConfigSnapshot(cfg, null, effectiveProviderId)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [effectiveProviderId, session?.sessionKey, providerStatusState, applyConfigSnapshot])
+
+  // Subscribe to UAW real-time SSE stream
+  useEffect(() => {
+    return subscribeUawStream({
+      onEvent(ev) {
+        if (!ev) return
+        const { type, payload } = ev
+        const curKey = activeKeyRef.current || sessionRef.current?.sessionKey
+        if (type === 'session.event' && payload?.sessionKey && payload.sessionKey === curKey) {
+          setSession((prev) => {
+            if (!prev) {
+              const base = {
+                sessionKey: payload.sessionKey,
+                providerId: effectiveProviderId,
+                targetId: 'local',
+                cwd: defaultCwd,
+                status: 'running',
+                turns: [],
+                workspaceOrigin: QUICK_CHAT_ORIGIN,
+              }
+              return applyLiveEventToSession(base, payload.event)
+            }
+            return applyLiveEventToSession(prev, payload.event)
+          })
+          if (payload.event?.type === 'session.config' && payload.event.config) {
+            applyConfigSnapshot(payload.event.config)
+          }
+        } else if (type === 'provider.config' && payload?.config) {
+          if (
+            (curKey && payload.sessionKey === curKey) ||
+            (!payload.sessionKey && payload.providerId === effectiveProviderId)
+          ) {
+            applyConfigSnapshot(payload.config)
+          }
+        } else if (type === 'session.updated' && payload?.sessionKey === curKey && payload.patch) {
+          setSession((prev) => (prev ? { ...prev, ...payload.patch } : prev))
+        } else if (type === 'approval.requested' && payload?.request) {
+          setPendingRequests((prev) => [
+            ...prev.filter((r) => r.requestId !== payload.request.requestId),
+            payload.request,
+          ])
+        } else if (type === 'approval.resolved' && payload?.requestId) {
+          setPendingRequests((prev) => prev.filter((r) => r.requestId !== payload.requestId))
+        }
+      },
+    })
+  }, [effectiveProviderId, defaultCwd, applyConfigSnapshot])
+
+  // Handle native Swift context injection (Entry A = no context, Entry C = rich HTML + text via Quick Clip extractor)
+  const applyIncomingContext = useCallback(
+    (detail) => {
+      if (!detail || typeof detail !== 'object') return
+      const shouldAttach = Boolean(detail.attach)
+      const extracted = shouldAttach ? extractQuickChatSelection(detail) : null
+      if (extracted) {
+        setSelectionCtx(extracted)
+        setSelectionExpanded(false)
+      } else {
+        setSelectionCtx(null)
+        setSelectionExpanded(false)
+      }
+      focusInput()
+    },
+    [focusInput],
+  )
+
+  useEffect(() => {
+    window.__libraryQuickChatReady = true
+    if (window.__libraryPendingQuickChatContext) {
+      const pending = window.__libraryPendingQuickChatContext
+      window.__libraryPendingQuickChatContext = null
+      applyIncomingContext(pending)
+    }
+    const onContext = (e) => applyIncomingContext(e?.detail)
+    const onFocus = () => focusInput()
+    window.addEventListener('library:quick-chat-context', onContext)
+    window.addEventListener('library:quick-chat-focus', onFocus)
+    return () => {
+      window.removeEventListener('library:quick-chat-context', onContext)
+      window.removeEventListener('library:quick-chat-focus', onFocus)
+    }
+  }, [applyIncomingContext, focusInput])
+
+  const handleConfigPatch = useCallback(
+    async (patch) => {
+      if (patch.model !== undefined) setSelectedModel(patch.model)
+      if (patch.effort !== undefined) setSelectedEffort(patch.effort)
+      if (patch.mode !== undefined) setSelectedMode(patch.mode)
+      if (patch.sandbox !== undefined) setSelectedSandbox(patch.sandbox)
+      try {
+        const updated = await uawRpc('config.update', {
+          providerId: effectiveProviderId,
+          targetId: 'local',
+          sessionKey: sessionRef.current?.sessionKey || null,
+          patch,
+        })
+        if (updated) applyConfigSnapshot(updated)
+      } catch (err) {
+        setError(err?.message || '更新配置失败')
+      }
+    },
+    [effectiveProviderId, applyConfigSnapshot],
+  )
+
+  const handleNewSession = useCallback(() => {
+    setError('')
+    setSessionKey('')
+    setSession(null)
+    activeKeyRef.current = ''
+    sessionRef.current = null
+    setProviderId('dsh')
+    focusInput()
+  }, [focusInput])
+
+  const handleSwitchProvider = useCallback(
+    (nextId) => {
+      if (!nextId || nextId === effectiveProviderId) return
+      // Start a clean session on the newly picked runtime while keeping existing session intact
+      setError('')
+      setSessionKey('')
+      setSession(null)
+      activeKeyRef.current = ''
+      sessionRef.current = null
+      setProviderId(nextId)
+      focusInput()
+    },
+    [effectiveProviderId, focusInput],
+  )
+
+  const ensureSessionForSend = useCallback(async () => {
+    const existing = sessionRef.current
+    if (existing?.sessionKey) return existing
+    const targetProvider = providerId || 'dsh'
+    const created = await uawRpc('sessions.create', {
+      providerId: targetProvider,
+      targetId: 'local',
+      sessionId: targetProvider === 'dsh' ? makeQuickChatNativeId() : undefined,
+      cwd: defaultCwd || undefined,
+      model: selectedModel || undefined,
+      effort: selectedEffort || undefined,
+      mode: selectedMode || undefined,
+      sandbox: selectedSandbox || undefined,
+      workspaceOrigin: QUICK_CHAT_ORIGIN,
+    })
+    setSession(created)
+    setSessionKey(created.sessionKey)
+    activeKeyRef.current = created.sessionKey
+    sessionRef.current = created
+    return created
+  }, [providerId, defaultCwd, selectedModel, selectedEffort, selectedMode, selectedSandbox])
+
+  const sendMessage = useCallback(
+    async ({ text = '', attachments = [], references = [] } = {}) => {
+      const cleanAsk = String(text || '').trim()
+      const activeSel = selectionCtx?.text ? String(selectionCtx.text).trim() : ''
+      if (!cleanAsk && !activeSel && !attachments.length) return
+      const finalPrompt = activeSel ? formatQuotedSelectionPrompt(activeSel, cleanAsk) : cleanAsk
+      setError('')
+      try {
+        const active = await ensureSessionForSend()
+        // Clear pending selection immediately after attaching it to this turn so follow-ups stay clean
+        if (activeSel) {
+          setSelectionCtx(null)
+          setSelectionExpanded(false)
+        }
+        await uawRpc('turns.send', {
+          sessionKey: active.sessionKey,
+          text: finalPrompt,
+          attachments,
+          references,
+          model: selectedModel || undefined,
+          effort: selectedEffort || undefined,
+          mode: selectedMode || undefined,
+          sandbox: selectedSandbox || undefined,
+          workspaceOrigin: QUICK_CHAT_ORIGIN,
+        })
+      } catch (err) {
+        setError(err?.message || '发送失败')
+        throw err
+      }
+    },
+    [
+      selectionCtx,
+      ensureSessionForSend,
+      selectedModel,
+      selectedEffort,
+      selectedMode,
+      selectedSandbox,
+    ],
+  )
+
+  const handleQuickAction = useCallback(
+    (action) => {
+      if (!action?.prompt) return
+      void sendMessage({ text: action.prompt }).catch(() => {})
+    },
+    [sendMessage],
+  )
+
+  const handleSteer = useCallback(async ({ text = '', attachments = [], references = [] } = {}) => {
+    const key = sessionRef.current?.sessionKey || activeKeyRef.current
+    if (!key) return
+    await uawRpc('turns.steer', { sessionKey: key, text, attachments, references })
+  }, [])
+
+  const handleInterrupt = useCallback(async () => {
+    const key = sessionRef.current?.sessionKey || activeKeyRef.current
+    if (!key) return
+    await uawRpc('turns.interrupt', { sessionKey: key }).catch(() => {})
+  }, [])
+
+  const handleRespondApproval = useCallback(async (requestId, decision) => {
+    await uawRpc('approvals.respond', { requestId, decision })
+  }, [])
+
+  const handleRespondUserInput = useCallback(async (requestId, answers) => {
+    await uawRpc('userInput.respond', { requestId, answers })
+  }, [])
+
+  const handleOpenInAgentBase = useCallback(() => {
+    const key = sessionRef.current?.sessionKey || activeKeyRef.current || ''
+    if (postNativeQuickChat({ action: 'openInAgentBase', sessionKey: key })) {
+      return
+    }
+    const hash = key
+      ? `#workspace=agents&session=${encodeURIComponent(key)}`
+      : '#workspace=agents'
+    window.open(`/${hash}`, '_blank', 'noopener')
+  }, [])
+
+  const handleClipTurn = useCallback(
+    async ({ userText, assistantText }) => {
+      const answer = String(assistantText || '').trim()
+      if (!answer) return
+      const question = String(userText || '').trim()
+      const markdown = question ? `**提问**\n\n${question}\n\n**回答**\n\n${answer}` : answer
+      const title = sessionRef.current?.title && sessionRef.current.title !== '新会话'
+        ? `随心聊 · ${sessionRef.current.title}`
+        : '随心聊问答'
+      const res = await fetch('api/library.clip', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          session: 'quick-chat',
+          op: 'add',
+          text: markdown,
+          appName: '随心聊',
+          windowTitle: title,
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setError(data?.error || '收入随手剪藏失败')
+        throw new Error(data?.error || '收入随手剪藏失败')
+      }
+      if (typeof data.count === 'number') {
+        postNativeQuickChat({ action: 'clipUpdated', count: data.count })
+      }
+      showNotice(`✓ 已收入随手剪藏（当前 #${data.count ?? ''}）`)
+    },
+    [showNotice],
+  )
+
+  const displaySession = session || {
+    sessionKey: sessionKey || '',
+    providerId: effectiveProviderId,
+    title: '',
+    cwd: defaultCwd,
+    status: 'idle',
+    turns: [],
+    commands: config?.commands || [],
+    workspaceOrigin: QUICK_CHAT_ORIGIN,
+  }
+  const hasTurns = (displaySession.turns || []).length > 0 || (displaySession.inheritedTurns || []).length > 0
+  const hasSelection = Boolean(selectionCtx?.text)
+
+  return (
+    <div className="qchat-root" data-quick-chat="true" data-acw-provider={effectiveProviderId}>
+      {/* Compact Header */}
+      <header className="qchat-header">
+        <div className="qchat-header-left">
+          <span
+            className={'qchat-brand' + (isNativeWebView ? ' is-compact' : '')}
+            title="随心聊 · 对话自动归档到 Agent 工作台「随心聊」分组"
+          >
+            <SparklesIcon size={13} />
+            {!isNativeWebView && <span>随心聊</span>}
+          </span>
+          <div className="acw-runtime-pills qchat-runtime-pills" role="group" aria-label="切换运行时">
+            {runnableProviders.map((p) => {
+              const active = p.id === effectiveProviderId
+              const offline = p.status?.state === 'unavailable'
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  className={
+                    'acw-rt-pill' + (active ? ' is-active' : '') + (offline ? ' is-offline' : '')
+                  }
+                  data-qchat-runtime={p.id}
+                  title={`${p.name || p.id}${p.status?.message ? ` · ${p.status.message}` : ''}`}
+                  onClick={() => handleSwitchProvider(p.id)}
+                >
+                  <RuntimeMark providerId={p.id} size={11} />
+                  <span>{p.shortName || p.name || p.id}</span>
+                </button>
+              )
+            })}
+          </div>
+        </div>
+
+        <div className="qchat-header-actions">
+          <button
+            type="button"
+            className="qchat-head-btn is-primary"
+            data-qchat-action="new-session"
+            title="开启新对话（旧对话保留在 Agent 工作台「随心聊」分组）"
+            onClick={handleNewSession}
+          >
+            <PlusIcon size={12} />
+            <span>新对话</span>
+          </button>
+          <button
+            type="button"
+            className="qchat-head-btn"
+            data-qchat-action="open-agent-base"
+            title="在 Agent 工作台继续此对话"
+            onClick={handleOpenInAgentBase}
+          >
+            <ExternalLinkIcon size={12} />
+            <span>工作台</span>
+          </button>
+        </div>
+      </header>
+
+      {effectiveProviderId === 'dsh' &&
+        config &&
+        configProviderId === 'dsh' &&
+        (!config.models || config.models.length === 0) && (
+          <div className="acw-config-hint qchat-banner" role="note">
+            <span>DSH 尚未配置模型 / API Key，可在工作台设置中配置或切换上方其他运行时</span>
+          </div>
+        )}
+
+      {error && (
+        <div className="acw-error-banner qchat-banner" role="alert">
+          <span>{error}</span>
+          <button type="button" onClick={() => setError('')}>
+            <CloseIcon size={11} />
+          </button>
+        </div>
+      )}
+
+      {notice && (
+        <div className="qchat-notice" role="status">
+          {notice}
+        </div>
+      )}
+
+      {/* Timeline or clean compact welcome */}
+      <div className="qchat-body">
+        {loading && !session ? (
+          <div className="acw-loading">正在连接随心聊…</div>
+        ) : hasTurns ? (
+          <UawTimeline
+            compact
+            session={displaySession}
+            providerMeta={providerMeta}
+            detailMode={detailMode}
+            pendingRequests={sessionPendingRequests}
+            onOpenFile={() => handleOpenInAgentBase()}
+            onJumpSession={(key) => {
+              if (!postNativeQuickChat({ action: 'openInAgentBase', sessionKey: key })) {
+                window.open(`/#workspace=agents&session=${encodeURIComponent(key)}`, '_blank', 'noopener')
+              }
+            }}
+            onRespondApproval={handleRespondApproval}
+            onRespondUserInput={handleRespondUserInput}
+            onClipTurn={handleClipTurn}
+          />
+        ) : (
+          <div className="qchat-empty">
+            <div className="qchat-empty-icon">
+              <SparklesIcon size={22} />
+            </div>
+            <h3>随心聊</h3>
+            <p>
+              默认使用 <strong>{providerMeta?.name || 'DSH 内置'}</strong>，随时提问、边看边查；
+              <br />
+              划词后按 <code>⌥S</code> 可自动带入选中内容。
+            </p>
+          </div>
+        )}
+      </div>
+
+      {/* Selection context chip + lightweight quick actions (only shown when Entry C attached text) */}
+      <div className="qchat-composer-dock">
+        {hasSelection && (
+          <div className="qchat-selection-card" data-qchat-selection-card="">
+            <div className="qchat-selection-head">
+              <button
+                type="button"
+                className="qchat-selection-toggle"
+                onClick={() => setSelectionExpanded((v) => !v)}
+                aria-expanded={selectionExpanded}
+              >
+                {selectionExpanded ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
+                <span className="qchat-selection-badge">已选片段</span>
+                <span className="qchat-selection-count">{selectionCtx.text.length} 字</span>
+                {!selectionExpanded && (
+                  <span className="qchat-selection-preview">
+                    {clipPreviewLine(selectionCtx.plainText || selectionCtx.text)}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                className="qchat-selection-clear"
+                aria-label="移除已选片段"
+                title="移除已选片段"
+                onClick={() => {
+                  setSelectionCtx(null)
+                  setSelectionExpanded(false)
+                }}
+              >
+                <CloseIcon size={11} />
+              </button>
+            </div>
+            {selectionExpanded && (
+              <div className="qchat-selection-full" data-qchat-selection-full="">
+                <Markdown text={selectionCtx.text} />
+              </div>
+            )}
+            <div className="qchat-quick-actions" role="group" aria-label="划词快捷指令">
+              {SELECTION_QUICK_ACTIONS.map((act) => (
+                <button
+                  key={act.id}
+                  type="button"
+                  className="qchat-qa-pill"
+                  data-qchat-qa={act.id}
+                  onClick={() => handleQuickAction(act)}
+                >
+                  {act.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <UawComposer
+          variant="docked"
+          compact
+          inputRef={inputRef}
+          providerMeta={providerMeta}
+          session={displaySession}
+          config={config}
+          selectedModel={selectedModel}
+          selectedEffort={selectedEffort}
+          selectedMode={selectedMode}
+          selectedSandbox={selectedSandbox}
+          onSelectModel={(m) => void handleConfigPatch({ model: m })}
+          onSelectEffort={(ef) => void handleConfigPatch({ effort: ef })}
+          onSelectMode={(md) => void handleConfigPatch({ mode: md })}
+          onSelectSandbox={(sb) => void handleConfigPatch({ sandbox: sb })}
+          onPermissionChange={(patch) => void handleConfigPatch(patch)}
+          draftText={draft}
+          onDraftChange={setDraft}
+          onSend={sendMessage}
+          onSteer={handleSteer}
+          onInterrupt={handleInterrupt}
+          placeholder={
+            hasSelection
+              ? '针对上方选区输入问题，或直接点「解释这段 / 翻译」…'
+              : '随时问点什么…（Enter 发送，Esc 收起）'
+          }
+        />
+      </div>
+    </div>
+  )
+}

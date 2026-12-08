@@ -15,6 +15,7 @@ import { UawMarkdown } from './uaw-markdown.jsx'
 import { formatDuration, formatRelativeTime, formatTokens, stripAnsi } from './uaw-api.mjs'
 import { segmentTurnItems } from './uaw-timeline-groups.mjs'
 import {
+  ArchiveIcon,
   CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
@@ -88,6 +89,40 @@ function CopyActionButton({ text = '', label = '复制内容', className = '' })
       onClick={() => void handleCopy()}
     >
       {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
+    </button>
+  )
+}
+
+function ClipActionButton({ onClip, label = '丢进随手剪藏' }) {
+  const [state, setState] = useState('idle') // 'idle' | 'saving' | 'saved'
+  const timerRef = useRef(null)
+
+  useEffect(() => () => clearTimeout(timerRef.current), [])
+
+  const handleClick = async () => {
+    if (state === 'saving' || !onClip) return
+    setState('saving')
+    try {
+      await onClip()
+      setState('saved')
+      clearTimeout(timerRef.current)
+      timerRef.current = setTimeout(() => setState('idle'), 1800)
+    } catch {
+      setState('idle')
+    }
+  }
+
+  return (
+    <button
+      type="button"
+      className={'uaw-msg-act' + (state === 'saved' ? ' is-copied' : '')}
+      data-uaw-msg-action="clip"
+      disabled={state === 'saving'}
+      aria-label={state === 'saved' ? '已收入随手剪藏' : label}
+      title={state === 'saved' ? '已收入随手剪藏' : label}
+      onClick={() => void handleClick()}
+    >
+      {state === 'saved' ? <CheckIcon size={14} /> : <ArchiveIcon size={14} />}
     </button>
   )
 }
@@ -329,6 +364,7 @@ function AssistantMessageItem({
   onBranchTurn,
   onOpenHandoff,
   onOpenFile,
+  onClipTurn,
 }) {
   const hasText = Boolean(String(item.text || '').trim())
   const canBranch =
@@ -356,6 +392,21 @@ function AssistantMessageItem({
       {showActions && (
         <div className="uaw-msg-actions is-assistant" role="group" aria-label="Agent 回复操作">
           {hasText && <CopyActionButton text={item.text} label="复制回复内容" />}
+          {hasText && onClipTurn && !isInherited && (
+            <ClipActionButton
+              label="丢进随手剪藏"
+              onClip={() => {
+                const userItem = (turn?.items || []).find((it) => it?.type === 'user_message')
+                return onClipTurn({
+                  turn,
+                  turnIndex,
+                  item,
+                  userText: String(userItem?.text || '').trim(),
+                  assistantText: String(item.text || '').trim(),
+                })
+              }}
+            />
+          )}
           {canBranch && (
             <button
               type="button"
@@ -843,6 +894,7 @@ function renderSingleItem(item, ctx) {
     branchingTurnId,
     onBranchTurn,
     onOpenHandoff,
+    onClipTurn,
     session,
     providerMeta,
     turnFooterMeta,
@@ -888,6 +940,7 @@ function renderSingleItem(item, ctx) {
         onBranchTurn={onBranchTurn}
         onOpenHandoff={onOpenHandoff}
         onOpenFile={onOpenFile}
+        onClipTurn={onClipTurn}
       />
     )
   }
@@ -983,6 +1036,7 @@ export function UawTimeline({
   onEditResendTurn,
   onRespondApproval,
   onRespondUserInput,
+  onClipTurn,
 }) {
   const bottomRef = useRef(null)
   const containerRef = useRef(null)
@@ -1110,6 +1164,7 @@ export function UawTimeline({
               branchingTurnId,
               onBranchTurn: onBranchTurn ? triggerBranchTurn : null,
               onOpenHandoff,
+              onClipTurn,
               session,
               providerMeta,
               turnFooterMeta: seg.item.id === lastAssistantItemId ? turnFooterMeta : null,

@@ -28,6 +28,7 @@ import {
   encodeDshModelId,
   normalizeDshEventsToTurns,
 } from '../agent-plugins/dsh/index.mjs'
+import { buildProjectTree, QUICK_CHAT_KEY } from '../workspace/uaw-project-tree.mjs'
 
 function makeMockDshCtx() {
   const listeners = new Map()
@@ -341,12 +342,52 @@ test('workspaceOrigin normalization and deterministic legacy session ID inferenc
     module: 'mail-global',
     label: '邮件',
   })
+  assert.deepEqual(inferWorkspaceOrigin('library-quick-chat-12345678-abcd'), {
+    workspace: 'quick-chat',
+    module: 'quick-chat',
+    label: '随心聊',
+  })
   assert.equal(inferWorkspaceOrigin('random-session-id'), null)
 
   const custom = normalizeWorkspaceOrigin({ workspace: 'Personal', module: 'personal', entityTitle: '今日日程' })
   assert.equal(custom.workspace, 'personal')
   assert.equal(custom.label, '个人管家')
   assert.equal(custom.entityTitle, '今日日程')
+
+  const qcBadge = formatWorkspaceOriginBadge({ workspace: 'quick-chat', module: 'quick-chat' })
+  assert.equal(qcBadge.label, '随心聊')
+  assert.equal(qcBadge.tone, 'quick-chat')
+
+  // Quick Chat sessions must group into their dedicated collapsible `随心聊` bucket in Agent Base sidebar
+  const tree = buildProjectTree(
+    [
+      {
+        sessionKey: 'dsh:local:library-quick-chat-1',
+        providerId: 'dsh',
+        targetId: 'local',
+        cwd: '/repo/Library',
+        title: '随口问一个公式',
+        updatedAt: '2026-12-08T10:00:00.000Z',
+        workspaceOrigin: { workspace: 'quick-chat', module: 'quick-chat', label: '随心聊' },
+      },
+      {
+        sessionKey: 'dsh:local:proj-1',
+        providerId: 'dsh',
+        targetId: 'local',
+        cwd: '/repo/Library',
+        title: '主仓库开发',
+        updatedAt: '2026-12-08T09:00:00.000Z',
+      },
+    ],
+    { groupBy: 'workspace-tree' },
+  )
+  const qcBucket = tree.roots.find((g) => g.key === QUICK_CHAT_KEY)
+  const libBucket = tree.roots.find((g) => g.key === '/repo/Library')
+  assert.ok(qcBucket, 'Quick Chat sessions should be placed in dedicated QUICK_CHAT_KEY bucket')
+  assert.equal(qcBucket.label, '随心聊')
+  assert.equal(qcBucket.isQuickChat, true)
+  assert.equal(qcBucket.sessions.length, 1)
+  assert.equal(libBucket.sessions.length, 1, 'Quick Chat sessions must not clutter regular project directories')
 })
 
 test('DshProvider normalizes DSH events to UAW turns without duplicating streamed assistant messages', async () => {
