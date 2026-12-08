@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef } from 'react'
 import { flushSync } from 'react-dom'
+import { SilingMark } from './siling-brand.jsx'
 
 export function WorkspaceFrame({ className, children }) {
   return <div className="lw-frame"><div className={className}>{children}</div></div>
@@ -144,6 +145,9 @@ export function WorkspaceSwitcher({
       role="group"
       aria-label="切换工作区"
     >
+      <span className="siling-ws-brand" title="Siling（硅绫 / 司灵）" aria-hidden="true">
+        <SilingMark size={16} />
+      </span>
       {onAgents && (
         <button
           type="button"
