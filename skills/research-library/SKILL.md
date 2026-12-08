@@ -3,7 +3,7 @@ name: research-library
 description: "本地文献检索、原文定位、入库准备、证据核验、研究调研、阅读反馈、偏好审阅和安全清理。"
 ---
 
-# Silico
+# Siling
 
 遵循仓库 AGENTS.md。符号链接安装时先解析技能真实目录。按任务选择规范：
 - 论文导读、笔记、研究增量比较 → `paper-reading`。

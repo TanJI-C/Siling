@@ -595,10 +595,10 @@ async function readRootEnv(root) {
 async function callEnvOpenAi(root, userPrompt, signal, systemPrompt = META_SYSTEM_PROMPT) {
   const fileEnv = await readRootEnv(root)
   const pick = (name) => process.env[name] || fileEnv[name] || ''
-  const apiKey = pick('SILICO_LLM_API_KEY') || pick('OPENAI_API_KEY')
-  const model = pick('SILICO_LLM_MODEL')
+  const apiKey = pick('SILING_LLM_API_KEY') || pick('OPENAI_API_KEY')
+  const model = pick('SILING_LLM_MODEL')
   if (!apiKey || !model) return null
-  const baseUrl = (pick('SILICO_LLM_BASE_URL') || 'https://api.openai.com/v1').replace(/\/+$/, '')
+  const baseUrl = (pick('SILING_LLM_BASE_URL') || 'https://api.openai.com/v1').replace(/\/+$/, '')
   const url = baseUrl.endsWith('/chat/completions') ? baseUrl : baseUrl + '/chat/completions'
   const payload = {
     model,

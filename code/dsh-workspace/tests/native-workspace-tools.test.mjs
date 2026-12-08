@@ -217,12 +217,12 @@ test('Native Library tools + WorkspaceAdapter + Companion MCP cover Clip, Notes,
   const notes = registerJournal(ctx, papers, belongs, scope, {
     folder: '普通笔记',
     label: '普通笔记',
-    apiPath: '/api/silico.notes',
-    assetPath: '/api/silico.notes-asset',
-    sessionPrefix: 'silico-notes-',
-    contextName: 'silico:notes',
+    apiPath: '/api/siling.notes',
+    assetPath: '/api/siling.notes-asset',
+    sessionPrefix: 'siling-notes-',
+    contextName: 'siling:notes',
     contextOrder: 128,
-    toolName: 'silico_notes',
+    toolName: 'siling_notes',
     chatPromptId: 'notes.chat',
     metaPromptId: 'journal.metadata',
     prompts,
@@ -356,11 +356,11 @@ test('Native Library tools + WorkspaceAdapter + Companion MCP cover Clip, Notes,
   assert.equal(clip.store.activeBasket().proposal.mode, 'append')
 
   // ── 2. NOTES & JOURNAL: create new note directly + propose mode="edit" targeting view's chatSessionId ──
-  const notesChatId = 'silico-notes-' + randomUUID()
+  const notesChatId = 'siling-notes-' + randomUUID()
   const notesApi = async (op, body = {}) =>
     (
-      await routes['/api/silico.notes'].fetch(
-        new Request('http://local/api/silico.notes', {
+      await routes['/api/siling.notes'].fetch(
+        new Request('http://local/api/siling.notes', {
           method: 'POST',
           body: JSON.stringify({ session: 'browser', chat: notesChatId, op, ...body }),
         }),
@@ -448,7 +448,7 @@ test('Native Library tools + WorkspaceAdapter + Companion MCP cover Clip, Notes,
   assert.ok(qList.items.some((it) => it.title.includes('VLA World Model')))
 
   // Also test DSH library_reading_queue(add) from a catalog session (no local files needed)
-  const catalogAgent = { session: { id: 'silico-catalog-' + randomUUID(), cwd: root, deriveMessages: () => [] } }
+  const catalogAgent = { session: { id: 'siling-catalog-' + randomUUID(), cwd: root, deriveMessages: () => [] } }
   const dshQueueAdd = JSON.parse(
     await tools.library_reading_queue.execute(
       { action: 'add', title: 'Cross-Session Paper', url: 'https://arxiv.org/abs/2607.99999' },
@@ -593,8 +593,8 @@ test('Personal Manager log_checkin and Mail propose_personal_task work safely ac
   assert.equal(snap.proposals.filter((p) => p.status === 'pending').length, 1)
   assert.equal(snap.items.length, 0, 'untrusted email task must NEVER auto-commit without human confirmation')
 
-  // Also test silico_mail DSH tool exposes propose_personal_task
-  assert.ok(tools.silico_mail.parameters.properties.action.enum.includes('propose_personal_task'))
+  // Also test siling_mail DSH tool exposes propose_personal_task
+  assert.ok(tools.siling_mail.parameters.properties.action.enum.includes('propose_personal_task'))
 })
 
 test('Zero-config uaw-bridge MCP injection helpers, prompt hints, annotations, and Codex elicitation approval', async (t) => {

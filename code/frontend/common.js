@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const API_BASE = window.SILICO_API_BASE || "";
+  const API_BASE = window.SILING_API_BASE || "";
 
   class ApiError extends Error {
     constructor(message, status, details) {
@@ -163,7 +163,7 @@
     if (refresh) {
       refresh.addEventListener("click", () => {
         loadHealth();
-        window.dispatchEvent(new CustomEvent("silico:refresh"));
+        window.dispatchEvent(new CustomEvent("siling:refresh"));
       });
     }
     loadHealth();

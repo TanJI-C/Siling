@@ -220,13 +220,13 @@ const GLOBAL_NAV_TABS = [
   {
     id: 'general',
     label: '常规与外观',
-    subtitle: '配置 Silico 开机自启、桌面客户端启动行为、外观主题、字号、工作细节与隐藏目录',
+    subtitle: '配置 Siling 开机自启、桌面客户端启动行为、外观主题、字号、工作细节与隐藏目录',
     Icon: SlidersIcon,
   },
   {
     id: 'desktop',
-    label: 'Silico 桌面应用',
-    subtitle: '管理 Silico.app 原生主窗口、开机自启、桌面伙伴桌宠、悬浮栏录音与快捷键',
+    label: 'Siling 桌面应用',
+    subtitle: '管理 Siling.app 原生主窗口、开机自启、桌面伙伴桌宠、悬浮栏录音与快捷键',
     Icon: DesktopDockIcon,
   },
   {
@@ -658,7 +658,7 @@ export function UawSettingsModal({
         {/* Left Navigation Column */}
         <aside className="uaw-settings-nav" aria-label="设置分类">
           <div className="uaw-settings-nav-head">
-            <h3 className="uaw-settings-nav-title">Silico 设置</h3>
+            <h3 className="uaw-settings-nav-title">Siling 设置</h3>
             <span className="uaw-settings-nav-sub">当前 · {wsMeta.label}</span>
           </div>
 

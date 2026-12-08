@@ -431,7 +431,7 @@ export class PaperIndex {
   }
 }
 
-export const name = 'silico-paper-index'
+export const name = 'siling-paper-index'
 export async function apply(ctx, config) {
   const root = await realpath(resolve(config.root))
   ctx.provide('libraryPapers', new PaperIndex(root, config.api))

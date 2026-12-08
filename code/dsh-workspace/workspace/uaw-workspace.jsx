@@ -12,6 +12,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { WorkspaceSwitcher, WorkspaceSettingsButton, openWorkspaceSettings } from './workbench.jsx'
+import { SilingMark } from './siling-brand.jsx'
 import {
   applyLiveEventToSession,
   formatTokens,
@@ -67,13 +68,15 @@ import {
 
 const SIDEBAR_WIDTH_KEY = 'uaw.sidebar.width.v1'
 const INSPECTOR_WIDTH_KEY = 'uaw.inspector.width.v1'
+const INSPECTOR_TAB_KEY = 'uaw.inspector.tab.v1'
 const DETAIL_MODE_KEY = 'uaw.timeline.detailMode.v1'
 const DEFAULT_SIDEBAR_WIDTH = 272
 const MIN_SIDEBAR_WIDTH = 210
 const MAX_SIDEBAR_WIDTH = 460
-const DEFAULT_INSPECTOR_WIDTH = 380
-const MIN_INSPECTOR_WIDTH = 300
-const MAX_INSPECTOR_WIDTH = 680
+const DEFAULT_INSPECTOR_WIDTH = 400
+const EXPANDED_INSPECTOR_WIDTH = 580
+const MIN_INSPECTOR_WIDTH = 320
+const MAX_INSPECTOR_WIDTH = 720
 
 function readStoredNumber(key, fallback, min, max) {
   try {
@@ -178,7 +181,13 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   const [detailMode, setDetailMode] = useState(() => readStoredDetailMode())
 
   const [inspectorOpen, setInspectorOpen] = useState(false)
-  const [inspectorTab, setInspectorTab] = useState('git')
+  const [inspectorTab, setInspectorTab] = useState(() => {
+    try {
+      const saved = localStorage.getItem(INSPECTOR_TAB_KEY)
+      if (saved === 'git' || saved === 'files' || saved === 'terminal' || saved === 'artifacts') return saved
+    } catch {}
+    return 'git'
+  })
   const [inspectorWidth, setInspectorWidth] = useState(() =>
     readStoredNumber(INSPECTOR_WIDTH_KEY, DEFAULT_INSPECTOR_WIDTH, MIN_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH),
   )
@@ -799,10 +808,52 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     [sessions],
   )
 
+  const handleInspectorTabChange = useCallback((nextTab) => {
+    setInspectorTab(nextTab)
+    try { localStorage.setItem(INSPECTOR_TAB_KEY, nextTab) } catch {}
+  }, [])
+
+  const handleToggleInspectorExpand = useCallback(() => {
+    setInspectorWidth((cur) => {
+      const next = cur >= EXPANDED_INSPECTOR_WIDTH - 20 ? DEFAULT_INSPECTOR_WIDTH : EXPANDED_INSPECTOR_WIDTH
+      try { localStorage.setItem(INSPECTOR_WIDTH_KEY, String(next)) } catch {}
+      return next
+    })
+  }, [])
+
+  const handleInsertToComposer = useCallback(
+    (snippet) => {
+      const text = String(snippet || '')
+      if (!text) return
+      const joinSnippet = (prev) => {
+        const base = String(prev || '')
+        if (!base) return text
+        const needsNewline = text.includes('\n') || base.includes('\n')
+        const sep = needsNewline ? (base.endsWith('\n') ? '' : '\n') : base.endsWith(' ') ? '' : ' '
+        return `${base}${sep}${text}`
+      }
+      if (activeSessionKey && !isActiveReadOnly) {
+        setDrafts((prev) => ({
+          ...prev,
+          [activeSessionKey]: joinSnippet(prev[activeSessionKey] || ''),
+        }))
+      } else {
+        setLaunchPrompt((prev) => joinSnippet(prev))
+      }
+      requestAnimationFrame(() => {
+        const el = document.querySelector('.uaw-composer-input')
+        if (el && typeof el.focus === 'function') {
+          el.focus()
+        }
+      })
+    },
+    [activeSessionKey, isActiveReadOnly],
+  )
+
   const handleOpenFile = useCallback(
-    async ({ filePath, line = null, endLine = null }) => {
+    async ({ filePath, line = null, endLine = null, preferRender = false }) => {
       setInspectorOpen(true)
-      setInspectorTab('files')
+      handleInspectorTabChange('files')
       setFilePreviewLoading(true)
       setFilePreviewError('')
       try {
@@ -813,14 +864,14 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
           endLine,
           targetId: currentTargetId,
         })
-        setFilePreview(res)
+        setFilePreview(res ? { ...res, preferRender: Boolean(preferRender) } : null)
       } catch (err) {
         setFilePreviewError(err.message)
       } finally {
         setFilePreviewLoading(false)
       }
     },
-    [currentCwd, currentTargetId],
+    [currentCwd, currentTargetId, handleInspectorTabChange],
   )
 
   const handleLaunchNewSession = async (initialPayload = null) => {
@@ -1355,7 +1406,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
             type="button"
             className={'uaw-ghost-icon' + (inspectorOpen ? ' is-active' : '')}
             data-uaw-inspector-toggle
-            title={inspectorOpen ? '收起右侧检视器' : '打开 Git 变更、提交图与文件检视器'}
+            title={inspectorOpen ? '收起右侧检视器' : '打开右侧检视器（Git · 文件 · 终端 · 产出）'}
             aria-label="切换右侧检视器"
             aria-pressed={inspectorOpen}
             onClick={() => setInspectorOpen((v) => !v)}
@@ -1522,7 +1573,11 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
             <div className="uaw-hero">
               <div className="uaw-hero-inner">
                 <div className="uaw-hero-heading">
-                  <RuntimeMark providerId={launchProviderId} size={30} className="uaw-hero-mark" />
+                  {launchProviderId === 'dsh' ? (
+                    <SilingMark size={30} className="uaw-hero-mark is-siling" />
+                  ) : (
+                    <RuntimeMark providerId={launchProviderId} size={30} className="uaw-hero-mark" />
+                  )}
                   <h1 className="uaw-hero-title">{activeProviderMeta?.name || 'Unified Agent'}</h1>
                   <span className="uaw-hero-badge">{heroBadgeText}</span>
                 </div>
@@ -2039,9 +2094,15 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
             />
             <UawInspector
               width={inspectorWidth}
+              isExpandedWidth={inspectorWidth >= EXPANDED_INSPECTOR_WIDTH - 20}
+              onToggleExpandWidth={handleToggleInspectorExpand}
               tab={inspectorTab}
-              onTabChange={setInspectorTab}
+              onTabChange={handleInspectorTabChange}
               session={activeSession}
+              sessions={sessions}
+              parallelActiveSessions={parallelActiveSessions}
+              pendingRequests={pendingRequests}
+              items={items}
               cwd={currentCwd}
               targetId={currentTargetId}
               gitInfo={gitInfo}
@@ -2051,6 +2112,14 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               filePreviewLoading={filePreviewLoading}
               filePreviewError={filePreviewError}
               onOpenFile={handleOpenFile}
+              onInsertToComposer={handleInsertToComposer}
+              onSelectSession={(key) => void openSession(key)}
+              onCreateSubtopic={(parentSession) =>
+                setSubtopicModalState({
+                  parentSession: parentSession || null,
+                  bot: parentSession?.botId ? bots.find((b) => b.id === parentSession.botId) || null : null,
+                })
+              }
               onNewSessionInCwd={(cwd) => {
                 setActiveBotStudioId('')
                 launchCwdClearedRef.current = !cwd

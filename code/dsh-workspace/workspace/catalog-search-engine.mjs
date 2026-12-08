@@ -293,7 +293,7 @@ function buildGuidanceSuffix(customPrompt) {
   const raw = cleanText(customPrompt) || cleanText(getDefaultPromptText('catalog.search'))
   if (!raw) return ''
   // Keep relevance criteria from Prompt Management without letting legacy tool-flow text break direct JSON output.
-  const text = /silico_catalog_search/.test(raw) ? cleanText(getDefaultPromptText('catalog.search')) : raw
+  const text = /siling_catalog_search/.test(raw) ? cleanText(getDefaultPromptText('catalog.search')) : raw
   return `\n\n相关性准则（仅用于判断，输出仍遵循当前 JSON 协议，不调用工具）：\n${text.slice(0, 1200)}`
 }
 

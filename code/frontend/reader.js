@@ -162,7 +162,7 @@
     const empty = RL.$("#pdfEmpty");
     const status = RL.$("#pdfStatus");
     const externalUrl = links.pdf || (detail.paper && detail.paper.pdf_url);
-    const localUrl = `${window.SILICO_API_BASE || ""}/api/papers/${encodeURIComponent(state.paperId)}/pdf`;
+    const localUrl = `${window.SILING_API_BASE || ""}/api/papers/${encodeURIComponent(state.paperId)}/pdf`;
     const shouldTryLocal = Boolean(processing.downloaded || processing.pdf_path || processing.path);
     const source = shouldTryLocal ? localUrl : RL.safeUrl(externalUrl);
     if (!source || source === "#") {
@@ -435,7 +435,7 @@
     document.addEventListener("selectionchange", () => {
       if (window.getSelection() && window.getSelection().toString().trim()) window.setTimeout(updateSelection, 0);
     });
-    window.addEventListener("silico:refresh", loadPaper);
+    window.addEventListener("siling:refresh", loadPaper);
     setMode("split");
     loadPaper();
   }

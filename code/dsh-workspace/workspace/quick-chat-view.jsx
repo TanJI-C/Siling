@@ -1,7 +1,7 @@
 /**
  * QuickChatView — Lightweight standalone floating AI Q&A window (`?view=quick-chat`).
  *
- * Designed for the macOS floating dock (`Silico.app` → `QuickChatPanel`):
+ * Designed for the macOS floating dock (`Siling.app` → `QuickChatPanel`):
  * - Entry A (Dock button): opens cleanly without attaching context.
  * - Entry C (Global shortcut ⌥S): opens with the current text selection attached as a
  *   removable context chip + two lightweight quick actions (`解释这段`, `翻译`).
@@ -57,10 +57,10 @@ const SELECTION_QUICK_ACTIONS = Object.freeze([
 function makeQuickChatNativeId() {
   try {
     if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-      return `silico-quick-chat-${crypto.randomUUID()}`
+      return `siling-quick-chat-${crypto.randomUUID()}`
     }
   } catch {}
-  return `silico-quick-chat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+  return `siling-quick-chat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
 }
 
 function postNativeQuickChat(payload) {
@@ -381,11 +381,11 @@ export function QuickChatView() {
     }
     const onContext = (e) => applyIncomingContext(e?.detail)
     const onFocus = () => focusInput()
-    window.addEventListener('silico:quick-chat-context', onContext)
-    window.addEventListener('silico:quick-chat-focus', onFocus)
+    window.addEventListener('siling:quick-chat-context', onContext)
+    window.addEventListener('siling:quick-chat-focus', onFocus)
     return () => {
-      window.removeEventListener('silico:quick-chat-context', onContext)
-      window.removeEventListener('silico:quick-chat-focus', onFocus)
+      window.removeEventListener('siling:quick-chat-context', onContext)
+      window.removeEventListener('siling:quick-chat-focus', onFocus)
     }
   }, [applyIncomingContext, focusInput])
 
@@ -545,7 +545,7 @@ export function QuickChatView() {
       const title = sessionRef.current?.title && sessionRef.current.title !== '新会话'
         ? `随心聊 · ${sessionRef.current.title}`
         : '随心聊问答'
-      const res = await fetch('api/silico.clip', {
+      const res = await fetch('api/siling.clip', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

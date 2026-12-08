@@ -94,7 +94,7 @@ public enum PetCatalog {
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> [(url: URL, source: PetSourceKind)] {
         var roots: [(URL, PetSourceKind)] = [
-            (homeDirectory.appendingPathComponent(".silico-pets", isDirectory: true), .userLibrary),
+            (homeDirectory.appendingPathComponent(".siling-pets", isDirectory: true), .userLibrary),
             (homeDirectory.appendingPathComponent(".codex/pets", isDirectory: true), .codex),
         ]
         var hasBundledPetsDir = false

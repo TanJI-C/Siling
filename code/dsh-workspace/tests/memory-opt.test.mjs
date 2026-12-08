@@ -359,25 +359,25 @@ test('workspace plugin: registers all lazy routes at boot and mounts features on
 
     applyWorkspacePlugin(mockCtx)
     for (const p of [
-      '/api/silico.workspace',
-      '/api/silico.prompts',
-      '/api/silico.journal',
-      '/api/silico.notes',
-      '/api/silico.clip',
-      '/api/silico.meeting',
-      '/api/silico.personal',
-      '/api/silico.news',
-      '/api/silico.research',
-      '/api/silico.survey',
+      '/api/siling.workspace',
+      '/api/siling.prompts',
+      '/api/siling.journal',
+      '/api/siling.notes',
+      '/api/siling.clip',
+      '/api/siling.meeting',
+      '/api/siling.personal',
+      '/api/siling.news',
+      '/api/siling.research',
+      '/api/siling.survey',
     ]) {
       assert.ok(routes.has(p), `Missing lazy route ${p}`)
     }
-    assert.equal(tools.has('silico_meeting'), false)
-    assert.equal(tools.has('silico_clip'), false)
-    assert.equal(tools.has('silico_workspace'), true)
+    assert.equal(tools.has('siling_meeting'), false)
+    assert.equal(tools.has('siling_clip'), false)
+    assert.equal(tools.has('siling_workspace'), true)
 
-    const res = await routes.get('/api/silico.prompts').fetch(
-      new Request('http://127.0.0.1/api/silico.prompts', {
+    const res = await routes.get('/api/siling.prompts').fetch(
+      new Request('http://127.0.0.1/api/siling.prompts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ op: 'list', session: 'browse-00000000-0000-0000-0000-000000000000' }),
@@ -386,14 +386,14 @@ test('workspace plugin: registers all lazy routes at boot and mounts features on
     assert.equal(res.status, 200)
     const body = await res.json()
     assert.ok(Array.isArray(body.screens) && body.screens.length > 0)
-    assert.equal(tools.has('silico_meeting'), false, 'Prompts request must not eagerly mount meeting')
+    assert.equal(tools.has('siling_meeting'), false, 'Prompts request must not eagerly mount meeting')
 
     await listeners.get('agent/created')({ agent: { session: { id: 'sess-1' } } })
-    assert.equal(tools.has('silico_meeting'), true)
-    assert.equal(tools.has('silico_clip'), true)
-    assert.equal(tools.has('silico_journal'), true)
-    assert.equal(tools.has('silico_notes'), true)
-    assert.equal(tools.has('silico_survey'), true)
+    assert.equal(tools.has('siling_meeting'), true)
+    assert.equal(tools.has('siling_clip'), true)
+    assert.equal(tools.has('siling_journal'), true)
+    assert.equal(tools.has('siling_notes'), true)
+    assert.equal(tools.has('siling_survey'), true)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

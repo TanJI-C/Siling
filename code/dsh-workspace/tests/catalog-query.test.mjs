@@ -80,9 +80,9 @@ test('older TL;DR and numbered insight formats surface their actual takeaways', 
 
 test('catalog Agent rankings stay within the conversation and allow an empty result', async () => {
   const { registerCatalogSearch } = await import('../workspace/catalog-agent.mjs')
-  const a = 'silico-search-' + crypto.randomUUID(),
-    b = 'silico-search-' + crypto.randomUUID(),
-    c = 'silico-search-' + crypto.randomUUID()
+  const a = 'siling-search-' + crypto.randomUUID(),
+    b = 'siling-search-' + crypto.randomUUID(),
+    c = 'siling-search-' + crypto.randomUUID()
   let route, tool, event
   const canceledAgents = []
   const ctx = {
@@ -267,8 +267,8 @@ test('structured search engine cleans junk summaries, strips question tags, and 
 
 test('registerCatalogSearch runs direct ctx.llm search with telemetry, lazy follow-up chat context, cancel, and hierarchical tools', async () => {
   const { registerCatalogSearch } = await import('../workspace/catalog-agent.mjs')
-  const chatDirect = 'silico-search-' + crypto.randomUUID()
-  const chatCancel = 'silico-search-' + crypto.randomUUID()
+  const chatDirect = 'siling-search-' + crypto.randomUUID()
+  const chatCancel = 'siling-search-' + crypto.randomUUID()
   let route, tool, promptCtx
   const streamCalls = []
   let cancelAbortObserved = false

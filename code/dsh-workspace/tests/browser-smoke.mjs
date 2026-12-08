@@ -17,9 +17,9 @@ import { tmpdir } from 'node:os'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 const plugin = fileURLToPath(new URL('..', import.meta.url))
-const dsh = process.env.SILICO_DSH_CHECKOUT || join(library, 'code', 'deepseek-harness')
+const dsh = process.env.SILING_DSH_CHECKOUT || join(library, 'code', 'deepseek-harness')
 const { chromium } = createRequire(join(dsh, 'apps/web/package.json'))('playwright')
-const temp = await mkdtemp(join(tmpdir(), 'silico-browser-'))
+const temp = await mkdtemp(join(tmpdir(), 'siling-browser-'))
 const research = process.argv.includes('--research')
 const pdfMode = process.argv.includes('--pdf')
 const journal = process.argv.includes("--journal")
@@ -59,10 +59,10 @@ await writeFile(
   `
 export const inject=['agents','tools','connection','systemPrompt']
 export function apply(ctx){
-  ctx.connection.fetch.register({path:'/api/silico.test-personal',methods:['POST'],requestBody:'buffered',async fetch(request){
+  ctx.connection.fetch.register({path:'/api/siling.test-personal',methods:['POST'],requestBody:'buffered',async fetch(request){
     const {session}=await request.json(), agent=ctx.agents.get(session)
     const assembly=await ctx.systemPrompt.assemble({agent,signal:request.signal})
-    const snapshot=assembly.contexts.find(r=>r.name==='silico:personal')?.text || ''
+    const snapshot=assembly.contexts.find(r=>r.name==='siling:personal')?.text || ''
     const result=await ctx.tools.execute({agent,signal:request.signal,calls:[{type:'tool-call',id:'test-personal-propose',name:'personal_manager',arguments:JSON.stringify({
       action:'propose',
       title:'AI 拆解测试提案',
@@ -72,25 +72,25 @@ export function apply(ctx){
     })}]})
     return Response.json({snapshot, declared:assembly.tools.some(t=>t.name==='personal_manager'), result})
   }})
-  ctx.connection.fetch.register({path:'/api/silico.test-news',methods:['POST'],requestBody:'buffered',async fetch(request){
+  ctx.connection.fetch.register({path:'/api/siling.test-news',methods:['POST'],requestBody:'buffered',async fetch(request){
     const {session}=await request.json(), agent=ctx.agents.get(session)
     const {contexts}=await ctx.systemPrompt.assemble({agent,signal:request.signal})
-    const result=await ctx.tools.execute({agent,signal:request.signal,calls:[{type:'tool-call',id:'test-read-news',name:'silico_daily_news',arguments:'{"action":"read"}'}]})
-    return Response.json({snapshot:contexts.find(r=>r.name==='silico:news')?.text,result})
+    const result=await ctx.tools.execute({agent,signal:request.signal,calls:[{type:'tool-call',id:'test-read-news',name:'siling_daily_news',arguments:'{"action":"read"}'}]})
+    return Response.json({snapshot:contexts.find(r=>r.name==='siling:news')?.text,result})
   }})
-  ctx.connection.fetch.register({path:'/api/silico.test-journal',methods:['POST'],requestBody:'buffered',async fetch(request){
+  ctx.connection.fetch.register({path:'/api/siling.test-journal',methods:['POST'],requestBody:'buffered',async fetch(request){
     const {session}=await request.json(), agent=ctx.agents.get(session)
     const assembly=await ctx.systemPrompt.assemble({agent,signal:request.signal})
-    const snapshot=assembly.contexts.find(r=>r.name==='silico:journal')
+    const snapshot=assembly.contexts.find(r=>r.name==='siling:journal')
     return Response.json(JSON.parse(snapshot.text.slice(snapshot.text.indexOf('\\n')+1)))
   }})
-  ctx.connection.fetch.register({path:'/api/silico.test-compare',methods:['POST'],requestBody:'buffered',async fetch(request){
+  ctx.connection.fetch.register({path:'/api/siling.test-compare',methods:['POST'],requestBody:'buffered',async fetch(request){
     const {session}=await request.json(), agent=ctx.agents.get(session)
     if(!agent)return Response.json({error:'no active agent'},{status:400})
     const assembly=await ctx.systemPrompt.assemble({agent,signal:request.signal})
-    const snapshot=assembly.contexts.find(r=>r.name==='silico:workspace')
-    const result=await ctx.tools.execute({agent,signal:request.signal,calls:[{type:'tool-call',id:'silico-test-compare',name:'silico_workspace',arguments:JSON.stringify({action:'compare'})}]})
-    return Response.json({snapshot, declared:assembly.tools.some(t=>t.name==='silico_workspace'),result})
+    const snapshot=assembly.contexts.find(r=>r.name==='siling:workspace')
+    const result=await ctx.tools.execute({agent,signal:request.signal,calls:[{type:'tool-call',id:'siling-test-compare',name:'siling_workspace',arguments:JSON.stringify({action:'compare'})}]})
+    return Response.json({snapshot, declared:assembly.tools.some(t=>t.name==='siling_workspace'),result})
   }})
 }`,
 )
@@ -107,7 +107,7 @@ await writeFile(
           config: { root: fixture?.root || library, ...(fixture?.api && { api: fixture.api }) },
         },
         { id: 'test-library-workspace', name: join(plugin, 'workspace/index.mjs') },
-        { id: 'silico-test-probe', name: probe },
+        { id: 'siling-test-probe', name: probe },
         ...(fixture ? [{ id: 'queue-fixture', name: fixture.provider }] : []),
       ],
     },
@@ -163,7 +163,7 @@ try {
   let session
   page.on('pageerror', (e) => errors.push(e.message.replace(/https?:\/\/\S+/g, '[local URL]')))
   page.on('request', (r) => {
-    if (r.url().includes('api/silico.workspace') && r.method() === 'POST') {
+    if (r.url().includes('api/siling.workspace') && r.method() === 'POST') {
       const q = r.postDataJSON()
       if (q.session && !q.session.startsWith('browse-')) session = q.session
     }
@@ -183,7 +183,7 @@ try {
   await native.waitFor()
   assert.equal(await root.count(), 0)
   // Hold the first catalog response so a fast machine cannot mask a missing startup entry.
-  const catalogPattern = '**/api/silico.research'
+  const catalogPattern = '**/api/siling.research'
   let loadCatalog
   const loading = new Promise((resolve) => {
     loadCatalog = resolve
@@ -213,7 +213,7 @@ try {
   const catalogId = await catalog
     .locator('[data-conversation-session]')
     .getAttribute('data-conversation-session')
-  assert.match(catalogId, /^silico-catalog-/)
+  assert.match(catalogId, /^siling-catalog-/)
   assert.equal(await panel.getByRole('button', { name: '关闭聊天窗口' }).count(), 0)
   assert.equal(await navToggle.count(), 0)
   await panel.getByRole('button', { name: '最小化聊天窗口' }).click()
@@ -309,7 +309,7 @@ try {
     assert.match(await root.locator('[data-composer-input]').innerText(), /技术路线/)
     assert.ok(session)
     const call = await page.evaluate(async (session) => {
-      const r = await fetch('api/silico.test-compare', {
+      const r = await fetch('api/siling.test-compare', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ session }),
@@ -416,8 +416,8 @@ try {
     await checkTheme(true)
     await page.keyboard.press('Escape')
     await settings.waitFor({ state: 'hidden' })
-    if (process.env.SILICO_FLOAT_SCREENSHOT)
-      await page.screenshot({ path: process.env.SILICO_FLOAT_SCREENSHOT })
+    if (process.env.SILING_FLOAT_SCREENSHOT)
+      await page.screenshot({ path: process.env.SILING_FLOAT_SCREENSHOT })
     const title = await move.boundingBox(),
       host = await layout.boundingBox(),
       box = await panel.boundingBox()
@@ -447,15 +447,15 @@ try {
       ),
     )
     await page.emulateMedia({ colorScheme: 'light' })
-    if (process.env.SILICO_WORKSPACE_SCREENSHOT)
-      await page.screenshot({ path: process.env.SILICO_WORKSPACE_SCREENSHOT })
+    if (process.env.SILING_WORKSPACE_SCREENSHOT)
+      await page.screenshot({ path: process.env.SILING_WORKSPACE_SCREENSHOT })
     await root.getByRole('button', { name: '整理为比较笔记' }).click()
     await root.getByRole('button', { name: '确认保存到 Library' }).waitFor()
     const data = await page.evaluate(
       async (session) =>
         (
           await (
-            await fetch('api/silico.workspace', {
+            await fetch('api/siling.workspace', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ op: 'view', session }),

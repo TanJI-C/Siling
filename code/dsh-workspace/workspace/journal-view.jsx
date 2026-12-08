@@ -15,10 +15,10 @@ export const JOURNAL_SPACE = {
   shortLabel: '具身日志',
   itemLabel: '日志',
   chatLabel: '日志对话',
-  apiPath: 'api/silico.journal',
-  assetPath: 'api/silico.journal-asset',
-  storagePrefix: 'silico.journal.',
-  quoteModeKey: 'silico.journal.quoteMode',
+  apiPath: 'api/siling.journal',
+  assetPath: 'api/siling.journal-asset',
+  storagePrefix: 'siling.journal.',
+  quoteModeKey: 'siling.journal.quoteMode',
   chatPromptId: 'notes.chat',
   metaPromptId: 'journal.metadata',
   searchLabel: '搜索学习日志',
@@ -34,10 +34,10 @@ export const NOTES_SPACE = {
   shortLabel: '普通笔记',
   itemLabel: '笔记',
   chatLabel: '笔记对话',
-  apiPath: 'api/silico.notes',
-  assetPath: 'api/silico.notes-asset',
-  storagePrefix: 'silico.notes.',
-  quoteModeKey: 'silico.notes.quoteMode',
+  apiPath: 'api/siling.notes',
+  assetPath: 'api/siling.notes-asset',
+  storagePrefix: 'siling.notes.',
+  quoteModeKey: 'siling.notes.quoteMode',
   chatPromptId: 'notes.chat',
   metaPromptId: 'journal.metadata',
   searchLabel: '搜索普通笔记',
@@ -693,19 +693,19 @@ export function JournalView({
   const [id, setId] = useState(() => sessionStorage.getItem(key + '.id') || '')
   const [directoryOpen, setDirectoryOpen] = useState(false)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
-    () => localStorage.getItem('silico.journal.sidebarCollapsed') === 'true',
+    () => localStorage.getItem('siling.journal.sidebarCollapsed') === 'true',
   )
   const directoryId = useId()
   const directoryToggle = useRef(null)
   const showDirectory = useCallback(() => {
     setDirectoryOpen(true)
     setSidebarCollapsed(false)
-    localStorage.setItem('silico.journal.sidebarCollapsed', 'false')
+    localStorage.setItem('siling.journal.sidebarCollapsed', 'false')
   }, [])
   function toggleSidebar() {
     setSidebarCollapsed((v) => {
       const next = !v
-      localStorage.setItem('silico.journal.sidebarCollapsed', String(next))
+      localStorage.setItem('siling.journal.sidebarCollapsed', String(next))
       return next
     })
   }
@@ -1597,8 +1597,8 @@ export function PaperJournalLinks({ binding, paper, open, openNotes }) {
         .then(async (r) => (r.ok ? (await r.json()).map((item) => ({ ...item, kind })) : []))
         .catch(() => [])
     Promise.all([
-      loadSpace('api/silico.journal', 'journal'),
-      openNotes ? loadSpace('api/silico.notes', 'notes') : Promise.resolve([]),
+      loadSpace('api/siling.journal', 'journal'),
+      openNotes ? loadSpace('api/siling.notes', 'notes') : Promise.resolve([]),
     ]).then(([journalRows, notesRows]) => {
       if (!controller.signal.aborted) setRows([...journalRows, ...notesRows])
     })

@@ -43,7 +43,7 @@ export async function newsBrowser(page, root) {
   const pane = root.locator('[data-conversation-kind="main"]')
   await pane.locator('[data-composer-input]').waitFor()
   const session = await pane.locator('[data-conversation-session]').getAttribute('data-conversation-session')
-  const probe = await page.request.post(new URL('api/silico.test-news', page.url()).href, { data: { session } })
+  const probe = await page.request.post(new URL('api/siling.test-news', page.url()).href, { data: { session } })
   const context = await probe.json()
   assert.match(context.snapshot, /2026-11-01/)
   assert.match(JSON.stringify(context.result), /原始报道/)

@@ -80,7 +80,7 @@ class SurveyPaperTests(unittest.TestCase):
             # Point code/ to the real repo code/ so backend.cli ingest works cleanly.
             repo_root = Path(__file__).resolve().parents[2]
             os.symlink(repo_root / "code", root / "code")
-            db_path = root / "data" / "runtime" / "silico.db"
+            db_path = root / "data" / "runtime" / "siling.db"
 
             with mock.patch.object(survey_paper.urllib.request, "urlopen", side_effect=fake_urlopen):
                 first = survey_paper.download_paper(

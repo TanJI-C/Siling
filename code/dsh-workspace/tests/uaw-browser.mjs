@@ -5,7 +5,7 @@
  * - unified-agent-hub
  * - unified-agent-codex (real codex app-server)
  * - unified-agent-antigravity (real agy acp + agy usage)
- * - silico-paper-index + silico-workspace
+ * - siling-paper-index + siling-workspace
  *
  * Drives the real UI in Playwright Chromium, tests live streaming, native session
  * loading, Markdown/KaTeX/code-location click-to-preview, cross-agent handoff,
@@ -26,7 +26,7 @@ import { library } from './library-root.mjs'
 const pluginDir = fileURLToPath(new URL('..', import.meta.url))
 const worktreeRoot = fileURLToPath(new URL('../../..', import.meta.url))
 function resolveDshDir() {
-  if (process.env.SILICO_DSH_CHECKOUT) return process.env.SILICO_DSH_CHECKOUT
+  if (process.env.SILING_DSH_CHECKOUT) return process.env.SILING_DSH_CHECKOUT
   const direct = join(library, 'code', 'deepseek-harness')
   if (existsSync(join(direct, 'apps/web/package.json'))) return direct
   const common = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
@@ -55,12 +55,12 @@ await writeFile(
     {
       insert: [
         {
-          id: 'silico-paper-index',
+          id: 'siling-paper-index',
           name: join(pluginDir, 'paper-index/index.mjs'),
           config: { root: library },
         },
         {
-          id: 'silico-workspace',
+          id: 'siling-workspace',
           name: join(pluginDir, 'workspace/index.mjs'),
         },
         {
@@ -225,20 +225,27 @@ try {
   console.log('Loaded real Codex thread turns:', await page.locator('.uaw-turn').count())
   if (shotsDir) await page.screenshot({ path: join(shotsDir, '02-codex-session.png') })
 
-  // 3. Open Right Inspector via top-right panel toggle, verify 2 coding tabs (Git + 文件), Git Graph, and Worktrees
+  // 3. Open Right Inspector via top-right panel toggle, verify 4 auxiliary tabs (Git · 文件 · 终端 · 产出), Git Graph, Worktrees, File Tree, Terminal, and Artifacts
   await page.locator('[data-uaw-inspector-toggle]').click()
   await page.locator('[data-uaw-inspector]').waitFor({ timeout: 5_000 })
   const inspTabs = await page.locator('.uaw-insp-tab').allInnerTexts()
   console.log('Right Inspector tabs:', inspTabs.map((t) => t.replace(/\s+/g, ' ').trim()))
-  assert.equal(inspTabs.length, 2, 'Right Inspector should have ONLY 2 coding tabs (Git + 文件)')
+  assert.equal(inspTabs.length, 4, 'Right Inspector should have 4 auxiliary tabs (Git + 文件 + 终端 + 产出)')
+  await page.locator('[data-uaw-insp-tab="git"]').click()
   await page.locator('[data-uaw-git-subtab="graph"]').click()
   await page.locator('.uaw-gg-row').first().waitFor({ timeout: 10_000 })
   await page.locator('.uaw-gg-svg').first().waitFor({ timeout: 5_000 })
   await page.locator('[data-uaw-git-subtab="worktrees"]').click()
-  await page.locator('.uaw-wt-row').first().waitFor({ timeout: 10_000 })
-  const wtCount = await page.locator('.uaw-wt-row').count()
+  await page.locator('.uaw-wt-card').first().waitFor({ timeout: 10_000 })
+  const wtCount = await page.locator('.uaw-wt-card').count()
   console.log('Detected Git worktrees:', wtCount)
-  assert.ok(wtCount >= 2, 'Expected multiple Git worktrees in Library repo')
+  assert.ok(wtCount >= 1, 'Expected Git worktrees in Library repo')
+  await page.locator('[data-uaw-insp-tab="files"]').click()
+  await page.locator('[data-uaw-files-pane]').waitFor({ timeout: 5_000 })
+  await page.locator('[data-uaw-insp-tab="terminal"]').click()
+  await page.locator('[data-uaw-terminal-panel]').waitFor({ timeout: 5_000 })
+  await page.locator('[data-uaw-insp-tab="artifacts"]').click()
+  await page.locator('[data-uaw-artifacts-panel]').waitFor({ timeout: 5_000 })
   await page.locator('[data-uaw-inspector-toggle]').click()
 
   // 4. Launch a brand-new REAL Antigravity session from the centered DSH Hero

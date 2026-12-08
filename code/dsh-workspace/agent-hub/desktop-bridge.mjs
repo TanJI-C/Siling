@@ -1,7 +1,7 @@
 /**
  * AgentDesktopNotifier — Bridges real-time `AgentHub` activity (`running`, `waiting` for
  * approval/input, `review` on completed turn, `failed` on error, `idle`) to the local macOS
- * floating pet companion (`Silico.app`) via its token-authenticated loopback
+ * floating pet companion (`Siling.app`) via its token-authenticated loopback
  * `RecorderBridgeServer` (`POST /agent/status`).
  *
  * Best-effort & non-blocking: silently no-ops when the desktop assistant is offline,

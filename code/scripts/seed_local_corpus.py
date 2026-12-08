@@ -14,7 +14,7 @@ from backend.evolution.models import PaperRecord
 from backend.evolution.store import SQLiteStore
 
 
-DEFAULT_DB = ROOT / "data" / "runtime" / "silico.db"
+DEFAULT_DB = ROOT / "data" / "runtime" / "siling.db"
 SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", "data", "code", "docs", "skills"}
 TAG_RULES = {
     "query": "query optimization",

@@ -52,7 +52,7 @@ public final class RecorderBridgeServer: @unchecked Sendable {
     private let token: String
     private var listenFD: Int32 = -1
     private var running = false
-    private let queue = DispatchQueue(label: "com.silico.app.recorder.bridge", qos: .utility, attributes: .concurrent)
+    private let queue = DispatchQueue(label: "com.siling.app.recorder.bridge", qos: .utility, attributes: .concurrent)
     public private(set) var boundPort: Int = 0
 
     public init(bridgeFileURL: URL, handlers: Handlers) {

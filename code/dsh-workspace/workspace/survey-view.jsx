@@ -39,7 +39,7 @@ async function retainSession(ctx, sid, root, checkExists, source = 'librarySurve
 }
 
 async function surveyApi(session, op, payload = {}, signal) {
-  const res = await fetch('api/silico.survey', {
+  const res = await fetch('api/siling.survey', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ session, op, ...payload }),
@@ -51,7 +51,7 @@ async function surveyApi(session, op, payload = {}, signal) {
     data = text ? JSON.parse(text) : null
   } catch {
     if (res.status === 404) {
-      throw Error('工作台后端尚未加载 /api/silico.survey 接口，请重启 DSH 工作台服务后刷新页面。')
+      throw Error('工作台后端尚未加载 /api/siling.survey 接口，请重启 DSH 工作台服务后刷新页面。')
     }
     throw Error(`深度调研接口返回非 JSON 响应（HTTP ${res.status}）`)
   }
@@ -60,7 +60,7 @@ async function surveyApi(session, op, payload = {}, signal) {
 }
 
 async function researchApi(session, op, payload = {}, signal) {
-  const res = await fetch('api/silico.research', {
+  const res = await fetch('api/siling.research', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ session, op, ...payload }),
@@ -267,7 +267,7 @@ export function SurveyView({
   openAssistant,
   onSurveyChange,
 }) {
-  const storageKey = 'silico.survey.active'
+  const storageKey = 'siling.survey.active'
   const [items, setItems] = useState(null)
   const [activeId, setActiveId] = useState(() => initialSurveyId || sessionStorage.getItem(storageKey) || '')
   const [creating, setCreating] = useState(false)
@@ -384,7 +384,7 @@ export function SurveyView({
     if (!activeId || !folder || creating) return
     let alive = true
     let ref
-    const sid = 'silico-survey-' + activeId
+    const sid = 'siling-survey-' + activeId
     retainSession(ctx, sid, folder, () => call('sessionExists', { id: activeId }), 'librarySurvey')
       .then((r) => {
         ref = r
@@ -408,7 +408,7 @@ export function SurveyView({
     }
     let alive = true
     ctx.modelDirectories
-      .directoryFor('silico-survey-' + activeId)
+      .directoryFor('siling-survey-' + activeId)
       .load()
       .then((dir) => alive && setModels(dir))
       .catch(() => {})
@@ -664,7 +664,7 @@ export function SurveyView({
     try {
       const ensured = await call('ensurePaper', { paper, downloadIfPossible: !paper.hasPdf })
       catalogId = ensured.catalogId
-      const sid = 'silico-paper-' + catalogId
+      const sid = 'siling-paper-' + catalogId
       updateJob(paper.paperKey, {
         stage: 'connecting',
         kind,
@@ -1612,8 +1612,8 @@ export function SurveyView({
             <p className="acw-loading">先在左侧选择或创建一份调研主题，即可开启该调研专属的持续对话。</p>
           ) : (
             <AgentConversation
-              key={'silico-survey-' + activeId}
-              session={{ id: 'silico-survey-' + activeId, root: folder || '' }}
+              key={'siling-survey-' + activeId}
+              session={{ id: 'siling-survey-' + activeId, root: folder || '' }}
               workspaceOrigin={{
                 workspace: 'library',
                 module: 'survey',

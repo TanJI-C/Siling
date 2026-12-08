@@ -55,7 +55,7 @@ async function startMockBridge(handlers = {}) {
 async function createFakeApp(appDir) {
   const binDir = join(appDir, 'Contents/MacOS')
   await mkdir(binDir, { recursive: true })
-  const bin = join(binDir, 'Silico')
+  const bin = join(binDir, 'Siling')
   await writeFile(bin, '#!/bin/sh\nexit 0\n', 'utf8')
   await chmod(bin, 0o755)
 }
@@ -119,7 +119,7 @@ test('DesktopAssistantController handles live bridge status, config toggle, acti
         running: true,
         supportsLiveControl: true,
         pid: process.pid,
-        bundlePath: join(dir, 'code/mac-clipper/build/Silico.app'),
+        bundlePath: join(dir, 'code/mac-clipper/build/Siling.app'),
         port: 3082,
         dockVisible,
         showFloatingDock: dockVisible,
@@ -165,12 +165,12 @@ test('DesktopAssistantController handles live bridge status, config toggle, acti
   })
 
   try {
-    const appDir = join(dir, 'code/mac-clipper/build/Silico.app')
+    const appDir = join(dir, 'code/mac-clipper/build/Siling.app')
     await createFakeApp(appDir)
     const bridgeFile = join(dir, 'data/runtime/meetings/recorder-bridge.json')
     await mkdir(join(dir, 'data/runtime/meetings'), { recursive: true })
     await writeFile(bridgeFile, JSON.stringify({ pid: process.pid, port: bridge.port, token: bridge.token }))
-    const configFile = join(dir, '.silico.json')
+    const configFile = join(dir, '.siling.json')
 
     const ctrl = new DesktopAssistantController(dir, {
       platform: 'darwin',
@@ -258,10 +258,10 @@ test('DesktopAssistantController auto-starts app when toggling showFloatingDock 
   })
 
   try {
-    const appDir = join(dir, 'code/mac-clipper/build/Silico.app')
+    const appDir = join(dir, 'code/mac-clipper/build/Siling.app')
     await createFakeApp(appDir)
     const bridgeFile = join(dir, 'data/runtime/meetings/recorder-bridge.json')
-    const configFile = join(dir, '.silico.json')
+    const configFile = join(dir, '.siling.json')
 
     const ctrl = new DesktopAssistantController(dir, {
       platform: 'darwin',
@@ -316,7 +316,7 @@ test('DesktopAssistantController gracefully detects legacy bridge without /assis
         connection: {
           fetch: {
             register(route) {
-              if (route.path === '/api/silico.clipper') routeHandler = route.fetch
+              if (route.path === '/api/siling.clipper') routeHandler = route.fetch
             },
           },
         },
@@ -326,14 +326,14 @@ test('DesktopAssistantController gracefully detects legacy bridge without /assis
         platform: 'darwin',
         checkoutRoot: dir,
         homeDir: dir,
-        configFile: join(dir, '.silico.json'),
+        configFile: join(dir, '.siling.json'),
         bridgeFile,
       },
     )
-    assert.ok(routeHandler, '/api/silico.clipper route registered')
+    assert.ok(routeHandler, '/api/siling.clipper route registered')
 
     const res = await routeHandler(
-      new Request('http://127.0.0.1/api/silico.clipper', {
+      new Request('http://127.0.0.1/api/siling.clipper', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ op: 'status' }),
@@ -346,7 +346,7 @@ test('DesktopAssistantController gracefully detects legacy bridge without /assis
     assert.equal(data.needsRebuild, true)
 
     const badRes = await routeHandler(
-      new Request('http://127.0.0.1/api/silico.clipper', {
+      new Request('http://127.0.0.1/api/siling.clipper', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ op: 'nonexistent' }),
@@ -366,14 +366,14 @@ test('DesktopAssistantController default checkout resolves to repo root and self
     const defaultCtrl = new DesktopAssistantController(repoRoot, {
       platform: 'darwin',
       homeDir: dir,
-      configFile: join(dir, '.silico.json'),
+      configFile: join(dir, '.siling.json'),
       bridgeFile: join(dir, 'missing-bridge.json'),
     })
     assert.equal(defaultCtrl.checkoutRoot, repoRoot)
     assert.equal(defaultCtrl.isLinkedWorktree, false)
 
     // Legacy bug wrote <libraryRoot>/code into workspaceCheckout; reading/writing must heal it.
-    const cfgFile = join(dir, '.silico.json')
+    const cfgFile = join(dir, '.siling.json')
     await writeFile(
       cfgFile,
       JSON.stringify({
@@ -407,7 +407,7 @@ test('DesktopAssistantController detects stale installed and running bundles via
       running: true,
       supportsLiveControl: true,
       pid: process.pid,
-      bundlePath: join(dir, 'Applications/Silico.app'),
+      bundlePath: join(dir, 'Applications/Siling.app'),
       sourceFingerprint: runningFp,
       port: 3081,
       dockVisible: true,
@@ -431,20 +431,20 @@ test('DesktopAssistantController detects stale installed and running bundles via
     assert.match(expectedFp, /^[0-9a-f]{64}$/)
 
     // Create stale canonical app in Applications/ and fresh build in code/mac-clipper/build/
-    const canonicalApp = join(dir, 'Applications/Silico.app')
+    const canonicalApp = join(dir, 'Applications/Siling.app')
     await createFakeApp(canonicalApp)
     await writeFile(
       join(canonicalApp, 'Contents/Info.plist'),
-      '<?xml version="1.0"?><plist version="1.0"><dict><key>SilicoSourceFingerprint</key><string>stale-fp</string></dict></plist>',
+      '<?xml version="1.0"?><plist version="1.0"><dict><key>SilingSourceFingerprint</key><string>stale-fp</string></dict></plist>',
       'utf8',
     )
     assert.equal(await readBundleSourceFingerprint(canonicalApp), 'stale-fp')
 
-    const freshApp = join(clipperDir, 'build/Silico.app')
+    const freshApp = join(clipperDir, 'build/Siling.app')
     await createFakeApp(freshApp)
     await writeFile(
       join(freshApp, 'Contents/Info.plist'),
-      `<?xml version="1.0"?><plist version="1.0"><dict><key>SilicoSourceFingerprint</key><string>${expectedFp}</string></dict></plist>`,
+      `<?xml version="1.0"?><plist version="1.0"><dict><key>SilingSourceFingerprint</key><string>${expectedFp}</string></dict></plist>`,
       'utf8',
     )
 
@@ -456,7 +456,7 @@ test('DesktopAssistantController detects stale installed and running bundles via
       platform: 'darwin',
       checkoutRoot: dir,
       homeDir: dir,
-      configFile: join(dir, '.silico.json'),
+      configFile: join(dir, '.siling.json'),
       bridgeFile,
       dshPort: 3081,
     })
@@ -544,7 +544,7 @@ test('sanitizeClipperPatch and DesktopAssistantController support Codex V2 pet s
       platform: 'darwin',
       checkoutRoot: dir,
       homeDir: dir,
-      configFile: join(dir, '.silico.json'),
+      configFile: join(dir, '.siling.json'),
       bridgeFile: join(dir, 'missing-bridge.json'),
     })
     const st = await ctrl.status()

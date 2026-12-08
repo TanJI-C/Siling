@@ -23,7 +23,7 @@ class NotesTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name).resolve()
-        self.db = self.root / "silico.db"
+        self.db = self.root / "siling.db"
         self.store = SQLiteStore(self.db)
         self.service = NotesService(self.store, self.root / "notes")
 
@@ -199,7 +199,7 @@ class NotesTests(unittest.TestCase):
         self.service.change(a["note_id"], 1, append="后来补充")
         self.service.change(b["note_id"], 1, delete=True)
         exported = self.service.export_bundle(self.root / "export")
-        with SQLiteStore(self.root / "restore" / "silico.db") as store:
+        with SQLiteStore(self.root / "restore" / "siling.db") as store:
             restored = NotesService(store, self.root / "restored-notes")
             preview = restored.import_bundle(Path(exported["bundle_path"]))
             self.assertEqual(preview["new_count"], 2)

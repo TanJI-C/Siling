@@ -74,7 +74,7 @@ class MinerUConfig:
     timeout: float = 120.0
     poll_interval: float = 2.0
     max_wait: float = 900.0
-    user_agent: str = "silico-mineru/1.0"
+    user_agent: str = "siling-mineru/1.0"
 
     backend: str = "pipeline"
     parse_method: str = "auto"
@@ -125,22 +125,22 @@ class MinerUConfig:
         values: dict[str, Any] = {}
         values["base_url"] = _first_env(
             env,
-            "SILICO_MINERU_BASE_URL",
+            "SILING_MINERU_BASE_URL",
             "MINERU_BASE_URL",
             "MINERU_API_URL",
         )
         values["api_variant"] = _first_env(
-            env, "SILICO_MINERU_API_VARIANT", "MINERU_API_VARIANT"
+            env, "SILING_MINERU_API_VARIANT", "MINERU_API_VARIANT"
         )
         values["token"] = _first_env(
             env,
-            "SILICO_MINERU_TOKEN",
+            "SILING_MINERU_TOKEN",
             "MINERU_TOKEN",
             "MINERU_API_TOKEN",
         )
         values["api_key"] = _first_env(
             env,
-            "SILICO_MINERU_API_KEY",
+            "SILING_MINERU_API_KEY",
             "MINERU_API_KEY",
         )
         if values.get("token") is None and values.get("api_key"):
@@ -148,34 +148,34 @@ class MinerUConfig:
             # treat it as a bearer token for the hosted MinerU API as well.
             values["token"] = values["api_key"]
             values["api_key"] = None
-        values["mode"] = _first_env(env, "SILICO_MINERU_MODE", "MINERU_MODE")
+        values["mode"] = _first_env(env, "SILING_MINERU_MODE", "MINERU_MODE")
         values["sync_endpoint"] = _first_env(
-            env, "SILICO_MINERU_SYNC_ENDPOINT", "MINERU_SYNC_ENDPOINT"
+            env, "SILING_MINERU_SYNC_ENDPOINT", "MINERU_SYNC_ENDPOINT"
         )
         values["task_endpoint"] = _first_env(
-            env, "SILICO_MINERU_TASK_ENDPOINT", "MINERU_TASK_ENDPOINT"
+            env, "SILING_MINERU_TASK_ENDPOINT", "MINERU_TASK_ENDPOINT"
         )
         values["status_endpoint"] = _first_env(
-            env, "SILICO_MINERU_STATUS_ENDPOINT", "MINERU_STATUS_ENDPOINT"
+            env, "SILING_MINERU_STATUS_ENDPOINT", "MINERU_STATUS_ENDPOINT"
         )
         values["result_endpoint"] = _first_env(
-            env, "SILICO_MINERU_RESULT_ENDPOINT", "MINERU_RESULT_ENDPOINT"
+            env, "SILING_MINERU_RESULT_ENDPOINT", "MINERU_RESULT_ENDPOINT"
         )
-        values["file_field"] = _first_env(env, "SILICO_MINERU_FILE_FIELD", "MINERU_FILE_FIELD")
+        values["file_field"] = _first_env(env, "SILING_MINERU_FILE_FIELD", "MINERU_FILE_FIELD")
         values["cloud_batch_endpoint"] = _first_env(
-            env, "SILICO_MINERU_CLOUD_BATCH_ENDPOINT", "MINERU_CLOUD_BATCH_ENDPOINT"
+            env, "SILING_MINERU_CLOUD_BATCH_ENDPOINT", "MINERU_CLOUD_BATCH_ENDPOINT"
         )
         values["cloud_result_endpoint"] = _first_env(
-            env, "SILICO_MINERU_CLOUD_RESULT_ENDPOINT", "MINERU_CLOUD_RESULT_ENDPOINT"
+            env, "SILING_MINERU_CLOUD_RESULT_ENDPOINT", "MINERU_CLOUD_RESULT_ENDPOINT"
         )
         values["cloud_model_version"] = _first_env(
-            env, "SILICO_MINERU_CLOUD_MODEL_VERSION", "MINERU_CLOUD_MODEL_VERSION"
+            env, "SILING_MINERU_CLOUD_MODEL_VERSION", "MINERU_CLOUD_MODEL_VERSION"
         )
-        values["backend"] = _first_env(env, "SILICO_MINERU_BACKEND", "MINERU_BACKEND")
+        values["backend"] = _first_env(env, "SILING_MINERU_BACKEND", "MINERU_BACKEND")
         values["parse_method"] = _first_env(
-            env, "SILICO_MINERU_PARSE_METHOD", "MINERU_PARSE_METHOD"
+            env, "SILING_MINERU_PARSE_METHOD", "MINERU_PARSE_METHOD"
         )
-        values["language"] = _first_env(env, "SILICO_MINERU_LANGUAGE", "MINERU_LANGUAGE")
+        values["language"] = _first_env(env, "SILING_MINERU_LANGUAGE", "MINERU_LANGUAGE")
 
         if values.get("base_url") is None and values.get("token"):
             values["base_url"] = "https://mineru.net"
@@ -187,11 +187,11 @@ class MinerUConfig:
                 values.pop(name)
 
         for name, env_names in {
-            "timeout": ("SILICO_MINERU_TIMEOUT", "MINERU_TIMEOUT"),
-            "poll_interval": ("SILICO_MINERU_POLL_INTERVAL", "MINERU_POLL_INTERVAL"),
-            "max_wait": ("SILICO_MINERU_MAX_WAIT", "MINERU_MAX_WAIT"),
-            "chunk_size": ("SILICO_MINERU_CHUNK_SIZE", "MINERU_CHUNK_SIZE"),
-            "chunk_overlap": ("SILICO_MINERU_CHUNK_OVERLAP", "MINERU_CHUNK_OVERLAP"),
+            "timeout": ("SILING_MINERU_TIMEOUT", "MINERU_TIMEOUT"),
+            "poll_interval": ("SILING_MINERU_POLL_INTERVAL", "MINERU_POLL_INTERVAL"),
+            "max_wait": ("SILING_MINERU_MAX_WAIT", "MINERU_MAX_WAIT"),
+            "chunk_size": ("SILING_MINERU_CHUNK_SIZE", "MINERU_CHUNK_SIZE"),
+            "chunk_overlap": ("SILING_MINERU_CHUNK_OVERLAP", "MINERU_CHUNK_OVERLAP"),
         }.items():
             raw = _first_env(env, *env_names)
             if raw is None:
@@ -202,9 +202,9 @@ class MinerUConfig:
                 raise ValueError(f"invalid {name} environment value") from exc
 
         for name, env_names in {
-            "formula_enable": ("SILICO_MINERU_FORMULA_ENABLE", "MINERU_FORMULA_ENABLE"),
-            "table_enable": ("SILICO_MINERU_TABLE_ENABLE", "MINERU_TABLE_ENABLE"),
-            "cloud_is_ocr": ("SILICO_MINERU_CLOUD_IS_OCR", "MINERU_CLOUD_IS_OCR"),
+            "formula_enable": ("SILING_MINERU_FORMULA_ENABLE", "MINERU_FORMULA_ENABLE"),
+            "table_enable": ("SILING_MINERU_TABLE_ENABLE", "MINERU_TABLE_ENABLE"),
+            "cloud_is_ocr": ("SILING_MINERU_CLOUD_IS_OCR", "MINERU_CLOUD_IS_OCR"),
         }.items():
             raw = _first_env(env, *env_names)
             if raw is not None:
@@ -796,7 +796,7 @@ def _multipart_body(
     field_name: str,
     fields: Mapping[str, str],
 ) -> tuple[bytes, str]:
-    boundary = f"----silico-mineru-{uuid.uuid4().hex}"
+    boundary = f"----siling-mineru-{uuid.uuid4().hex}"
     chunks: list[bytes] = []
     for name, value in fields.items():
         chunks.extend(

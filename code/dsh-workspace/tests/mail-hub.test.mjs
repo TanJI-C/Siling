@@ -403,7 +403,7 @@ test('MailHub syncs Gmail + University + QQ accounts, groups threads, runs FTS5 
     assert.equal(hub.listThreads({ folderRole: 'all', query: 'from:zhang' }).total, 1)
 
     // System prompt context fences untrusted email data against prompt injection
-    const sessionId = 'silico-mail-thread-abc-11111111-1111-1111-1111-111111111111'
+    const sessionId = 'siling-mail-thread-abc-11111111-1111-1111-1111-111111111111'
     hub.setChatContext(sessionId, {
       version: 1,
       accountId: u.id,
@@ -1247,6 +1247,139 @@ test('CredentialStore caches reads in memory, deduplicates concurrent loads, and
     // remove() clears cache & storage
     await store.remove('acc_c1')
     assert.deepEqual(await store.get('acc_c1'), {})
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('CredentialStore falls back to legacy library-mail-workspace Keychain entries, auto-migrates safely, and cleans both on remove', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mail-cred-keychain-'))
+  try {
+    const keychain = new Map() // `${service}::${account}` -> base64 encoded json
+    const calls = []
+    let pauseLegacyGet = null
+
+    const keyFor = (svc, acct) => `${svc}::${acct}`
+    const encodeSecret = (obj) => Buffer.from(JSON.stringify(obj), 'utf8').toString('base64')
+    const decodeSecret = (raw) => JSON.parse(Buffer.from(raw, 'base64').toString('utf8'))
+
+    const fakeExecFile = async (_bin, args) => {
+      const cmd = args[0]
+      const svc = args[args.indexOf('-s') + 1]
+      const acct = args[args.indexOf('-a') + 1]
+      calls.push({ cmd, svc, acct })
+
+      if (cmd === 'find-generic-password') {
+        if (svc === 'library-mail-workspace' && pauseLegacyGet) {
+          const gate = pauseLegacyGet
+          pauseLegacyGet = null
+          await gate
+        }
+        const val = keychain.get(keyFor(svc, acct))
+        if (val === undefined) {
+          const err = new Error('The specified item could not be found in the keychain.')
+          err.code = 44
+          throw err
+        }
+        return { stdout: `${val}\n`, stderr: '' }
+      }
+      if (cmd === 'add-generic-password') {
+        const encoded = args[args.indexOf('-w') + 1]
+        keychain.set(keyFor(svc, acct), encoded)
+        return { stdout: '', stderr: '' }
+      }
+      if (cmd === 'delete-generic-password') {
+        const k = keyFor(svc, acct)
+        if (!keychain.has(k)) {
+          const err = new Error('The specified item could not be found in the keychain.')
+          err.code = 44
+          throw err
+        }
+        keychain.delete(k)
+        return { stdout: '', stderr: '' }
+      }
+      throw new Error(`unexpected command: ${cmd}`)
+    }
+
+    // 1. Seed only legacy Keychain entry (simulating pre-Siling-rename state)
+    keychain.set(
+      keyFor('library-mail-workspace', 'account:acc_legacy'),
+      encodeSecret({ password: 'legacy-app-password', oauthRefreshToken: 'rt-legacy' }),
+    )
+
+    const store = new CredentialStore({
+      dataDir: dir,
+      backend: 'keychain',
+      platform: 'darwin',
+      cacheTtlMs: 0,
+      execFileImpl: fakeExecFile,
+    })
+
+    // First read falls back to library-mail-workspace and copies into siling-mail-workspace while keeping legacy intact
+    const first = await store.get('acc_legacy')
+    assert.equal(first.password, 'legacy-app-password')
+    assert.equal(first.oauthRefreshToken, 'rt-legacy')
+    assert.ok(keychain.has(keyFor('siling-mail-workspace', 'account:acc_legacy')), 'should migrate into primary service')
+    assert.ok(keychain.has(keyFor('library-mail-workspace', 'account:acc_legacy')), 'should keep legacy entry non-destructively')
+
+    // Second read hits siling-mail-workspace directly without consulting legacy service
+    calls.length = 0
+    const second = await store.get('acc_legacy')
+    assert.equal(second.password, 'legacy-app-password')
+    assert.deepEqual(
+      calls.map((c) => `${c.cmd}:${c.svc}`),
+      ['find-generic-password:siling-mail-workspace'],
+    )
+
+    // 2. Partial set() against an unmigrated legacy account preserves old password without deadlocking
+    keychain.set(
+      keyFor('library-mail-workspace', 'account:acc_partial'),
+      encodeSecret({ password: 'keep-me', oauthClientId: 'cid-1' }),
+    )
+    await store.set('acc_partial', { oauthRefreshToken: 'rt-new' }, { clearFields: ['oauthClientId'] })
+    const afterPartial = await store.get('acc_partial')
+    assert.equal(afterPartial.password, 'keep-me')
+    assert.equal(afterPartial.oauthRefreshToken, 'rt-new')
+    assert.equal(afterPartial.oauthClientId, undefined, 'cleared field must not resurrect from legacy service')
+
+    // 3. Concurrent get() reading legacy + set() writing newer password must not overwrite newer password with stale legacy value
+    keychain.set(
+      keyFor('library-mail-workspace', 'account:acc_race'),
+      encodeSecret({ password: 'old-pw' }),
+    )
+    let releaseLegacyRead
+    pauseLegacyGet = new Promise((r) => {
+      releaseLegacyRead = r
+    })
+    const getPromise = store.get('acc_race')
+    const setPromise = store.set('acc_race', { password: 'fresh-pw' })
+    releaseLegacyRead()
+    await Promise.all([getPromise, setPromise])
+    assert.equal(
+      decodeSecret(keychain.get(keyFor('siling-mail-workspace', 'account:acc_race'))).password,
+      'fresh-pw',
+    )
+
+    // 4. remove() deletes both primary and legacy Keychain entries so credentials do not resurrect
+    await store.remove('acc_legacy')
+    assert.equal(keychain.has(keyFor('siling-mail-workspace', 'account:acc_legacy')), false)
+    assert.equal(keychain.has(keyFor('library-mail-workspace', 'account:acc_legacy')), false)
+    assert.deepEqual(await store.get('acc_legacy'), {})
+
+    // 5. Custom serviceName does not inherit default legacy fallback
+    keychain.set(
+      keyFor('library-mail-workspace', 'account:acc_iso'),
+      encodeSecret({ password: 'should-not-leak' }),
+    )
+    const isolated = new CredentialStore({
+      dataDir: dir,
+      backend: 'keychain',
+      platform: 'darwin',
+      serviceName: 'custom-test-service',
+      cacheTtlMs: 0,
+      execFileImpl: fakeExecFile,
+    })
+    assert.deepEqual(await isolated.get('acc_iso'), {})
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

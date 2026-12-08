@@ -4,7 +4,7 @@
   const RL = window.RL;
   if (!RL) return;
 
-  const API_BASE = window.SILICO_API_BASE || "";
+  const API_BASE = window.SILING_API_BASE || "";
   const STREAM_ENDPOINT = "/api/analysis/stream";
   const STORAGE_KEY = "research-library.paper-workspace.v1";
   const LAYOUT_STORAGE_KEY = "research-library.paper-workspace-layout.v1";
@@ -1566,7 +1566,7 @@
   function init() {
     mount();
     bindOpenDelegation();
-    window.addEventListener("silico:refresh", handleRefresh);
+    window.addEventListener("siling:refresh", handleRefresh);
     window.PaperWorkspace = Object.freeze({ open, close });
   }
 

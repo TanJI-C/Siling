@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { registerNews, newsCommand } from '../workspace/news.mjs'
 
 test('news merges archived and local dates, reads editions, and preserves independent markers', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'silico-news-'))
+  const root = await mkdtemp(join(tmpdir(), 'siling-news-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const date = '2026-11-01', older = '2026-08-03', local = '2026-11-02'
   const server = createServer((req, res) => {
@@ -72,7 +72,7 @@ test('news coalesces catalog reads, bypasses on refresh, and invalidates marks',
     systemPrompt: { context() {} }, tools: { register() {} },
   }, { root, api: 'http://127.0.0.1:' + server.address().port }, () => true, () => {})
   const send = async (q) => {
-    const response = await handler(new Request('http://local/api/silico.news', { method: 'POST', body: JSON.stringify(q) }))
+    const response = await handler(new Request('http://local/api/siling.news', { method: 'POST', body: JSON.stringify(q) }))
     assert.equal(response.status, 200)
     return response.json()
   }

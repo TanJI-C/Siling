@@ -102,7 +102,7 @@ def read_bundle_source_fingerprint(app_path):
         return ""
     try:
         data = plistlib.loads(plist_path.read_bytes())
-        return str(data.get("SilicoSourceFingerprint") or "").strip()
+        return str(data.get("SilingSourceFingerprint") or "").strip()
     except Exception:
         return ""
 
@@ -217,7 +217,7 @@ def main():
             ).strip()
             candidate = Path(common).parent / "code" / "deepseek-harness"
         args.dsh = candidate.resolve()
-    runtime = CHECKOUT / "data/runtime" / (f"dsh-worktree-{args.port}" if linked else "dsh-silico")
+    runtime = CHECKOUT / "data/runtime" / (f"dsh-worktree-{args.port}" if linked else "dsh-siling")
     runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
     log = runtime / f"web-{args.port}.log"
     env = os.environ.copy()
@@ -231,10 +231,10 @@ def main():
     env["PATH"] = os.pathsep.join([*(str(p) for p in bins if p.is_dir()), env["PATH"]])
     api = "http://127.0.0.1:8787"
     if not healthy(api + "/api/health"):
-        backend_log = runtime / "silico-api.log"
+        backend_log = runtime / "siling-api.log"
         api_proc = start([sys.executable, "-u", "-m", "backend.cli", "web", "--host", "127.0.0.1", "--port", "8787"],
                          library, {**env, "PYTHONPATH": str(library/"code")}, backend_log)
-        wait_for(lambda: healthy(api + "/api/health"), api_proc, "Silico API", backend_log)
+        wait_for(lambda: healthy(api + "/api/health"), api_proc, "Siling API", backend_log)
     pid_file = runtime / f"web-{args.port}.pid"
     if args.restart and pid_file.exists():
         old_pid = None
@@ -264,15 +264,15 @@ def main():
         if not (PLUGIN/"node_modules/esbuild").exists():
             subprocess.run(["npm","ci","--no-audit","--no-fund"],cwd=PLUGIN,env=env,check=True)
         subprocess.run(["npm","run","build"],cwd=PLUGIN,env=env,check=True)
-        overlay = runtime / "silico.patch.yml"
+        overlay = runtime / "siling.patch.yml"
         plugins = [
-            {"id":"silico-paper-index","name":str(PLUGIN/"paper-index/index.mjs"),"config":{"root":str(library),"api":api}},
+            {"id":"siling-paper-index","name":str(PLUGIN/"paper-index/index.mjs"),"config":{"root":str(library),"api":api}},
             {"id":"unified-agent-hub","name":str(PLUGIN/"agent-hub/index.mjs"),"config":{"defaultCwd":str(library)}},
             {"id":"unified-agent-dsh","name":str(PLUGIN/"agent-plugins/dsh/index.mjs")},
             {"id":"unified-agent-codex","name":str(PLUGIN/"agent-plugins/codex/index.mjs")},
             {"id":"unified-agent-antigravity","name":str(PLUGIN/"agent-plugins/antigravity/index.mjs")},
-            {"id":"silico-workspace","name":str(PLUGIN/"workspace/index.mjs")},
-            {"id":"silico-mail-hub","name":str(PLUGIN/"mail-hub/index.mjs"),"config":{"libraryRoot":str(library)}},
+            {"id":"siling-workspace","name":str(PLUGIN/"workspace/index.mjs")},
+            {"id":"siling-mail-hub","name":str(PLUGIN/"mail-hub/index.mjs"),"config":{"libraryRoot":str(library)}},
         ]
         chatgpt_web_plugin = PLUGIN / "agent-plugins/chatgpt-web/index.mjs"
         if chatgpt_web_plugin.is_file():
@@ -331,7 +331,7 @@ def main():
         url = wait_for(lambda: entry(log,args.port),server,"DSH",log)
     clipper_cfg = {}
     if sys.platform == "darwin":
-        clipper_cfg_path = Path.home() / ".silico.json"
+        clipper_cfg_path = Path.home() / ".siling.json"
         if clipper_cfg_path.is_file():
             try:
                 loaded = json.loads(clipper_cfg_path.read_text(encoding="utf-8"))
@@ -356,10 +356,10 @@ def main():
     if sys.platform == "darwin" and not args.no_clipper:
         auto_launch = clipper_cfg.get("autoLaunchOnWorkspaceStart", True)
         if auto_launch is not False or prefer_native_window:
-            system_silico = Path("/Applications/Silico.app")
-            user_silico = Path.home() / "Applications" / "Silico.app"
-            checkout_silico = CHECKOUT / "code/mac-clipper/build/Silico.app"
-            library_silico = library / "code/mac-clipper/build/Silico.app"
+            system_siling = Path("/Applications/Siling.app")
+            user_siling = Path.home() / "Applications" / "Siling.app"
+            checkout_siling = CHECKOUT / "code/mac-clipper/build/Siling.app"
+            library_siling = library / "code/mac-clipper/build/Siling.app"
             clipper_dir = CHECKOUT / "code/mac-clipper"
             if not clipper_dir.is_dir():
                 clipper_dir = library / "code/mac-clipper"
@@ -368,18 +368,18 @@ def main():
             bridge_state = probe_clipper_bridge(library)
             is_recording = bool(bridge_state and bridge_state.get("recording_state", "idle") != "idle")
 
-            preferred_app = checkout_silico if linked else (system_silico if system_silico.is_dir() else user_silico)
+            preferred_app = checkout_siling if linked else (system_siling if system_siling.is_dir() else user_siling)
             preferred_fp = read_bundle_source_fingerprint(preferred_app) if preferred_app.is_dir() else ""
             did_rebuild = False
             if (
                 expected_fp
                 and preferred_fp != expected_fp
                 and build_script.is_file()
-                and os.environ.get("SILICO_CLIPPER_NO_AUTO_REBUILD") != "1"
+                and os.environ.get("SILING_CLIPPER_NO_AUTO_REBUILD") != "1"
                 and not is_recording
             ):
                 print(
-                    f"Rebuilding Silico.app ({'worktree build' if linked else '/Applications'}) to match current mac-clipper sources...",
+                    f"Rebuilding Siling.app ({'worktree build' if linked else '/Applications'}) to match current mac-clipper sources...",
                     flush=True,
                 )
                 build_cmd = ["/bin/bash", str(build_script)] + (["--no-install"] if linked else [])
@@ -393,12 +393,12 @@ def main():
                     print(f"Warning: mac-clipper auto-rebuild skipped ({err}).", file=sys.stderr)
 
             candidates = (
-                (checkout_silico, system_silico, user_silico, library_silico)
+                (checkout_siling, system_siling, user_siling, library_siling)
                 if linked
-                else (system_silico, user_silico, checkout_silico, library_silico)
+                else (system_siling, user_siling, checkout_siling, library_siling)
             )
             def _app_exec(app_bundle):
-                exe = app_bundle / "Contents/MacOS/Silico"
+                exe = app_bundle / "Contents/MacOS/Siling"
                 return exe if exe.is_file() else None
 
             existing_candidates = [p for p in candidates if _app_exec(p) is not None]
@@ -430,7 +430,7 @@ def main():
                     try:
                         ps_out = subprocess.check_output(["/bin/ps", "-axo", "command="], text=True, stderr=subprocess.DEVNULL)
                         exec_path = _app_exec(clipper_app)
-                        exec_prefix = str(exec_path) if exec_path else str(clipper_app / "Contents/MacOS/Silico")
+                        exec_prefix = str(exec_path) if exec_path else str(clipper_app / "Contents/MacOS/Siling")
                         for line in ps_out.splitlines():
                             tokens = line.split()
                             if exec_prefix in line and (
@@ -488,7 +488,7 @@ def main():
 
     if not args.no_open and prefer_native_window and not opened_native_window:
         subprocess.run(["/usr/bin/open", url], check=True)
-    print(f"Silico Workspace is ready on local port {args.port}.")
+    print(f"Siling Workspace is ready on local port {args.port}.")
 
 
 if __name__ == "__main__":

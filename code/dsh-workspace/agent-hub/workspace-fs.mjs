@@ -3,9 +3,9 @@
  * and Git Branch / Worktree Inspector (local + SSH remote).
  */
 
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { access, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { access, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -1002,4 +1002,673 @@ export async function probeRemoteTarget(target) {
     }
   }
   return { reachable: false, error: '未知目标类型' }
+}
+
+const MAX_TERM_OUTPUT_BYTES = 128 * 1024
+const SAFE_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/@-]{0,199}$/
+
+function normalizeGitActionPaths(paths = []) {
+  const list = Array.isArray(paths) ? paths : paths ? [paths] : []
+  const cleaned = []
+  for (const raw of list) {
+    const s = String(raw || '').replace(/^file:\/\//, '').trim()
+    if (!s || s.includes('\0')) continue
+    cleaned.push(s)
+  }
+  return cleaned
+}
+
+async function resolveLocalGitRoot(cwd) {
+  const { stdout } = await runCmd('git', ['rev-parse', '--show-toplevel'], { cwd, timeoutMs: 5000 })
+  const root = stdout.trim()
+  if (!root) throw new Error('当前目录不是有效的 Git 仓库')
+  return resolve(root)
+}
+
+function toSafeRepoRelPath(repoRoot, rawPath) {
+  const cleaned = String(rawPath || '').replace(/^file:\/\//, '').trim()
+  if (!cleaned || cleaned.includes('\0')) {
+    throw new Error('无效的文件路径')
+  }
+  const abs = isAbsolute(cleaned) ? resolve(cleaned) : resolve(repoRoot, cleaned)
+  const rel = relative(repoRoot, abs)
+  if (!rel || rel === '.' || rel.startsWith('..') || isAbsolute(rel)) {
+    throw new Error(`路径超出仓库范围: ${cleaned}`)
+  }
+  return { abs, rel: rel.replace(/\\/g, '/') }
+}
+
+/**
+ * Stage specific files or all working tree changes (`git add`).
+ */
+export async function gitStageFiles({ cwd, paths = [], all = false, target = null }) {
+  if (!cwd) throw new Error('缺少工作区路径 (cwd)')
+  const cleanPaths = normalizeGitActionPaths(paths)
+  if (!all && cleanPaths.length === 0) {
+    throw new Error('请指定需要暂存的文件')
+  }
+
+  if (target && target.kind === 'ssh') {
+    const cmd = all
+      ? `cd ${shellQuote(cwd)} && git add -A`
+      : `cd ${shellQuote(cwd)} && git add -- ${cleanPaths.map(shellQuote).join(' ')}`
+    await runRemoteShell(target, cmd, 12_000)
+    return { ok: true, all: Boolean(all), paths: cleanPaths }
+  }
+
+  const repoRoot = await resolveLocalGitRoot(cwd)
+  if (all) {
+    await runCmd('git', ['add', '-A'], { cwd: repoRoot, timeoutMs: 12_000 })
+    return { ok: true, all: true, paths: [] }
+  }
+  const relPaths = cleanPaths.map((p) => toSafeRepoRelPath(repoRoot, p).rel)
+  await runCmd('git', ['add', '--', ...relPaths], { cwd: repoRoot, timeoutMs: 12_000 })
+  return { ok: true, all: false, paths: relPaths }
+}
+
+/**
+ * Unstage specific files or all staged changes (`git restore --staged` with `git reset` fallback).
+ */
+export async function gitUnstageFiles({ cwd, paths = [], all = false, target = null }) {
+  if (!cwd) throw new Error('缺少工作区路径 (cwd)')
+  const cleanPaths = normalizeGitActionPaths(paths)
+  if (!all && cleanPaths.length === 0) {
+    throw new Error('请指定需要取消暂存的文件')
+  }
+
+  if (target && target.kind === 'ssh') {
+    const quoted = cleanPaths.map(shellQuote).join(' ')
+    const cmd = all
+      ? `cd ${shellQuote(cwd)} && (git restore --staged -- . 2>/dev/null || git reset HEAD -- . 2>/dev/null || git rm --cached -r .)`
+      : `cd ${shellQuote(cwd)} && (git restore --staged -- ${quoted} 2>/dev/null || git reset HEAD -- ${quoted} 2>/dev/null || git rm --cached -- ${quoted})`
+    await runRemoteShell(target, cmd, 12_000)
+    return { ok: true, all: Boolean(all), paths: cleanPaths }
+  }
+
+  const repoRoot = await resolveLocalGitRoot(cwd)
+  const relPaths = all ? ['.'] : cleanPaths.map((p) => toSafeRepoRelPath(repoRoot, p).rel)
+  try {
+    await runCmd('git', ['restore', '--staged', '--', ...relPaths], { cwd: repoRoot, timeoutMs: 12_000 })
+  } catch {
+    try {
+      await runCmd('git', ['reset', 'HEAD', '--', ...relPaths], { cwd: repoRoot, timeoutMs: 12_000 })
+    } catch {
+      await runCmd('git', ['rm', '--cached', ...(all ? ['-r'] : []), '--', ...relPaths], {
+        cwd: repoRoot,
+        timeoutMs: 12_000,
+      })
+    }
+  }
+  return { ok: true, all: Boolean(all), paths: all ? [] : relPaths }
+}
+
+/**
+ * Safely discard working tree edits for tracked files, or delete explicitly confirmed untracked files
+ * strictly inside the repository root.
+ */
+export async function gitDiscardFiles({ cwd, paths = [], untracked = false, target = null }) {
+  if (!cwd) throw new Error('缺少工作区路径 (cwd)')
+  const cleanPaths = normalizeGitActionPaths(paths)
+  if (cleanPaths.length === 0) {
+    throw new Error('请指定需要撤销的文件')
+  }
+
+  if (target && target.kind === 'ssh') {
+    const quoted = cleanPaths.map(shellQuote).join(' ')
+    const cmd = untracked
+      ? `cd ${shellQuote(cwd)} && git clean -fd -- ${quoted}`
+      : `cd ${shellQuote(cwd)} && git checkout -- ${quoted}`
+    await runRemoteShell(target, cmd, 12_000)
+    return { ok: true, untracked: Boolean(untracked), paths: cleanPaths }
+  }
+
+  const repoRoot = await resolveLocalGitRoot(cwd)
+  const targets = cleanPaths.map((p) => toSafeRepoRelPath(repoRoot, p))
+  if (untracked) {
+    for (const item of targets) {
+      const { stdout } = await runCmd(
+        'git',
+        ['ls-files', '--others', '--exclude-standard', '--', item.rel],
+        { cwd: repoRoot, timeoutMs: 5000 },
+      )
+      if (!stdout.trim()) {
+        throw new Error(`文件不是未跟踪文件，已拒绝删除: ${item.rel}`)
+      }
+      await rm(item.abs, { recursive: true, force: false })
+    }
+    return { ok: true, untracked: true, paths: targets.map((t) => t.rel) }
+  }
+
+  await runCmd('git', ['checkout', '--', ...targets.map((t) => t.rel)], {
+    cwd: repoRoot,
+    timeoutMs: 12_000,
+  })
+  return { ok: true, untracked: false, paths: targets.map((t) => t.rel) }
+}
+
+/**
+ * Commit staged changes with a non-empty commit message (`git commit -m`).
+ */
+export async function gitCommitStaged({ cwd, message = '', target = null }) {
+  if (!cwd) throw new Error('缺少工作区路径 (cwd)')
+  const msg = String(message || '').trim()
+  if (!msg) throw new Error('请输入提交说明 (Commit Message)')
+
+  if (target && target.kind === 'ssh') {
+    const cmd = `cd ${shellQuote(cwd)} && git commit -m ${shellQuote(msg)} && git rev-parse HEAD`
+    const { stdout } = await runRemoteShell(target, cmd, 15_000)
+    const lines = stdout.trim().split(/\r?\n/).filter(Boolean)
+    const hash = lines[lines.length - 1] || ''
+    return { ok: true, hash, shortHash: hash.slice(0, 7), subject: msg.split(/\r?\n/)[0] }
+  }
+
+  const repoRoot = await resolveLocalGitRoot(cwd)
+  try {
+    const { stdout } = await runCmd('git', ['commit', '-m', msg], { cwd: repoRoot, timeoutMs: 15_000 })
+    const headRes = await runCmd('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, timeoutMs: 5000 })
+    const hash = headRes.stdout.trim()
+    return {
+      ok: true,
+      hash,
+      shortHash: hash.slice(0, 7),
+      subject: msg.split(/\r?\n/)[0],
+      summary: stdout.trim(),
+    }
+  } catch (err) {
+    const detail = (err?.stderr || err?.stdout || err?.message || '').trim()
+    throw new Error(detail || 'Git 提交失败')
+  }
+}
+
+/**
+ * Safely checkout an existing local branch (`git checkout <branch>`).
+ */
+export async function gitCheckoutBranch({ cwd, branch = '', target = null }) {
+  if (!cwd) throw new Error('缺少工作区路径 (cwd)')
+  const cleanBranch = String(branch || '').trim()
+  if (!cleanBranch || !SAFE_BRANCH_RE.test(cleanBranch) || cleanBranch.includes('..')) {
+    throw new Error(`无效的分支名称: ${cleanBranch}`)
+  }
+
+  if (target && target.kind === 'ssh') {
+    await runRemoteShell(target, `cd ${shellQuote(cwd)} && git checkout ${shellQuote(cleanBranch)}`, 12_000)
+    return { ok: true, branch: cleanBranch }
+  }
+
+  const repoRoot = await resolveLocalGitRoot(cwd)
+  try {
+    await runCmd('git', ['checkout', cleanBranch], { cwd: repoRoot, timeoutMs: 12_000 })
+    return { ok: true, branch: cleanBranch }
+  } catch (err) {
+    const detail = (err?.stderr || err?.stdout || err?.message || '').trim()
+    throw new Error(detail || `切换分支失败: ${cleanBranch}`)
+  }
+}
+
+/**
+ * List immediate subdirectories and files of `dirPath` for the lazy expandable File Tree.
+ */
+export async function listWorkspaceEntries(dirPath = '', { showHidden = false, target = null } = {}) {
+  let targetPath = String(dirPath || '').trim()
+  if (!targetPath) targetPath = homedir()
+  else if (targetPath === '~') targetPath = homedir()
+  else if (targetPath.startsWith('~/') || targetPath.startsWith('~\\')) {
+    targetPath = join(homedir(), targetPath.slice(2))
+  }
+
+  if (target && target.kind === 'ssh') {
+    const sep = '---UAW_TREE_SEP---'
+    const hiddenFlag = showHidden ? '-A' : ''
+    const cmd = [
+      `cd ${shellQuote(targetPath)}`,
+      'pwd',
+      `echo ${shellQuote(sep)}`,
+      `find . -mindepth 1 -maxdepth 1 -type d ${showHidden ? '' : "-not -name '.*'"} -not -name node_modules | sed 's|^\\./||' | sort`,
+      `echo ${shellQuote(sep)}`,
+      `find . -mindepth 1 -maxdepth 1 -type f ${showHidden ? '' : "-not -name '.*'"} | sed 's|^\\./||' | sort`,
+    ].join(' && ')
+    const { stdout } = await runRemoteShell(target, cmd, 10_000)
+    const parts = stdout.split(sep)
+    const currentPath = (parts[0] || targetPath).trim()
+    const dirs = (parts[1] || '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((name) => ({ name, path: `${currentPath.replace(/\/+$/, '')}/${name}`, isGitRepo: false }))
+    const files = (parts[2] || '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((name) => ({
+        name,
+        path: `${currentPath.replace(/\/+$/, '')}/${name}`,
+        size: 0,
+        language: EXT_LANG[extname(name).toLowerCase()] || 'text',
+      }))
+    const parent = dirname(currentPath)
+    return {
+      currentPath,
+      parentPath: parent === currentPath ? '' : parent,
+      dirs,
+      files,
+      hiddenFlag: Boolean(hiddenFlag),
+    }
+  }
+
+  const currentPath = resolve(targetPath)
+  const info = await stat(currentPath)
+  if (!info.isDirectory()) {
+    throw new Error(`路径不是目录: ${currentPath}`)
+  }
+
+  const entries = await readdir(currentPath, { withFileTypes: true })
+  const dirCandidates = []
+  const fileCandidates = []
+
+  for (const entry of entries) {
+    if (!entry.name) continue
+    if (!showHidden && entry.name.startsWith('.') && entry.name !== '.env.example') continue
+    if (IGNORED_DIRS.has(entry.name) && entry.isDirectory()) continue
+    const fullPath = join(currentPath, entry.name)
+    if (entry.isDirectory()) {
+      dirCandidates.push({ name: entry.name, path: fullPath })
+    } else if (entry.isFile()) {
+      fileCandidates.push({ name: entry.name, path: fullPath })
+    } else if (entry.isSymbolicLink()) {
+      try {
+        const st = await stat(fullPath)
+        if (st.isDirectory()) dirCandidates.push({ name: entry.name, path: fullPath })
+        else if (st.isFile()) fileCandidates.push({ name: entry.name, path: fullPath, size: st.size })
+      } catch {
+        // Ignore broken symlinks
+      }
+    }
+  }
+
+  const dirs = (
+    await Promise.all(
+      dirCandidates.map(async (item) => {
+        let isGitRepo = false
+        try {
+          await access(join(item.path, '.git'))
+          isGitRepo = true
+        } catch {
+          isGitRepo = false
+        }
+        return { name: item.name, path: item.path, isGitRepo }
+      }),
+    )
+  ).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
+
+  const files = (
+    await Promise.all(
+      fileCandidates.map(async (item) => {
+        let size = typeof item.size === 'number' ? item.size : 0
+        if (!size) {
+          try {
+            const st = await stat(item.path)
+            size = st.size
+          } catch {
+            size = 0
+          }
+        }
+        return {
+          name: item.name,
+          path: item.path,
+          size,
+          language: EXT_LANG[extname(item.name).toLowerCase()] || 'text',
+        }
+      }),
+    )
+  ).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
+
+  const parent = dirname(currentPath)
+  return {
+    currentPath,
+    parentPath: parent === currentPath ? '' : parent,
+    dirs,
+    files,
+  }
+}
+
+/**
+ * Search text content across workspace files (literal fixed-string grep).
+ * Uses fast `git grep` inside Git repos and falls back to bounded JS scan otherwise.
+ */
+export async function grepWorkspaceFiles({
+  cwd = '',
+  query = '',
+  caseSensitive = false,
+  limit = 120,
+  target = null,
+} = {}) {
+  const q = String(query || '').trim()
+  const maxMatches = Math.max(1, Math.min(300, Number(limit) || 120))
+  if (!cwd || q.length < 2) {
+    return { query: q, matches: [], truncated: false }
+  }
+
+  const parseGrepLines = (raw = '', baseDir = cwd) => {
+    const matches = []
+    let truncated = false
+    for (const line of String(raw || '').split(/\r?\n/)) {
+      if (!line) continue
+      const firstColon = line.indexOf(':')
+      if (firstColon <= 0) continue
+      const secondColon = line.indexOf(':', firstColon + 1)
+      if (secondColon <= firstColon + 1) continue
+      const relPath = line.slice(0, firstColon)
+      const lineNo = Number.parseInt(line.slice(firstColon + 1, secondColon), 10)
+      if (!Number.isFinite(lineNo)) continue
+      const text = line.slice(secondColon + 1).slice(0, 260)
+      if (matches.length >= maxMatches) {
+        truncated = true
+        break
+      }
+      matches.push({
+        path: relPath,
+        absolutePath: isAbsolute(relPath) ? relPath : join(baseDir, relPath),
+        line: lineNo,
+        text,
+      })
+    }
+    return { query: q, matches, truncated }
+  }
+
+  if (target && target.kind === 'ssh') {
+    const iFlag = caseSensitive ? '' : '-i'
+    const cmd = `cd ${shellQuote(cwd)} && (git -c core.quotepath=false grep -n -I -F ${iFlag} --max-count=8 -e ${shellQuote(q)} 2>/dev/null || grep -rnIF ${iFlag} --exclude-dir=.git --exclude-dir=node_modules -m 8 -e ${shellQuote(q)} . 2>/dev/null | sed 's|^\\./||') | head -n ${maxMatches + 1}`
+    try {
+      const { stdout } = await runRemoteShell(target, cmd, 10_000)
+      return parseGrepLines(stdout, cwd)
+    } catch {
+      return { query: q, matches: [], truncated: false }
+    }
+  }
+
+  // Fast path: `git grep`
+  try {
+    const args = ['-c', 'core.quotepath=false', 'grep', '-n', '-I', '-F', '--max-count=8']
+    if (!caseSensitive) args.push('-i')
+    args.push('-e', q)
+    const { stdout } = await runCmd('git', args, { cwd, timeoutMs: 6000, maxBuffer: 4 * 1024 * 1024 })
+    return parseGrepLines(stdout, cwd)
+  } catch (err) {
+    // Exit code 1 from git grep means zero matches inside a valid git repo
+    if (err?.code === 1 && !/not a git repository/i.test(String(err?.stderr || ''))) {
+      return { query: q, matches: [], truncated: false }
+    }
+  }
+
+  // Fallback bounded scan for non-Git workspaces
+  const needle = caseSensitive ? q : q.toLowerCase()
+  const matches = []
+  let truncated = false
+  let filesScanned = 0
+
+  async function scanDir(dir, depth) {
+    if (depth > 5 || truncated || filesScanned >= 500) return
+    let entries
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (truncated || filesScanned >= 500) break
+      if (entry.name.startsWith('.') && entry.name !== '.env.example') continue
+      const fullPath = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        if (IGNORED_DIRS.has(entry.name)) continue
+        await scanDir(fullPath, depth + 1)
+      } else if (entry.isFile()) {
+        filesScanned++
+        try {
+          const st = await stat(fullPath)
+          if (st.size > MAX_PREVIEW_BYTES) continue
+          const buf = await readFile(fullPath)
+          if (buf.subarray(0, Math.min(2048, buf.length)).includes(0)) continue
+          const lines = buf.toString('utf8').split(/\r?\n/)
+          const relPath = relative(cwd, fullPath).replace(/\\/g, '/')
+          let perFile = 0
+          for (let i = 0; i < lines.length; i++) {
+            const hay = caseSensitive ? lines[i] : lines[i].toLowerCase()
+            if (hay.includes(needle)) {
+              if (matches.length >= maxMatches) {
+                truncated = true
+                break
+              }
+              matches.push({
+                path: relPath,
+                absolutePath: fullPath,
+                line: i + 1,
+                text: lines[i].slice(0, 260),
+              })
+              perFile++
+              if (perFile >= 8) break
+            }
+          }
+        } catch {
+          // Skip unreadable files
+        }
+      }
+    }
+  }
+
+  await scanDir(resolve(cwd), 0)
+  return { query: q, matches, truncated }
+}
+
+/**
+ * Reveal a local file or folder in Finder (macOS) / file manager.
+ */
+export async function revealInFileManager({ filePath = '', cwd = '' } = {}) {
+  const cleaned = String(filePath || '').replace(/^file:\/\//, '').trim()
+  if (!cleaned) throw new Error('缺少文件路径')
+  const resolvedPath = isAbsolute(cleaned) ? resolve(cleaned) : cwd ? resolve(cwd, cleaned) : resolve(cleaned)
+  await stat(resolvedPath)
+
+  if (process.platform === 'darwin') {
+    await runCmd('open', ['-R', resolvedPath], { timeoutMs: 5000 })
+    return { ok: true, path: resolvedPath }
+  }
+  if (process.platform === 'linux') {
+    await runCmd('xdg-open', [dirname(resolvedPath)], { timeoutMs: 5000 })
+    return { ok: true, path: resolvedPath }
+  }
+  throw new Error(`当前平台暂不支持在文件管理器中定位: ${process.platform}`)
+}
+
+/**
+ * Execute a user-initiated command in the workspace terminal (local or SSH target),
+ * capturing bounded stdout/stderr with timeout protection and simple `cd` tracking.
+ */
+export async function execWorkspaceCommand({ command = '', cwd = '', timeoutMs = 30_000, target = null } = {}) {
+  const cmdText = String(command || '').trim()
+  if (!cmdText) throw new Error('命令不能为空')
+  const workDir = String(cwd || '').trim() || process.cwd()
+  const boundedTimeout = Math.max(1000, Math.min(60_000, Number(timeoutMs) || 30_000))
+  const startedAt = Date.now()
+
+  // Handle pure `cd <dir>` commands locally so the interactive shell preserves working directory
+  const cdMatch = /^cd(?:\s+(.+))?$/.exec(cmdText)
+  if (cdMatch && !/[;&|`$<>]/.test(cmdText) && (!target || target.kind !== 'ssh')) {
+    let rawDest = (cdMatch[1] || '~').trim()
+    if (
+      (rawDest.startsWith('"') && rawDest.endsWith('"')) ||
+      (rawDest.startsWith("'") && rawDest.endsWith("'"))
+    ) {
+      rawDest = rawDest.slice(1, -1)
+    }
+    if (!rawDest || rawDest === '~') rawDest = homedir()
+    else if (rawDest.startsWith('~/')) rawDest = join(homedir(), rawDest.slice(2))
+    const nextDir = isAbsolute(rawDest) ? resolve(rawDest) : resolve(workDir, rawDest)
+    try {
+      const st = await stat(nextDir)
+      if (!st.isDirectory()) {
+        return {
+          command: cmdText,
+          cwd: workDir,
+          nextCwd: workDir,
+          exitCode: 1,
+          signal: null,
+          stdout: '',
+          stderr: `cd: not a directory: ${rawDest}\n`,
+          durationMs: Date.now() - startedAt,
+          truncated: false,
+          timedOut: false,
+        }
+      }
+      return {
+        command: cmdText,
+        cwd: workDir,
+        nextCwd: nextDir,
+        exitCode: 0,
+        signal: null,
+        stdout: `${nextDir}\n`,
+        stderr: '',
+        durationMs: Date.now() - startedAt,
+        truncated: false,
+        timedOut: false,
+      }
+    } catch {
+      return {
+        command: cmdText,
+        cwd: workDir,
+        nextCwd: workDir,
+        exitCode: 1,
+        signal: null,
+        stdout: '',
+        stderr: `cd: no such file or directory: ${rawDest}\n`,
+        durationMs: Date.now() - startedAt,
+        truncated: false,
+        timedOut: false,
+      }
+    }
+  }
+
+  if (target && target.kind === 'ssh') {
+    try {
+      const { stdout, stderr } = await runRemoteShell(
+        target,
+        `cd ${shellQuote(workDir)} && ${cmdText}`,
+        boundedTimeout,
+        MAX_TERM_OUTPUT_BYTES * 2,
+      )
+      const outCut = truncateUtf8(stdout, MAX_TERM_OUTPUT_BYTES)
+      const errCut = truncateUtf8(stderr, MAX_TERM_OUTPUT_BYTES)
+      return {
+        command: cmdText,
+        cwd: workDir,
+        nextCwd: workDir,
+        exitCode: 0,
+        signal: null,
+        stdout: outCut.text,
+        stderr: errCut.text,
+        durationMs: Date.now() - startedAt,
+        truncated: outCut.truncated || errCut.truncated,
+        timedOut: false,
+      }
+    } catch (err) {
+      const outCut = truncateUtf8(err?.stdout || '', MAX_TERM_OUTPUT_BYTES)
+      const errCut = truncateUtf8(err?.stderr || err?.message || '', MAX_TERM_OUTPUT_BYTES)
+      return {
+        command: cmdText,
+        cwd: workDir,
+        nextCwd: workDir,
+        exitCode: typeof err?.code === 'number' ? err.code : 1,
+        signal: err?.signal || null,
+        stdout: outCut.text,
+        stderr: errCut.text,
+        durationMs: Date.now() - startedAt,
+        truncated: outCut.truncated || errCut.truncated,
+        timedOut: Boolean(err?.killed),
+      }
+    }
+  }
+
+  const shellBin = process.env.SHELL || (process.platform === 'darwin' ? '/bin/zsh' : '/bin/sh')
+  return new Promise((resolvePromise) => {
+    const child = spawn(shellBin, ['-lc', cmdText], {
+      cwd: workDir,
+      env: enrichedEnv(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+
+    const outChunks = []
+    const errChunks = []
+    let outBytes = 0
+    let errBytes = 0
+    let truncated = false
+    let timedOut = false
+    let finished = false
+
+    const timer = setTimeout(() => {
+      timedOut = true
+      try {
+        child.kill('SIGTERM')
+      } catch {}
+      setTimeout(() => {
+        try {
+          child.kill('SIGKILL')
+        } catch {}
+      }, 1500).unref?.()
+    }, boundedTimeout)
+    timer.unref?.()
+
+    child.stdout?.on('data', (buf) => {
+      if (outBytes >= MAX_TERM_OUTPUT_BYTES) {
+        truncated = true
+        return
+      }
+      const remaining = MAX_TERM_OUTPUT_BYTES - outBytes
+      if (buf.length > remaining) {
+        outChunks.push(buf.subarray(0, remaining))
+        outBytes += remaining
+        truncated = true
+      } else {
+        outChunks.push(buf)
+        outBytes += buf.length
+      }
+    })
+
+    child.stderr?.on('data', (buf) => {
+      if (errBytes >= MAX_TERM_OUTPUT_BYTES) {
+        truncated = true
+        return
+      }
+      const remaining = MAX_TERM_OUTPUT_BYTES - errBytes
+      if (buf.length > remaining) {
+        errChunks.push(buf.subarray(0, remaining))
+        errBytes += remaining
+        truncated = true
+      } else {
+        errChunks.push(buf)
+        errBytes += buf.length
+      }
+    })
+
+    const done = (exitCode, signal, extraErr = '') => {
+      if (finished) return
+      finished = true
+      clearTimeout(timer)
+      const stdout = Buffer.concat(outChunks).toString('utf8')
+      const stderr = Buffer.concat(errChunks).toString('utf8') + (extraErr ? `\n${extraErr}` : '')
+      resolvePromise({
+        command: cmdText,
+        cwd: workDir,
+        nextCwd: workDir,
+        exitCode: typeof exitCode === 'number' ? exitCode : timedOut ? 124 : 1,
+        signal: signal || null,
+        stdout,
+        stderr,
+        durationMs: Date.now() - startedAt,
+        truncated,
+        timedOut,
+      })
+    }
+
+    child.on('error', (err) => done(1, null, err?.message || String(err)))
+    child.on('close', (code, signal) => done(code, signal))
+  })
 }

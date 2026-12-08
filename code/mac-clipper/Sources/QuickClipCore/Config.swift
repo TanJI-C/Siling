@@ -112,7 +112,7 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
 
     public static var configFileURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".silico.json")
+            .appendingPathComponent(".siling.json")
     }
 
     public var isLinkedWorktree: Bool {
@@ -123,7 +123,7 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
     public var runtimeDirectory: URL {
         let base = URL(fileURLWithPath: workspaceCheckout)
             .appendingPathComponent("data/runtime", isDirectory: true)
-        let dirName = isLinkedWorktree ? "dsh-worktree-\(port)" : "dsh-silico"
+        let dirName = isLinkedWorktree ? "dsh-worktree-\(port)" : "dsh-siling"
         return base.appendingPathComponent(dirName, isDirectory: true)
     }
 
@@ -371,10 +371,10 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         }
 
         if foundCheckout == nil, let info = bundleInfo {
-            if let fallbackCheckout = info["SilicoDefaultCheckout"] as? String,
+            if let fallbackCheckout = info["SilingDefaultCheckout"] as? String,
                !fallbackCheckout.isEmpty,
                fm.fileExists(atPath: URL(fileURLWithPath: fallbackCheckout).appendingPathComponent("code/dsh-workspace/launch.py").path) {
-                let fallbackLib = (info["SilicoDefaultRoot"] as? String).flatMap { path in
+                let fallbackLib = (info["SilingDefaultRoot"] as? String).flatMap { path in
                     !path.isEmpty && fm.fileExists(atPath: URL(fileURLWithPath: path).appendingPathComponent("code/backend").path)
                         ? path
                         : nil
@@ -386,7 +386,7 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
                     )
                 }
                 foundCheckout = URL(fileURLWithPath: fallbackCheckout)
-            } else if let fallbackLib = info["SilicoDefaultRoot"] as? String,
+            } else if let fallbackLib = info["SilingDefaultRoot"] as? String,
                       !fallbackLib.isEmpty,
                       fm.fileExists(atPath: URL(fileURLWithPath: fallbackLib).appendingPathComponent("code/backend").path) {
                 let libPath = URL(fileURLWithPath: fallbackLib).standardizedFileURL.path
@@ -435,11 +435,11 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         let candidates: [URL] = [
             runtimeDirectory.appendingPathComponent(filename),
             URL(fileURLWithPath: libraryRoot)
-                .appendingPathComponent("data/runtime/dsh-silico/\(filename)"),
+                .appendingPathComponent("data/runtime/dsh-siling/\(filename)"),
             URL(fileURLWithPath: libraryRoot)
                 .appendingPathComponent("data/runtime/dsh-worktree-\(port)/\(filename)"),
             URL(fileURLWithPath: workspaceCheckout)
-                .appendingPathComponent("data/runtime/dsh-silico/\(filename)"),
+                .appendingPathComponent("data/runtime/dsh-siling/\(filename)"),
         ]
         var seen = Set<String>()
         return candidates.filter { seen.insert($0.standardizedFileURL.path).inserted }

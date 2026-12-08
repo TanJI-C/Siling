@@ -161,8 +161,8 @@ test('registerPersonal handles HTTP CRUD, recurring rollover, Library bridge, li
   })
 
   const api = async (op, body = {}, session = 'ok-session') => {
-    const res = await routes['/api/silico.personal'].fetch(
-      new Request('http://local/api/silico.personal', {
+    const res = await routes['/api/siling.personal'].fetch(
+      new Request('http://local/api/siling.personal', {
         method: 'POST',
         body: JSON.stringify({ session, op, ...body }),
       }),
@@ -208,7 +208,7 @@ test('registerPersonal handles HTTP CRUD, recurring rollover, Library bridge, li
 
   // System prompt context must return synchronously (DSH contract) and inject live override + snapshot
   const chatSid = initial.data.chatSessionId
-  const injected = contexts['silico:personal'].text({ agent: { session: { id: chatSid, cwd: root } } })
+  const injected = contexts['siling:personal'].text({ agent: { session: { id: chatSid, cwd: root } } })
   assert.equal(typeof injected, 'string')
   assert.ok(injected.includes('CUSTOM_PERSONAL_PROMPT_OVERRIDE'))
   assert.ok(injected.includes('Claude Pro'))
@@ -410,8 +410,8 @@ test('calendar parser, recurrence projection, conflict detection, Agent schedule
   })
 
   const api = async (op, body = {}) => {
-    const res = await routes['/api/silico.personal'].fetch(
-      new Request('http://local/api/silico.personal', {
+    const res = await routes['/api/siling.personal'].fetch(
+      new Request('http://local/api/siling.personal', {
         method: 'POST',
         body: JSON.stringify({ session: 'ok', op, ...body }),
       }),
@@ -482,7 +482,7 @@ test('calendar parser, recurrence projection, conflict detection, Agent schedule
   assert.equal(bridgeCal.events.length, 2)
 
   // System prompt context includes upcomingCalendar14d and calendarConflicts14d
-  const ctxText = contexts['silico:personal'].text(agentExec)
+  const ctxText = contexts['siling:personal'].text(agentExec)
   assert.ok(ctxText.includes('upcomingCalendar14d'))
   assert.ok(ctxText.includes('和王老师讨论论文'))
   assert.ok(ctxText.includes('502会议室'))

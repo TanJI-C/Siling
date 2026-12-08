@@ -40,6 +40,7 @@ const cssEntry = [
   "@import './workspace/uaw-worktree-bots.css';",
   "@import './workspace/mail.css';",
   "@import './agent-chat-window/agent-chat-window.css';",
+  "@import './workspace/siling-theme.css';",
 ].join('\n')
 
 const [cssResult, result] = await Promise.all([
@@ -80,7 +81,7 @@ const css = cssResult.outputFiles[0].text
 const webkitCompatPrelude =
   'if(typeof globalThis.Iterator==="undefined"){try{const _ip=Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));function _Iter(){}_Iter.prototype=_ip;globalThis.Iterator=_Iter;}catch{globalThis.Iterator=function(){};}}\n'
 const output =
-  'window.__ModuleLoader__.load({id:"silico-workspace",meta(){return {stylesheets:{"style.css":{text:()=>' +
+  'window.__ModuleLoader__.load({id:"siling-workspace",meta(){return {stylesheets:{"style.css":{text:()=>' +
   JSON.stringify(css) +
   '}}}},factory(require){const module={exports:{}}; const exports=module.exports;\n' +
   webkitCompatPrelude +

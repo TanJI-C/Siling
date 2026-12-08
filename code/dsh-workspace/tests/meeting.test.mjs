@@ -49,7 +49,7 @@ function makeSyntheticWav(durationSec, activeRanges = [], sampleRate = 16000) {
 }
 
 test('MeetingAudioStorage archives directly to mounted external drive and migrates pending local files upon reconnect', async (t) => {
-  const base = await realpath(await mkdtemp(join(tmpdir(), 'silico-meeting-storage-')))
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'siling-meeting-storage-')))
   t.after(() => rm(base, { recursive: true, force: true }))
 
   const root = join(base, 'repo')
@@ -125,7 +125,7 @@ test('MeetingAudioStorage archives directly to mounted external drive and migrat
 })
 
 test('Silence trimming remaps timestamps accurately, dual-track RMS attributes speakers at 1x cost, and Doubao Flash client validates payload', async (t) => {
-  const base = await realpath(await mkdtemp(join(tmpdir(), 'silico-meeting-asr-')))
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'siling-meeting-asr-')))
   t.after(() => rm(base, { recursive: true, force: true }))
 
   // 1. Silence trimming map & exact timestamp restoration
@@ -215,7 +215,7 @@ test('Silence trimming remaps timestamps accurately, dual-track RMS attributes s
 })
 
 test('registerMeeting handles native recording lifecycle, upload + Range streaming, markers, Agent proposal, and archive into journal with attachments', async (t) => {
-  const base = await realpath(await mkdtemp(join(tmpdir(), 'silico-meeting-e2e-')))
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'siling-meeting-e2e-')))
   t.after(() => rm(base, { recursive: true, force: true }))
 
   const root = join(base, 'repo')
@@ -241,12 +241,12 @@ test('registerMeeting handles native recording lifecycle, upload + Range streami
   const generalNotes = registerJournal(mockCtx, papers, belongs, scope, {
     folder: '普通笔记',
     label: '普通笔记',
-    apiPath: '/api/silico.notes',
-    assetPath: '/api/silico.notes-asset',
-    sessionPrefix: 'silico-notes-',
-    contextName: 'silico:notes',
+    apiPath: '/api/siling.notes',
+    assetPath: '/api/siling.notes-asset',
+    sessionPrefix: 'siling-notes-',
+    contextName: 'siling:notes',
     contextOrder: 128,
-    toolName: 'silico_notes',
+    toolName: 'siling_notes',
     chatPromptId: 'notes.chat',
     prompts,
   })
@@ -303,8 +303,8 @@ test('registerMeeting handles native recording lifecycle, upload + Range streami
   })
 
   const callMeeting = async (op, payload = {}) => {
-    const res = await routes['/api/silico.meeting'].fetch(
-      new Request('http://127.0.0.1/api/silico.meeting', {
+    const res = await routes['/api/siling.meeting'].fetch(
+      new Request('http://127.0.0.1/api/siling.meeting', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ session: 'ok', op, ...payload }),
@@ -342,8 +342,8 @@ test('registerMeeting handles native recording lifecycle, upload + Range streami
   assert.ok(stopped.data.meeting.audioStatus.externalPath.startsWith(extDest))
 
   // 3. Audio streaming endpoint supports HTTP 206 Range requests
-  const assetRes = await routes['/api/silico.meeting-asset'].fetch(
-    new Request(`http://127.0.0.1/api/silico.meeting-asset?session=ok&id=${mid}`, {
+  const assetRes = await routes['/api/siling.meeting-asset'].fetch(
+    new Request(`http://127.0.0.1/api/siling.meeting-asset?session=ok&id=${mid}`, {
       method: 'GET',
       headers: { Range: 'bytes=0-127' },
     }),
@@ -367,12 +367,12 @@ test('registerMeeting handles native recording lifecycle, upload + Range streami
   // 5. Verify Prompt override injection & Agent tool read_transcript + propose
   await prompts.saveOverride('meeting.minutes', 'CUSTOM_MEETING_PROMPT_HEADER')
   const chatId = trans.data.meeting.chatSessionId
-  const injected = contexts['silico:meeting'].text({ agent: { session: { id: chatId, cwd: root } } })
+  const injected = contexts['siling:meeting'].text({ agent: { session: { id: chatId, cwd: root } } })
   assert.match(injected, /^CUSTOM_MEETING_PROMPT_HEADER/)
   assert.match(injected, /决定先跑 341 任务/)
 
   const readOut = JSON.parse(
-    await tools.silico_meeting.execute(
+    await tools.siling_meeting.execute(
       { action: 'read_transcript', offset: 0, limit: 10 },
       { agent: { session: { id: chatId, cwd: root } } },
     ),
@@ -382,7 +382,7 @@ test('registerMeeting handles native recording lifecycle, upload + Range streami
   assert.equal(readOut.lines[1].speaker, '沈怀明')
 
   const propOut = JSON.parse(
-    await tools.silico_meeting.execute(
+    await tools.siling_meeting.execute(
       {
         action: 'propose',
         mode: 'create',
@@ -416,10 +416,10 @@ test('registerMeeting handles native recording lifecycle, upload + Range streami
   const mdPreview = formatTranscriptMarkdown(saved.data.meeting, trans.data.meeting.transcript)
   assert.match(mdPreview, /## 会中时间标记/)
 
-  // 7. External audio upload route (/api/silico.meeting-upload)
+  // 7. External audio upload route (/api/siling.meeting-upload)
   const uploadWav = makeSyntheticWav(1.5, [[0.1, 1.3, 0.3, 440]])
-  const uploadRes = await routes['/api/silico.meeting-upload'].fetch(
-    new Request('http://127.0.0.1/api/silico.meeting-upload?session=ok&filename=external-talk.wav', {
+  const uploadRes = await routes['/api/siling.meeting-upload'].fetch(
+    new Request('http://127.0.0.1/api/siling.meeting-upload?session=ok&filename=external-talk.wav', {
       method: 'POST',
       body: uploadWav,
     }),

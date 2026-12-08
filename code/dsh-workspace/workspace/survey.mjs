@@ -68,8 +68,8 @@ const owner = randomUUID()
 const unchanged = Symbol('unchanged')
 const dateFormat = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' })
 
-export const surveySessionFor = (id) => 'silico-survey-' + id
-const isSurveySession = (id) => /^silico-survey-[a-f0-9-]{36}$/.test(id || '')
+export const surveySessionFor = (id) => 'siling-survey-' + id
+const isSurveySession = (id) => /^siling-survey-[a-f0-9-]{36}$/.test(id || '')
 const todayShanghai = () => dateFormat.format(new Date())
 const bounded = (v, n = 20000) =>
   String(v ?? '')
@@ -942,7 +942,7 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
   }
 
   ctx.connection.fetch.register({
-    path: '/api/silico.survey',
+    path: '/api/siling.survey',
     methods: ['POST'],
     requestBody: 'buffered',
     async fetch(req) {
@@ -1044,7 +1044,7 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
               : '本地馆藏与外部学术来源；用 catalog/readPaper 优先召回馆藏，再补外部。'
           const modeNote =
             kind === 'supplement' && started.hasBody
-              ? `本次为【局部补充与深化调研】：请先调用 silico_survey(op: "readSurvey") 阅读当前已有报告，围绕用户的补充焦点「${extraFocus || '深化分析与补全关键文献'}」进行增补修订，并调用 silico_survey(op: "publish", run: "${run}", ...) 发布更新后的完整报告与合并后的结构化 papers 清单。`
+              ? `本次为【局部补充与深化调研】：请先调用 siling_survey(op: "readSurvey") 阅读当前已有报告，围绕用户的补充焦点「${extraFocus || '深化分析与补全关键文献'}」进行增补修订，并调用 siling_survey(op: "publish", run: "${run}", ...) 发布更新后的完整报告与合并后的结构化 papers 清单。`
               : `本次为【完整深度调研】：请围绕研究方向「${started.meta.topic}」生成完整的 Research Landscape & Open Problems Report。调研截止日期：${started.meta.cutoffDate || todayShanghai()}。${started.meta.focus ? `重点关注问题：${started.meta.focus}。` : ''}`
           const instruction = [
             surveyPrompt,
@@ -1053,8 +1053,8 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
             '## 工作台执行指引',
             `- ${modeNote}`,
             `- 调研范围：${scopeDesc}`,
-            '- 规范入口：silico_survey(op: "skill")。',
-            `- 完成后必须调用 silico_survey(op: "publish", run: "${run}", title: "...", body: "<含 Layer 0 YAML Frontmatter 的完整 Markdown 报告>", papers: [...], scope: "...", cutoffDate: "${started.meta.cutoffDate || todayShanghai()}") 将结果提交到主界面。`,
+            '- 规范入口：siling_survey(op: "skill")。',
+            `- 完成后必须调用 siling_survey(op: "publish", run: "${run}", title: "...", body: "<含 Layer 0 YAML Frontmatter 的完整 Markdown 报告>", papers: [...], scope: "...", cutoffDate: "${started.meta.cutoffDate || todayShanghai()}") 将结果提交到主界面。`,
             '- papers 数组中每篇论文尽量提供：title、url（标准 arXiv/OpenReview/ACL/DOI 链接）、pdfUrl（如有）、arxivId（如有）、authors、year、venue、section、role（经典奠基/范式转折/近期前沿/Benchmark/反例反思）、whyMatters。未知可选字段留空。',
           ].join('\n')
           const sid = surveySessionFor(id)
@@ -1105,7 +1105,7 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
               type: 'synthesis',
               state: 'organized',
               authorship: 'user_reviewed',
-              origin: { channel: 'dsh-silico', capture: 'research_survey' },
+              origin: { channel: 'dsh-siling', capture: 'research_survey' },
               paper_ids: paperIds,
               sources: [{ kind: 'file', path: resolve(store.reportPath(id)), label: detail.survey.title }],
             })
@@ -1173,14 +1173,14 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
   })
 
   ctx.systemPrompt.context({
-    name: 'silico:survey',
+    name: 'siling:survey',
     order: 128,
     required: true,
     interpolate: false,
     text: ({ agent }) => {
       const sid = agent?.session?.id || ''
       if (!isSurveySession(sid) || !belongs(agent.session)) return ''
-      const id = sid.slice('silico-survey-'.length)
+      const id = sid.slice('siling-survey-'.length)
       const task = planned.get(sid)
       const view = viewContext.get(id) || {}
       const guide = registry.getTextSyncFallback('survey.chat')
@@ -1232,7 +1232,7 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
     const sid = sessionId || ''
     const id =
       (typeof args.surveyId === 'string' && args.surveyId.trim()) ||
-      (isSurveySession(sid) ? sid.slice('silico-survey-'.length) : '')
+      (isSurveySession(sid) ? sid.slice('siling-survey-'.length) : '')
     if (args.op === 'skill') {
       const docsDir = join(papers.root, 'docs')
       const [guide, metadataSpec] = await Promise.all([
@@ -1422,13 +1422,13 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
       notifyHub('survey.publish', id)
       return result
     }
-    throw Error('未知 silico_survey 操作')
+    throw Error('未知 siling_survey 操作')
   }
 
   async function getBridgeContext({ entityId = '', sessionId = '' } = {}) {
     const id =
       (entityId && String(entityId).trim()) ||
-      (isSurveySession(sessionId) ? sessionId.slice('silico-survey-'.length) : '')
+      (isSurveySession(sessionId) ? sessionId.slice('siling-survey-'.length) : '')
     const guide = registry.getTextSyncFallback('survey.chat')
     if (!id) {
       const list = await store.list()
@@ -1456,7 +1456,7 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
             role: p.role,
           })),
         }),
-        bridgeSessionId: `silico-survey-${id}`,
+        bridgeSessionId: `siling-survey-${id}`,
       }
     } catch {
       return { promptGuide: guide, summaryText: JSON.stringify({ surveyId: id }), bridgeSessionId: sessionId || '' }
@@ -1464,7 +1464,7 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
   }
 
   ctx.tools.register({
-    name: 'silico_survey',
+    name: 'siling_survey',
     description:
       'Read survey context and skill (report/metadata guides); catalog/readPaper search local papers; listSurveys/readSurvey read reports. publish submits complete Markdown and paper list; addPapers appends papers; updateMeta updates survey metadata; exportNote exports the survey into 具身学习日志 or 普通笔记 专题笔记.',
     parameters: {
@@ -1495,7 +1495,7 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
     async execute(args, { agent }) {
       const sid = agent?.session?.id || ''
       if (!belongs(agent?.session) || (!isSurveySession(sid) && !args.surveyId && !['skill', 'listSurveys', 'catalog', 'readPaper'].includes(args.op))) {
-        throw Error('请在深度调研工作台会话中使用 silico_survey')
+        throw Error('请在深度调研工作台会话中使用 siling_survey')
       }
       const res = await executeSurveyToolAction(args, { sessionId: sid })
       return JSON.stringify(res)
@@ -1518,7 +1518,7 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
 
   ctx.on?.('session/event', (session, e) => {
     if (!isSurveySession(session.id) || !belongs(session)) return
-    const id = session.id.slice('silico-survey-'.length)
+    const id = session.id.slice('siling-survey-'.length)
     if (e.type === 'user/message') {
       const text = e.data.content?.find((x) => x.type === 'text')?.text || ''
       if (planned.has(session.id) && (e.data.source?.rpcId === planned.get(session.id).id || text.startsWith('深度调研 · '))) {
@@ -1548,7 +1548,7 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
               e.data.reason?.kind === 'aborted'
                 ? ''
                 : e.data.reason?.error?.message ||
-                  '本轮结束但未调用 silico_survey(publish) 提交调研报告，请在调研对话中查看详情或重试。',
+                  '本轮结束但未调用 siling_survey(publish) 提交调研报告，请在调研对话中查看详情或重试。',
           })
         })
         .catch(() => {})

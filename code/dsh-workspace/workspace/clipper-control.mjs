@@ -185,7 +185,7 @@ export async function readBundleSourceFingerprint(appPath, execFileImpl = execFi
     try {
       const { stdout = '' } = await execFileImpl(
         '/usr/bin/plutil',
-        ['-extract', 'SilicoSourceFingerprint', 'raw', '-o', '-', plistPath],
+        ['-extract', 'SilingSourceFingerprint', 'raw', '-o', '-', plistPath],
         { timeout: 3000 },
       )
       return String(stdout).trim()
@@ -194,7 +194,7 @@ export async function readBundleSourceFingerprint(appPath, execFileImpl = execFi
     }
   }
   const xml = buf.toString('utf8')
-  const match = xml.match(/<key>SilicoSourceFingerprint<\/key>\s*<string>([^<]*)<\/string>/)
+  const match = xml.match(/<key>SilingSourceFingerprint<\/key>\s*<string>([^<]*)<\/string>/)
   return match ? match[1].trim() : ''
 }
 
@@ -258,7 +258,7 @@ export class DesktopAssistantController {
     this.checkoutRoot = resolve(options.checkoutRoot || defaultCheckout)
     this.platform = options.platform || process.platform
     this.homeDir = resolve(options.homeDir || homedir())
-    this.configFile = resolve(options.configFile || join(this.homeDir, '.silico.json'))
+    this.configFile = resolve(options.configFile || join(this.homeDir, '.siling.json'))
     this.bridgeFile = resolve(
       options.bridgeFile || join(this.libraryRoot, 'data/runtime/meetings/recorder-bridge.json'),
     )
@@ -302,22 +302,22 @@ export class DesktopAssistantController {
 
   async findAppBundle(expectedFingerprint = '') {
     const isRealHome = this.homeDir === resolve(homedir())
-    const systemSilico = isRealHome ? ['/Applications/Silico.app'] : []
+    const systemSiling = isRealHome ? ['/Applications/Siling.app'] : []
     const candidates = this.isLinkedWorktree
       ? [
-          join(this.checkoutRoot, 'code/mac-clipper/build/Silico.app'),
-          ...systemSilico,
-          join(this.homeDir, 'Applications/Silico.app'),
-          join(this.libraryRoot, 'code/mac-clipper/build/Silico.app'),
+          join(this.checkoutRoot, 'code/mac-clipper/build/Siling.app'),
+          ...systemSiling,
+          join(this.homeDir, 'Applications/Siling.app'),
+          join(this.libraryRoot, 'code/mac-clipper/build/Siling.app'),
         ]
       : [
-          ...systemSilico,
-          join(this.homeDir, 'Applications/Silico.app'),
-          join(this.checkoutRoot, 'code/mac-clipper/build/Silico.app'),
+          ...systemSiling,
+          join(this.homeDir, 'Applications/Siling.app'),
+          join(this.checkoutRoot, 'code/mac-clipper/build/Siling.app'),
         ]
     const existing = []
     for (const candidate of candidates) {
-      if (await pathExists(join(candidate, 'Contents/MacOS/Silico'))) {
+      if (await pathExists(join(candidate, 'Contents/MacOS/Siling'))) {
         existing.push(candidate)
       }
     }
@@ -567,7 +567,7 @@ export class DesktopAssistantController {
       Array.isArray(live?.availablePets) && live.availablePets.length > 0
         ? live.availablePets
         : await discoverLocalPets([
-            { dir: join(this.homeDir, '.silico-pets'), source: 'userLibrary' },
+            { dir: join(this.homeDir, '.siling-pets'), source: 'userLibrary' },
             { dir: join(this.homeDir, '.codex/pets'), source: 'codex' },
             ...(appPath ? [{ dir: join(appPath, 'Contents/Resources/pets'), source: 'bundled' }] : []),
             ...(clipperDir ? [{ dir: join(clipperDir, 'Resources/pets'), source: 'bundled' }] : []),
@@ -653,7 +653,7 @@ export class DesktopAssistantController {
       appPath = await this.findAppBundle(sourceFingerprint)
     }
     if (!appPath) {
-      throw new Error('尚未检测到已构建的 Silico.app，请先点击「一键构建并启动」')
+      throw new Error('尚未检测到已构建的 Siling.app，请先点击「一键构建并启动」')
     }
 
     const args = [
@@ -730,7 +730,7 @@ export class DesktopAssistantController {
       const st = await this.status()
       return {
         ...st,
-        notice: '已开启悬浮栏偏好；尚未检测到 Silico.app，请点击「一键构建并启动」',
+        notice: '已开启悬浮栏偏好；尚未检测到 Siling.app，请点击「一键构建并启动」',
       }
     }
 
@@ -778,7 +778,7 @@ export class DesktopAssistantController {
       return this.status()
     }
     if (action === 'openPetsFolder' && (!current.running || !current.supportsLiveControl)) {
-      const petsDir = join(this.homeDir, '.silico-pets')
+      const petsDir = join(this.homeDir, '.siling-pets')
       await mkdir(petsDir, { recursive: true })
       await this.execFileImpl('/usr/bin/open', [petsDir], { timeout: 5000 })
       return this.status()
@@ -814,7 +814,7 @@ export class DesktopAssistantController {
 
   async build(options = {}) {
     if (this.platform !== 'darwin') {
-      throw new Error('构建 Silico.app 仅支持 macOS')
+      throw new Error('构建 Siling.app 仅支持 macOS')
     }
     const buildScript = await this.findBuildScript()
     if (!buildScript) {
@@ -855,7 +855,7 @@ export function registerClipperControl(ctx, papers, options = {}) {
   const controller = new DesktopAssistantController(papers.root, options)
 
   ctx.connection.fetch.register({
-    path: '/api/silico.clipper',
+    path: '/api/siling.clipper',
     methods: ['POST'],
     requestBody: 'buffered',
     async fetch(request) {

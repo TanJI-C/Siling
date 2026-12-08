@@ -2168,7 +2168,7 @@
     });
     RL.$("#inboxFetchNow").addEventListener("click", triggerWorker);
     RL.$("#inboxReload").addEventListener("click", loadCalendarIndex);
-    window.addEventListener("silico:refresh", loadCalendarIndex);
+    window.addEventListener("siling:refresh", loadCalendarIndex);
     loadReportPreferences();
     loadWorkerStatus(false);
     loadCalendarIndex();

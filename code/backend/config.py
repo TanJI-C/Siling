@@ -94,7 +94,7 @@ def normalize_document_parser(value: str | None) -> str:
     return "mineru" if parser in {"mineru", "mineru-api", "mineru_api"} else DEFAULT_DOCUMENT_PARSER
 
 
-def _lookback_days(name: str = "SILICO_ARXIV_LOOKBACK_DAYS") -> float | None:
+def _lookback_days(name: str = "SILING_ARXIV_LOOKBACK_DAYS") -> float | None:
     """Read a bounded crawl window while retaining the source's full-history escape hatch."""
     raw = os.getenv(name, "3").strip().lower()
     if raw in {"all", "none", "0"}:
@@ -124,7 +124,7 @@ def normalize_schedule_time(value: str | None, default: str = "05:00") -> str:
 @dataclass(frozen=True)
 class LibraryConfig:
     root: Path = ROOT
-    db_path: Path = ROOT / "data" / "runtime" / "silico.db"
+    db_path: Path = ROOT / "data" / "runtime" / "siling.db"
     data_dir: Path = ROOT / "data"
     retention_days: int = 7
     arxiv_lookback_days: float | None = 3.0
@@ -178,20 +178,20 @@ class LibraryConfig:
     def from_environment(cls, root: Path | None = None) -> "LibraryConfig":
         project_root = root or ROOT
         load_local_env(project_root / ".env")
-        data_dir = Path(os.getenv("SILICO_DATA_DIR", str(project_root / "data")))
-        daily_window_days = _int("SILICO_DAILY_WINDOW_DAYS", 3, 1, 30)
-        daily_run_hour = _int("SILICO_DAILY_RUN_HOUR", 5, 0, 23)
-        daily_run_minute = _int("SILICO_DAILY_RUN_MINUTE", 0, 0, 59)
+        data_dir = Path(os.getenv("SILING_DATA_DIR", str(project_root / "data")))
+        daily_window_days = _int("SILING_DAILY_WINDOW_DAYS", 3, 1, 30)
+        daily_run_hour = _int("SILING_DAILY_RUN_HOUR", 5, 0, 23)
+        daily_run_minute = _int("SILING_DAILY_RUN_MINUTE", 0, 0, 59)
         configured_schedule = os.getenv(
-            "SILICO_WORKER_SCHEDULE_TIME",
+            "SILING_WORKER_SCHEDULE_TIME",
             os.getenv(
-                "SILICO_SCHEDULE_TIME",
+                "SILING_SCHEDULE_TIME",
                 f"{daily_run_hour:02d}:{daily_run_minute:02d}",
             ),
         )
         arxiv_lookback = (
             _lookback_days()
-            if "SILICO_ARXIV_LOOKBACK_DAYS" in os.environ
+            if "SILING_ARXIV_LOOKBACK_DAYS" in os.environ
             else float(daily_window_days)
         )
         mineru_token = (
@@ -203,22 +203,22 @@ class LibraryConfig:
             mineru_url = DEFAULT_MINERU_API_URL
         return cls(
             root=project_root,
-            db_path=Path(os.getenv("SILICO_DB", str(data_dir / "runtime" / "silico.db"))),
+            db_path=Path(os.getenv("SILING_DB", str(data_dir / "runtime" / "siling.db"))),
             data_dir=data_dir,
-            retention_days=_int("SILICO_ARXIV_RETENTION_DAYS", 7, 1, 3650),
+            retention_days=_int("SILING_ARXIV_RETENTION_DAYS", 7, 1, 3650),
             arxiv_lookback_days=arxiv_lookback,
-            auto_download=_bool("SILICO_AUTO_DOWNLOAD", True),
-            auto_analysis=_bool("SILICO_AUTO_ANALYSIS", True),
-            analysis_kind=os.getenv("SILICO_ANALYSIS_KIND", "summary").strip() or "summary",
+            auto_download=_bool("SILING_AUTO_DOWNLOAD", True),
+            auto_analysis=_bool("SILING_AUTO_ANALYSIS", True),
+            analysis_kind=os.getenv("SILING_ANALYSIS_KIND", "summary").strip() or "summary",
             llm_model_effort=(
                 os.getenv(
-                    "SILICO_LLM_MODEL_EFFORT",
-                    os.getenv("SILICO_LLM_REASONING_EFFORT", ""),
+                    "SILING_LLM_MODEL_EFFORT",
+                    os.getenv("SILING_LLM_REASONING_EFFORT", ""),
                 ).strip()
                 or None
             ),
             document_parser=normalize_document_parser(
-                os.getenv("SILICO_DOCUMENT_PARSER", DEFAULT_DOCUMENT_PARSER)
+                os.getenv("SILING_DOCUMENT_PARSER", DEFAULT_DOCUMENT_PARSER)
             ),
             mineru_api_url=mineru_url,
             mineru_api_token=mineru_token,
@@ -230,19 +230,19 @@ class LibraryConfig:
             daily_window_days=daily_window_days,
             daily_run_hour=daily_run_hour,
             daily_run_minute=daily_run_minute,
-            scheduler_poll_seconds=_int("SILICO_SCHEDULER_POLL_SECONDS", 60, 5, 3600),
+            scheduler_poll_seconds=_int("SILING_SCHEDULER_POLL_SECONDS", 60, 5, 3600),
             schedule_time=normalize_schedule_time(configured_schedule),
-            schedule_enabled=_bool("SILICO_WORKER_SCHEDULE_ENABLED", True),
+            schedule_enabled=_bool("SILING_WORKER_SCHEDULE_ENABLED", True),
             worker_interval_seconds=_int(
-                "SILICO_WORKER_INTERVAL_SECONDS",
+                "SILING_WORKER_INTERVAL_SECONDS",
                 86400,
                 1,
                 31 * 86400,
             ),
             daily_report_dir=Path(
-                os.getenv("SILICO_DAILY_REPORT_DIR", str(data_dir / "output" / "daily_reports"))
+                os.getenv("SILING_DAILY_REPORT_DIR", str(data_dir / "output" / "daily_reports"))
             ),
-            memory_path=Path(os.getenv("SILICO_MEMORY_PATH", str(data_dir / "user" / "memory.md"))),
-            web_host=os.getenv("SILICO_WEB_HOST", "127.0.0.1"),
-            web_port=_int("SILICO_WEB_PORT", 8787, 1, 65535),
+            memory_path=Path(os.getenv("SILING_MEMORY_PATH", str(data_dir / "user" / "memory.md"))),
+            web_host=os.getenv("SILING_WEB_HOST", "127.0.0.1"),
+            web_port=_int("SILING_WEB_PORT", 8787, 1, 65535),
         )

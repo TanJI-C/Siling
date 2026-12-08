@@ -80,7 +80,7 @@ runTest("detectPaths falls back to Info.plist defaults when installed in ~/Appli
     try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: tempDir) }
 
-    let fakeApplications = tempDir.appendingPathComponent("Applications/Silico.app", isDirectory: true)
+    let fakeApplications = tempDir.appendingPathComponent("Applications/Siling.app", isDirectory: true)
     let fakeRepo = tempDir.appendingPathComponent("Library", isDirectory: true)
     try FileManager.default.createDirectory(at: fakeApplications, withIntermediateDirectories: true)
     try FileManager.default.createDirectory(at: fakeRepo.appendingPathComponent("code/backend"), withIntermediateDirectories: true)
@@ -94,8 +94,8 @@ runTest("detectPaths falls back to Info.plist defaults when installed in ~/Appli
     let detected = ClipperConfig.detectPaths(
         from: fakeApplications.path,
         bundleInfo: [
-            "SilicoDefaultCheckout": fakeRepo.path,
-            "SilicoDefaultRoot": fakeRepo.path,
+            "SilingDefaultCheckout": fakeRepo.path,
+            "SilingDefaultRoot": fakeRepo.path,
         ]
     )
     check(URL(fileURLWithPath: detected.checkout).standardizedFileURL.path == fakeRepo.standardizedFileURL.path, "fallback checkout mismatch")
@@ -184,7 +184,7 @@ runTest("DshClient exchanges loopback token cookie, posts rich HTML clip to real
     let clipHandler
     registerClip(
       {
-        connection: { fetch: { register: (r) => { if (r.path === '/api/silico.clip') clipHandler = r.fetch } } },
+        connection: { fetch: { register: (r) => { if (r.path === '/api/siling.clip') clipHandler = r.fetch } } },
         systemPrompt: { context() {} },
         tools: { register() {} },
       },
@@ -210,11 +210,11 @@ runTest("DshClient exchanges loopback token cookie, posts rich HTML clip to real
         res.end('unauthorized')
         return
       }
-      if (req.method === 'POST' && url.pathname === '/api/silico.clip') {
+      if (req.method === 'POST' && url.pathname === '/api/siling.clip') {
         const chunks = []
         for await (const c of req) chunks.push(c)
         const body = Buffer.concat(chunks).toString('utf8')
-        const out = await clipHandler(new Request('http://127.0.0.1/api/silico.clip', {
+        const out = await clipHandler(new Request('http://127.0.0.1/api/siling.clip', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body,
@@ -341,7 +341,7 @@ runTest("DoubleTapDetector handles Cmd+C x2, Cmd+X x2, auto-repeat, timeout, and
 runTest("parseCLIArgs and webClipSectionURL bind DSH lifecycle and preserve #section=clip") {
     let base = ClipperConfig(workspaceCheckout: "/tmp/wt", libraryRoot: "/tmp/lib", port: 3081)
     let parsed = ClipperConfig.parseCLIArgs(
-        ["Silico", "--port", "3082", "--dsh-pid", "12345", "--follow-dsh", "--mode", "web"],
+        ["Siling", "--port", "3082", "--dsh-pid", "12345", "--follow-dsh", "--mode", "web"],
         base: base
     )
     check(parsed.config.port == 3082, "port override")
@@ -360,14 +360,14 @@ runTest("parseCLIArgs and webClipSectionURL bind DSH lifecycle and preserve #sec
         "meeting section hash appended"
     )
 
-    let hideParsed = ClipperConfig.parseCLIArgs(["Silico", "--hide-dock"], base: base)
+    let hideParsed = ClipperConfig.parseCLIArgs(["Siling", "--hide-dock"], base: base)
     check(hideParsed.config.showFloatingDock == false, "--hide-dock should disable showFloatingDock")
-    let showParsed = ClipperConfig.parseCLIArgs(["Silico", "--show-dock"], base: hideParsed.config)
+    let showParsed = ClipperConfig.parseCLIArgs(["Siling", "--show-dock"], base: hideParsed.config)
     check(showParsed.config.showFloatingDock == true, "--show-dock should enable showFloatingDock")
     check(base.autoLaunchOnWorkspaceStart == true, "autoLaunchOnWorkspaceStart defaults to true")
 
     let nativeParsed = ClipperConfig.parseCLIArgs(
-        ["Silico", "--mode", "native", "--open-workspace", "--workspace-hash", "#workspace=mail&thread=t1"],
+        ["Siling", "--mode", "native", "--open-workspace", "--workspace-hash", "#workspace=mail&thread=t1"],
         base: base
     )
     check(nativeParsed.config.openMode == "native", "--mode native should set openMode=native")
@@ -388,7 +388,7 @@ runTest("parseCLIArgs and webClipSectionURL bind DSH lifecycle and preserve #sec
     )
 
     let loginParsed = ClipperConfig.parseCLIArgs(
-        ["Silico", "--from-login-item", "--open-settings"],
+        ["Siling", "--from-login-item", "--open-settings"],
         base: base
     )
     check(loginParsed.launchedFromLoginItem == true, "--from-login-item parsed")
@@ -399,37 +399,37 @@ runTest("parseCLIArgs and webClipSectionURL bind DSH lifecycle and preserve #sec
 
 runTest("LoginItemManager installs, updates silent mode, and removes LaunchAgent plist safely") {
     let tempDir = FileManager.default.temporaryDirectory
-        .appendingPathComponent("silico-login-item-\(UUID().uuidString)", isDirectory: true)
+        .appendingPathComponent("siling-login-item-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: tempDir) }
 
-    let mgr = LoginItemManager(launchAgentsDir: tempDir, label: "com.silico.test")
+    let mgr = LoginItemManager(launchAgentsDir: tempDir, label: "com.siling.test")
     check(mgr.isEnabled() == false, "initially disabled")
 
-    try mgr.setEnabled(true, appPath: "/Applications/Silico.app", silent: true)
+    try mgr.setEnabled(true, appPath: "/Applications/Siling.app", silent: true)
     check(mgr.isEnabled() == true, "enabled after install")
-    check(mgr.configuredAppPath() == "/Applications/Silico.app", "app path recorded in plist")
+    check(mgr.configuredAppPath() == "/Applications/Siling.app", "app path recorded in plist")
     let plistSilent = mgr.readPlist()
     let argsSilent = plistSilent?["ProgramArguments"] as? [String] ?? []
     check(argsSilent.contains("-g"), "silent login item includes -g flag")
     check(argsSilent.contains("--from-login-item"), "login item includes --from-login-item")
 
-    try mgr.setEnabled(true, appPath: "/Applications/Silico.app", silent: false)
+    try mgr.setEnabled(true, appPath: "/Applications/Siling.app", silent: false)
     let argsVisible = (mgr.readPlist()?["ProgramArguments"] as? [String]) ?? []
     check(!argsVisible.contains("-g"), "non-silent login item omits -g flag")
 
-    try mgr.setEnabled(false, appPath: "/Applications/Silico.app", silent: true)
+    try mgr.setEnabled(false, appPath: "/Applications/Siling.app", silent: true)
     check(mgr.isEnabled() == false, "plist removed when disabled")
 }
 
 runTest("LocalStackManager resolves Python executable and builds hydrated subprocess PATH") {
     let fakePy = "/usr/bin/python3"
     let resolved = LocalStackManager.resolvePythonExecutable(
-        env: ["SILICO_PYTHON": fakePy],
+        env: ["SILING_PYTHON": fakePy],
         bundleInfo: nil,
         homeDir: "/nonexistent-home"
     )
-    check(resolved == fakePy, "env SILICO_PYTHON honored")
+    check(resolved == fakePy, "env SILING_PYTHON honored")
 
     let subEnv = LocalStackManager.buildSubprocessEnvironment(
         base: ["PATH": "/usr/bin:/bin"],
@@ -442,7 +442,7 @@ runTest("LocalStackManager resolves Python executable and builds hydrated subpro
 
 runTest("RecorderBridgeServer.stop preserves bridge file owned by a newer instance") {
     let tempDir = FileManager.default.temporaryDirectory
-        .appendingPathComponent("silico-bridge-handoff-\(UUID().uuidString)", isDirectory: true)
+        .appendingPathComponent("siling-bridge-handoff-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: tempDir) }
 

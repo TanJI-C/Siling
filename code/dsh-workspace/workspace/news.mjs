@@ -6,7 +6,7 @@ import { getDefaultPromptText } from './prompts.mjs'
 import { queueCommand } from './queue.mjs'
 
 const script = fileURLToPath(new URL('./news.py', import.meta.url))
-const newsSession = (id) => /^silico-news-[a-f0-9-]{36}$/.test(id || '')
+const newsSession = (id) => /^siling-news-[a-f0-9-]{36}$/.test(id || '')
 
 export function newsCommand(papers, data) {
   return new Promise((resolve, reject) => {
@@ -173,7 +173,7 @@ export function registerNews(ctx, papers, belongs, scope, prompts, options = {})
   }
 
   ctx.connection.fetch.register({
-    path: '/api/silico.news', methods: ['POST'], requestBody: 'buffered',
+    path: '/api/siling.news', methods: ['POST'], requestBody: 'buffered',
     async fetch(request) {
       try {
         const q = await request.json()
@@ -194,7 +194,7 @@ export function registerNews(ctx, papers, belongs, scope, prompts, options = {})
     },
   })
   ctx.systemPrompt.context({
-    name: 'silico:news', order: 128, required: true, interpolate: false,
+    name: 'siling:news', order: 128, required: true, interpolate: false,
     text: ({ agent }) => {
       const loc = belongs(agent?.session) && current.get(agent.session.id)
       if (!loc) return ''
@@ -203,7 +203,7 @@ export function registerNews(ctx, papers, belongs, scope, prompts, options = {})
     },
   })
   ctx.tools.register({
-    name: 'silico_daily_news',
+    name: 'siling_daily_news',
     description:
       'List or read daily news reports (with offset pagination), mark a report read/starred (mark), save a curated summary directly to notes/journal/research-notes (save_to_note), or add a discovered paper/article directly to the reading queue (add_to_queue).',
     parameters: {

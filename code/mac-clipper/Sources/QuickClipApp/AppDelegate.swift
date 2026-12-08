@@ -17,7 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var dockController: FloatingDockController!
     private let toast = ToastHUD()
     private var statusItem: NSStatusItem!
-    private let diagnosticLogQueue = DispatchQueue(label: "com.silico.app.diagnostic-log", qos: .utility)
+    private let diagnosticLogQueue = DispatchQueue(label: "com.siling.app.diagnostic-log", qos: .utility)
 
     private var launchedAsFollower = false
     private var skipStopBackendOnQuit = false
@@ -75,7 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
         }
         // When launched directly by the user (Finder/Applications/Dock/Login Item),
-        // Silico owns the backend lifecycle rather than exiting if DSH isn't running yet.
+        // Siling owns the backend lifecycle rather than exiting if DSH isn't running yet.
         if !launchedAsFollower && config.isNativeWindowMode {
             config.followDshLifecycle = false
         }
@@ -236,13 +236,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startDockRefreshTimer()
         startMailBadgeSyncTimer()
 
-        let bundleFingerprint = (Bundle.main.object(forInfoDictionaryKey: "SilicoSourceFingerprint") as? String) ?? ""
+        let bundleFingerprint = (Bundle.main.object(forInfoDictionaryKey: "SilingSourceFingerprint") as? String) ?? ""
         logDiagnostic("launched pid=\(ProcessInfo.processInfo.processIdentifier) port=\(config.port) bridgePort=\(bridgeServer?.boundPort ?? 0) dock=\(config.showFloatingDock) openMode=\(config.openMode) openWorkspace=\(shouldOpenMainWindow) follower=\(launchedAsFollower) loginItem=\(parsed.launchedFromLoginItem) trusted=\(AXIsProcessTrusted()) tapActive=\(hotKeyManager.isTapActive) carbonActive=\(hotKeyManager.isCarbonActive) fp=\(bundleFingerprint.prefix(12)) bundle=\(Bundle.main.bundlePath)")
         if !silentLoginBoot {
             toast.show(
                 shouldOpenMainWindow
-                    ? "✓ Silico 已启动（⌘, 打开偏好设置）"
-                    : "✓ Silico 桌面伙伴已就绪",
+                    ? "✓ Siling 已启动（⌘, 打开偏好设置）"
+                    : "✓ Siling 桌面伙伴已就绪",
                 duration: 2.6
             )
         }
@@ -273,7 +273,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = "当前正在会议录音中"
-            alert.informativeText = "退出 Silico 将立即结束当前会议录音。你可以先返回停止录音，或直接停止并退出。"
+            alert.informativeText = "退出 Siling 将立即结束当前会议录音。你可以先返回停止录音，或直接停止并退出。"
             alert.addButton(withTitle: "继续录音")
             alert.addButton(withTitle: "停止录音并退出")
             if alert.runModal() == .alertFirstButtonReturn {
@@ -282,7 +282,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let myPid = ProcessInfo.processInfo.processIdentifier
-        let replacedByAnotherInstance = ["com.silico.app"].contains { bid in
+        let replacedByAnotherInstance = ["com.siling.app"].contains { bid in
             NSRunningApplication.runningApplications(withBundleIdentifier: bid)
                 .contains { $0.processIdentifier != myPid && !$0.isTerminated }
         }
@@ -297,7 +297,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         isStoppingBackendForQuit = true
         let cfg = config!
-        toast.show("正在停止本地后台服务并退出 Silico…", duration: 2.0)
+        toast.show("正在停止本地后台服务并退出 Siling…", duration: 2.0)
         DispatchQueue.global(qos: .userInitiated).async {
             LocalStackManager.stopBackendServices(config: cfg, stopApi: true)
             DispatchQueue.main.async {
@@ -340,7 +340,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func terminateDuplicateInstances() {
         let myPid = ProcessInfo.processInfo.processIdentifier
-        var targetBundleIds = Set(["com.silico.app"])
+        var targetBundleIds = Set(["com.siling.app"])
         if let bundleId = Bundle.main.bundleIdentifier {
             targetBundleIds.insert(bundleId)
         }
@@ -414,13 +414,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 },
                 onAssistantConfig: { [weak self] patch in
                     guard let self else {
-                        throw NSError(domain: "Silico", code: 1, userInfo: [NSLocalizedDescriptionKey: "悬浮助手未就绪"])
+                        throw NSError(domain: "Siling", code: 1, userInfo: [NSLocalizedDescriptionKey: "悬浮助手未就绪"])
                     }
                     return self.applyAssistantConfigOnMain(patch)
                 },
                 onAssistantAction: { [weak self] action, payload in
                     guard let self else {
-                        throw NSError(domain: "Silico", code: 1, userInfo: [NSLocalizedDescriptionKey: "悬浮助手未就绪"])
+                        throw NSError(domain: "Siling", code: 1, userInfo: [NSLocalizedDescriptionKey: "悬浮助手未就绪"])
                     }
                     return try self.performAssistantActionOnMain(action, payload: payload)
                 },
@@ -471,7 +471,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 "supportsLiveControl": true,
                 "pid": Int(ProcessInfo.processInfo.processIdentifier),
                 "bundlePath": Bundle.main.bundlePath,
-                "sourceFingerprint": (Bundle.main.object(forInfoDictionaryKey: "SilicoSourceFingerprint") as? String) ?? "",
+                "sourceFingerprint": (Bundle.main.object(forInfoDictionaryKey: "SilingSourceFingerprint") as? String) ?? "",
                 "port": config.port,
                 "workspaceCheckout": config.workspaceCheckout,
                 "libraryRoot": config.libraryRoot,
@@ -538,7 +538,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func openCustomPetsFolder() {
         let dir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".silico-pets", isDirectory: true)
+            .appendingPathComponent(".siling-pets", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         NSWorkspace.shared.open(dir)
     }
@@ -622,7 +622,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     )
                     toast.show(
                         config.launchAtLogin
-                            ? (config.launchAtLoginSilently ? "✓ 已开启开机静默自启" : "✓ 已开启开机自动启动 Silico")
+                            ? (config.launchAtLoginSilently ? "✓ 已开启开机静默自启" : "✓ 已开启开机自动启动 Siling")
                             : "已关闭开机自动启动",
                         duration: 2.2
                     )
@@ -760,7 +760,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case "restartServices":
                 if recorder.snapshot().state != .idle {
                     throw NSError(
-                        domain: "Silico",
+                        domain: "Siling",
                         code: 2,
                         userInfo: [NSLocalizedDescriptionKey: "当前正在会议录音中，请先停止录音后再重启后台服务"]
                     )
@@ -770,7 +770,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case "stopServices":
                 if recorder.snapshot().state != .idle {
                     throw NSError(
-                        domain: "Silico",
+                        domain: "Siling",
                         code: 2,
                         userInfo: [NSLocalizedDescriptionKey: "当前正在会议录音中，请先停止录音后再停止后台服务"]
                     )
@@ -781,7 +781,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let force = payload["force"] as? Bool ?? false
                 if recorder.snapshot().state != .idle && !force {
                     throw NSError(
-                        domain: "Silico",
+                        domain: "Siling",
                         code: 2,
                         userInfo: [NSLocalizedDescriptionKey: "当前正在会议录音中，请先停止录音后再退出应用"]
                     )
@@ -796,7 +796,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return snap
             default:
                 throw NSError(
-                    domain: "Silico",
+                    domain: "Siling",
                     code: 3,
                     userInfo: [NSLocalizedDescriptionKey: "未知操作: \(action)"]
                 )
@@ -1174,7 +1174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.dockController.update(snapshot: snap)
                 if snap.systemSilentWarning && !self.warnedSystemSilent {
                     self.warnedSystemSilent = true
-                    self.toast.show("系统音频轨道静音：若在开线上会议，请在「系统设置 → 屏幕与系统音频录制」勾选 Silico", duration: 4.5)
+                    self.toast.show("系统音频轨道静音：若在开线上会议，请在「系统设置 → 屏幕与系统音频录制」勾选 Siling", duration: 4.5)
                 }
             }
         }
@@ -1232,8 +1232,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 1. App Menu
         let appMenuItem = NSMenuItem()
-        let appMenu = NSMenu(title: "Silico")
-        appMenu.addItem(withTitle: "关于 Silico", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        let appMenu = NSMenu(title: "Siling")
+        appMenu.addItem(withTitle: "关于 Siling", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
         let prefsItem = NSMenuItem(title: "偏好设置…", action: #selector(openPreferencesAction), keyEquivalent: ",")
         prefsItem.target = self
@@ -1247,13 +1247,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         openInBrowserAppItem.target = self
         appMenu.addItem(openInBrowserAppItem)
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "隐藏 Silico", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "隐藏 Siling", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthersItem = NSMenuItem(title: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
         hideOthersItem.keyEquivalentModifierMask = [.command, .option]
         appMenu.addItem(hideOthersItem)
         appMenu.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
-        let quitAppItem = NSMenuItem(title: "退出 Silico", action: #selector(quitAction), keyEquivalent: "q")
+        let quitAppItem = NSMenuItem(title: "退出 Siling", action: #selector(quitAction), keyEquivalent: "q")
         quitAppItem.target = self
         appMenu.addItem(quitAppItem)
         appMenuItem.submenu = appMenu
@@ -1368,7 +1368,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
-        workspaceWindowMenuItem = NSMenuItem(title: "打开 Silico 主窗口", action: #selector(openWorkspaceWindowAction), keyEquivalent: "")
+        workspaceWindowMenuItem = NSMenuItem(title: "打开 Siling 主窗口", action: #selector(openWorkspaceWindowAction), keyEquivalent: "")
         workspaceWindowMenuItem.target = self
         menu.addItem(workspaceWindowMenuItem)
 
@@ -1406,7 +1406,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let jumpItem = NSMenuItem(title: "开心跳一下", action: #selector(triggerPetJumpFromMenu), keyEquivalent: "")
         jumpItem.target = self
         petSubmenu.addItem(jumpItem)
-        let openPetsDirItem = NSMenuItem(title: "打开自定义宠物目录（~/.silico-pets）…", action: #selector(openCustomPetsFolderFromMenu), keyEquivalent: "")
+        let openPetsDirItem = NSMenuItem(title: "打开自定义宠物目录（~/.siling-pets）…", action: #selector(openCustomPetsFolderFromMenu), keyEquivalent: "")
         openPetsDirItem.target = self
         petSubmenu.addItem(openPetsDirItem)
 
@@ -1505,7 +1505,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         resetPermissionMenuItem.target = self
         menu.addItem(resetPermissionMenuItem)
 
-        let revealAppItem = NSMenuItem(title: "在访达中显示 Silico.app", action: #selector(revealAppInFinderAction), keyEquivalent: "")
+        let revealAppItem = NSMenuItem(title: "在访达中显示 Siling.app", action: #selector(revealAppInFinderAction), keyEquivalent: "")
         revealAppItem.target = self
         menu.addItem(revealAppItem)
 
@@ -1515,7 +1515,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
-        let quitItem = NSMenuItem(title: "退出 Silico", action: #selector(quitAction), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "退出 Siling", action: #selector(quitAction), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
 
@@ -1530,7 +1530,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Write under ~/Library/Logs rather than ~/Documents/... so diagnostic logging
             // never triggers a blocking macOS Documents-folder TCC prompt on the main thread.
             let logURL = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Logs/Silico/silico.log")
+                .appendingPathComponent("Library/Logs/Siling/siling.log")
             try? FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             guard let data = line.data(using: .utf8) else { return }
             if FileManager.default.fileExists(atPath: logURL.path),
@@ -1550,10 +1550,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let modeDesc = config.followDshLifecycle ? "跟随工作台退出" : (config.launchAtLogin ? "独立应用 · 开机自启" : "独立桌面应用")
         statusInfoItem.title = isRec
             ? "● 正在会议录音 · 127.0.0.1:\(config.port)"
-            : "Silico · 127.0.0.1:\(config.port) · \(modeDesc)"
+            : "Siling · 127.0.0.1:\(config.port) · \(modeDesc)"
         workspaceWindowMenuItem?.title = workspaceWindowController.isVisible
-            ? "前置 Silico 主窗口"
-            : "打开 Silico 主窗口"
+            ? "前置 Siling 主窗口"
+            : "打开 Siling 主窗口"
         dockToggleItem.state = dockController.isVisible ? .on : .off
         petEnabledMenuItem?.state = config.petEnabled ? .on : .off
         petFollowCursorMenuItem?.state = config.petFollowCursor ? .on : .off
@@ -1583,7 +1583,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         permissionMenuItem.title = trusted
             ? "辅助功能权限：已授权 ✓（一键划词可用）"
-            : "打开「辅助功能」设置勾选 Silico（解锁一键划词）↗"
+            : "打开「辅助功能」设置勾选 Siling（解锁一键划词）↗"
         resetPermissionMenuItem?.isHidden = trusted
     }
 
@@ -1974,7 +1974,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotKeyManager.ensurePermissionMonitoring()
         if !hasPromptedAccessibilityThisSession {
             hasPromptedAccessibilityThisSession = true
-            toast.show("请在「系统设置 → 辅助功能」勾选 Silico（勾选后自动生效；临时可先 ⌘C 再点「剪贴板」）", duration: 3.8)
+            toast.show("请在「系统设置 → 辅助功能」勾选 Siling（勾选后自动生效；临时可先 ⌘C 再点「剪贴板」）", duration: 3.8)
             promptAccessibilityIfNeeded()
             return
         }
@@ -1989,13 +1989,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .informational
-        alert.messageText = "Silico 的辅助功能权限仍未生效"
+        alert.messageText = "Siling 的辅助功能权限仍未生效"
         alert.informativeText = """
         当前运行路径：\(Bundle.main.bundlePath)
 
-        如果「系统设置 → 隐私与安全性 → 辅助功能」中已看到 Silico 处于开启状态但依然弹窗，通常是旧版本或其他工作树的临时签名缓存冲突所致（直接拨动开关不会刷新签名）。
+        如果「系统设置 → 隐私与安全性 → 辅助功能」中已看到 Siling 处于开启状态但依然弹窗，通常是旧版本或其他工作树的临时签名缓存冲突所致（直接拨动开关不会刷新签名）。
 
-        点击「重置旧权限并打开设置」将自动清除失效记录并打开设置，随后重新开启一次 Silico 即可生效；也可直接先 ⌘C 再按 ⌥V 或点击悬浮栏「剪贴板」（免权限）。
+        点击「重置旧权限并打开设置」将自动清除失效记录并打开设置，随后重新开启一次 Siling 即可生效；也可直接先 ⌘C 再按 ⌥V 或点击悬浮栏「剪贴板」（免权限）。
         """
         alert.addButton(withTitle: "重置旧权限并打开设置")
         alert.addButton(withTitle: "在访达中显示应用并打开设置")
@@ -2014,7 +2014,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func performResetAndReauthorizeAccessibility() {
-        let bundleId = Bundle.main.bundleIdentifier ?? "com.silico.app"
+        let bundleId = Bundle.main.bundleIdentifier ?? "com.siling.app"
         hotKeyManager.ensurePermissionMonitoring()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let proc = Process()
@@ -2040,7 +2040,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.hasPromptedAccessibilityThisSession = true
                 self.promptAccessibilityIfNeeded()
                 self.openAccessibilityPrivacySettings()
-                self.toast.show("已清除旧权限缓存，请在打开的「辅助功能」中重新开启 Silico", duration: 4.0)
+                self.toast.show("已清除旧权限缓存，请在打开的「辅助功能」中重新开启 Siling", duration: 4.0)
             }
         }
     }

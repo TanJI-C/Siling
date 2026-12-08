@@ -1,7 +1,7 @@
 /**
  * Modular settings panels for the global Unified Settings Center:
  *  - Appearance & Font Size controls (bound live to DSH `ctx.theme`)
- *  - macOS Desktop Floating Assistant (`Silico`) one-stop control center
+ *  - macOS Desktop Floating Assistant (`Siling`) one-stop control center
  *  - Per-workspace extra settings panels (`agents`, `library`, `personal`, `mail`)
  */
 
@@ -15,6 +15,12 @@ import {
   SparkleIcon,
   RuntimeMark,
 } from './uaw-icons.jsx'
+import { applySilingAccent, readSilingAccent, SILING_ACCENT_EVENT } from './siling-brand.jsx'
+
+const ACCENT_OPTIONS = [
+  { id: 'crimson', label: '司灵绯红（默认）', desc: 'Logo 同源 #E02424 点缀 · 45° 菱钻呼吸' },
+  { id: 'blue', label: '原生科技蓝', desc: '恢复 DeepSeek Harness 默认强调色' },
+]
 
 const THEME_OPTIONS = [
   { id: 'light', label: '浅色', desc: '明亮清晰的工作台配色' },
@@ -84,6 +90,17 @@ export function AppearanceSection({
   const preference = themeState?.preference || 'system'
   const fontSizes = themeState?.fontSizes || {}
   const canTheme = Boolean(onThemeChange)
+  const [accent, setAccent] = useState(() => readSilingAccent())
+
+  useEffect(() => {
+    const onAccent = (e) => {
+      const next = e?.detail?.accent
+      if (next) setAccent(next)
+      else setAccent(readSilingAccent())
+    }
+    window.addEventListener(SILING_ACCENT_EVENT, onAccent)
+    return () => window.removeEventListener(SILING_ACCENT_EVENT, onAccent)
+  }, [])
 
   const dockActive = Boolean(clipperStatus?.running && clipperStatus?.dockVisible)
   const dockDesired = Boolean(clipperStatus?.config?.showFloatingDock)
@@ -96,7 +113,7 @@ export function AppearanceSection({
           <div className="uaw-settings-card-head">
             <div className="uaw-settings-sec-header" style={{ flex: 1 }}>
               <div className="uaw-settings-sec-row">
-                <strong>启动与自动运行（Silico 桌面应用）</strong>
+                <strong>启动与自动运行（Siling 桌面应用）</strong>
                 <span
                   className={
                     'uaw-settings-status ' +
@@ -113,7 +130,7 @@ export function AppearanceSection({
                       : '未构建'}
                 </span>
               </div>
-              <p>管理 macOS 开机自启、本地后端自动拉起与退出行为；与原生偏好设置（⌘,）实时同步到 ~/.silico.json。</p>
+              <p>管理 macOS 开机自启、本地后端自动拉起与退出行为；与原生偏好设置（⌘,）实时同步到 ~/.siling.json。</p>
             </div>
             <div className="uaw-clipper-quick-actions">
               <button
@@ -154,8 +171,8 @@ export function AppearanceSection({
 
           <div className="uaw-switch-list" style={{ marginTop: 12 }}>
             <SwitchControl
-              label="登录 macOS 时自动启动 Silico"
-              desc="注册当前用户 LaunchAgent（~/Library/LaunchAgents/com.silico.app.plist），开机自动就绪。"
+              label="登录 macOS 时自动启动 Siling"
+              desc="注册当前用户 LaunchAgent（~/Library/LaunchAgents/com.siling.app.plist），开机自动就绪。"
               checked={Boolean(cfg.launchAtLogin)}
               disabled={clipperBusy}
               dataAttr="data-general-login-item-toggle"
@@ -170,15 +187,15 @@ export function AppearanceSection({
               onChange={(next) => onUpdateClipperConfig?.({ launchAtLoginSilently: next })}
             />
             <SwitchControl
-              label="打开 Silico 时自动启动本地后端（API 8787 + DSH）"
-              desc="双击 /Applications/Silico.app 即可自动拉起全部本地服务，无需打开终端或运行脚本。"
+              label="打开 Siling 时自动启动本地后端（API 8787 + DSH）"
+              desc="双击 /Applications/Siling.app 即可自动拉起全部本地服务，无需打开终端或运行脚本。"
               checked={cfg.autoStartWorkspace !== false}
               disabled={clipperBusy}
               dataAttr="data-general-autostart-backend-toggle"
               onChange={(next) => onUpdateClipperConfig?.({ autoStartWorkspace: next })}
             />
             <SwitchControl
-              label="退出 Silico（⌘Q）时一并停止本地后端"
+              label="退出 Siling（⌘Q）时一并停止本地后端"
               desc="完全退出应用时同步关闭本地 API 与 DSH 释放全部内存（会议录音期间受保护不会中断）。"
               checked={cfg.stopBackendOnQuit !== false}
               disabled={clipperBusy}
@@ -220,6 +237,37 @@ export function AppearanceSection({
               </button>
             )
           })}
+        </div>
+
+        <div className="siling-accent-block">
+          <div className="siling-accent-head">
+            <strong>主题点缀色</strong>
+            <small>与 Siling 图标保持同源视觉语言</small>
+          </div>
+          <div className="siling-accent-grid" role="group" aria-label="主题点缀色">
+            {ACCENT_OPTIONS.map((opt) => {
+              const active = accent === opt.id
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={active}
+                  data-settings-accent={opt.id}
+                  className={'siling-accent-card' + (active ? ' is-active' : '')}
+                  onClick={() => setAccent(applySilingAccent(opt.id))}
+                >
+                  <span className={`siling-accent-dot is-${opt.id}`} aria-hidden="true" />
+                  <span className="siling-accent-copy">
+                    <strong>
+                      {opt.label}
+                      {active && <CheckIcon size={12} strokeWidth={2.5} />}
+                    </strong>
+                    <small>{opt.desc}</small>
+                  </span>
+                </button>
+              )
+            })}
+          </div>
         </div>
 
         {onFontSizeChange && (
@@ -283,7 +331,7 @@ export function DesktopAssistantPanel({
         <div className="uaw-settings-sec-header">
           <strong>当前平台不支持原生桌面悬浮助手</strong>
           <p>
-            `Silico.app` 为 macOS 原生 Swift 应用（当前系统：{status.platform || 'unknown'}）。Web 端研究助手与随手剪藏功能仍可正常使用。
+            `Siling.app` 为 macOS 原生 Swift 应用（当前系统：{status.platform || 'unknown'}）。Web 端研究助手与随手剪藏功能仍可正常使用。
           </p>
         </div>
       </section>
@@ -312,15 +360,15 @@ export function DesktopAssistantPanel({
           <span>
             {st.running && !st.supportsLiveControl ? (
               <>
-                当前运行中的 <code>Silico.app</code> 为旧版本，暂不支持从网页实时热切换悬浮栏。点击右侧按钮即可升级。
+                当前运行中的 <code>Siling.app</code> 为旧版本，暂不支持从网页实时热切换悬浮栏。点击右侧按钮即可升级。
               </>
             ) : st.running ? (
               <>
-                检测到 <code>code/mac-clipper</code> 源码已有更新，当前运行的 <code>Silico.app</code> 仍为旧构建。点击右侧按钮即可重新编译并重启。
+                检测到 <code>code/mac-clipper</code> 源码已有更新，当前运行的 <code>Siling.app</code> 仍为旧构建。点击右侧按钮即可重新编译并重启。
               </>
             ) : (
               <>
-                检测到 <code>code/mac-clipper</code> 源码已有更新，已安装的 <code>Silico.app</code> 为旧构建。点击右侧按钮即可重新编译并启动。
+                检测到 <code>code/mac-clipper</code> 源码已有更新，已安装的 <code>Siling.app</code> 为旧构建。点击右侧按钮即可重新编译并启动。
               </>
             )}
           </span>
@@ -337,7 +385,7 @@ export function DesktopAssistantPanel({
         <div className="uaw-settings-card-head">
           <div className="uaw-settings-sec-header">
             <div className="uaw-settings-sec-row">
-              <strong>Silico 桌面应用与悬浮助手</strong>
+              <strong>Siling 桌面应用与悬浮助手</strong>
               <span
                 className={
                   'uaw-settings-status ' +
@@ -420,7 +468,7 @@ export function DesktopAssistantPanel({
               type="button"
               className="uaw-btn-secondary"
               disabled={busy || isRecording}
-              title={isRecording ? '正在会议录音中，请先停止录音' : '完全退出 Silico 进程'}
+              title={isRecording ? '正在会议录音中，请先停止录音' : '完全退出 Siling 进程'}
               data-clipper-stop-btn=""
               onClick={() => onStop?.()}
             >
@@ -503,7 +551,7 @@ export function DesktopAssistantPanel({
             </div>
             <p>
               透明无边框桌面伙伴，支持 Codex V2 16 方向视线跟踪、拖动奔跑、Agent 运行/待审批/待查看/出错实时联动，并自动识别{' '}
-              <code>~/.silico-pets</code> 与 <code>~/.codex/pets</code> 自定义宠物包。
+              <code>~/.siling-pets</code> 与 <code>~/.codex/pets</code> 自定义宠物包。
             </p>
           </div>
           <div className="uaw-clipper-quick-actions">
@@ -641,13 +689,13 @@ export function DesktopAssistantPanel({
       <section className="uaw-settings-card">
         <div className="uaw-settings-sec-header">
           <strong>Mac 客户端启动与行为控制</strong>
-          <p>所有修改与原生偏好设置（<code>⌘,</code>）实时双向同步，并持久化到 <code>~/.silico.json</code>。</p>
+          <p>所有修改与原生偏好设置（<code>⌘,</code>）实时双向同步，并持久化到 <code>~/.siling.json</code>。</p>
         </div>
 
         <div className="uaw-switch-list">
           <SwitchControl
-            label="登录 macOS 时自动启动 Silico"
-            desc="写入用户 LaunchAgent（~/Library/LaunchAgents/com.silico.app.plist），开机自动就绪。"
+            label="登录 macOS 时自动启动 Siling"
+            desc="写入用户 LaunchAgent（~/Library/LaunchAgents/com.siling.app.plist），开机自动就绪。"
             checked={Boolean(cfg.launchAtLogin)}
             disabled={busy}
             dataAttr="data-clipper-login-item-toggle"
@@ -662,15 +710,15 @@ export function DesktopAssistantPanel({
             onChange={(next) => onUpdateConfig?.({ launchAtLoginSilently: next })}
           />
           <SwitchControl
-            label="打开 Silico 时自动启动本地后端（API 8787 + DSH）"
-            desc="直接双击 /Applications/Silico.app 即可自动拉起全部本地服务，无需打开终端或启动脚本。"
+            label="打开 Siling 时自动启动本地后端（API 8787 + DSH）"
+            desc="直接双击 /Applications/Siling.app 即可自动拉起全部本地服务，无需打开终端或启动脚本。"
             checked={cfg.autoStartWorkspace !== false}
             disabled={busy}
             dataAttr="data-clipper-autostart-backend-toggle"
             onChange={(next) => onUpdateConfig?.({ autoStartWorkspace: next })}
           />
           <SwitchControl
-            label="退出 Silico（⌘Q）时一并停止本地后端"
+            label="退出 Siling（⌘Q）时一并停止本地后端"
             desc="退出桌面应用时同步关闭 API 与 DSH 进程释放全部内存（会议录音期间受保护不会中断）。"
             checked={cfg.stopBackendOnQuit !== false}
             disabled={busy}
@@ -703,7 +751,7 @@ export function DesktopAssistantPanel({
           />
           <SwitchControl
             label="随工作台启动自动拉起桌面悬浮助手"
-            desc="通过「启动 Silico.command」或 launch.py 启动工作台时自动在后台启动 Silico。"
+            desc="通过「启动 Siling.command」或 launch.py 启动工作台时自动在后台启动 Siling。"
             checked={cfg.autoLaunchOnWorkspaceStart !== false}
             disabled={busy}
             dataAttr="data-clipper-autolaunch-toggle"
@@ -1044,7 +1092,7 @@ export function LibraryWorkspaceSettingsPanel({
               desc="关闭后隐藏 Library 顶栏入口并暂停后端接收剪藏。"
               checked={clipConfig.enabled}
               disabled={saving}
-              dataAttr="data-silico-clip-enabled"
+              dataAttr="data-siling-clip-enabled"
               onChange={(enabled) => onSaveClipConfig?.({ enabled })}
             />
             <SwitchControl

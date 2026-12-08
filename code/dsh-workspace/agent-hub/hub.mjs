@@ -46,12 +46,21 @@ const _wt = () => (_wtMod ??= _require('./worktrees.mjs'))
 const _bots = () => (_botsMod ??= _require('./bots.mjs'))
 const _botTpl = () => (_botTplMod ??= _require('./bot-templates.mjs'))
 
+const execWorkspaceCommand = (...a) => _wfs().execWorkspaceCommand(...a)
 const getGitCommitDetail = (...a) => _wfs().getGitCommitDetail(...a)
 const getGitFileDiff = (...a) => _wfs().getGitFileDiff(...a)
+const gitCheckoutBranch = (...a) => _wfs().gitCheckoutBranch(...a)
+const gitCommitStaged = (...a) => _wfs().gitCommitStaged(...a)
+const gitDiscardFiles = (...a) => _wfs().gitDiscardFiles(...a)
+const gitStageFiles = (...a) => _wfs().gitStageFiles(...a)
+const gitUnstageFiles = (...a) => _wfs().gitUnstageFiles(...a)
+const grepWorkspaceFiles = (...a) => _wfs().grepWorkspaceFiles(...a)
 const inspectGitWorkspace = (...a) => _wfs().inspectGitWorkspace(...a)
 const listWorkspaceDirs = (...a) => _wfs().listWorkspaceDirs(...a)
+const listWorkspaceEntries = (...a) => _wfs().listWorkspaceEntries(...a)
 const probeRemoteTarget = (...a) => _wfs().probeRemoteTarget(...a)
 const readFilePreview = (...a) => _wfs().readFilePreview(...a)
+const revealInFileManager = (...a) => _wfs().revealInFileManager(...a)
 const saveUploadedAttachment = (...a) => _wfs().saveUploadedAttachment(...a)
 const searchWorkspaceFiles = (...a) => _wfs().searchWorkspaceFiles(...a)
 
@@ -4086,8 +4095,44 @@ export class AgentHub {
     })
   }
 
+  async stageGitFiles({ cwd = '', paths = [], all = false, targetId = 'local' } = {}) {
+    await this.store.load()
+    const target = this.store.getTarget(targetId)
+    return gitStageFiles({ cwd: cwd || this.defaultCwd, paths, all: Boolean(all), target })
+  }
+
+  async unstageGitFiles({ cwd = '', paths = [], all = false, targetId = 'local' } = {}) {
+    await this.store.load()
+    const target = this.store.getTarget(targetId)
+    return gitUnstageFiles({ cwd: cwd || this.defaultCwd, paths, all: Boolean(all), target })
+  }
+
+  async discardGitFiles({ cwd = '', paths = [], untracked = false, targetId = 'local' } = {}) {
+    await this.store.load()
+    const target = this.store.getTarget(targetId)
+    return gitDiscardFiles({ cwd: cwd || this.defaultCwd, paths, untracked: Boolean(untracked), target })
+  }
+
+  async commitGitStaged({ cwd = '', message = '', targetId = 'local' } = {}) {
+    await this.store.load()
+    const target = this.store.getTarget(targetId)
+    return gitCommitStaged({ cwd: cwd || this.defaultCwd, message, target })
+  }
+
+  async checkoutGitBranch({ cwd = '', branch = '', targetId = 'local' } = {}) {
+    await this.store.load()
+    const target = this.store.getTarget(targetId)
+    return gitCheckoutBranch({ cwd: cwd || this.defaultCwd, branch, target })
+  }
+
   async listDirs({ path = '' } = {}) {
     return listWorkspaceDirs(path)
+  }
+
+  async listEntries({ path = '', showHidden = false, targetId = 'local' } = {}) {
+    await this.store.load()
+    const target = this.store.getTarget(targetId)
+    return listWorkspaceEntries(path || this.defaultCwd, { showHidden: Boolean(showHidden), target })
   }
 
   async searchFiles(cwd, query = '', targetId = 'local') {
@@ -4096,10 +4141,40 @@ export class AgentHub {
     return searchWorkspaceFiles(cwd || this.defaultCwd, query, { target })
   }
 
+  async grepFiles({ cwd = '', query = '', caseSensitive = false, limit = 120, targetId = 'local' } = {}) {
+    await this.store.load()
+    const target = this.store.getTarget(targetId)
+    return grepWorkspaceFiles({
+      cwd: cwd || this.defaultCwd,
+      query,
+      caseSensitive: Boolean(caseSensitive),
+      limit,
+      target,
+    })
+  }
+
   async previewFile({ filePath, cwd = '', line = null, endLine = null, targetId = 'local' }) {
     await this.store.load()
     const target = this.store.getTarget(targetId)
     return readFilePreview({ filePath, cwd: cwd || this.defaultCwd, line, endLine, target })
+  }
+
+  async revealFile({ filePath = '', cwd = '', targetId = 'local' } = {}) {
+    if (targetId && targetId !== 'local') {
+      throw new Error('仅支持在本地工作区定位文件')
+    }
+    return revealInFileManager({ filePath, cwd: cwd || this.defaultCwd })
+  }
+
+  async execTerminalCommand({ command = '', cwd = '', timeoutMs = 30_000, targetId = 'local' } = {}) {
+    await this.store.load()
+    const target = this.store.getTarget(targetId)
+    return execWorkspaceCommand({
+      command,
+      cwd: cwd || this.defaultCwd,
+      timeoutMs,
+      target,
+    })
   }
 
   async saveUpload(payload) {

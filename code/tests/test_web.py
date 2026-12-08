@@ -179,7 +179,7 @@ class FakeScheduler:
 class WebApiTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tempdir = tempfile.TemporaryDirectory()
-        self.store = SQLiteStore(Path(self.tempdir.name) / "silico.db")
+        self.store = SQLiteStore(Path(self.tempdir.name) / "siling.db")
         self.artifact_root = Path(self.tempdir.name) / "artifacts"
         self.artifact_root.mkdir()
         self.document_service = FakeDocumentService(self.artifact_root)
@@ -637,7 +637,7 @@ class WebApiTests(unittest.TestCase):
 
     def test_static_resources_exist(self) -> None:
         resources = (
-            ("/", "Silico"),
+            ("/", "Siling"),
             ("/", "立即抓取"),
             ("/", "常见原因（可多选）"),
             ("/app.js", "fetch"),
