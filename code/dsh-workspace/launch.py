@@ -1,9 +1,11 @@
 """Build and open the local research workspace alongside the standard DSH profile."""
 import argparse
+import hashlib
 import http.cookiejar
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import signal
@@ -65,6 +67,121 @@ def entry(log, port):
     if matches and healthy(matches[-1]):
         return matches[-1]
     return None
+
+
+def compute_clipper_source_fingerprint(clipper_dir):
+    if not clipper_dir or not clipper_dir.is_dir():
+        return ""
+    rel_files = []
+    build_script = clipper_dir / "build_app.sh"
+    if build_script.is_file():
+        rel_files.append("build_app.sh")
+    sources_dir = clipper_dir / "Sources"
+    if sources_dir.is_dir():
+        for path in sources_dir.rglob("*.swift"):
+            if path.is_file():
+                rel_files.append(path.relative_to(clipper_dir).as_posix())
+    if not rel_files:
+        return ""
+    rel_files.sort()
+    lines = []
+    for rel in rel_files:
+        digest = hashlib.sha256((clipper_dir / rel).read_bytes()).hexdigest()
+        lines.append(f"{rel}\t{digest}\n")
+    return hashlib.sha256("".join(lines).encode("utf-8")).hexdigest()
+
+
+def read_bundle_source_fingerprint(app_path):
+    plist_path = app_path / "Contents/Info.plist"
+    if not plist_path.is_file():
+        return ""
+    try:
+        data = plistlib.loads(plist_path.read_bytes())
+        return str(data.get("LibrarySourceFingerprint") or "").strip()
+    except Exception:
+        return ""
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def _bridge_http_json(port, token, path, method="GET", payload=None, timeout=1.8):
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"X-Recorder-Token": str(token)}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8") or "{}")
+            return resp.status, body
+    except urllib.error.HTTPError as err:
+        return err.code, {}
+    except (OSError, ValueError):
+        return 0, {}
+
+
+def probe_clipper_bridge(library):
+    bridge_path = library / "data/runtime/meetings/recorder-bridge.json"
+    if not bridge_path.is_file():
+        return None
+    try:
+        info = json.loads(bridge_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    pid = info.get("pid")
+    port = info.get("port")
+    token = info.get("token")
+    if not port or not token or (pid and not _pid_alive(pid)):
+        return None
+    status, data = _bridge_http_json(port, token, "/assistant/status")
+    if status == 200 and isinstance(data, dict):
+        return {
+            "info": info,
+            "supports_live": True,
+            "recording_state": str(data.get("recordingState") or "idle"),
+            "source_fingerprint": str(data.get("sourceFingerprint") or "").strip(),
+            "pid": int(data.get("pid") or pid or 0),
+        }
+    if status == 404:
+        legacy_status, legacy_data = _bridge_http_json(port, token, "/status")
+        if legacy_status == 200 and isinstance(legacy_data, dict):
+            return {
+                "info": info,
+                "supports_live": False,
+                "recording_state": str(legacy_data.get("state") or "idle"),
+                "source_fingerprint": "",
+                "pid": int(pid or 0),
+            }
+    return None
+
+
+def stop_clipper_instance(bridge_state):
+    if not bridge_state:
+        return
+    info = bridge_state.get("info") or {}
+    pid = int(bridge_state.get("pid") or info.get("pid") or 0)
+    if bridge_state.get("supports_live") and info.get("port") and info.get("token"):
+        _bridge_http_json(info["port"], info["token"], "/assistant/action", method="POST", payload={"action": "quit"})
+    elif pid > 0:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    if pid > 0:
+        deadline = time.time() + 2.5
+        while time.time() < deadline and _pid_alive(pid):
+            time.sleep(0.1)
 
 
 def main():
@@ -225,32 +342,85 @@ def main():
             canonical_clipper = Path.home() / "Applications" / "LibraryQuickClip.app"
             checkout_clipper = CHECKOUT / "code/mac-clipper/build/LibraryQuickClip.app"
             library_clipper = library / "code/mac-clipper/build/LibraryQuickClip.app"
+            clipper_dir = CHECKOUT / "code/mac-clipper"
+            if not clipper_dir.is_dir():
+                clipper_dir = library / "code/mac-clipper"
+            build_script = clipper_dir / "build_app.sh"
+            expected_fp = compute_clipper_source_fingerprint(clipper_dir)
+            bridge_state = probe_clipper_bridge(library)
+            is_recording = bool(bridge_state and bridge_state.get("recording_state", "idle") != "idle")
+
+            preferred_app = checkout_clipper if linked else canonical_clipper
+            preferred_fp = read_bundle_source_fingerprint(preferred_app) if preferred_app.is_dir() else ""
+            did_rebuild = False
+            if (
+                expected_fp
+                and preferred_fp != expected_fp
+                and build_script.is_file()
+                and os.environ.get("LIBRARY_CLIPPER_NO_AUTO_REBUILD") != "1"
+                and not is_recording
+            ):
+                print(
+                    f"Rebuilding LibraryQuickClip.app ({'worktree build' if linked else '~/Applications'}) to match current mac-clipper sources...",
+                    flush=True,
+                )
+                build_cmd = ["/bin/bash", str(build_script)] + (["--no-install"] if linked else [])
+                try:
+                    res = subprocess.run(build_cmd, cwd=clipper_dir, check=False, timeout=180)
+                    if res.returncode == 0:
+                        did_rebuild = True
+                    else:
+                        print(f"Warning: mac-clipper auto-rebuild exited with code {res.returncode}; continuing with existing bundle.", file=sys.stderr)
+                except (OSError, subprocess.SubprocessError) as err:
+                    print(f"Warning: mac-clipper auto-rebuild skipped ({err}).", file=sys.stderr)
+
             candidates = (
                 (checkout_clipper, canonical_clipper, library_clipper)
                 if linked
                 else (canonical_clipper, checkout_clipper, library_clipper)
             )
-            clipper_app = next((p for p in candidates if p.is_dir()), None)
+            existing_candidates = [p for p in candidates if (p / "Contents/MacOS/LibraryQuickClip").is_file()]
+            clipper_app = None
+            if expected_fp:
+                clipper_app = next(
+                    (p for p in existing_candidates if read_bundle_source_fingerprint(p) == expected_fp),
+                    None,
+                )
+            if clipper_app is None:
+                clipper_app = existing_candidates[0] if existing_candidates else next((p for p in candidates if p.is_dir()), None)
+
             if clipper_app is not None:
                 dsh_pid = ""
                 if pid_file.exists():
                     dsh_pid = pid_file.read_text(errors="replace").strip()
+                running_stale = bool(
+                    bridge_state
+                    and expected_fp
+                    and (
+                        not bridge_state.get("supports_live")
+                        or bridge_state.get("source_fingerprint") != expected_fp
+                    )
+                )
                 already_bound = False
-                try:
-                    ps_out = subprocess.check_output(["/bin/ps", "-axo", "command="], text=True, stderr=subprocess.DEVNULL)
-                    exec_prefix = str(clipper_app / "Contents/MacOS/LibraryQuickClip")
-                    for line in ps_out.splitlines():
-                        tokens = line.split()
-                        if exec_prefix in line and f"--port {args.port} " in f"{line} ":
-                            if not dsh_pid.isdigit() or (
-                                "--dsh-pid" in tokens and f"--dsh-pid {dsh_pid} " in f"{line} "
-                            ):
-                                already_bound = True
-                                break
-                except OSError:
-                    already_bound = False
+                if (did_rebuild or running_stale) and bridge_state and not is_recording:
+                    stop_clipper_instance(bridge_state)
+                else:
+                    try:
+                        ps_out = subprocess.check_output(["/bin/ps", "-axo", "command="], text=True, stderr=subprocess.DEVNULL)
+                        exec_prefix = str(clipper_app / "Contents/MacOS/LibraryQuickClip")
+                        for line in ps_out.splitlines():
+                            tokens = line.split()
+                            if exec_prefix in line and f"--port {args.port} " in f"{line} ":
+                                if not dsh_pid.isdigit() or (
+                                    "--dsh-pid" in tokens and f"--dsh-pid {dsh_pid} " in f"{line} "
+                                ):
+                                    already_bound = True
+                                    break
+                    except OSError:
+                        already_bound = False
                 if not already_bound:
                     follow_dsh = clipper_cfg.get("followDshLifecycle", True) is not False
+                    show_dock = clipper_cfg.get("showFloatingDock", True) is not False
                     clip_args = [
                         "/usr/bin/open",
                         "-n",
@@ -265,6 +435,7 @@ def main():
                         "--library",
                         str(library),
                         "--follow-dsh" if follow_dsh else "--standalone",
+                        "--show-dock" if show_dock else "--hide-dock",
                     ]
                     if dsh_pid.isdigit() and follow_dsh:
                         clip_args.extend(["--dsh-pid", dsh_pid])

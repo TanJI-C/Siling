@@ -7,12 +7,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var boundDshPid: pid_t?
     private var client: DshClient!
     private var panelController: FloatingClipController!
+    private var quickChatController: QuickChatPanelController!
     private var hotKeyManager: HotKeyManager!
     private let recorder = MeetingRecorder()
     private var bridgeServer: RecorderBridgeServer?
     private var dockController: FloatingDockController!
     private let toast = ToastHUD()
     private var statusItem: NSStatusItem!
+    private let diagnosticLogQueue = DispatchQueue(label: "com.library.quickclip.diagnostic-log", qos: .utility)
 
     private var watchdogTimer: Timer?
     private var dockRefreshTimer: Timer?
@@ -23,9 +25,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var activeNativeMeetingId: String = ""
     private var warnedSystemSilent = false
     private var mailUnreadCount: Int = 0
-    private var latestMailSender: String = ""
-    private var latestMailSubject: String = ""
-    private var latestMailThreadId: String = ""
+    private var latestUnreadMail: MailBadgeMessage?
+    private var isMarkingMailRead = false
     private var lastKnownAccessibilityTrusted = false
     private var hasPromptedAccessibilityThisSession = false
     private var isAccessibilityAlertShowing = false
@@ -57,6 +58,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         client = DshClient(config: config)
         panelController = FloatingClipController(client: client)
+        quickChatController = QuickChatPanelController(
+            client: client,
+            callbacks: QuickChatPanelController.Callbacks(
+                onOpenInAgentBase: { [weak self] sessionKey in
+                    self?.summonAgentsWorkspace(sessionKey: sessionKey)
+                },
+                onClipUpdated: { [weak self] count in
+                    DispatchQueue.main.async {
+                        self?.dockController.updateClipCount(count)
+                        self?.panelController.notifyClipUpdated()
+                    }
+                }
+            )
+        )
         hotKeyManager = HotKeyManager(
             thresholdMs: config.doubleTapThresholdMs,
             onStatusChange: { [weak self] active, desc in
@@ -87,9 +102,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 onSubmitMarker: { [weak self] text in self?.submitMarkerFromDock(text) },
                 onClipSelection: { [weak self] in self?.captureSelectionAndSend() },
                 onClipClipboard: { [weak self] in self?.captureClipboardNow() },
+                onDropContent: { [weak self] content in self?.handleDroppedDockContent(content) },
                 onOpenMeetingTab: { [weak self] in self?.summonMeetingTab() },
                 onOpenClipTab: { [weak self] in self?.summonWorkbench() },
+                onOpenQuickChat: { [weak self] in self?.openQuickChatFromDock() },
                 onOpenMail: { [weak self] threadId in self?.summonMailWorkspace(threadId: threadId) },
+                onRequestMailPreview: { [weak self] in self?.showLatestUnreadPreviewFromDock() },
+                onMarkMailRead: { [weak self] notice in self?.markMailReadFromDock(notice) },
                 onHideDock: { [weak self] in self?.toggleFloatingDockAction() }
             )
         )
@@ -114,7 +133,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startDockRefreshTimer()
         startMailBadgeSyncTimer()
 
-        logDiagnostic("launched pid=\(ProcessInfo.processInfo.processIdentifier) port=\(config.port) bridgePort=\(bridgeServer?.boundPort ?? 0) dock=\(config.showFloatingDock) trusted=\(AXIsProcessTrusted()) tapActive=\(hotKeyManager.isTapActive) carbonActive=\(hotKeyManager.isCarbonActive) bundle=\(Bundle.main.bundlePath)")
+        let bundleFingerprint = (Bundle.main.object(forInfoDictionaryKey: "LibrarySourceFingerprint") as? String) ?? ""
+        logDiagnostic("launched pid=\(ProcessInfo.processInfo.processIdentifier) port=\(config.port) bridgePort=\(bridgeServer?.boundPort ?? 0) dock=\(config.showFloatingDock) trusted=\(AXIsProcessTrusted()) tapActive=\(hotKeyManager.isTapActive) carbonActive=\(hotKeyManager.isCarbonActive) fp=\(bundleFingerprint.prefix(12)) bundle=\(Bundle.main.bundlePath)")
         toast.show("✓ Library 悬浮助手已就绪（支持会议双轨录音、划词收集与新邮件提醒）", duration: 2.8)
 
         Task { [weak self] in
@@ -257,6 +277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 "supportsLiveControl": true,
                 "pid": Int(ProcessInfo.processInfo.processIdentifier),
                 "bundlePath": Bundle.main.bundlePath,
+                "sourceFingerprint": (Bundle.main.object(forInfoDictionaryKey: "LibrarySourceFingerprint") as? String) ?? "",
                 "port": config.port,
                 "workspaceCheckout": config.workspaceCheckout,
                 "libraryRoot": config.libraryRoot,
@@ -351,12 +372,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     newCount: 1,
                     accountName: "邮件工作台",
                     sender: "Library 邮件助手",
-                    subject: "悬浮栏新邮件提醒已连通，点击可直达邮件",
-                    snippet: "有新邮件到达收件箱时，将在此处轻量提醒并更新未读角标。",
-                    threadId: latestMailThreadId
+                    subject: "悬浮栏新邮件提醒已连通，支持预览简介与一键已读",
+                    snippet: "这是一条示例邮件简介：看一眼内容就能决定点右侧「已读」直接略过，或点「查看」打开正文。",
+                    threadId: "",
+                    messageId: "",
+                    isManualPreview: false,
+                    isDemo: true
                 )
                 if dockController.isVisible {
-                    dockController.showNewMailAlert(sample, duration: 7.0)
+                    dockController.showNewMailAlert(sample, duration: 10.0)
                 } else {
                     toast.show("✉ 新邮件（\(sample.accountName)）：\(sample.sender) — \(sample.subject)", duration: 4.0)
                 }
@@ -386,31 +410,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func makeMailNotice(
+        from msg: MailBadgeMessage,
+        unreadCount: Int,
+        newCount: Int = 1,
+        isManualPreview: Bool = false
+    ) -> FloatingDockController.MailNotice {
+        FloatingDockController.MailNotice(
+            unreadCount: max(unreadCount, 1),
+            newCount: max(newCount, 1),
+            accountName: msg.accountName,
+            sender: msg.displaySender,
+            subject: msg.subject,
+            snippet: msg.snippet,
+            threadId: msg.threadId,
+            messageId: msg.messageId,
+            isManualPreview: isManualPreview,
+            isDemo: false
+        )
+    }
+
     private func handleMailNotifyOnMain(_ payload: [String: Any]) -> [String: Any] {
         runOnMain {
             let kind = (payload["kind"] as? String ?? "badge").lowercased()
             let unreadCount = max(0, (payload["unreadCount"] as? Int) ?? (payload["inboxUnread"] as? Int) ?? mailUnreadCount)
             let newCount = max(1, (payload["newCount"] as? Int) ?? 1)
             let latest = payload["latest"] as? [String: Any]
+            let accountId = (latest?["accountId"] as? String) ?? (payload["accountId"] as? String) ?? ""
             let accountName = (payload["accountName"] as? String)
                 ?? (latest?["accountName"] as? String)
                 ?? ""
+            let accountEmail = (latest?["accountEmail"] as? String) ?? (payload["accountEmail"] as? String) ?? ""
+            let accountColor = (latest?["accountColor"] as? String) ?? (payload["accountColor"] as? String) ?? "#2563eb"
             let fromName = (latest?["fromName"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let fromAddr = (latest?["fromAddress"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let sender = !fromName.isEmpty ? fromName : fromAddr
             let subject = (latest?["subject"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let snippet = (latest?["snippet"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let threadId = (latest?["threadId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let messageId = (latest?["messageId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let sentAt = (latest?["sentAt"] as? Int64) ?? Int64((latest?["sentAt"] as? Int) ?? 0)
 
             mailUnreadCount = unreadCount
+            let parsedLatest: MailBadgeMessage?
             if unreadCount == 0 {
-                latestMailSender = ""
-                latestMailSubject = ""
-                latestMailThreadId = ""
+                parsedLatest = nil
+                latestUnreadMail = nil
+            } else if !threadId.isEmpty || !messageId.isEmpty || !subject.isEmpty || !sender.isEmpty {
+                let msg = MailBadgeMessage(
+                    messageId: messageId,
+                    threadId: threadId,
+                    accountId: accountId,
+                    accountName: accountName,
+                    accountEmail: accountEmail,
+                    accountColor: accountColor,
+                    subject: subject,
+                    fromName: fromName,
+                    fromAddress: fromAddr,
+                    snippet: snippet,
+                    sentAt: sentAt
+                )
+                parsedLatest = msg
+                latestUnreadMail = msg
             } else {
-                if !sender.isEmpty { latestMailSender = sender }
-                if !subject.isEmpty { latestMailSubject = subject }
-                if !threadId.isEmpty { latestMailThreadId = threadId }
+                parsedLatest = latestUnreadMail
             }
 
             if kind == "new_mail" && config.mailNotificationsEnabled {
@@ -421,7 +484,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     sender: sender,
                     subject: subject,
                     snippet: snippet,
-                    threadId: threadId
+                    threadId: threadId,
+                    messageId: messageId,
+                    isManualPreview: false,
+                    isDemo: false
                 )
                 if dockController.isVisible {
                     dockController.showNewMailAlert(notice)
@@ -434,9 +500,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 dockController.updateMailBadge(
                     unreadCount: unreadCount,
-                    latestSender: sender,
-                    latestSubject: subject,
-                    latestThreadId: threadId
+                    latestMail: parsedLatest
                 )
             }
 
@@ -457,22 +521,116 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshMailBadgeFromServer() async {
         guard let summary = try? await client.fetchMailBadge() else { return }
-        let latest = summary.latestUnread
-        let sender = latest.map { !$0.fromName.isEmpty ? $0.fromName : $0.fromAddress } ?? ""
-        let subject = latest?.subject ?? ""
-        let threadId = latest?.threadId ?? ""
         await MainActor.run {
             self.mailUnreadCount = max(0, summary.inboxUnread)
-            self.latestMailSender = sender
-            self.latestMailSubject = subject
-            self.latestMailThreadId = threadId
+            self.latestUnreadMail = summary.latestUnread
             self.dockController.updateMailBadge(
                 unreadCount: self.mailUnreadCount,
-                latestSender: sender,
-                latestSubject: subject,
-                latestThreadId: threadId
+                latestMail: summary.latestUnread
             )
             self.refreshMenuStates()
+        }
+    }
+
+    private func showLatestUnreadPreviewFromDock() {
+        if let cached = latestUnreadMail, (!cached.threadId.isEmpty || !cached.messageId.isEmpty) {
+            let notice = makeMailNotice(
+                from: cached,
+                unreadCount: mailUnreadCount,
+                newCount: 1,
+                isManualPreview: true
+            )
+            dockController.showNewMailAlert(notice, duration: 20.0)
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            guard let summary = try? await self.client.fetchMailBadge() else {
+                await MainActor.run {
+                    self.summonMailWorkspace(threadId: self.latestUnreadMail?.threadId ?? "")
+                }
+                return
+            }
+            await MainActor.run {
+                self.mailUnreadCount = max(0, summary.inboxUnread)
+                self.latestUnreadMail = summary.latestUnread
+                self.dockController.updateMailBadge(
+                    unreadCount: self.mailUnreadCount,
+                    latestMail: summary.latestUnread
+                )
+                self.refreshMenuStates()
+                if self.mailUnreadCount > 0, let latest = summary.latestUnread {
+                    let notice = self.makeMailNotice(
+                        from: latest,
+                        unreadCount: self.mailUnreadCount,
+                        newCount: 1,
+                        isManualPreview: true
+                    )
+                    self.dockController.showNewMailAlert(notice, duration: 20.0)
+                } else {
+                    self.toast.show("暂无未读邮件", duration: 1.8)
+                }
+            }
+        }
+    }
+
+    private func markMailReadFromDock(_ notice: FloatingDockController.MailNotice) {
+        if notice.isDemo || (notice.threadId.isEmpty && notice.messageId.isEmpty) {
+            dockController.dismissMailAlert()
+            toast.show("已关闭示例提醒", duration: 2.0)
+            return
+        }
+        guard !isMarkingMailRead else { return }
+        isMarkingMailRead = true
+        dockController.setMailMarkReadBusy(true)
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let res = try await self.client.markMailThreadRead(
+                    threadId: notice.threadId,
+                    messageId: notice.messageId,
+                    waitForRemote: false
+                )
+                await MainActor.run {
+                    self.isMarkingMailRead = false
+                    self.dockController.setMailMarkReadBusy(false)
+                    let nextUnread = max(0, res.badge.inboxUnread)
+                    self.mailUnreadCount = nextUnread
+                    self.latestUnreadMail = res.badge.latestUnread
+                    self.dockController.updateMailBadge(
+                        unreadCount: nextUnread,
+                        latestMail: res.badge.latestUnread
+                    )
+                    self.refreshMenuStates()
+
+                    if nextUnread == 0 || res.badge.latestUnread == nil {
+                        self.dockController.dismissMailAlert()
+                        self.toast.show("✓ 已设为已读", duration: 2.0)
+                    } else if let nextMail = res.badge.latestUnread, (notice.isManualPreview || notice.newCount > 1) {
+                        let nextNotice = self.makeMailNotice(
+                            from: nextMail,
+                            unreadCount: nextUnread,
+                            newCount: max(1, notice.newCount - 1),
+                            isManualPreview: notice.isManualPreview
+                        )
+                        self.dockController.showNewMailAlert(
+                            nextNotice,
+                            duration: notice.isManualPreview ? 20.0 : 12.0
+                        )
+                        self.toast.show("✓ 已设为已读（还剩 \(nextUnread) 封未读）", duration: 2.2)
+                    } else {
+                        self.dockController.dismissMailAlert()
+                        self.toast.show("✓ 已设为已读（还剩 \(nextUnread) 封未读）", duration: 2.2)
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.isMarkingMailRead = false
+                    self.dockController.setMailMarkReadBusy(false)
+                    self.toast.show("设为已读失败：\(error.localizedDescription)", duration: 3.2)
+                }
+            }
         }
     }
 
@@ -703,6 +861,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mailMenuItem.target = self
         menu.addItem(mailMenuItem)
 
+        let quickChatItem = NSMenuItem(title: "打开随心聊浮窗（⌥S 可带划词）", action: #selector(openQuickChatMenuAction), keyEquivalent: "")
+        quickChatItem.target = self
+        menu.addItem(quickChatItem)
+
         menu.addItem(.separator())
 
         let summonItem = NSMenuItem(title: "打开工作台 · 随手剪藏（⌥X）", action: #selector(summonWorkbenchAction), keyEquivalent: "")
@@ -731,7 +893,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         modeRoot.submenu = modeMenu
         menu.addItem(modeRoot)
 
-        hotkeysMenuItem = NSMenuItem(title: "启用剪藏全局快捷键（⌥C / ⌥X / ⌥V）", action: #selector(toggleHotkeys), keyEquivalent: "")
+        hotkeysMenuItem = NSMenuItem(title: "启用全局快捷键（⌥S 随心聊 / ⌥C / ⌥X / ⌥V）", action: #selector(toggleHotkeys), keyEquivalent: "")
         hotkeysMenuItem.target = self
         menu.addItem(hotkeysMenuItem)
 
@@ -794,11 +956,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func logDiagnostic(_ message: String) {
-        let logURL = URL(fileURLWithPath: config.libraryRoot)
-            .appendingPathComponent("data/runtime/clips/quickclip.log")
-        try? FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let line = "[\(ISO8601DateFormatter().string(from: Date()))] \(message)\n"
-        if let data = line.data(using: .utf8) {
+        let timestamp = ISO8601DateFormatter().string(from: Date())
+        let line = "[\(timestamp)] \(message)\n"
+        diagnosticLogQueue.async {
+            // Write under ~/Library/Logs rather than ~/Documents/... so diagnostic logging
+            // never triggers a blocking macOS Documents-folder TCC prompt on the main thread.
+            let logURL = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Logs/LibraryQuickClip/quickclip.log")
+            try? FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            guard let data = line.data(using: .utf8) else { return }
             if FileManager.default.fileExists(atPath: logURL.path),
                let handle = try? FileHandle(forWritingTo: logURL) {
                 defer { try? handle.close() }
@@ -862,6 +1028,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             summonWorkbench()
         case .clipClipboard:
             captureClipboardNow()
+        case .quickChatWithSelection:
+            openQuickChatWithSelection()
+        }
+    }
+
+    // MARK: - Quick Chat Flow (Entry A: Dock without context, Entry C: ⌥S with selection)
+
+    private func openQuickChatFromDock() {
+        let (frontApp, _) = SourceDetector.captureFrontmost()
+        let dockFrame = dockController.isVisible ? dockController.currentFrame : nil
+        quickChatController.toggleFromDock(nearDockFrame: dockFrame, returningFocusTo: frontApp)
+    }
+
+    private func openQuickChatWithSelection() {
+        let (frontApp, sourceCtx) = SourceDetector.captureFrontmost()
+        let dockFrame = dockController.isVisible ? dockController.currentFrame : nil
+
+        // If Quick Chat itself is already frontmost, avoid self-copying; just show/focus cleanly
+        if frontApp?.bundleIdentifier == Bundle.main.bundleIdentifier {
+            quickChatController.show(nearDockFrame: dockFrame, returningFocusTo: nil, attachSelection: false)
+            return
+        }
+
+        guard AXIsProcessTrusted() else {
+            quickChatController.show(nearDockFrame: dockFrame, returningFocusTo: frontApp, attachSelection: false)
+            toast.show("已打开随心聊（授权「辅助功能」后 ⌥S 将自动带入划词）", duration: 3.0)
+            return
+        }
+
+        SelectionCapturer.captureCurrentSelection(sourceMeta: sourceCtx) { [weak self] payload in
+            guard let self else { return }
+            let rawHTML = payload?.html ?? ""
+            let rawText = payload?.text ?? ""
+            let hasContent = !(payload?.isEmpty ?? true)
+            self.quickChatController.show(
+                nearDockFrame: dockFrame,
+                returningFocusTo: frontApp,
+                selectionHTML: rawHTML,
+                selectionText: rawText,
+                sourceApp: sourceCtx.appName,
+                sourceBundleId: sourceCtx.bundleId,
+                windowTitle: sourceCtx.windowTitle,
+                attachSelection: hasContent
+            )
+        }
+    }
+
+    private func summonAgentsWorkspace(sessionKey: String = "") {
+        let port = config.port
+        Task { [weak self] in
+            guard let self else { return }
+            await self.client.notifyFocusAgentsTab(sessionKey: sessionKey)
+            let focusedExisting = await Task.detached(priority: .userInitiated) {
+                SourceDetector.focusExistingWorkspaceTab(port: port)
+            }.value
+            if focusedExisting { return }
+
+            if let loginURL = self.config.discoverLoginURL() {
+                let targetURL = self.config.webAgentsWorkspaceURL(loginURL: loginURL, sessionKey: sessionKey)
+                _ = await MainActor.run { NSWorkspace.shared.open(targetURL) }
+                return
+            }
+            self.toast.show("未检测到运行中的工作台（127.0.0.1:\(port)）", duration: 2.4)
         }
     }
 
@@ -901,6 +1130,149 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             self.deliverClip(captured)
         }
+    }
+
+    private func handleDroppedDockContent(_ content: DockDropContent) {
+        let (_, sourceCtx) = SourceDetector.captureFrontmost()
+        switch content {
+        case .files(let refs):
+            deliverDroppedFiles(refs, sourceCtx: sourceCtx)
+        case .missingFiles(let paths):
+            let name = URL(fileURLWithPath: paths.first ?? "").lastPathComponent
+            toast.show("未找到本地文件：\(name.isEmpty ? "路径无效" : name)", duration: 2.6)
+        case .text(let html, let text, let url):
+            let payload = CapturedClipPayload(
+                html: html,
+                text: text,
+                appName: sourceCtx.appName.isEmpty ? "悬浮窗拖入" : sourceCtx.appName,
+                bundleId: sourceCtx.bundleId,
+                windowTitle: sourceCtx.windowTitle,
+                url: url
+            )
+            guard !payload.isEmpty else { return }
+            deliverClip(payload)
+        case .empty:
+            break
+        }
+    }
+
+    private func deliverDroppedFiles(_ refs: [DroppedFileRef], sourceCtx: SourceContext) {
+        guard !refs.isEmpty else { return }
+        let appName = sourceCtx.appName.isEmpty ? "悬浮窗拖入" : sourceCtx.appName
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let res = try await self.client.addFiles(
+                    refs,
+                    appName: appName,
+                    bundleId: sourceCtx.bundleId,
+                    windowTitle: sourceCtx.windowTitle
+                )
+                let msg: String
+                if res.addedCount == 1, let first = res.items.first {
+                    let loc = first.lineRange.map { " (\($0))" } ?? ""
+                    msg = "✓ 已收 #\(res.count) · \(first.fileName)\(loc)"
+                } else if res.addedCount > 1 {
+                    let firstName = res.items.first?.fileName ?? refs.first?.displayName ?? "文档"
+                    msg = "✓ 已收 \(res.addedCount) 份文档（共 #\(res.count)）· \(firstName) 等"
+                } else {
+                    msg = res.warnings.first ?? "未找到可收集的文档内容"
+                }
+                let warnSuffix = (!res.warnings.isEmpty && res.addedCount > 0) ? "（\(res.warnings[0])）" : ""
+                await MainActor.run {
+                    self.dockController.updateClipCount(res.count)
+                    self.panelController.notifyClipUpdated()
+                    self.toast.show(msg + warnSuffix, duration: 2.8)
+                }
+            } catch DshClientError.disabled {
+                await MainActor.run {
+                    self.toast.show("随手剪藏当前处于关闭状态，请在工作台开启", duration: 2.4)
+                }
+            } catch DshClientError.apiError(let apiMsg) {
+                if apiMsg.contains("未知剪藏操作") {
+                    if let fallbackCount = await self.fallbackDeliverTextFiles(refs, appName: appName, sourceCtx: sourceCtx) {
+                        await MainActor.run {
+                            self.dockController.updateClipCount(fallbackCount.totalCount)
+                            self.panelController.notifyClipUpdated()
+                            self.toast.show(fallbackCount.message, duration: 2.8)
+                        }
+                        return
+                    }
+                    await MainActor.run {
+                        self.toast.show("当前工作台为旧进程，请重启工作台以启用文档解析", duration: 3.0)
+                    }
+                    return
+                }
+                await MainActor.run {
+                    self.toast.show("文档剪藏失败：\(apiMsg)", duration: 2.8)
+                }
+            } catch {
+                let queued = CapturedClipPayload(
+                    text: refs.map(\.shortLabel).joined(separator: "\n"),
+                    appName: appName,
+                    bundleId: sourceCtx.bundleId,
+                    windowTitle: sourceCtx.windowTitle,
+                    fileRefs: refs
+                )
+                try? self.client.enqueueOffline(queued)
+                await MainActor.run {
+                    self.toast.show("工作台未响应，文档引用已暂存到本地队列", duration: 2.6)
+                }
+            }
+        }
+    }
+
+    private func fallbackDeliverTextFiles(
+        _ refs: [DroppedFileRef],
+        appName: String,
+        sourceCtx: SourceContext
+    ) async -> (totalCount: Int, message: String)? {
+        var added = 0
+        var lastCount = 0
+        var firstLabel = ""
+        for ref in refs {
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: ref.path)),
+                  data.count <= 2 * 1024 * 1024,
+                  !data.prefix(2048).contains(0),
+                  let raw = String(data: data, encoding: .utf8) else {
+                continue
+            }
+            let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            let sliceText: String
+            if let start = ref.lineStart, start > 0 {
+                let lines = normalized.components(separatedBy: "\n")
+                let clampedStart = max(1, min(start, lines.count))
+                let clampedEnd = max(clampedStart, min(ref.lineEnd ?? clampedStart, lines.count))
+                sliceText = lines[(clampedStart - 1)...(clampedEnd - 1)].joined(separator: "\n")
+            } else {
+                sliceText = String(normalized.prefix(60_000))
+            }
+            let header = "> 文件：`\(ref.path)\(ref.lineRangeLabel.map { ":\($0)" } ?? "")`\n\n"
+            let ext = URL(fileURLWithPath: ref.path).pathExtension.lowercased()
+            let body: String
+            if ["md", "markdown", "txt"].contains(ext) {
+                body = header + sliceText
+            } else {
+                body = header + "```\(ext)\n\(sliceText)\n```"
+            }
+            let payload = CapturedClipPayload(
+                text: body,
+                appName: appName,
+                bundleId: sourceCtx.bundleId,
+                windowTitle: ref.shortLabel,
+                url: URL(fileURLWithPath: ref.path).absoluteString
+            )
+            if let res = try? await self.client.addClip(payload) {
+                added += 1
+                lastCount = res.count
+                if firstLabel.isEmpty { firstLabel = ref.shortLabel }
+            }
+        }
+        guard added > 0 else { return nil }
+        let msg = added == 1
+            ? "✓ 已收 #\(lastCount) · \(firstLabel)"
+            : "✓ 已收 \(added) 份文本文档（共 #\(lastCount)）"
+        return (lastCount, msg)
     }
 
     private func deliverClip(_ payload: CapturedClipPayload) {
@@ -1098,7 +1470,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openMeetingTabMenuAction() { summonMeetingTab() }
-    @objc private func openMailMenuAction() { summonMailWorkspace(threadId: latestMailThreadId) }
+    @objc private func openMailMenuAction() { summonMailWorkspace(threadId: latestUnreadMail?.threadId ?? "") }
+    @objc private func openQuickChatMenuAction() { openQuickChatFromDock() }
     @objc private func summonWorkbenchAction() { summonWorkbench() }
     @objc private func clipSelectionAction() { captureSelectionAndSend() }
     @objc private func clipClipboardAction() { captureClipboardNow() }
@@ -1124,7 +1497,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         config.hotkeysEnabled.toggle()
         if config.hotkeysEnabled {
             hotKeyManager.start()
-            toast.show("已启用剪藏全局快捷键（⌥C / ⌥X / ⌥V）")
+            toast.show("已启用全局快捷键（⌥S 随心聊 / ⌥C / ⌥X / ⌥V）")
         } else {
             hotKeyManager.stop()
             toast.show("已暂停全局快捷键（仍可通过悬浮栏按钮操作）")
@@ -1163,6 +1536,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         missedHealthChecks = 0
         persistConfig()
         panelController.reload()
+        quickChatController.reload()
         Task { [weak self] in await self?.refreshMailBadgeFromServer() }
         toast.show("已切换至主工作台端口 3081")
     }
@@ -1173,6 +1547,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         missedHealthChecks = 0
         persistConfig()
         panelController.reload()
+        quickChatController.reload()
         Task { [weak self] in await self?.refreshMailBadgeFromServer() }
         toast.show("已切换至工作树端口 3082")
     }

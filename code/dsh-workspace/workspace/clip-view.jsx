@@ -5,6 +5,9 @@ import { Markdown } from './markdown.jsx'
 import { PromptPin } from './prompt-inspector.jsx'
 import { subscribeWorkspaceUpdates } from './uaw-api.mjs'
 
+const CLIP_ITEM_DRAG_MIME = 'application/x-library-clip-item'
+const PREVIEW_MAX_HEIGHT = 132
+
 const TARGET_OPTIONS = [
   { id: 'notes', label: '普通笔记', short: '普通笔记' },
   { id: 'journal', label: '具身学习日志', short: '具身日志' },
@@ -29,6 +32,53 @@ const FEATURE_LABELS = {
   list: '列表',
   quote: '引用',
   link: '链接',
+  file: '文档',
+  pdf: 'PDF',
+  doc: '文档',
+  image: '图片',
+  slice: '行段',
+  truncated: '节选',
+}
+
+function formatFileSize(bytes) {
+  const n = Number(bytes) || 0
+  if (!n) return ''
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KB`
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function looksLikeLocalPathText(raw) {
+  const t = String(raw || '').trim()
+  if (!t || t.length > 4000) return false
+  if (/^@\[[^\]\r\n]+\](?:[\s,;、]*@\[[^\]\r\n]+\])*$/.test(t)) return true
+  const lines = t
+    .split(/\r?\n/)
+    .map((x) => x.trim())
+    .filter(Boolean)
+  if (!lines.length || lines.length > 12) return false
+  return lines.every(
+    (line) =>
+      /^@\[[^\]\r\n]+\]$/.test(line) ||
+      /^\[[^\]\r\n]*\]\((?:file|vscode|vscode-insiders|cursor|antigravity|windsurf|zed):\/\/[^)\r\n]+\)$/i.test(
+        line,
+      ) ||
+      /^(?:file|vscode|vscode-insiders|cursor|antigravity|windsurf|zed):\/\//i.test(line) ||
+      /^[`"'<]?(?:\/|~\/)[^\r\n]+$/.test(line),
+  )
+}
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const res = String(reader.result || '')
+      const comma = res.indexOf(',')
+      resolve(comma >= 0 ? res.slice(comma + 1) : res)
+    }
+    reader.onerror = () => reject(new Error(`读取文件失败：${file.name}`))
+    reader.readAsDataURL(file)
+  })
 }
 
 const QUICK_PROMPTS = [
@@ -103,22 +153,67 @@ function fillComposerInput(container, text) {
   return false
 }
 
-function ClipCard({ item, index, total, onUpdate, onRemove, onMove, busy }) {
+function ClipCard({
+  item,
+  basketId,
+  index,
+  total,
+  onUpdate,
+  onRemove,
+  onMove,
+  onDragStartItem,
+  onDragEndItem,
+  isDragging = false,
+  expandAllSignal = null,
+  busy,
+}) {
   const [editing, setEditing] = useState(false)
   const [noteOpen, setNoteOpen] = useState(Boolean(item.note))
-  const [collapsed, setCollapsed] = useState(false)
+  const [expanded, setExpanded] = useState(false)
+  const [hasOverflow, setHasOverflow] = useState(false)
   const [draftMd, setDraftMd] = useState(item.markdown)
   const [draftNote, setDraftNote] = useState(item.note || '')
   const [copied, setCopied] = useState(false)
+  const [copiedPath, setCopiedPath] = useState(false)
+  const cardRef = useRef(null)
+  const bodyRef = useRef(null)
 
   useEffect(() => {
     setDraftMd(item.markdown)
     setDraftNote(item.note || '')
   }, [item.id, item.markdown, item.note])
 
-  const previewLine = useMemo(() => {
-    return item.markdown.replace(/\s+/g, ' ').trim().slice(0, 110)
-  }, [item.markdown])
+  useEffect(() => {
+    if (expandAllSignal && expandAllSignal.version > 0) {
+      setExpanded(Boolean(expandAllSignal.expanded))
+    }
+  }, [expandAllSignal])
+
+  useEffect(() => {
+    if (editing) return
+    const el = bodyRef.current
+    if (!el) return
+    const measure = () => {
+      if (!bodyRef.current) return
+      const cur = bodyRef.current
+      if (expanded) {
+        setHasOverflow(cur.scrollHeight > PREVIEW_MAX_HEIGHT + 8)
+      } else {
+        setHasOverflow(cur.scrollHeight > cur.clientHeight + 4)
+      }
+    }
+    measure()
+    const raf = requestAnimationFrame(measure)
+    let ro = null
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(measure)
+      ro.observe(el)
+    }
+    return () => {
+      cancelAnimationFrame(raf)
+      ro?.disconnect()
+    }
+  }, [item.markdown, item.attachment?.kind, expanded, editing])
 
   async function saveEdit() {
     await onUpdate(item.id, { markdown: draftMd, note: draftNote })
@@ -141,18 +236,55 @@ function ClipCard({ item, index, total, onUpdate, onRemove, onMove, busy }) {
     }
   }
 
+  function handleHeaderDragStart(event) {
+    if (editing || busy || !basketId) {
+      event.preventDefault()
+      return
+    }
+    const payload = JSON.stringify({ basketId, itemId: item.id })
+    event.dataTransfer.setData(CLIP_ITEM_DRAG_MIME, payload)
+    event.dataTransfer.setData('text/plain', item.markdown.slice(0, 2000))
+    event.dataTransfer.effectAllowed = 'move'
+    if (cardRef.current && typeof event.dataTransfer.setDragImage === 'function') {
+      try {
+        event.dataTransfer.setDragImage(cardRef.current, 24, 18)
+      } catch {
+        // Ignore setDragImage errors in headless browsers
+      }
+    }
+    onDragStartItem?.({ basketId, itemId: item.id, label: item.source?.label || '片段' })
+  }
+
+  function handleHeaderDragEnd() {
+    onDragEndItem?.()
+  }
+
   return (
-    <article className="qc-card" data-collapsed={collapsed || undefined}>
-      <header className="qc-card-head">
+    <article
+      ref={cardRef}
+      className={'qc-card' + (isDragging ? ' is-dragging' : '')}
+      data-clip-item-id={item.id}
+      data-expanded={expanded ? 'true' : 'false'}
+    >
+      <header
+        className="qc-card-head"
+        draggable={!editing && !busy}
+        onDragStart={handleHeaderDragStart}
+        onDragEnd={handleHeaderDragEnd}
+        title="按住标题栏拖动到上方其他收集篮"
+      >
         <div className="qc-card-meta">
+          <span className="qc-drag-handle" aria-hidden="true" title="拖到其他收集篮">
+            ⠿
+          </span>
           <button
             type="button"
             className="qc-collapse-btn"
-            aria-expanded={!collapsed}
-            title={collapsed ? '展开片段' : '折叠片段'}
-            onClick={() => setCollapsed((v) => !v)}
+            aria-expanded={expanded}
+            title={expanded ? '收起为前段预览' : '展开全部内容'}
+            onClick={() => setExpanded((v) => !v)}
           >
-            {collapsed ? '▸' : '▾'}
+            {expanded ? '▾' : '▸'}
           </button>
           <span className="qc-index">#{index + 1}</span>
           <span className="qc-source-badge" title={item.source?.windowTitle || item.source?.appName || ''}>
@@ -166,6 +298,15 @@ function ClipCard({ item, index, total, onUpdate, onRemove, onMove, busy }) {
           <time className="qc-time">{formatClock(item.createdAt)}</time>
         </div>
         <div className="qc-card-actions">
+          {(hasOverflow || expanded) && !editing && (
+            <button
+              type="button"
+              className="qc-expand-toggle-btn"
+              onClick={() => setExpanded((v) => !v)}
+            >
+              {expanded ? '收起预览' : '展开全部'}
+            </button>
+          )}
           <button
             type="button"
             disabled={busy || index === 0}
@@ -191,7 +332,7 @@ function ClipCard({ item, index, total, onUpdate, onRemove, onMove, busy }) {
             type="button"
             disabled={busy}
             onClick={() => {
-              setCollapsed(false)
+              setExpanded(true)
               setEditing((v) => !v)
             }}
           >
@@ -213,23 +354,68 @@ function ClipCard({ item, index, total, onUpdate, onRemove, onMove, busy }) {
         </div>
       </header>
 
-      {item.source?.windowTitle && !collapsed && (
+      {(item.source?.windowTitle || item.attachment) && (
         <div className="qc-card-sub">
-          <span title={item.source.windowTitle}>{item.source.windowTitle}</span>
-          {item.source.url && (
-            <a href={item.source.url} target="_blank" rel="noreferrer">
-              来源链接 ↗
-            </a>
-          )}
+          <span
+            title={
+              item.attachment?.originalPath ||
+              item.attachment?.storedPath ||
+              item.source?.filePath ||
+              item.source?.windowTitle ||
+              ''
+            }
+          >
+            {item.attachment
+              ? [
+                  item.attachment.ext ? item.attachment.ext.toUpperCase() : '',
+                  item.attachment.lineRange || '',
+                  item.attachment.pages != null
+                    ? item.attachment.ext === 'pptx'
+                      ? `${item.attachment.pages} 页幻灯片`
+                      : item.attachment.ext === 'xlsx'
+                        ? `${item.attachment.pages} 个工作表`
+                        : `${item.attachment.pages} 页`
+                    : '',
+                  item.attachment.width && item.attachment.height
+                    ? `${item.attachment.width}×${item.attachment.height}`
+                    : '',
+                  formatFileSize(item.attachment.sizeBytes),
+                  item.attachment.originalPath || item.source?.filePath || '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ')
+              : item.source.windowTitle}
+          </span>
+          <div className="qc-card-sub-links">
+            {(item.attachment?.originalPath || item.attachment?.storedPath || item.source?.filePath) && (
+              <button
+                type="button"
+                className="qc-link-btn"
+                onClick={async () => {
+                  const p = item.attachment?.originalPath || item.attachment?.storedPath || item.source?.filePath || ''
+                  const full = item.attachment?.lineRange ? `${p}:${item.attachment.lineRange}` : p
+                  try {
+                    await navigator.clipboard.writeText(full)
+                    setCopiedPath(true)
+                    setTimeout(() => setCopiedPath(false), 1400)
+                  } catch {
+                    // ignore clipboard restriction
+                  }
+                }}
+              >
+                {copiedPath ? '已复制路径' : '复制路径'}
+              </button>
+            )}
+            {item.source?.url && /^https?:\/\//i.test(item.source.url) && (
+              <a href={item.source.url} target="_blank" rel="noreferrer">
+                来源链接 ↗
+              </a>
+            )}
+          </div>
         </div>
       )}
 
-      {collapsed ? (
-        <div className="qc-card-collapsed" onClick={() => setCollapsed(false)}>
-          {previewLine}
-          {item.markdown.length > 110 ? '…' : ''}
-        </div>
-      ) : editing ? (
+      {editing ? (
         <div className="qc-card-edit">
           <textarea
             aria-label="编辑片段 Markdown"
@@ -253,8 +439,51 @@ function ClipCard({ item, index, total, onUpdate, onRemove, onMove, busy }) {
           </div>
         </div>
       ) : (
-        <div className="qc-card-body">
-          <Markdown text={item.markdown} />
+        <div className={'qc-card-body-wrap' + (!expanded && hasOverflow ? ' has-overflow' : '')}>
+          <div
+            ref={bodyRef}
+            className={'qc-card-body' + (expanded ? ' is-expanded' : ' is-preview')}
+            style={!expanded ? { maxHeight: `${PREVIEW_MAX_HEIGHT}px` } : undefined}
+          >
+            {item.attachment?.kind === 'image' && item.attachment?.storedPath && basketId && (
+              <div className={'qc-image-preview' + (!expanded ? ' is-compact' : '')}>
+                <img
+                  src={`api/library.clip.attachment?basketId=${encodeURIComponent(basketId)}&itemId=${encodeURIComponent(item.id)}`}
+                  alt={item.attachment.fileName || '图片附件'}
+                  loading="lazy"
+                  onLoad={() => {
+                    const cur = bodyRef.current
+                    if (cur) {
+                      setHasOverflow(expanded ? cur.scrollHeight > PREVIEW_MAX_HEIGHT + 8 : cur.scrollHeight > cur.clientHeight + 4)
+                    }
+                  }}
+                />
+              </div>
+            )}
+            <Markdown text={item.markdown} />
+          </div>
+          {!expanded && hasOverflow && (
+            <div className="qc-card-preview-fade">
+              <button
+                type="button"
+                className="qc-card-more-btn"
+                onClick={() => setExpanded(true)}
+              >
+                展开全部 ▾
+              </button>
+            </div>
+          )}
+          {expanded && hasOverflow && (
+            <div className="qc-card-collapse-bar">
+              <button
+                type="button"
+                className="qc-card-more-btn"
+                onClick={() => setExpanded(false)}
+              >
+                收起为前段预览 ▴
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -608,6 +837,13 @@ export function ClipView({
   const [directSaveOpen, setDirectSaveOpen] = useState(false)
   const [manualOpen, setManualOpen] = useState(false)
   const [manualText, setManualText] = useState('')
+  const [dragActive, setDragActive] = useState(false)
+  const [draggingItem, setDraggingItem] = useState(null)
+  const [dropBasketId, setDropBasketId] = useState('')
+  const [lastMovedTarget, setLastMovedTarget] = useState(null)
+  const [expandAllSignal, setExpandAllSignal] = useState({ version: 0, expanded: false })
+  const draggingItemRef = useRef(null)
+  const dragDepthRef = useRef(0)
   const [splitRatio, setSplitRatio] = useState(() => {
     const saved = Number(localStorage.getItem('library.clip.splitRatio'))
     return Number.isFinite(saved) && saved >= 24 && saved <= 76 ? saved : 48
@@ -704,24 +940,212 @@ export function ClipView({
     [binding, onConfigChange, sync],
   )
 
+  async function uploadBrowserFiles(fileList) {
+    const arr = Array.from(fileList || []).slice(0, 12)
+    if (!arr.length) return
+    const encoded = []
+    for (const f of arr) {
+      if (f.size > 25 * 1024 * 1024) {
+        setError(`「${f.name}」超过 25 MB 网页上限，请直接拖到桌面悬浮栏`)
+        continue
+      }
+      const contentBase64 = await fileToBase64(f)
+      encoded.push({ name: f.name, type: f.type || '', contentBase64 })
+    }
+    if (!encoded.length) return
+    const res = await runAction('uploadFiles', { files: encoded, basketId: basket?.id })
+    if (res) {
+      const warn = res.warnings?.length ? `（${res.warnings[0]}）` : ''
+      const text =
+        res.addedCount > 1
+          ? `已加入 ${res.addedCount} 份文档（共 #${res.count}）${warn}`
+          : `已加入 #${res.count} · ${res.label}${warn}`
+      setNotice(text)
+    }
+  }
+
+  async function addDroppedOrPastedText(html, text, appName = '直接粘贴') {
+    if (text && looksLikeLocalPathText(text)) {
+      try {
+        setBusy(true)
+        setError('')
+        const res = await clipApi(binding, 'addFiles', {
+          text,
+          appName,
+          basketId: basket?.id,
+        })
+        if (res.basket) {
+          knownRevision.current = res.revision
+          setData(res)
+          onConfigChange?.(res.config)
+        } else {
+          await sync(true)
+        }
+        const warn = res.warnings?.length ? `（${res.warnings[0]}）` : ''
+        setNotice(
+          res.addedCount > 1
+            ? `已加入 ${res.addedCount} 份文档（共 #${res.count}）${warn}`
+            : `已加入 #${res.count} · ${res.label}${warn}`,
+        )
+        return
+      } catch {
+        // If local path does not exist, fall back cleanly to regular text clip
+      } finally {
+        setBusy(false)
+      }
+    }
+    const added = await runAction('add', {
+      html,
+      text,
+      appName,
+      basketId: basket?.id,
+    })
+    if (added) {
+      setNotice(
+        `已加入 #${added.count}（${added.features?.length ? added.features.map((f) => FEATURE_LABELS[f] || f).join(' / ') : '纯文本'}）`,
+      )
+    }
+  }
+
   async function handlePaste(event) {
     const targetEl = event.target
     if (targetEl?.closest?.('input, textarea, [contenteditable="true"], .qc-chat-pane')) return
     const dt = event.clipboardData
     if (!dt) return
+    if (dt.files && dt.files.length > 0) {
+      event.preventDefault()
+      await uploadBrowserFiles(dt.files)
+      return
+    }
     const html = dt.getData('text/html')
     const text = dt.getData('text/plain')
     if (!html && !text) return
     event.preventDefault()
-    const added = await runAction('add', {
-      html,
-      text,
-      appName: '直接粘贴',
-      basketId: basket?.id,
-    })
-    if (added) {
-      setNotice(`已加入 #${added.count}（${added.features?.length ? added.features.map((f) => FEATURE_LABELS[f] || f).join(' / ') : '纯文本'}）`)
+    await addDroppedOrPastedText(html, text, '直接粘贴')
+  }
+
+  function isInternalItemDrag(event) {
+    if (draggingItemRef.current) return true
+    const types = event?.dataTransfer?.types
+    return Boolean(types && Array.from(types).includes(CLIP_ITEM_DRAG_MIME))
+  }
+
+  function handleDragStartItem(info) {
+    draggingItemRef.current = info
+    setDraggingItem(info)
+    setDragActive(false)
+    dragDepthRef.current = 0
+  }
+
+  function handleDragEndItem() {
+    draggingItemRef.current = null
+    setDraggingItem(null)
+    setDropBasketId('')
+  }
+
+  function extractDraggedItemPayload(event) {
+    try {
+      const raw = event?.dataTransfer?.getData(CLIP_ITEM_DRAG_MIME)
+      if (raw) {
+        const parsed = JSON.parse(raw)
+        if (parsed?.basketId && parsed?.itemId) return parsed
+      }
+    } catch {
+      // Fallback to in-memory ref
     }
+    return draggingItemRef.current
+  }
+
+  async function moveItemToBasket(payload, targetBasketId, { createNew = false } = {}) {
+    if (!payload?.basketId || !payload?.itemId) return
+    if (!createNew && targetBasketId === payload.basketId) return
+    const res = await runAction('moveItem', {
+      fromBasketId: payload.basketId,
+      toBasketId: createNew ? '' : targetBasketId,
+      itemId: payload.itemId,
+      createNew,
+    })
+    if (res?.movedTo) {
+      setLastMovedTarget(res.movedTo)
+      const label = res.movedTo.createdNew
+        ? `已新建收集篮并移入「${res.movedTo.title}」`
+        : `已移动到「${res.movedTo.title}」（共 ${res.movedTo.count} 条）`
+      setNotice(label)
+      setTimeout(() => {
+        setNotice((cur) => (cur === label ? '' : cur))
+      }, 4500)
+    }
+  }
+
+  function handleBasketPillDragOver(event, targetId) {
+    if (!isInternalItemDrag(event)) return
+    const src = draggingItemRef.current
+    if (targetId !== '__new__' && src?.basketId === targetId) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+    if (dropBasketId !== targetId) setDropBasketId(targetId)
+  }
+
+  function handleBasketPillDragLeave(event, targetId) {
+    if (!isInternalItemDrag(event)) return
+    event.stopPropagation()
+    if (event.currentTarget.contains(event.relatedTarget)) return
+    setDropBasketId((cur) => (cur === targetId ? '' : cur))
+  }
+
+  async function handleBasketPillDrop(event, targetId) {
+    if (!isInternalItemDrag(event)) return
+    event.preventDefault()
+    event.stopPropagation()
+    const payload = extractDraggedItemPayload(event)
+    handleDragEndItem()
+    await moveItemToBasket(payload, targetId === '__new__' ? '' : targetId, {
+      createNew: targetId === '__new__',
+    })
+  }
+
+  function handleBasketDragEnter(event) {
+    if (isInternalItemDrag(event)) return
+    event.preventDefault()
+    dragDepthRef.current += 1
+    setDragActive(true)
+  }
+
+  function handleBasketDragOver(event) {
+    if (isInternalItemDrag(event)) return
+    event.preventDefault()
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
+    if (!dragActive) setDragActive(true)
+  }
+
+  function handleBasketDragLeave(event) {
+    if (isInternalItemDrag(event)) return
+    event.preventDefault()
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
+    if (dragDepthRef.current === 0) setDragActive(false)
+  }
+
+  async function handleBasketDrop(event) {
+    if (isInternalItemDrag(event)) {
+      event.preventDefault()
+      handleDragEndItem()
+      return
+    }
+    event.preventDefault()
+    dragDepthRef.current = 0
+    setDragActive(false)
+    const dt = event.dataTransfer
+    if (!dt) return
+    if (dt.files && dt.files.length > 0) {
+      await uploadBrowserFiles(dt.files)
+      return
+    }
+    const html = dt.getData('text/html')
+    const uri = dt.getData('text/uri-list')
+    const text = dt.getData('text/plain') || uri
+    if (!html && !text) return
+    await addDroppedOrPastedText(html, text, '拖拽入篮')
   }
 
   async function addManual() {
@@ -971,7 +1395,21 @@ export function ClipView({
 
       {notice && (
         <div className="qc-notice" role="status">
-          {notice}
+          <span>{notice}</span>
+          {lastMovedTarget && lastMovedTarget.id && lastMovedTarget.id !== basket?.id && (
+            <button
+              type="button"
+              className="qc-notice-action"
+              onClick={() => {
+                const targetId = lastMovedTarget.id
+                setLastMovedTarget(null)
+                setNotice('')
+                runAction('selectBasket', { basketId: targetId })
+              }}
+            >
+              前往查看 ↗
+            </button>
+          )}
         </div>
       )}
 
@@ -981,7 +1419,85 @@ export function ClipView({
         </p>
       ) : (
         <div className="qc-body">
-          <section className="qc-basket-pane" aria-label="片段收集篮">
+          <section
+            className={'qc-basket-pane' + (dragActive ? ' is-drop-active' : '')}
+            aria-label="片段收集篮"
+            onDragEnter={handleBasketDragEnter}
+            onDragOver={handleBasketDragOver}
+            onDragLeave={handleBasketDragLeave}
+            onDrop={handleBasketDrop}
+          >
+            {dragActive && (
+              <div className="qc-drop-overlay" aria-hidden="true">
+                <span>松手将文档或本地路径链接加入收集篮</span>
+              </div>
+            )}
+            {data?.baskets && (
+              <div
+                className={'qc-basket-strip' + (draggingItem ? ' is-card-dragging' : '')}
+                role="tablist"
+                aria-label="收集篮列表（可将卡片拖入目标篮）"
+              >
+                {data.baskets.map((b) => {
+                  const isCurrent = b.id === basket?.id
+                  const isDropTarget = Boolean(draggingItem && !isCurrent)
+                  const isHovering = dropBasketId === b.id
+                  return (
+                    <button
+                      key={b.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={isCurrent}
+                      data-basket-drop-id={b.id}
+                      className={
+                        'qc-basket-pill' +
+                        (isCurrent ? ' is-active' : '') +
+                        (isDropTarget ? ' is-drop-ready' : '') +
+                        (isHovering ? ' is-drop-hover' : '')
+                      }
+                      title={
+                        isDropTarget
+                          ? `松手将片段移入「${b.title}」`
+                          : `${b.status === 'archived' ? '[已归档] ' : ''}${b.title}（${b.count} 条）`
+                      }
+                      onClick={() => {
+                        if (!isCurrent) {
+                          setLastMovedTarget(null)
+                          runAction('selectBasket', { basketId: b.id })
+                        }
+                      }}
+                      onDragOver={(e) => handleBasketPillDragOver(e, b.id)}
+                      onDragEnter={(e) => handleBasketPillDragOver(e, b.id)}
+                      onDragLeave={(e) => handleBasketPillDragLeave(e, b.id)}
+                      onDrop={(e) => handleBasketPillDrop(e, b.id)}
+                    >
+                      {b.status === 'archived' && <span className="qc-basket-pill-arch">归档</span>}
+                      <span className="qc-basket-pill-title">{b.title}</span>
+                      <span className="qc-basket-pill-count">{b.count}</span>
+                    </button>
+                  )
+                })}
+                <button
+                  type="button"
+                  data-basket-drop-id="__new__"
+                  className={
+                    'qc-basket-pill qc-basket-pill-new' +
+                    (draggingItem ? ' is-drop-ready' : '') +
+                    (dropBasketId === '__new__' ? ' is-drop-hover' : '')
+                  }
+                  title={draggingItem ? '松手新建收集篮并移入此片段' : '归档当前篮子并新建空收集篮'}
+                  disabled={busy && !draggingItem}
+                  onClick={() => runAction('newBasket', { archiveCurrent: true }, '已开启新收集篮')}
+                  onDragOver={(e) => handleBasketPillDragOver(e, '__new__')}
+                  onDragEnter={(e) => handleBasketPillDragOver(e, '__new__')}
+                  onDragLeave={(e) => handleBasketPillDragLeave(e, '__new__')}
+                  onDrop={(e) => handleBasketPillDrop(e, '__new__')}
+                >
+                  {draggingItem ? '＋ 拖此建新篮' : '＋ 新篮'}
+                </button>
+              </div>
+            )}
+
             <div className="qc-basket-toolbar">
               <div className="qc-toolbar-group">
                 <button type="button" onClick={() => setManualOpen((v) => !v)}>
@@ -997,6 +1513,20 @@ export function ClipView({
                 </button>
               </div>
               <div className="qc-toolbar-group">
+                {basket.items.length > 0 && (
+                  <button
+                    type="button"
+                    title={expandAllSignal.expanded ? '全部切回前段预览' : '展开篮内所有片段全部内容'}
+                    onClick={() =>
+                      setExpandAllSignal((prev) => ({
+                        version: prev.version + 1,
+                        expanded: !prev.expanded,
+                      }))
+                    }
+                  >
+                    {expandAllSignal.expanded ? '全部预览' : '全部展开'}
+                  </button>
+                )}
                 <button type="button" disabled={busy} onClick={() => sync(true)}>
                   刷新
                 </button>
@@ -1086,9 +1616,9 @@ export function ClipView({
                     <strong>收集篮还是空的</strong>
                   </p>
                   <p>
-                    在 Codex / Antigravity / Claude Code / ChatGPT 里划词后按 <strong><kbd>⌥C</kbd></strong> 静默连收多段，按{' '}
-                    <strong><kbd>⌥X</kbd></strong> 随时切回 Web 工作台（也可先 <kbd>⌘C</kbd> 复制再按 <kbd>⌥V</kbd> 免权限入篮，或直接在此按{' '}
-                    <kbd>⌘V</kbd> 粘贴富文本，自动保留表格、代码与公式）。
+                    在 Codex / Antigravity / Claude Code / ChatGPT 里划词后按 <strong><kbd>⌥C</kbd></strong> 静默连收多段，或直接把
+                    <strong> PDF / Word / Markdown / 图片 / Antigravity <code>@[路径:行号]</code> 链接</strong> 拖到桌面悬浮栏或此区域即可入篮；也可按{' '}
+                    <strong><kbd>⌥X</kbd></strong> 切回工作台，或按 <kbd>⌘V</kbd> 粘贴富文本与文件。
                   </p>
                 </div>
               ) : (
@@ -1096,9 +1626,14 @@ export function ClipView({
                   <ClipCard
                     key={item.id}
                     item={item}
+                    basketId={basket.id}
                     index={idx}
                     total={basket.items.length}
                     busy={busy}
+                    isDragging={draggingItem?.itemId === item.id}
+                    expandAllSignal={expandAllSignal}
+                    onDragStartItem={handleDragStartItem}
+                    onDragEndItem={handleDragEndItem}
                     onMove={moveItem}
                     onUpdate={(itemId, patch) => runAction('updateItem', { basketId: basket.id, itemId, ...patch })}
                     onRemove={(itemId) => runAction('removeItem', { basketId: basket.id, itemId })}

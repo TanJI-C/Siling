@@ -10,6 +10,26 @@ public struct ClipAddResponse: Codable, Equatable, Sendable {
     public let revision: Int
 }
 
+public struct ClipAddedFileSummary: Codable, Equatable, Sendable {
+    public let id: String
+    public let label: String
+    public let fileName: String
+    public let lineRange: String?
+    public let kind: String
+    public let features: [String]
+}
+
+public struct ClipAddFilesResponse: Codable, Equatable, Sendable {
+    public let basketId: String
+    public let count: Int
+    public let addedCount: Int
+    public let skippedCount: Int
+    public let label: String
+    public let items: [ClipAddedFileSummary]
+    public let warnings: [String]
+    public let revision: Int
+}
+
 public struct NativeMeetingStartResponse: Codable, Equatable, Sendable {
     public let meetingId: String
     public let title: String
@@ -44,6 +64,38 @@ public struct MailBadgeMessage: Codable, Equatable, Sendable {
     public let fromAddress: String
     public let snippet: String
     public let sentAt: Int64
+
+    public init(
+        messageId: String = "",
+        threadId: String = "",
+        accountId: String = "",
+        accountName: String = "",
+        accountEmail: String = "",
+        accountColor: String = "#2563eb",
+        subject: String = "",
+        fromName: String = "",
+        fromAddress: String = "",
+        snippet: String = "",
+        sentAt: Int64 = 0
+    ) {
+        self.messageId = messageId
+        self.threadId = threadId
+        self.accountId = accountId
+        self.accountName = accountName
+        self.accountEmail = accountEmail
+        self.accountColor = accountColor
+        self.subject = subject
+        self.fromName = fromName
+        self.fromAddress = fromAddress
+        self.snippet = snippet
+        self.sentAt = sentAt
+    }
+
+    public var displaySender: String {
+        let name = fromName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty { return name }
+        return fromAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 }
 
 public struct MailBadgeSummary: Codable, Equatable, Sendable {
@@ -52,6 +104,13 @@ public struct MailBadgeSummary: Codable, Equatable, Sendable {
     public let latestUnread: MailBadgeMessage?
     public let focusSeq: Int
     public let focusThreadId: String
+}
+
+public struct MailMarkReadResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let updated: Int
+    public let remotePending: Bool
+    public let badge: MailBadgeSummary
 }
 
 public enum DshClientError: LocalizedError {
@@ -92,6 +151,7 @@ public final class DshClient: @unchecked Sendable {
     private let lock = NSLock()
     private var launching = false
     private let session: URLSession
+    private let fileSession: URLSession
     private let noRedirectSession: URLSession
     private let noRedirectDelegate = NoRedirectDelegate()
 
@@ -102,6 +162,13 @@ public final class DshClient: @unchecked Sendable {
         cfg.timeoutIntervalForResource = 12
         cfg.httpShouldSetCookies = false
         self.session = URLSession(configuration: cfg)
+
+        let fileCfg = URLSessionConfiguration.ephemeral
+        fileCfg.timeoutIntervalForRequest = 30
+        fileCfg.timeoutIntervalForResource = 60
+        fileCfg.httpShouldSetCookies = false
+        self.fileSession = URLSession(configuration: fileCfg)
+
         self.noRedirectSession = URLSession(configuration: cfg, delegate: noRedirectDelegate, delegateQueue: nil)
     }
 
@@ -185,7 +252,12 @@ public final class DshClient: @unchecked Sendable {
         }
     }
 
-    private func postJsonRaw(path: String, body: [String: Any], retryAuth: Bool = true) async throws -> [String: Any] {
+    private func postJsonRaw(
+        path: String,
+        body: [String: Any],
+        retryAuth: Bool = true,
+        useExtendedTimeout: Bool = false
+    ) async throws -> [String: Any] {
         let cookies = try await ensureAuthenticated()
         let url = config.baseOriginURL.appendingPathComponent(path)
         var req = URLRequest(url: url)
@@ -197,7 +269,8 @@ public final class DshClient: @unchecked Sendable {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: req)
+            let activeSession = useExtendedTimeout ? fileSession : session
+            (data, response) = try await activeSession.data(for: req)
         } catch {
             throw DshClientError.workspaceOffline
         }
@@ -207,7 +280,12 @@ public final class DshClient: @unchecked Sendable {
         if http.statusCode == 401 && retryAuth {
             clearCookies()
             _ = try await ensureAuthenticated(forceRefresh: true)
-            return try await postJsonRaw(path: path, body: body, retryAuth: false)
+            return try await postJsonRaw(
+                path: path,
+                body: body,
+                retryAuth: false,
+                useExtendedTimeout: useExtendedTimeout
+            )
         }
         let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         if http.statusCode >= 400 {
@@ -220,8 +298,17 @@ public final class DshClient: @unchecked Sendable {
         return parsed
     }
 
-    private func postClipRaw(body: [String: Any], retryAuth: Bool = true) async throws -> [String: Any] {
-        try await postJsonRaw(path: "api/library.clip", body: body, retryAuth: retryAuth)
+    private func postClipRaw(
+        body: [String: Any],
+        retryAuth: Bool = true,
+        useExtendedTimeout: Bool = false
+    ) async throws -> [String: Any] {
+        try await postJsonRaw(
+            path: "api/library.clip",
+            body: body,
+            retryAuth: retryAuth,
+            useExtendedTimeout: useExtendedTimeout
+        )
     }
 
     private func postMeetingRaw(body: [String: Any], retryAuth: Bool = true) async throws -> [String: Any] {
@@ -230,6 +317,10 @@ public final class DshClient: @unchecked Sendable {
 
     private func postMailRaw(body: [String: Any], retryAuth: Bool = true) async throws -> [String: Any] {
         try await postJsonRaw(path: "api/mail.rpc", body: body, retryAuth: retryAuth)
+    }
+
+    private func postUawRaw(body: [String: Any], retryAuth: Bool = true) async throws -> [String: Any] {
+        try await postJsonRaw(path: "api/uaw.rpc", body: body, retryAuth: retryAuth)
     }
 
     public func addClip(_ payload: CapturedClipPayload) async throws -> ClipAddResponse {
@@ -246,6 +337,34 @@ public final class DshClient: @unchecked Sendable {
         let parsed = try await postClipRaw(body: body)
         let encoded = try JSONSerialization.data(withJSONObject: parsed)
         return try JSONDecoder().decode(ClipAddResponse.self, from: encoded)
+    }
+
+    public func addFiles(
+        _ refs: [DroppedFileRef],
+        appName: String = "悬浮窗拖入",
+        bundleId: String = "",
+        windowTitle: String = ""
+    ) async throws -> ClipAddFilesResponse {
+        let serialized: [[String: Any]] = refs.map { ref in
+            var dict: [String: Any] = [
+                "path": ref.path,
+                "rawRef": ref.rawRef,
+            ]
+            if let start = ref.lineStart { dict["lineStart"] = start }
+            if let end = ref.lineEnd { dict["lineEnd"] = end }
+            return dict
+        }
+        let body: [String: Any] = [
+            "session": "native-clipper",
+            "op": "addFiles",
+            "files": serialized,
+            "appName": appName,
+            "bundleId": bundleId,
+            "windowTitle": windowTitle,
+        ]
+        let parsed = try await postClipRaw(body: body, useExtendedTimeout: true)
+        let encoded = try JSONSerialization.data(withJSONObject: parsed)
+        return try JSONDecoder().decode(ClipAddFilesResponse.self, from: encoded)
     }
 
     public func setRemoteEnabled(_ enabled: Bool) async throws {
@@ -279,6 +398,30 @@ public final class DshClient: @unchecked Sendable {
         return try JSONDecoder().decode(MailBadgeSummary.self, from: encoded)
     }
 
+    /// Marks all unread messages in a thread (or fallback messageId) as read locally + queues
+    /// background IMAP \Seen writeback, returning the updated badge and next unread message.
+    public func markMailThreadRead(
+        threadId: String,
+        messageId: String = "",
+        waitForRemote: Bool = false
+    ) async throws -> MailMarkReadResponse {
+        var payload: [String: Any] = [
+            "op": "thread.markRead",
+            "waitForRemote": waitForRemote,
+        ]
+        let cleanThread = threadId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanMsg = messageId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanThread.isEmpty {
+            payload["threadId"] = cleanThread
+        }
+        if !cleanMsg.isEmpty {
+            payload["messageId"] = cleanMsg
+        }
+        let parsed = try await postMailRaw(body: payload)
+        let encoded = try JSONSerialization.data(withJSONObject: parsed)
+        return try JSONDecoder().decode(MailMarkReadResponse.self, from: encoded)
+    }
+
     /// Signals any open Web Workspace tab to switch immediately to the Mail workspace (and optionally open a thread).
     public func notifyFocusMailTab(threadId: String = "") async {
         var payload: [String: Any] = ["op": "focus"]
@@ -287,6 +430,16 @@ public final class DshClient: @unchecked Sendable {
             payload["threadId"] = trimmed
         }
         _ = try? await postMailRaw(body: payload)
+    }
+
+    /// Signals any open Web Workspace tab to switch immediately to Agent 工作台 (and optionally open a session).
+    public func notifyFocusAgentsTab(sessionKey: String = "") async {
+        var payload: [String: Any] = ["op": "ui.focus"]
+        let trimmed = sessionKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            payload["sessionKey"] = trimmed
+        }
+        _ = try? await postUawRaw(body: payload)
     }
 
     public func startNativeMeeting(mode: String) async throws -> NativeMeetingStartResponse {
@@ -396,7 +549,16 @@ public final class DshClient: @unchecked Sendable {
         var remaining: [CapturedClipPayload] = []
         for (idx, item) in queued.enumerated() {
             do {
-                _ = try await addClip(item)
+                if let refs = item.fileRefs, !refs.isEmpty {
+                    _ = try await addFiles(
+                        refs,
+                        appName: item.appName.isEmpty ? "悬浮窗拖入" : item.appName,
+                        bundleId: item.bundleId,
+                        windowTitle: item.windowTitle
+                    )
+                } else {
+                    _ = try await addClip(item)
+                }
                 sent += 1
             } catch {
                 remaining = Array(queued[idx...])

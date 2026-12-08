@@ -16,6 +16,7 @@
 
 export const UNGROUPED_KEY = '__ungrouped__'
 export const CHATGPT_WEB_KEY = '__chatgpt_web__'
+export const QUICK_CHAT_KEY = '__quick_chat__'
 export const SESSION_WATERMARK_BASE = 5
 export const SESSION_WATERMARK_STEP = 10
 export const SESSION_WATERMARK_AUTO_MAX = 50
@@ -318,6 +319,7 @@ export function deriveProjectGroups(
     targetId = 'local',
     isUngrouped = false,
     isWebCompanion = false,
+    isQuickChat = false,
     isCustom = false,
   }) => {
     const node = {
@@ -329,6 +331,7 @@ export function deriveProjectGroups(
       targetId,
       isUngrouped,
       isWebCompanion,
+      isQuickChat,
       isCustom,
       sessions: [],
       children: [],
@@ -367,12 +370,17 @@ export function deriveProjectGroups(
     const targetId = s.targetId || 'local'
     let isUngrouped = false
     let isWebCompanion = false
+    let isQuickChat = false
 
     if (groupBy === 'agent') {
       const p = providerMap.get(s.providerId)
       key = `agent:${s.providerId}`
       label = p ? p.name : s.providerId
       isWebCompanion = s.providerId === 'chatgpt-web' || Boolean(p?.capabilities?.webCompanion)
+    } else if (s.workspaceOrigin?.workspace === 'quick-chat') {
+      key = QUICK_CHAT_KEY
+      label = '随心聊'
+      isQuickChat = true
     } else {
       const projPath = canonicalProjectPath(s.cwd, homeDir)
       const p = providerMap.get(s.providerId)
@@ -409,6 +417,7 @@ export function deriveProjectGroups(
         targetId,
         isUngrouped,
         isWebCompanion,
+        isQuickChat,
         isCustom: targetId === 'local' && customSet.has(cwd),
       })
 
@@ -455,9 +464,11 @@ export function deriveProjectGroups(
       const bPin = Boolean(b.hasPinned || b.hasPinnedDescendant)
       if (aPin !== bPin) return aPin ? -1 : 1
 
+      // Keep collapsible Quick Chat bucket neatly below active project directories (unless pinned/reordered)
       const ra = projectRank.has(a.key) ? projectRank.get(a.key) : Infinity
       const rb = projectRank.has(b.key) ? projectRank.get(b.key) : Infinity
       if (ra !== rb) return ra - rb
+      if (a.isQuickChat !== b.isQuickChat) return a.isQuickChat ? 1 : -1
 
       // Newly added empty custom workspaces surface cleanly instead of sinking to the bottom
       const aEmptyCustom = a.isCustom && a.sessions.length === 0 && a.children.length === 0 && a.latestAt === 0

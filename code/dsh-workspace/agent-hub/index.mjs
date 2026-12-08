@@ -254,8 +254,32 @@ export async function apply(ctx, config = {}) {
   })
 }
 
+const uiFocusState = { seq: 0, sessionKey: '', at: 0 }
+
 async function dispatchRpc(hub, op, body = {}) {
   switch (op) {
+    case 'ui.focus': {
+      uiFocusState.seq += 1
+      uiFocusState.sessionKey = String(body.sessionKey || '').trim()
+      uiFocusState.at = Date.now()
+      hub.emitEvent?.('ui.focus', {
+        focusSeq: uiFocusState.seq,
+        sessionKey: uiFocusState.sessionKey,
+        focusAt: uiFocusState.at,
+      })
+      return {
+        ok: true,
+        focusSeq: uiFocusState.seq,
+        sessionKey: uiFocusState.sessionKey,
+        focusAt: uiFocusState.at,
+      }
+    }
+    case 'ui.focusStatus':
+      return {
+        focusSeq: uiFocusState.seq,
+        sessionKey: uiFocusState.sessionKey,
+        focusAt: uiFocusState.at,
+      }
     case 'bootstrap':
       return hub.getBootstrap({ targetId: body.targetId || 'local', refresh: Boolean(body.refresh) })
     case 'providers.status':

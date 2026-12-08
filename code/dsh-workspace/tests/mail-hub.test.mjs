@@ -1462,3 +1462,224 @@ test('MailHub emits mail.new only on incremental unread inbox arrivals, supports
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('ensureWatchersActive does not drop queued background markRead writebacks and transient writeback failures retry without unread rollback', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mail-bg-flag-persist-'))
+  const remoteSeenUids = new Set()
+  let setFlagsCalls = 0
+  let failFirstSetFlags = true
+
+  const transport = {
+    async syncAccount(_account, hooks) {
+      const folder = await hooks.onFolder({ path: 'INBOX', name: '收件箱', role: 'inbox' })
+      hooks.onFlagUpdate(folder, 501, { isRead: remoteSeenUids.has(501), isStarred: false })
+      await hooks.onFolderState(folder.id, { uidValidity: 1, uidNext: 502, totalRemote: 1 })
+      return { foldersSynced: 1, messagesFetched: 0, flagsUpdated: 1 }
+    },
+    async setFlags(_account, _folderPath, uidOrUids, flags) {
+      setFlagsCalls += 1
+      if (failFirstSetFlags) {
+        failFirstSetFlags = false
+        const err = new Error('Connection reset by peer')
+        err.code = 'ECONNRESET'
+        throw err
+      }
+      const list = Array.isArray(uidOrUids) ? uidOrUids : [uidOrUids]
+      for (const uid of list) {
+        if (flags.isRead === true) remoteSeenUids.add(Number(uid))
+        if (flags.isRead === false) remoteSeenUids.delete(Number(uid))
+      }
+    },
+    async setFlagsBatch(account, folderPath, uids, flags) {
+      return await this.setFlags(account, folderPath, uids, flags)
+    },
+    watchInbox() {
+      return () => {}
+    },
+    async dispose() {},
+  }
+
+  const hub = new MailHub({
+    dataDir: dir,
+    credentialBackend: 'file',
+    transport,
+    enableBackgroundSync: false,
+  })
+
+  try {
+    await hub.init()
+    const { account } = await hub.saveAccount({
+      name: 'Test Gmail',
+      email: 'test@gmail.com',
+      presetId: 'gmail',
+      password: 'app-password',
+    })
+    const inbox = hub.store.findFolderByRole(account.id, 'inbox')
+    const raw = [
+      'From: Sender <sender@example.com>',
+      'To: Test <test@gmail.com>',
+      'Subject: Persist Read Flag',
+      'Message-ID: <persist-read-501@example.com>',
+      '',
+      'Body text',
+    ].join('\r\n')
+    const saved = await hub.ingestRawMessage({
+      accountId: account.id,
+      folderId: inbox.id,
+      folderRole: 'inbox',
+      uid: 501,
+      raw,
+      isRead: false,
+      notify: false,
+    })
+
+    // 1) Open thread with markRead=true, then immediately simulate subsequent RPCs calling ensureWatchersActive()
+    const thread = await hub.getThread(saved.threadId, { markRead: true })
+    assert.equal(thread.unreadCount, 0)
+    hub.ensureWatchersActive()
+    hub.ensureWatchersActive()
+
+    // Wait past the 120ms debounce so the first background writeback fires (and hits transient ECONNRESET)
+    await new Promise((r) => setTimeout(r, 220))
+    assert.equal(setFlagsCalls, 1, 'ensureWatchersActive must not cancel the queued background flag writeback')
+    assert.equal(remoteSeenUids.has(501), false)
+
+    // 2) An intervening sync while retry is pending must NOT flip local is_read back to unread
+    await hub.syncAccount(account.id, { reason: 'poll' })
+    assert.equal(hub.getBadgeSummary().inboxUnread, 0, 'pending retry must protect local read state from sync rollback')
+
+    // 3) Flush retry -> succeeds remotely, then subsequent sync keeps it permanently read
+    await hub.flushPendingFlagWritebacks()
+    assert.equal(setFlagsCalls, 2)
+    assert.equal(remoteSeenUids.has(501), true)
+
+    await hub.syncAccount(account.id, { reason: 'poll' })
+    assert.equal(hub.getBadgeSummary().inboxUnread, 0)
+  } finally {
+    await hub.dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('markThreadRead marks all unread messages in a thread read, supports messageId fallback, writes remote \\Seen, and returns updated badge with next unread', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mail-quick-read-'))
+  const remoteSeenUids = new Set()
+  const transport = {
+    async setFlags(_account, _folderPath, uidOrUids, flags) {
+      const list = Array.isArray(uidOrUids) ? uidOrUids : [uidOrUids]
+      for (const uid of list) {
+        if (flags?.isRead === true) remoteSeenUids.add(Number(uid))
+        if (flags?.isRead === false) remoteSeenUids.delete(Number(uid))
+      }
+    },
+    async setFlagsBatch(account, folderPath, uids, flags) {
+      return await this.setFlags(account, folderPath, uids, flags)
+    },
+    watchInbox() {
+      return () => {}
+    },
+    async dispose() {},
+  }
+  const hub = new MailHub({
+    dataDir: join(dir, 'mail-data'),
+    credentialBackend: 'file',
+    transport,
+    enableBackgroundSync: false,
+  })
+  try {
+    await hub.init()
+    const { account } = await hub.saveAccount({
+      name: 'Work Mail',
+      email: 'work@example.com',
+      presetId: 'gmail',
+      password: 'app-password',
+    })
+    const inbox = hub.store.findFolderByRole(account.id, 'inbox')
+
+    // Older unread email (spam #1, single message)
+    const spam1 = await hub.ingestRawMessage({
+      accountId: account.id,
+      folderId: inbox.id,
+      folderRole: 'inbox',
+      uid: 601,
+      rawSource: makeSampleEml({
+        from: 'Promo <promo@shop.example>',
+        to: 'work@example.com',
+        subject: '限时折扣促销',
+        messageId: '<promo-601@shop.example>',
+        date: 'Tue, 08 Dec 2026 09:00:00 +0800',
+        body: '点击领取优惠券，今日特惠五折起。',
+      }),
+      isRead: false,
+      notify: false,
+    })
+
+    // Newer unread thread with 2 messages (spam #2 + reply)
+    const spam2a = await hub.ingestRawMessage({
+      accountId: account.id,
+      folderId: inbox.id,
+      folderRole: 'inbox',
+      uid: 602,
+      rawSource: makeSampleEml({
+        from: 'Newsletter <news@digest.example>',
+        to: 'work@example.com',
+        subject: '每周推广精选',
+        messageId: '<news-602@digest.example>',
+        date: 'Tue, 08 Dec 2026 10:00:00 +0800',
+        body: '本期广告推荐合集。',
+      }),
+      isRead: false,
+      notify: false,
+    })
+    await hub.ingestRawMessage({
+      accountId: account.id,
+      folderId: inbox.id,
+      folderRole: 'inbox',
+      uid: 603,
+      rawSource: [
+        'From: Newsletter <news@digest.example>',
+        'To: work@example.com',
+        'Subject: Re: 每周推广精选',
+        'Message-ID: <news-603@digest.example>',
+        'In-Reply-To: <news-602@digest.example>',
+        'Date: Tue, 08 Dec 2026 10:05:00 +0800',
+        '',
+        '补充一条推广链接。',
+      ].join('\r\n'),
+      isRead: false,
+      notify: false,
+    })
+
+    assert.equal(hub.getBadgeSummary().inboxUnread, 3)
+    assert.equal(hub.getBadgeSummary().latestUnread?.threadId, spam2a.threadId)
+
+    // 1) Mark the 2-message thread read via threadId -> both messages marked read, badge advances to spam1
+    const res1 = await hub.markThreadRead({ threadId: spam2a.threadId, waitForRemote: false })
+    assert.equal(res1.ok, true)
+    assert.equal(res1.updated, 2)
+    assert.equal(res1.remotePending, true)
+    assert.equal(res1.badge.inboxUnread, 1)
+    assert.equal(res1.badge.latestUnread?.messageId, spam1.id)
+    assert.equal(res1.badge.latestUnread?.subject, '限时折扣促销')
+
+    // 2) Mark the remaining unread email read via messageId fallback only
+    const res2 = await hub.markThreadRead({ messageId: spam1.id, waitForRemote: false })
+    assert.equal(res2.ok, true)
+    assert.equal(res2.updated, 1)
+    assert.equal(res2.badge.inboxUnread, 0)
+    assert.equal(res2.badge.latestUnread, null)
+
+    // 3) Calling again on an already-read thread is an idempotent no-op
+    const res3 = await hub.markThreadRead({ threadId: spam2a.threadId })
+    assert.equal(res3.ok, true)
+    assert.equal(res3.updated, 0)
+    assert.equal(res3.badge.inboxUnread, 0)
+
+    // 4) Flush queued remote writeback -> all 3 UIDs marked \Seen remotely
+    await hub.flushPendingFlagWritebacks()
+    assert.deepEqual([...remoteSeenUids].sort((a, b) => a - b), [601, 602, 603])
+  } finally {
+    await hub.dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})

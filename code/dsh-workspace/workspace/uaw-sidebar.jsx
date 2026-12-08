@@ -51,6 +51,7 @@ import {
   SearchIcon,
   ServerIcon,
   SlidersIcon,
+  SparklesIcon,
   SwapIcon,
   TriangleRightIcon,
   WorkspaceTreeIcon,
@@ -1346,7 +1347,7 @@ export function UawSidebar({
     const set = new Set()
     let opened = 0
     for (const root of tree.roots) {
-      if (!root.isUngrouped && opened < 2) {
+      if (!root.isUngrouped && !root.isQuickChat && opened < 2) {
         set.add(root.key)
         opened += 1
       }
@@ -2186,12 +2187,15 @@ export function UawSidebar({
             className={
               'uaw-project-slot uaw-project-folder' +
               (activeFolder ? ' is-active' : '') +
-              (node.isWebCompanion ? ' is-web-companion' : '')
+              (node.isWebCompanion ? ' is-web-companion' : '') +
+              (node.isQuickChat ? ' is-quick-chat' : '')
             }
             aria-hidden="true"
           >
             {isAgentGroup ? (
               <RuntimeMark providerId={node.key.replace(/^agent:/, '')} size={15} />
+            ) : node.isQuickChat ? (
+              <SparklesIcon size={15} />
             ) : node.isWebCompanion ? (
               <GlobeIcon size={15} />
             ) : expanded ? (

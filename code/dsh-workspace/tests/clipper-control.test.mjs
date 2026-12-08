@@ -6,6 +6,8 @@ import { join } from 'node:path'
 import test from 'node:test'
 import {
   DesktopAssistantController,
+  computeMacClipperSourceFingerprint,
+  readBundleSourceFingerprint,
   registerClipperControl,
   sanitizeClipperPatch,
 } from '../workspace/clipper-control.mjs'
@@ -316,6 +318,131 @@ test('DesktopAssistantController gracefully detects legacy bridge without /assis
       }),
     )
     assert.equal(badRes.status, 400)
+  } finally {
+    await bridge.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('DesktopAssistantController default checkout resolves to repo root and self-heals legacy /code config', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'clipper-checkout-'))
+  try {
+    const repoRoot = join(import.meta.dirname, '../../..')
+    const defaultCtrl = new DesktopAssistantController(repoRoot, {
+      platform: 'darwin',
+      homeDir: dir,
+      configFile: join(dir, '.library-quick-clip.json'),
+      bridgeFile: join(dir, 'missing-bridge.json'),
+    })
+    assert.equal(defaultCtrl.checkoutRoot, repoRoot)
+    assert.equal(defaultCtrl.isLinkedWorktree, false)
+
+    // Legacy bug wrote <libraryRoot>/code into workspaceCheckout; reading/writing must heal it.
+    const cfgFile = join(dir, '.library-quick-clip.json')
+    await writeFile(
+      cfgFile,
+      JSON.stringify({
+        workspaceCheckout: join(dir, 'code'),
+        libraryRoot: dir,
+        port: 3081,
+      }),
+      'utf8',
+    )
+    const healCtrl = new DesktopAssistantController(dir, {
+      platform: 'darwin',
+      checkoutRoot: dir,
+      homeDir: dir,
+      configFile: cfgFile,
+      bridgeFile: join(dir, 'missing-bridge.json'),
+    })
+    const readCfg = await healCtrl.readSavedConfig()
+    assert.equal(readCfg.workspaceCheckout, dir)
+    const written = await healCtrl.writeSavedConfig({ showFloatingDock: true })
+    assert.equal(written.workspaceCheckout, dir)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('DesktopAssistantController detects stale installed and running bundles via source fingerprint', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'clipper-fp-'))
+  let runningFp = 'old-running-fingerprint'
+  const bridge = await startMockBridge({
+    'GET /assistant/status': () => ({
+      running: true,
+      supportsLiveControl: true,
+      pid: process.pid,
+      bundlePath: join(dir, 'Applications/LibraryQuickClip.app'),
+      sourceFingerprint: runningFp,
+      port: 3081,
+      dockVisible: true,
+      showFloatingDock: true,
+      hotkeysEnabled: true,
+      openMode: 'web',
+      alwaysOnTop: true,
+      followDshLifecycle: true,
+      autoLaunchOnWorkspaceStart: true,
+      recordingState: 'idle',
+    }),
+  })
+
+  try {
+    const clipperDir = join(dir, 'code/mac-clipper')
+    await mkdir(join(clipperDir, 'Sources/QuickClipApp'), { recursive: true })
+    await writeFile(join(clipperDir, 'build_app.sh'), '#!/bin/sh\necho build\n', 'utf8')
+    await writeFile(join(clipperDir, 'Sources/QuickClipApp/FloatingDock.swift'), 'let v = 1\n', 'utf8')
+
+    const expectedFp = await computeMacClipperSourceFingerprint(clipperDir)
+    assert.match(expectedFp, /^[0-9a-f]{64}$/)
+
+    // Create stale canonical app in Applications/ and fresh build in code/mac-clipper/build/
+    const canonicalApp = join(dir, 'Applications/LibraryQuickClip.app')
+    await createFakeApp(canonicalApp)
+    await writeFile(
+      join(canonicalApp, 'Contents/Info.plist'),
+      '<?xml version="1.0"?><plist version="1.0"><dict><key>LibrarySourceFingerprint</key><string>stale-fp</string></dict></plist>',
+      'utf8',
+    )
+    assert.equal(await readBundleSourceFingerprint(canonicalApp), 'stale-fp')
+
+    const freshApp = join(clipperDir, 'build/LibraryQuickClip.app')
+    await createFakeApp(freshApp)
+    await writeFile(
+      join(freshApp, 'Contents/Info.plist'),
+      `<?xml version="1.0"?><plist version="1.0"><dict><key>LibrarySourceFingerprint</key><string>${expectedFp}</string></dict></plist>`,
+      'utf8',
+    )
+
+    const bridgeFile = join(dir, 'data/runtime/meetings/recorder-bridge.json')
+    await mkdir(join(dir, 'data/runtime/meetings'), { recursive: true })
+    await writeFile(bridgeFile, JSON.stringify({ pid: process.pid, port: bridge.port, token: bridge.token }))
+
+    const ctrl = new DesktopAssistantController(dir, {
+      platform: 'darwin',
+      checkoutRoot: dir,
+      homeDir: dir,
+      configFile: join(dir, '.library-quick-clip.json'),
+      bridgeFile,
+      dshPort: 3081,
+    })
+
+    // findAppBundle prefers the fresh bundle matching sourceFingerprint
+    assert.equal(await ctrl.findAppBundle(expectedFp), freshApp)
+
+    // Running process with stale fingerprint flags needsRebuild
+    const stStale = await ctrl.status()
+    assert.equal(stStale.running, true)
+    assert.equal(stStale.runningOutdated, true)
+    assert.equal(stStale.needsRebuild, true)
+    assert.equal(stStale.outdatedReason, 'running_outdated')
+    assert.equal(stStale.sourceFingerprint, expectedFp)
+
+    // Matching running fingerprint clears needsRebuild
+    runningFp = expectedFp
+    const stFresh = await ctrl.status()
+    assert.equal(stFresh.runningOutdated, false)
+    assert.equal(stFresh.needsRebuild, false)
+    assert.equal(stFresh.outdatedReason, '')
   } finally {
     await bridge.close()
     await rm(dir, { recursive: true, force: true })

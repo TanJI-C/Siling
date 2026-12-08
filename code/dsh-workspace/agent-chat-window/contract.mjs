@@ -19,6 +19,7 @@ export const WORKSPACE_BADGE_TONES = Object.freeze({
   library: Object.freeze({ id: 'library', label: 'Library', tone: 'library' }),
   personal: Object.freeze({ id: 'personal', label: '个人管家', tone: 'personal' }),
   mail: Object.freeze({ id: 'mail', label: '邮件', tone: 'mail' }),
+  'quick-chat': Object.freeze({ id: 'quick-chat', label: '随心聊', tone: 'quick-chat' }),
 })
 
 const VALID_ACTION_MODES = new Set(['send', 'prefill', 'callback'])

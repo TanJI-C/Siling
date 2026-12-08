@@ -1,6 +1,12 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { copyFile, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { basename, dirname, join, resolve } from 'node:path'
+import {
+  ingestLocalFileRefs,
+  ingestUploadedFiles,
+  mimeTypeForExt,
+  parseLocalPathReferences,
+} from './clip-files.mjs'
 import { detectMarkdownFeatures, extractClipContent } from './clip-markdown.mjs'
 import { notesCli } from './notes.mjs'
 import { getDefaultPromptText } from './prompts.mjs'
@@ -104,6 +110,7 @@ export class ClipStore {
   constructor(root, options = {}) {
     this.root = root
     this.dir = options.storageDir || join(root, 'data/runtime/clips')
+    this.attachmentsDir = join(this.dir, 'attachments')
     this.configFile = join(this.dir, 'config.json')
     this.stateFile = join(this.dir, 'baskets.json')
     this.loaded = false
@@ -282,6 +289,149 @@ export class ClipStore {
     })
   }
 
+  _prepareTargetBasketForAppend(basketId = '') {
+    let basket = basketId ? this.findBasket(basketId) : this.activeBasket()
+    if (basket.status === 'archived' && !basketId) {
+      basket = createEmptyBasket(this.config)
+      this.baskets.unshift(basket)
+      this.activeBasketId = basket.id
+    }
+    return basket
+  }
+
+  addFiles(payload = {}, basketId = '') {
+    return this._serialize(async () => {
+      await this.ensureLoaded()
+      const basket = this._prepareTargetBasketForAppend(basketId)
+      const remaining = MAX_ITEMS_PER_BASKET - basket.items.length
+      if (remaining <= 0) {
+        throw Error(`当前收集篮已达上限（${MAX_ITEMS_PER_BASKET} 条），请先整理或新建收集篮`)
+      }
+
+      let refs = Array.isArray(payload.files) ? payload.files : []
+      if (refs.length === 0 && typeof payload.text === 'string' && payload.text.trim()) {
+        refs = parseLocalPathReferences(payload.text)
+      }
+      if (refs.length === 0) {
+        throw Error('没有可识别的本地文件路径')
+      }
+
+      const { items, warnings, skippedCount } = await ingestLocalFileRefs({
+        files: refs,
+        attachmentsDir: this.attachmentsDir,
+        basketId: basket.id,
+        maxClipChars: MAX_CLIP_CHARS,
+        appName: String(payload.appName || payload.source?.appName || '悬浮窗拖入').slice(0, 120),
+        bundleId: String(payload.bundleId || payload.source?.bundleId || '').slice(0, 160),
+        windowTitle: String(payload.windowTitle || payload.source?.windowTitle || '').slice(0, 240),
+      })
+
+      const accepted = items.slice(0, remaining)
+      const overflow = items.length - accepted.length
+      const finalWarnings = [...warnings]
+      if (overflow > 0) {
+        finalWarnings.push(`收集篮已接近上限，已跳过多余的 ${overflow} 份文档`)
+      }
+
+      for (const item of accepted) {
+        basket.items.push(item)
+        basket.updatedAt = item.createdAt
+      }
+      if (basket.status === 'archived') basket.status = 'active'
+      await this._persistState()
+
+      const summaries = accepted.map((item) => ({
+        id: item.id,
+        label: item.source?.label || item.attachment?.fileName || '文档',
+        fileName: item.attachment?.fileName || item.source?.label || '文档',
+        lineRange: item.attachment?.lineRange || null,
+        kind: item.attachment?.kind || 'file',
+        features: item.features || [],
+      }))
+
+      return {
+        ...this.snapshot(basket.id),
+        basketId: basket.id,
+        count: basket.items.length,
+        addedCount: accepted.length,
+        skippedCount: skippedCount + overflow,
+        label: summaries[0]?.label || '文档',
+        items: summaries,
+        warnings: finalWarnings,
+      }
+    })
+  }
+
+  uploadFiles(payload = {}, basketId = '') {
+    return this._serialize(async () => {
+      await this.ensureLoaded()
+      const basket = this._prepareTargetBasketForAppend(basketId)
+      const remaining = MAX_ITEMS_PER_BASKET - basket.items.length
+      if (remaining <= 0) {
+        throw Error(`当前收集篮已达上限（${MAX_ITEMS_PER_BASKET} 条），请先整理或新建收集篮`)
+      }
+
+      const { items, warnings, skippedCount } = await ingestUploadedFiles({
+        files: Array.isArray(payload.files) ? payload.files : [],
+        attachmentsDir: this.attachmentsDir,
+        basketId: basket.id,
+        maxClipChars: MAX_CLIP_CHARS,
+        appName: String(payload.appName || '网页拖入文档').slice(0, 120),
+      })
+
+      const accepted = items.slice(0, remaining)
+      const overflow = items.length - accepted.length
+      const finalWarnings = [...warnings]
+      if (overflow > 0) {
+        finalWarnings.push(`收集篮已接近上限，已跳过多余的 ${overflow} 份文档`)
+      }
+
+      for (const item of accepted) {
+        basket.items.push(item)
+        basket.updatedAt = item.createdAt
+      }
+      if (basket.status === 'archived') basket.status = 'active'
+      await this._persistState()
+
+      const summaries = accepted.map((item) => ({
+        id: item.id,
+        label: item.source?.label || item.attachment?.fileName || '文档',
+        fileName: item.attachment?.fileName || item.source?.label || '文档',
+        lineRange: item.attachment?.lineRange || null,
+        kind: item.attachment?.kind || 'file',
+        features: item.features || [],
+      }))
+
+      return {
+        ...this.snapshot(basket.id),
+        basketId: basket.id,
+        count: basket.items.length,
+        addedCount: accepted.length,
+        skippedCount: skippedCount + overflow,
+        label: summaries[0]?.label || '文档',
+        items: summaries,
+        warnings: finalWarnings,
+      }
+    })
+  }
+
+  findAttachmentFile(basketId, itemId) {
+    const basket = this.baskets.find((b) => b.id === basketId)
+    if (!basket) return null
+    const item = basket.items.find((x) => x.id === itemId)
+    const storedPath = item?.attachment?.storedPath
+    if (!storedPath || typeof storedPath !== 'string') return null
+    const resolvedStored = resolve(storedPath)
+    const resolvedBase = resolve(this.attachmentsDir)
+    if (!resolvedStored.startsWith(resolvedBase + '/')) return null
+    return {
+      storedPath: resolvedStored,
+      fileName: item.attachment.fileName || 'attachment',
+      ext: item.attachment.ext || '',
+      mimeType: item.attachment.mimeType || mimeTypeForExt('.' + (item.attachment.ext || '')),
+    }
+  }
+
   updateItem(basketId, itemId, patch = {}) {
     return this._serialize(async () => {
       await this.ensureLoaded()
@@ -333,6 +483,90 @@ export class ClipStore {
       basket.updatedAt = nowIso()
       await this._persistState()
       return this.snapshot(basket.id)
+    })
+  }
+
+  moveItem(fromBasketId, toBasketId, itemId, { createNew = false, newTitle = '' } = {}) {
+    return this._serialize(async () => {
+      await this.ensureLoaded()
+      const fromBasket = this.findBasket(fromBasketId)
+      const idx = fromBasket.items.findIndex((x) => x.id === itemId)
+      if (idx < 0) throw Error('找不到要移动的片段')
+
+      let toBasket
+      if (createNew) {
+        toBasket = createEmptyBasket(this.config)
+        if (typeof newTitle === 'string' && newTitle.trim()) {
+          toBasket.title = newTitle.trim().slice(0, 160)
+        }
+        const fromIdx = this.baskets.findIndex((b) => b.id === fromBasket.id)
+        const insertAt = fromIdx >= 0 ? fromIdx + 1 : 0
+        this.baskets.splice(insertAt, 0, toBasket)
+        if (this.baskets.length > MAX_BASKETS) {
+          this.baskets = this.baskets.filter(
+            (b, i) => i < MAX_BASKETS || b.id === fromBasket.id || b.id === toBasket.id,
+          )
+        }
+      } else {
+        if (!toBasketId) throw Error('请指定目标收集篮')
+        toBasket = this.findBasket(toBasketId)
+        if (toBasket.id === fromBasket.id) {
+          return {
+            ...this.snapshot(fromBasket.id),
+            unchanged: true,
+            movedTo: {
+              id: toBasket.id,
+              title: toBasket.title || toBasket.items[0]?.source?.label || '收集篮',
+              count: toBasket.items.length,
+              createdNew: false,
+            },
+          }
+        }
+        if (toBasket.items.length >= MAX_ITEMS_PER_BASKET) {
+          throw Error(`目标收集篮已达上限（${MAX_ITEMS_PER_BASKET} 条）`)
+        }
+      }
+
+      const [item] = fromBasket.items.splice(idx, 1)
+      if (item.attachment?.storedPath && typeof item.attachment.storedPath === 'string') {
+        const resolvedStored = resolve(item.attachment.storedPath)
+        const resolvedBase = resolve(this.attachmentsDir)
+        if (resolvedStored.startsWith(resolvedBase + '/')) {
+          const destDir = join(this.attachmentsDir, toBasket.id)
+          const destPath = join(destDir, basename(resolvedStored))
+          if (destPath !== resolvedStored) {
+            try {
+              await mkdir(destDir, { recursive: true })
+              try {
+                await rename(resolvedStored, destPath)
+              } catch {
+                await copyFile(resolvedStored, destPath)
+                await unlink(resolvedStored).catch(() => {})
+              }
+              item.attachment.storedPath = destPath
+            } catch {
+              // Keep existing path if filesystem move fails
+            }
+          }
+        }
+      }
+
+      toBasket.items.push(item)
+      const ts = nowIso()
+      fromBasket.updatedAt = ts
+      toBasket.updatedAt = ts
+      if (toBasket.status === 'archived') toBasket.status = 'active'
+      await this._persistState()
+
+      return {
+        ...this.snapshot(fromBasket.id),
+        movedTo: {
+          id: toBasket.id,
+          title: toBasket.title || toBasket.items[0]?.source?.label || '收集篮',
+          count: toBasket.items.length,
+          createdNew: Boolean(createNew),
+        },
+      }
     })
   }
 
@@ -450,8 +684,11 @@ export function formatClipsAsMarkdown(basket, { userNote = '', preserveSourceMet
     const meta = [label, formatLocalTime(item.createdAt), item.source?.windowTitle].filter(Boolean).join(' · ')
     parts.push(`### 片段 ${idx + 1}：${label}`)
     if (preserveSourceMeta) {
-      const urlPart = item.source?.url ? `\n> 链接：${item.source.url}` : ''
-      parts.push(`> 来源：${meta}${urlPart}`)
+      const filePart = item.source?.filePath
+        ? `\n> 文件：\`${item.source.filePath}${item.attachment?.lineRange ? `:${item.attachment.lineRange}` : ''}\``
+        : ''
+      const urlPart = item.source?.url && !item.source.url.startsWith('file://') ? `\n> 链接：${item.source.url}` : ''
+      parts.push(`> 来源：${meta}${filePart}${urlPart}`)
     }
     if (item.note) {
       parts.push(`**个人批注**：${item.note}`)
@@ -659,11 +896,21 @@ export async function commitDestinationNote({
 
   if (effectiveTarget === 'research-notes') {
     const safeType = RESEARCH_NOTE_TYPES.includes(noteType) ? noteType : 'discussion'
-    const sources = (basket?.items || []).map((item) => ({
-      kind: item.source?.url ? 'url' : 'chat',
-      label: [item.source?.label, item.source?.windowTitle].filter(Boolean).join(' · ') || 'AI 讨论摘录',
-      ...(item.source?.url ? { url: item.source.url } : {}),
-    }))
+    const sources = (basket?.items || []).map((item) => {
+      if (item.source?.filePath) {
+        const range = item.attachment?.lineRange ? `:${item.attachment.lineRange}` : ''
+        return {
+          kind: 'file',
+          label: item.source?.label || item.attachment?.fileName || '本地文档',
+          path: `${item.source.filePath}${range}`,
+        }
+      }
+      return {
+        kind: item.source?.url ? 'url' : 'chat',
+        label: [item.source?.label, item.source?.windowTitle].filter(Boolean).join(' · ') || 'AI 讨论摘录',
+        ...(item.source?.url ? { url: item.source.url } : {}),
+      }
+    })
 
     if (mode === 'create') {
       const safeTitle = String(title || '').trim() || `AI 讨论摘录（${todayStr()}）`
@@ -801,7 +1048,24 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
             throw Error('随手剪藏功能当前已关闭，请先在工作台或菜单栏中开启')
           }
           const added = await store.addClip(q, q.basketId || '')
+          notifyHub('clip.add', added.basketId)
           return json(added)
+        }
+        if (q.op === 'addFiles') {
+          if (!store.config.enabled && !q.force) {
+            throw Error('随手剪藏功能当前已关闭，请先在工作台或菜单栏中开启')
+          }
+          const added = await store.addFiles(q, q.basketId || '')
+          notifyHub('clip.addFiles', added.basketId)
+          return json({ ...added, root: papers.root })
+        }
+        if (q.op === 'uploadFiles') {
+          if (!store.config.enabled && !q.force) {
+            throw Error('随手剪藏功能当前已关闭，请先在工作台或菜单栏中开启')
+          }
+          const added = await store.uploadFiles(q, q.basketId || '')
+          notifyHub('clip.uploadFiles', added.basketId)
+          return json({ ...added, root: papers.root })
         }
         if (q.op === 'updateItem') {
           return json({ ...(await store.updateItem(q.basketId, q.itemId, q)), root: papers.root })
@@ -811,6 +1075,14 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
         }
         if (q.op === 'reorder') {
           return json({ ...(await store.reorderItems(q.basketId, q.ids)), root: papers.root })
+        }
+        if (q.op === 'moveItem') {
+          const moved = await store.moveItem(q.fromBasketId || q.basketId, q.toBasketId || '', q.itemId, {
+            createNew: Boolean(q.createNew),
+            newTitle: q.newTitle || '',
+          })
+          notifyHub('clip.moveItem', moved.movedTo?.id || q.basketId || '')
+          return json({ ...moved, root: papers.root })
         }
         if (q.op === 'clear') {
           return json({ ...(await store.clearBasket(q.basketId)), root: papers.root })
@@ -921,6 +1193,37 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
     },
   })
 
+  ctx.connection.fetch.register({
+    path: '/api/library.clip.attachment',
+    methods: ['GET'],
+    async fetch(request) {
+      try {
+        await store.ensureLoaded()
+        const url = new URL(request.url)
+        const basketId = url.searchParams.get('basketId') || ''
+        const itemId = url.searchParams.get('itemId') || ''
+        if (!basketId || !itemId) {
+          return new Response('Missing basketId or itemId', { status: 400 })
+        }
+        const entry = store.findAttachmentFile(basketId, itemId)
+        if (!entry) {
+          return new Response('Attachment not found', { status: 404 })
+        }
+        const data = await readFile(entry.storedPath)
+        return new Response(data, {
+          status: 200,
+          headers: {
+            'Content-Type': entry.mimeType,
+            'Cache-Control': 'private, max-age=3600',
+            'X-Content-Type-Options': 'nosniff',
+          },
+        })
+      } catch {
+        return new Response('Attachment unavailable', { status: 404 })
+      }
+    },
+  })
+
   const notifyHub = (action, entityId = '', targetModule = '') => {
     const hub = ctx.get?.('agentHub') || ctx.agentHub
     hub?.notifyWorkspaceUpdated?.({ workspace: 'library', module: 'clip', action, entityId })
@@ -940,6 +1243,23 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
         index: index + 1,
         id: item.id,
         source: item.source,
+        ...(item.attachment
+          ? {
+              attachment: {
+                kind: item.attachment.kind,
+                fileName: item.attachment.fileName,
+                ext: item.attachment.ext,
+                sizeBytes: item.attachment.sizeBytes,
+                pages: item.attachment.pages ?? null,
+                originalPath: item.attachment.originalPath || '',
+                storedPath: item.attachment.storedPath || '',
+                lineStart: item.attachment.lineStart ?? null,
+                lineEnd: item.attachment.lineEnd ?? null,
+                lineRange: item.attachment.lineRange || '',
+                truncated: Boolean(item.attachment.truncated),
+              },
+            }
+          : {}),
         features: item.features,
         note: item.note,
         createdAt: item.createdAt,

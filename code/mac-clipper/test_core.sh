@@ -43,6 +43,7 @@ CORE_SOURCES=(
   "$SCRIPT_DIR/Sources/QuickClipCore/Config.swift"
   "$SCRIPT_DIR/Sources/QuickClipCore/DoubleTapDetector.swift"
   "$SCRIPT_DIR/Sources/QuickClipCore/DockDragGestureTracker.swift"
+  "$SCRIPT_DIR/Sources/QuickClipCore/DockDropParser.swift"
   "$SCRIPT_DIR/Sources/QuickClipCore/SourceDetector.swift"
   "$SCRIPT_DIR/Sources/QuickClipCore/ClipboardSnapshot.swift"
   "$SCRIPT_DIR/Sources/QuickClipCore/DshClient.swift"

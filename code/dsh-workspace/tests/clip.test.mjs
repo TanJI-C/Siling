@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import test from 'node:test'
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { parseLocalPathReferences } from '../workspace/clip-files.mjs'
 import {
   convertBoxTablesInText,
   extractClipContent,
@@ -369,4 +371,249 @@ test('registerClip saves and appends to real backend.cli research-notes in isola
   })
   assert.match(readBack.note.fullBody, /VLA 分层规划/)
   assert.match(readBack.note.fullBody, /补充一条新观察/)
+})
+
+test('parseLocalPathReferences recognizes Antigravity @[path:L72-L86], file://, IDE URIs, and preserves prose', () => {
+  const ag = '@[/Users/tanji/Documents/Document/Work/Research/Library/code/mac-clipper/Sources/QuickClipCore/ClipboardSnapshot.swift:L72-L86]'
+  const refs = parseLocalPathReferences(ag, '/Users/tanji')
+  assert.equal(refs.length, 1)
+  assert.equal(
+    refs[0].path,
+    '/Users/tanji/Documents/Document/Work/Research/Library/code/mac-clipper/Sources/QuickClipCore/ClipboardSnapshot.swift',
+  )
+  assert.equal(refs[0].lineStart, 72)
+  assert.equal(refs[0].lineEnd, 86)
+
+  const multi = parseLocalPathReferences(
+    '[paper.pdf](file:///Users/tanji/My%20Paper.pdf)\nantigravity://file/Users/tanji/demo.py:10-25\n~/notes.md',
+    '/Users/tanji',
+  )
+  assert.equal(multi.length, 3)
+  assert.equal(multi[0].path, '/Users/tanji/My Paper.pdf')
+  assert.equal(multi[1].path, '/Users/tanji/demo.py')
+  assert.equal(multi[1].lineStart, 10)
+  assert.equal(multi[1].lineEnd, 25)
+  assert.equal(multi[2].path, '/Users/tanji/notes.md')
+
+  const prose = parseLocalPathReferences('请看 /Users/tanji/notes.md 里的总结内容。', '/Users/tanji')
+  assert.deepEqual(prose, [])
+})
+
+test('registerClip addFiles & uploadFiles ingest Antigravity line slices, PDF, DOCX, images, and directories', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'clip-files-test-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+
+  const routes = new Map()
+  const prompts = []
+  const ctx = {
+    connection: {
+      fetch: {
+        register(route) {
+          routes.set(route.path, route.fetch)
+        },
+      },
+    },
+    systemPrompt: {
+      context(entry) {
+        prompts.push(entry)
+      },
+    },
+    tools: {
+      register() {},
+    },
+  }
+
+  registerClip(
+    ctx,
+    { root: dir },
+    () => true,
+    () => 'browse',
+    { storageDir: join(dir, 'runtime/clips') },
+  )
+  const clipHandler = routes.get('/api/library.clip')
+  const attachmentHandler = routes.get('/api/library.clip.attachment')
+  assert.ok(clipHandler && attachmentHandler)
+
+  const callApi = async (body) => {
+    const res = await clipHandler(
+      new Request('http://127.0.0.1/api/library.clip', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      }),
+    )
+    const data = await res.json()
+    assert.equal(res.status, 200, JSON.stringify(data))
+    return data
+  }
+
+  // 1. Antigravity @[path:L72-L86] line-range slice on real Swift source file
+  const swiftFile = join(REPO_ROOT, 'code/mac-clipper/Sources/QuickClipCore/ClipboardSnapshot.swift')
+  const sliceRes = await callApi({
+    session: 'native-clipper',
+    op: 'addFiles',
+    text: `@[${swiftFile}:L72-L86]`,
+    appName: 'Antigravity',
+  })
+  assert.equal(sliceRes.addedCount, 1)
+  assert.equal(sliceRes.items[0].lineRange, 'L72-L86')
+  const sliceItem = sliceRes.basket.items[0]
+  assert.match(sliceItem.markdown, /^```swift\n/)
+  assert.equal(sliceItem.attachment.lineStart, 72)
+  assert.equal(sliceItem.attachment.lineEnd, 86)
+  assert.equal(sliceItem.source.filePath, swiftFile)
+
+  // Verify the slice actually matches lines 72..86 of ClipboardSnapshot.swift
+  const expectedLines = (await readFile(swiftFile, 'utf8')).replace(/\r\n/g, '\n').split('\n').slice(71, 86).join('\n')
+  assert.ok(sliceItem.markdown.includes(expectedLines.trim()))
+
+  // 2. Generate real DOCX (OOXML zip with heading + table) and PDF (via PyMuPDF if available) + PNG
+  const fixturesDir = join(dir, 'fixtures')
+  await mkdir(fixturesDir, { recursive: true })
+  const docxPath = join(fixturesDir, 'sample-note.docx')
+  const pdfPath = join(fixturesDir, 'sample-paper.pdf')
+  const pngPath = join(fixturesDir, 'diagram.png')
+  const mdPath = join(fixturesDir, 'brief.md')
+
+  await writeFile(mdPath, '# 具身实验记录\n\n- 指标提升 12%\n', 'utf8')
+  // Minimal valid 1x1 PNG
+  await writeFile(
+    pngPath,
+    Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64',
+    ),
+  )
+
+  execFileSync('python3', [
+    '-c',
+    `
+import sys, zipfile
+docx_path, pdf_path = sys.argv[1], sys.argv[2]
+doc_xml = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Experiment Plan</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Compare sparse and dense rewards.</w:t></w:r></w:p>
+    <w:tbl>
+      <w:tr><w:tc><w:p><w:r><w:t>Method</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Score</w:t></w:r></w:p></w:tc></w:tr>
+      <w:tr><w:tc><w:p><w:r><w:t>VLA-v2</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>94.2</w:t></w:r></w:p></w:tc></w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>'''
+with zipfile.ZipFile(docx_path, 'w') as zf:
+    zf.writestr('word/document.xml', doc_xml)
+try:
+    import fitz
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "Embodied World Model Benchmark 2026")
+    doc.save(pdf_path)
+    doc.close()
+except Exception:
+    pass
+`,
+    docxPath,
+    pdfPath,
+  ])
+
+  // Drop the whole fixtures directory (tests directory expansion, docx, md, png, and optional pdf)
+  const dirRes = await callApi({
+    session: 'native-clipper',
+    op: 'addFiles',
+    files: [{ path: fixturesDir }],
+    appName: 'Finder',
+  })
+  assert.ok(dirRes.addedCount >= 3, `expected >= 3 files from fixtures dir, got ${dirRes.addedCount}`)
+  const allItems = dirRes.basket.items
+  const docxItem = allItems.find((x) => x.attachment?.fileName === 'sample-note.docx')
+  assert.ok(docxItem, 'DOCX item should be added')
+  assert.match(docxItem.markdown, /# Experiment Plan/)
+  assert.match(docxItem.markdown, /\| Method \| Score \|/)
+  assert.match(docxItem.markdown, /\| VLA-v2 \| 94\.2 \|/)
+  assert.ok(docxItem.attachment.storedPath, 'DOCX snapshot copy should be persisted')
+
+  const pdfItem = allItems.find((x) => x.attachment?.fileName === 'sample-paper.pdf')
+  if (pdfItem) {
+    assert.equal(pdfItem.attachment.pages, 1)
+    assert.match(pdfItem.markdown, /Embodied World Model Benchmark 2026/)
+  }
+
+  const pngItem = allItems.find((x) => x.attachment?.fileName === 'diagram.png')
+  assert.ok(pngItem && pngItem.attachment.kind === 'image')
+  const imgResp = await attachmentHandler(
+    new Request(
+      `http://127.0.0.1/api/library.clip.attachment?basketId=${encodeURIComponent(dirRes.basketId)}&itemId=${encodeURIComponent(pngItem.id)}`,
+    ),
+  )
+  assert.equal(imgResp.status, 200)
+  assert.equal(imgResp.headers.get('content-type'), 'image/png')
+
+  // Verify Agent prompt context exposes attachment metadata & stored paths
+  const ctxText = prompts[0].text({ agent: { session: { id: dirRes.basket.chatSessionId } } })
+  assert.ok(ctxText.includes('sample-note.docx'))
+  assert.ok(ctxText.includes('L72-L86'))
+
+  // 3. Browser uploadFiles flow
+  const uploadRes = await callApi({
+    session: 'browse-upload',
+    op: 'uploadFiles',
+    files: [
+      {
+        name: 'uploaded.md',
+        type: 'text/markdown',
+        contentBase64: Buffer.from('## Uploaded Note\n\nHello from browser drop.', 'utf8').toString('base64'),
+      },
+    ],
+  })
+  assert.equal(uploadRes.addedCount, 1)
+  assert.match(uploadRes.basket.items.at(-1).markdown, /Hello from browser drop/)
+
+  // 4. Cross-basket moveItem: create new basket via drop (`createNew: true`) + migrate image attachment
+  const sourceBasketId = uploadRes.basketId
+  const beforeSourceCount = uploadRes.basket.items.length
+  const movedToNew = await callApi({
+    session: 'browse-move',
+    op: 'moveItem',
+    fromBasketId: sourceBasketId,
+    itemId: pngItem.id,
+    createNew: true,
+  })
+  assert.equal(movedToNew.movedTo.createdNew, true)
+  assert.equal(movedToNew.movedTo.count, 1)
+  assert.equal(movedToNew.basket.id, sourceBasketId, 'moving should keep user on source basket')
+  assert.equal(movedToNew.basket.items.length, beforeSourceCount - 1)
+  const targetBasketId = movedToNew.movedTo.id
+
+  // Migrated PNG attachment must be served from the destination basketId
+  const movedImgResp = await attachmentHandler(
+    new Request(
+      `http://127.0.0.1/api/library.clip.attachment?basketId=${encodeURIComponent(targetBasketId)}&itemId=${encodeURIComponent(pngItem.id)}`,
+    ),
+  )
+  assert.equal(movedImgResp.status, 200)
+  assert.equal(movedImgResp.headers.get('content-type'), 'image/png')
+
+  // Move a second item (sliceItem) into that existing destination basket
+  const movedSecond = await callApi({
+    session: 'browse-move',
+    op: 'moveItem',
+    fromBasketId: sourceBasketId,
+    toBasketId: targetBasketId,
+    itemId: sliceItem.id,
+  })
+  assert.equal(movedSecond.movedTo.id, targetBasketId)
+  assert.equal(movedSecond.movedTo.count, 2)
+  assert.equal(movedSecond.basket.items.length, beforeSourceCount - 2)
+
+  // Inspect destination basket and confirm both items arrived in order
+  const destView = await callApi({
+    session: 'browse-move',
+    op: 'view',
+    basketId: targetBasketId,
+  })
+  assert.deepEqual(
+    destView.basket.items.map((x) => x.id),
+    [pngItem.id, sliceItem.id],
+  )
 })

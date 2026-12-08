@@ -570,6 +570,12 @@ async function dispatchMailRpc(hub, op, body, origin) {
           markRead: Boolean(body.markRead),
         }),
       }
+    case 'thread.markRead':
+      return await hub.markThreadRead({
+        threadId: body.threadId || '',
+        messageId: body.messageId || '',
+        waitForRemote: Boolean(body.waitForRemote),
+      })
     case 'messages.flags':
       return await hub.setMessagesFlags(body.messageIds, {
         isRead: body.isRead,
