@@ -442,6 +442,12 @@ public final class DshClient: @unchecked Sendable {
         _ = try? await postUawRaw(body: payload)
     }
 
+    /// Lightweight aggregated AgentHub activity summary for driving the desktop companion pet's animations.
+    public func fetchAgentActivitySummary() async throws -> PetAgentActivity {
+        let parsed = try await postUawRaw(body: ["op": "pet.status"])
+        return PetAgentActivity.fromDictionary(parsed)
+    }
+
     public func startNativeMeeting(mode: String) async throws -> NativeMeetingStartResponse {
         let parsed = try await postMeetingRaw(body: [
             "session": "native-clipper",

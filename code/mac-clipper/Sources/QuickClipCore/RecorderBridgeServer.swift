@@ -20,6 +20,7 @@ public final class RecorderBridgeServer: @unchecked Sendable {
         public let onAssistantConfig: ((_ patch: [String: Any]) throws -> [String: Any])?
         public let onAssistantAction: ((_ action: String, _ payload: [String: Any]) throws -> [String: Any])?
         public let onMailNotify: ((_ payload: [String: Any]) -> [String: Any])?
+        public let onAgentStatus: ((_ payload: [String: Any]) -> [String: Any])?
 
         public init(
             onStatus: @escaping () -> [String: Any],
@@ -30,7 +31,8 @@ public final class RecorderBridgeServer: @unchecked Sendable {
             onAssistantStatus: (() -> [String: Any])? = nil,
             onAssistantConfig: ((_ patch: [String: Any]) throws -> [String: Any])? = nil,
             onAssistantAction: ((_ action: String, _ payload: [String: Any]) throws -> [String: Any])? = nil,
-            onMailNotify: ((_ payload: [String: Any]) -> [String: Any])? = nil
+            onMailNotify: ((_ payload: [String: Any]) -> [String: Any])? = nil,
+            onAgentStatus: ((_ payload: [String: Any]) -> [String: Any])? = nil
         ) {
             self.onStatus = onStatus
             self.onStart = onStart
@@ -41,6 +43,7 @@ public final class RecorderBridgeServer: @unchecked Sendable {
             self.onAssistantConfig = onAssistantConfig
             self.onAssistantAction = onAssistantAction
             self.onMailNotify = onMailNotify
+            self.onAgentStatus = onAgentStatus
         }
     }
 
@@ -253,6 +256,12 @@ public final class RecorderBridgeServer: @unchecked Sendable {
             case ("POST", "/mail/notify"):
                 guard let fn = handlers.onMailNotify else {
                     sendJSON(fd, status: 404, payload: ["error": "Mail notify not supported"])
+                    return
+                }
+                sendJSON(fd, status: 200, payload: fn(jsonBody))
+            case ("POST", "/agent/status"):
+                guard let fn = handlers.onAgentStatus else {
+                    sendJSON(fd, status: 404, payload: ["error": "Agent status not supported"])
                     return
                 }
                 sendJSON(fd, status: 200, payload: fn(jsonBody))

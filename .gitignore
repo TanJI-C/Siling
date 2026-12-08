@@ -18,6 +18,8 @@ papers/
 *.jpeg
 *.gif
 *.webp
+!code/mac-clipper/Resources/**/*.webp
+!code/mac-clipper/Resources/**/*.png
 # Keep local research material out of Git while allowing the directory markers below.
 /data/*
 !/data/runtime/

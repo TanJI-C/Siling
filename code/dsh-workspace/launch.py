@@ -81,6 +81,11 @@ def compute_clipper_source_fingerprint(clipper_dir):
         for path in sources_dir.rglob("*.swift"):
             if path.is_file():
                 rel_files.append(path.relative_to(clipper_dir).as_posix())
+    resources_dir = clipper_dir / "Resources"
+    if resources_dir.is_dir():
+        for path in resources_dir.rglob("*"):
+            if path.is_file() and path.suffix.lower() in {".json", ".webp", ".png"}:
+                rel_files.append(path.relative_to(clipper_dir).as_posix())
     if not rel_files:
         return ""
     rel_files.sort()

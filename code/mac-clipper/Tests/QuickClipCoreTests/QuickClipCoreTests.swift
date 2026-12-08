@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ImageIO
 import QuickClipCore
 
 private var passed = 0
@@ -962,6 +963,198 @@ runTest("DshClient.markMailThreadRead posts thread.markRead and decodes updated 
     check(markRes?.badge.latestUnread?.threadId == "thr_next_2", "expected next unread thread thr_next_2")
     check(markRes?.badge.latestUnread?.snippet == "这是第二封未读邮件的简介预览", "expected next unread snippet")
     check(markRes?.badge.latestUnread?.displaySender == "Alice", "displaySender mismatch")
+}
+
+runTest("PetCatalog discovers bundled 乐正绫 Codex V2 pet, decodes 1536x2288 WebP via ImageIO, and blocks path traversal") {
+    let thisFile = URL(fileURLWithPath: #filePath)
+    let macClipperDir = thisFile
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+    let bundledPetsDir = macClipperDir.appendingPathComponent("Resources/pets", isDirectory: true)
+
+    let catalog = PetCatalog.discoverPets(searchRoots: [(bundledPetsDir, .bundled)])
+    check(!catalog.isEmpty, "expected bundled pets catalog to be non-empty")
+    let ling = PetCatalog.resolvePet(id: "yuezheng-ling", in: catalog)
+    check(ling != nil, "expected bundled yuezheng-ling pet")
+    check(ling?.displayName == "乐正绫", "unexpected displayName: \(ling?.displayName ?? "")")
+    check(ling?.spriteVersionNumber == 2, "expected Codex V2 spriteVersionNumber == 2")
+    check(ling?.supportsLookDirections == true, "expected V2 look directions support")
+
+    if let sheetURL = ling?.spritesheetURL {
+        let src = CGImageSourceCreateWithURL(sheetURL as CFURL, nil)
+        let cgImage = src.flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+        check(cgImage != nil, "ImageIO failed to decode bundled spritesheet.webp")
+        check(cgImage?.width == 1536 && cgImage?.height == 2288, "expected 1536x2288 atlas, got \(cgImage?.width ?? 0)x\(cgImage?.height ?? 0)")
+        let rows = PetSpriteGrid.rowCount(for: 2, imageHeight: cgImage?.height ?? 0, imageWidth: cgImage?.width ?? 0)
+        check(rows == 11, "expected 11 rows for V2 atlas")
+        let lookCell = PetSpriteGrid.cropRect(row: 10, column: 7, imageWidth: 1536, imageHeight: 2288, totalRows: 11)
+        check(lookCell == CGRect(x: 7 * 192, y: 10 * 208, width: 192, height: 208), "unexpected look cell crop rect: \(lookCell)")
+    }
+
+    // Path traversal inside pet.json must be rejected
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("quickclip-pet-traversal-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir.appendingPathComponent("evil-pet"), withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+    try "outside".write(to: tempDir.appendingPathComponent("secret.png"), atomically: true, encoding: .utf8)
+    let evilManifest = """
+    {"id":"evil","displayName":"Evil","spriteVersionNumber":2,"spritesheetPath":"../secret.png"}
+    """
+    try evilManifest.write(to: tempDir.appendingPathComponent("evil-pet/pet.json"), atomically: true, encoding: .utf8)
+    let evilCatalog = PetCatalog.discoverPets(searchRoots: [(tempDir, .userLibrary)])
+    check(evilCatalog.isEmpty, "path traversal spritesheet must be rejected")
+}
+
+runTest("PetLookCalculator computes exact Codex V2 16-direction clockwise sectors with deadzone and hysteresis") {
+    let center = CGPoint(x: 500, y: 500)
+
+    // Deadzone returns nil -> falls back to idle
+    check(PetLookCalculator.directionIndex(fromHeadCenter: center, toCursor: CGPoint(x: 510, y: 510)) == nil, "inside deadzone must return nil")
+
+    // Exact 4 cardinals in macOS bottom-up screen coordinates (+Y is up / 12 o'clock)
+    let up = PetLookCalculator.directionIndex(fromHeadCenter: center, toCursor: CGPoint(x: 500, y: 650))
+    check(up == 0, "up (12 o'clock) must be 0, got \(String(describing: up))")
+    check(PetLookCalculator.atlasCell(forDirectionIndex: 0) == (9, 0), "000° must map to row 9 col 0")
+
+    let right = PetLookCalculator.directionIndex(fromHeadCenter: center, toCursor: CGPoint(x: 680, y: 500))
+    check(right == 4, "right (3 o'clock) must be 4, got \(String(describing: right))")
+    check(PetLookCalculator.atlasCell(forDirectionIndex: 4) == (9, 4), "090° must map to row 9 col 4")
+
+    let down = PetLookCalculator.directionIndex(fromHeadCenter: center, toCursor: CGPoint(x: 500, y: 320))
+    check(down == 8, "down (6 o'clock) must be 8, got \(String(describing: down))")
+    check(PetLookCalculator.atlasCell(forDirectionIndex: 8) == (10, 0), "180° must map to row 10 col 0")
+
+    let left = PetLookCalculator.directionIndex(fromHeadCenter: center, toCursor: CGPoint(x: 310, y: 500))
+    check(left == 12, "left (9 o'clock) must be 12, got \(String(describing: left))")
+    check(PetLookCalculator.atlasCell(forDirectionIndex: 12) == (10, 4), "270° must map to row 10 col 4")
+
+    let upRight = PetLookCalculator.directionIndex(fromHeadCenter: center, toCursor: CGPoint(x: 600, y: 600))
+    check(upRight == 2, "45° up-right must be 2, got \(String(describing: upRight))")
+
+    let upLeft = PetLookCalculator.directionIndex(fromHeadCenter: center, toCursor: CGPoint(x: 400, y: 600))
+    check(upLeft == 14, "315° up-left must be 14, got \(String(describing: upLeft))")
+
+    // Hysteresis keeps previous sector when just across the 11.25° boundary (at ~13° from 0°)
+    let slightlyRightOfBoundary = CGPoint(x: 500 + sin(13.0 * .pi / 180.0) * 150, y: 500 + cos(13.0 * .pi / 180.0) * 150)
+    let sticky = PetLookCalculator.directionIndex(
+        fromHeadCenter: center,
+        toCursor: slightlyRightOfBoundary,
+        previousIndex: 0,
+        hysteresisDegrees: 4.5
+    )
+    check(sticky == 0, "hysteresis should hold sector 0 at 13°, got \(String(describing: sticky))")
+}
+
+runTest("PetStateController enforces Codex priority hierarchy, timings, gaze fallback, and drag locomotion") {
+    var ctrl = PetStateController()
+    var t: TimeInterval = 100.0
+
+    // 1. Idle with V2 cursor gaze overrides idle frame with look cell
+    ctrl.lookDirectionIndex = 4
+    let fLook = ctrl.step(dt: 0.05, now: t, supportsLookDirections: true)
+    check(fLook.isLooking && fLook.row == 9 && fLook.column == 4, "expected V2 look frame row 9 col 4")
+
+    // 2. Agent running overrides cursor gaze with row 7 (running)
+    ctrl.updateAgentActivity(PetAgentActivity(state: "running", runningCount: 1, label: "Codex 工作中…"), now: t)
+    let fRun = ctrl.step(dt: 0.05, now: t, supportsLookDirections: true)
+    check(!fRun.isLooking && fRun.state == .running && fRun.row == 7, "running must override cursor gaze")
+    check(fRun.statusText == "Codex 工作中…" && fRun.statusTone == .running, "running status bubble mismatch")
+
+    // 3. Waiting approval overrides running with row 6 (waiting)
+    ctrl.updateAgentActivity(PetAgentActivity(state: "waiting", waitingCount: 1, label: "Codex 待审批"), now: t)
+    let fWait = ctrl.step(dt: 0.05, now: t, supportsLookDirections: true)
+    check(fWait.state == .waiting && fWait.row == 6 && fWait.statusTone == .waiting, "waiting must override running")
+
+    // 4. Dragging horizontally overrides everything with running-left / running-right
+    ctrl.isDragging = true
+    ctrl.dragHorizontalVelocity = -120
+    let fDragL = ctrl.step(dt: 0.05, now: t, supportsLookDirections: true)
+    check(fDragL.state == .runningLeft && fDragL.row == 2, "drag left must use row 2 running-left")
+    ctrl.dragHorizontalVelocity = 120
+    let fDragR = ctrl.step(dt: 0.05, now: t, supportsLookDirections: true)
+    check(fDragR.state == .runningRight && fDragR.row == 1, "drag right must use row 1 running-right")
+    ctrl.isDragging = false
+    ctrl.dragHorizontalVelocity = 0
+
+    // 5. One-shot jumping plays through its 5 frames with peak lift on col 2 then returns to underlying state
+    ctrl.updateAgentActivity(.idle, now: t)
+    ctrl.lookDirectionIndex = nil
+    ctrl.triggerReaction(.jumping, cycles: 1, now: t)
+    let j0 = ctrl.step(dt: 0.0, now: t, supportsLookDirections: true)
+    check(j0.state == .jumping && j0.column == 0 && j0.jumpLiftProgress == 0, "jump start frame mismatch")
+    t += 0.30
+    let jPeak = ctrl.step(dt: 0.30, now: t, supportsLookDirections: true)
+    check(jPeak.state == .jumping && jPeak.column == 2 && jPeak.jumpLiftProgress == 1.0, "jump peak frame mismatch: col=\(jPeak.column)")
+    t += 0.70
+    let jDone = ctrl.step(dt: 0.70, now: t, supportsLookDirections: true)
+    check(jDone.state == .idle, "one-shot jumping must settle back to idle after cycle finishes, got \(jDone.state)")
+}
+
+runTest("ClipperConfig persists pet preferences and RecorderBridgeServer routes POST /agent/status with auth") {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("quickclip-pet-bridge-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    // Legacy config without pet keys decodes safely with petEnabled=true, petId=yuezheng-ling
+    let legacyJSON = """
+    {"workspaceCheckout":"\(tempDir.path)","libraryRoot":"\(tempDir.path)","port":3081}
+    """
+    let cfgURL = tempDir.appendingPathComponent("legacy.json")
+    try legacyJSON.write(to: cfgURL, atomically: true, encoding: .utf8)
+    let decodedLegacy = ClipperConfig.loadSavedConfig(from: cfgURL)
+    check(decodedLegacy?.petEnabled == true, "legacy config should default petEnabled=true")
+    check(decodedLegacy?.petId == "yuezheng-ling", "legacy config should default petId=yuezheng-ling")
+    check(decodedLegacy?.petSize == "medium", "legacy config should default petSize=medium")
+    check(decodedLegacy?.petFollowCursor == true, "legacy config should default petFollowCursor=true")
+    check(decodedLegacy?.petRoamEnabled == false, "legacy config should default petRoamEnabled=false")
+
+    var receivedState = ""
+    var receivedLabel = ""
+    let bridgeFile = tempDir.appendingPathComponent("bridge.json")
+    let server = RecorderBridgeServer(
+        bridgeFileURL: bridgeFile,
+        handlers: RecorderBridgeServer.Handlers(
+            onStatus: { ["state": "idle"] },
+            onStart: { _, _, _ in [:] },
+            onPause: { [:] },
+            onResume: { [:] },
+            onStop: { [:] },
+            onAgentStatus: { payload in
+                let act = PetAgentActivity.fromDictionary(payload)
+                receivedState = act.state
+                receivedLabel = act.label
+                return ["ok": true, "state": act.state]
+            }
+        )
+    )
+    try server.start()
+    defer { server.stop() }
+
+    let infoData = try Data(contentsOf: bridgeFile)
+    let info = try JSONDecoder().decode(RecorderBridgeInfo.self, from: infoData)
+
+    var req = URLRequest(url: URL(string: "http://127.0.0.1:\(info.port)/agent/status")!)
+    req.httpMethod = "POST"
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.setValue(info.token, forHTTPHeaderField: "X-Recorder-Token")
+    req.httpBody = try JSONSerialization.data(withJSONObject: [
+        "state": "waiting",
+        "waitingCount": 1,
+        "providerId": "codex",
+        "label": "Codex 待审批",
+        "sessionKey": "codex:local:sess-1",
+    ])
+    let sema = DispatchSemaphore(value: 0)
+    var statusCode = 0
+    URLSession.shared.dataTask(with: req) { _, resp, _ in
+        statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        sema.signal()
+    }.resume()
+    check(sema.wait(timeout: .now() + 3) == .success, "POST /agent/status timed out")
+    check(statusCode == 200, "expected 200 from /agent/status, got \(statusCode)")
+    check(receivedState == "waiting" && receivedLabel == "Codex 待审批", "agent status payload mismatch")
 }
 
 print("Swift QuickClipCore tests: \(passed) passed, \(failed) failed")
