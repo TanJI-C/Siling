@@ -13,6 +13,7 @@
 
 import { existsSync, readFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
+import { MailDesktopNotifier } from './desktop-bridge.mjs'
 
 export const name = 'library-mail-hub'
 export const inject = ['connection', 'sessions', 'workingDirectory', 'tools', 'systemPrompt']
@@ -52,6 +53,7 @@ export async function apply(ctx, config = {}) {
   let hubInstance = null
   let hubMod = null
   let hubPromise = null
+  let desktopNotifier = null
   let disposed = false
 
   async function ensureHub({ activateWatchers = false } = {}) {
@@ -76,6 +78,14 @@ export async function apply(ctx, config = {}) {
             return inst
           }
           hubInstance = inst
+          if (config.enableDesktopBridge === true || (config.enableDesktopBridge !== false && !config.credentialBackend)) {
+            desktopNotifier = new MailDesktopNotifier({
+              libraryRoot,
+              bridgeFile: config.desktopBridgeFile || '',
+              configFile: config.desktopConfigFile || '',
+            })
+            desktopNotifier.attach(inst)
+          }
           return inst
         })
         .catch((err) => {
@@ -121,6 +131,10 @@ export async function apply(ctx, config = {}) {
     if (bgTimer) {
       clearTimeout(bgTimer)
       bgTimer = null
+    }
+    if (desktopNotifier) {
+      desktopNotifier.dispose()
+      desktopNotifier = null
     }
     if (hubInstance) void hubInstance.dispose()
   })
@@ -513,6 +527,10 @@ async function dispatchMailRpc(hub, op, body, origin) {
   switch (op) {
     case 'bootstrap':
       return await hub.bootstrap()
+    case 'badge':
+      return hub.getBadgeSummary()
+    case 'focus':
+      return hub.requestFocus({ threadId: body.threadId || '' })
     case 'presets.suggest':
       return { suggestion: hub.suggestPreset(body.email) }
     case 'account.save':
@@ -558,6 +576,7 @@ async function dispatchMailRpc(hub, op, body, origin) {
         isStarred: body.isStarred,
         addLabel: body.addLabel,
         removeLabel: body.removeLabel,
+        ...(body.waitForRemote !== undefined ? { waitForRemote: Boolean(body.waitForRemote) } : {}),
       })
     case 'messages.move':
       return await hub.moveMessages(body.messageIds, {

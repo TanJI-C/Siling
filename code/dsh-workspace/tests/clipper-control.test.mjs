@@ -65,6 +65,7 @@ test('sanitizeClipperPatch filters unknown keys and syncs autoStartWorkspace wit
     alwaysOnTop: false,
     followDshLifecycle: false,
     autoLaunchOnWorkspaceStart: false,
+    mailNotificationsEnabled: false,
     evil: 'ignored',
   })
   assert.deepEqual(clean, {
@@ -75,6 +76,7 @@ test('sanitizeClipperPatch filters unknown keys and syncs autoStartWorkspace wit
     followDshLifecycle: false,
     autoStartWorkspace: true,
     autoLaunchOnWorkspaceStart: false,
+    mailNotificationsEnabled: false,
   })
   assert.deepEqual(sanitizeClipperPatch({ openMode: 'invalid' }), {})
 })
@@ -84,6 +86,7 @@ test('DesktopAssistantController handles live bridge status, config toggle, acti
   let dockVisible = true
   let openMode = 'web'
   let autoLaunch = true
+  let mailNotify = true
   let recordingState = 'idle'
   let quitCalled = false
   let bridgeAlive = true
@@ -104,6 +107,7 @@ test('DesktopAssistantController handles live bridge status, config toggle, acti
         alwaysOnTop: true,
         followDshLifecycle: true,
         autoLaunchOnWorkspaceStart: autoLaunch,
+        mailNotificationsEnabled: mailNotify,
         panelVisible: false,
         accessibilityTrusted: true,
         hotkeyStatus: 'CGEventTap',
@@ -114,7 +118,8 @@ test('DesktopAssistantController handles live bridge status, config toggle, acti
       if (typeof patch.showFloatingDock === 'boolean') dockVisible = patch.showFloatingDock
       if (patch.openMode) openMode = patch.openMode
       if (typeof patch.autoLaunchOnWorkspaceStart === 'boolean') autoLaunch = patch.autoLaunchOnWorkspaceStart
-      return { ok: true, dockVisible, openMode, autoLaunchOnWorkspaceStart: autoLaunch }
+      if (typeof patch.mailNotificationsEnabled === 'boolean') mailNotify = patch.mailNotificationsEnabled
+      return { ok: true, dockVisible, openMode, autoLaunchOnWorkspaceStart: autoLaunch, mailNotificationsEnabled: mailNotify }
     },
     'POST /assistant/action': (payload) => {
       if (payload.action === 'quit') {
@@ -155,20 +160,29 @@ test('DesktopAssistantController handles live bridge status, config toggle, acti
     assert.equal(st1.dockVisible, true)
     assert.equal(st1.accessibilityTrusted, true)
 
-    // Toggle floating dock off live and verify persistence
-    const st2 = await ctrl.updateConfig({ showFloatingDock: false, openMode: 'panel', autoLaunchOnWorkspaceStart: false })
+    // Toggle floating dock off live and verify persistence (including mailNotificationsEnabled)
+    const st2 = await ctrl.updateConfig({
+      showFloatingDock: false,
+      openMode: 'panel',
+      autoLaunchOnWorkspaceStart: false,
+      mailNotificationsEnabled: false,
+    })
     assert.equal(st2.dockVisible, false)
     assert.equal(st2.config.showFloatingDock, false)
     assert.equal(st2.config.openMode, 'panel')
     assert.equal(st2.config.autoLaunchOnWorkspaceStart, false)
+    assert.equal(st2.config.mailNotificationsEnabled, false)
 
     const persisted = JSON.parse(await readFile(configFile, 'utf8'))
     assert.equal(persisted.showFloatingDock, false)
     assert.equal(persisted.autoLaunchOnWorkspaceStart, false)
+    assert.equal(persisted.mailNotificationsEnabled, false)
 
-    // Perform openPanel action
+    // Perform openPanel & testMailNotice actions
     await ctrl.performAction('openPanel')
     assert.ok(bridge.requests.some((r) => r.url === '/assistant/action' && r.body.action === 'openPanel'))
+    await ctrl.performAction('testMailNotice')
+    assert.ok(bridge.requests.some((r) => r.url === '/assistant/action' && r.body.action === 'testMailNotice'))
 
     // Recording protection blocks stop unless forced
     recordingState = 'recording'

@@ -27,6 +27,13 @@ private final class RoundedBorderOverlayView: NSView {
             }
         }
     }
+    var isAlerting: Bool = false {
+        didSet {
+            if oldValue != isAlerting {
+                needsDisplay = true
+            }
+        }
+    }
 
     init(cornerRadius: CGFloat) {
         self.cornerRadius = cornerRadius
@@ -40,15 +47,20 @@ private final class RoundedBorderOverlayView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func draw(_ dirtyRect: NSRect) {
-        let lineWidth: CGFloat = isDragging ? 1.75 : 1.0
+        let lineWidth: CGFloat = isDragging ? 1.75 : (isAlerting ? 1.5 : 1.0)
         let half = lineWidth / 2.0
         let inset = bounds.insetBy(dx: half, dy: half)
         guard inset.width > 0, inset.height > 0 else { return }
         let path = NSBezierPath(roundedRect: inset, xRadius: cornerRadius - half, yRadius: cornerRadius - half)
         path.lineWidth = lineWidth
-        let strokeColor = isDragging
-            ? NSColor.controlAccentColor.withAlphaComponent(0.85)
-            : NSColor.separatorColor.withAlphaComponent(0.45)
+        let strokeColor: NSColor
+        if isDragging {
+            strokeColor = NSColor.controlAccentColor.withAlphaComponent(0.85)
+        } else if isAlerting {
+            strokeColor = NSColor.systemBlue.withAlphaComponent(0.85)
+        } else {
+            strokeColor = NSColor.separatorColor.withAlphaComponent(0.45)
+        }
         strokeColor.setStroke()
         path.stroke()
     }
@@ -100,6 +112,16 @@ private final class LevelBarView: NSView {
 /// Draggable, collapsible macOS floating mini dock combining Meeting Voice Recording
 /// and Quick Clip (selection / clipboard capture) without stealing window focus.
 final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDelegate {
+    struct MailNotice {
+        let unreadCount: Int
+        let newCount: Int
+        let accountName: String
+        let sender: String
+        let subject: String
+        let snippet: String
+        let threadId: String
+    }
+
     struct Callbacks {
         let onStartRecording: (RecordingMode) -> Void
         let onPauseToggle: () -> Void
@@ -109,6 +131,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         let onClipClipboard: () -> Void
         let onOpenMeetingTab: () -> Void
         let onOpenClipTab: () -> Void
+        let onOpenMail: (String) -> Void
         let onHideDock: () -> Void
     }
 
@@ -128,6 +151,12 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     private var snapshot: RecordingSnapshot
     private var previousApp: NSRunningApplication?
     private var clipCount: Int = 0
+    private var mailUnreadCount: Int = 0
+    private var latestMailSender: String = ""
+    private var latestMailSubject: String = ""
+    private var latestMailThreadId: String = ""
+    private var activeMailAlert: MailNotice?
+    private var mailAlertDismissWork: DispatchWorkItem?
     private let dragPolicy = DockPressDragPolicy()
     private var buttonTints: [ObjectIdentifier: NSColor] = [:]
     private var isTrackingInteraction = false
@@ -151,12 +180,21 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     private let sysMeter = LevelBarView(label: "系")
     private let markerBtn = NSButton()
 
-    // Navigation + Quick Clip controls
+    // Navigation + Quick Clip + Mail controls
+    private let collapsedMailBtn = NSButton()
     private let openMeetingBtn = NSButton()
     private let dividerView = NSView()
     private let clipSelBtn = NSButton()
     private let clipBoardBtn = NSButton()
     private let openClipBtn = NSButton()
+    private let mailBtn = NSButton()
+
+    // Expandable inline new-mail notification strip
+    private let mailAlertRow = NSStackView()
+    private let mailAlertBadgeLabel = NSTextField(labelWithString: " 新邮件 ")
+    private let mailAlertContentBtn = NSButton()
+    private let mailAlertOpenBtn = NSButton()
+    private let mailAlertDismissBtn = NSButton()
 
     // Expandable inline marker input row
     private let markerRow = NSStackView()
@@ -370,10 +408,21 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         openClipBtn.target = self
         openClipBtn.action = #selector(openClipTabAction)
 
+        stylePillButton(collapsedMailBtn, title: " 1 ", symbol: "envelope.badge.fill", tooltip: "有未读邮件，点击打开邮件工作台", tint: .systemBlue)
+        collapsedMailBtn.target = self
+        collapsedMailBtn.action = #selector(openMailAction)
+        collapsedMailBtn.isHidden = true
+
+        stylePillButton(mailBtn, title: "", symbol: "envelope", tooltip: "打开工作台「邮件」（暂无未读）")
+        mailBtn.target = self
+        mailBtn.action = #selector(openMailAction)
+        mailBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 26).isActive = true
+
         for v: NSView in [
             collapseBtn,
             recDotView,
             collapsedLabel,
+            collapsedMailBtn,
             startRecBtn,
             modeBtn,
             stopRecBtn,
@@ -387,9 +436,51 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             clipSelBtn,
             clipBoardBtn,
             openClipBtn,
+            mailBtn,
         ] {
             mainStack.addArrangedSubview(v)
         }
+
+        // Inline new-mail alert strip (non-activating, expands smoothly below main bar)
+        mailAlertRow.orientation = .horizontal
+        mailAlertRow.alignment = .centerY
+        mailAlertRow.spacing = 6
+        mailAlertRow.translatesAutoresizingMaskIntoConstraints = false
+
+        mailAlertBadgeLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        mailAlertBadgeLabel.textColor = .systemBlue
+        mailAlertBadgeLabel.wantsLayer = true
+        mailAlertBadgeLabel.layer?.cornerRadius = 6
+        mailAlertBadgeLabel.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.16).cgColor
+        mailAlertBadgeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        mailAlertBadgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        mailAlertBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        mailAlertBadgeLabel.heightAnchor.constraint(equalToConstant: 20).isActive = true
+
+        stylePillButton(mailAlertContentBtn, title: " 新邮件提醒 ", tooltip: "点击直接打开邮件工作台查看", tint: nil)
+        mailAlertContentBtn.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        mailAlertContentBtn.lineBreakMode = .byTruncatingTail
+        mailAlertContentBtn.alignment = .left
+        mailAlertContentBtn.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        mailAlertContentBtn.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        mailAlertContentBtn.widthAnchor.constraint(lessThanOrEqualToConstant: 290).isActive = true
+        mailAlertContentBtn.target = self
+        mailAlertContentBtn.action = #selector(openMailAction)
+
+        stylePillButton(mailAlertOpenBtn, title: " 查看 ", tooltip: "在邮件工作台打开此邮件", tint: .systemBlue)
+        mailAlertOpenBtn.target = self
+        mailAlertOpenBtn.action = #selector(openMailAction)
+
+        stylePillButton(mailAlertDismissBtn, title: "", symbol: "xmark", tooltip: "关闭此条提醒")
+        mailAlertDismissBtn.target = self
+        mailAlertDismissBtn.action = #selector(dismissMailAlertAction)
+        mailAlertDismissBtn.widthAnchor.constraint(equalToConstant: 22).isActive = true
+
+        mailAlertRow.addArrangedSubview(mailAlertBadgeLabel)
+        mailAlertRow.addArrangedSubview(mailAlertContentBtn)
+        mailAlertRow.addArrangedSubview(mailAlertOpenBtn)
+        mailAlertRow.addArrangedSubview(mailAlertDismissBtn)
+        mailAlertRow.isHidden = true
 
         // Inline marker input row
         markerRow.orientation = .horizontal
@@ -418,6 +509,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         markerRow.isHidden = true
 
         rootStack.addArrangedSubview(mainStack)
+        rootStack.addArrangedSubview(mailAlertRow)
         rootStack.addArrangedSubview(markerRow)
     }
 
@@ -428,6 +520,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     }
 
     func hide() {
+        dismissMailAlert()
         closeMarkerInput(restoreFocus: false)
         saveOrigin()
         panel.orderOut(nil)
@@ -445,6 +538,129 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         clipCount = max(0, count)
         openClipBtn.title = clipCount > 0 ? " 剪藏(\(clipCount)) " : " 工作台 "
         resizeToFit()
+    }
+
+    private static func truncate(_ text: String, maxChars: Int) -> String {
+        let clean = text
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard clean.count > maxChars, maxChars > 1 else { return clean }
+        return String(clean.prefix(maxChars - 1)) + "…"
+    }
+
+    func updateMailBadge(
+        unreadCount: Int,
+        latestSender: String = "",
+        latestSubject: String = "",
+        latestThreadId: String = ""
+    ) {
+        mailUnreadCount = max(0, unreadCount)
+        if mailUnreadCount == 0 {
+            latestMailSender = ""
+            latestMailSubject = ""
+            latestMailThreadId = ""
+            if activeMailAlert != nil {
+                dismissMailAlert()
+                return
+            }
+        } else {
+            if !latestSender.isEmpty { latestMailSender = latestSender }
+            if !latestSubject.isEmpty { latestMailSubject = latestSubject }
+            if !latestThreadId.isEmpty { latestMailThreadId = latestThreadId }
+        }
+        refreshLayout()
+    }
+
+    func showNewMailAlert(_ notice: MailNotice, duration: TimeInterval = 9.0) {
+        mailAlertDismissWork?.cancel()
+        mailAlertDismissWork = nil
+
+        mailUnreadCount = max(notice.unreadCount, mailUnreadCount)
+        if !notice.sender.isEmpty { latestMailSender = notice.sender }
+        if !notice.subject.isEmpty { latestMailSubject = notice.subject }
+        if !notice.threadId.isEmpty { latestMailThreadId = notice.threadId }
+        activeMailAlert = notice
+
+        let acc = Self.truncate(notice.accountName, maxChars: 10)
+        mailAlertBadgeLabel.stringValue = acc.isEmpty ? " ✉ 新邮件 " : " ✉ \(acc) "
+
+        let sender = notice.sender.isEmpty ? "新发件人" : Self.truncate(notice.sender, maxChars: 14)
+        let subject = notice.subject.isEmpty ? "(无主题)" : Self.truncate(notice.subject, maxChars: 24)
+        let moreSuffix = notice.newCount > 1 ? " 等\(notice.newCount)封" : ""
+        mailAlertContentBtn.title = " \(sender)：\(subject)\(moreSuffix) "
+
+        var tipLines = ["新邮件提醒（共 \(mailUnreadCount) 封未读）"]
+        if !notice.accountName.isEmpty { tipLines.append("邮箱：\(notice.accountName)") }
+        tipLines.append("发件人：\(notice.sender.isEmpty ? "未知" : notice.sender)")
+        tipLines.append("主题：\(notice.subject.isEmpty ? "(无主题)" : notice.subject)")
+        if !notice.snippet.isEmpty { tipLines.append(Self.truncate(notice.snippet, maxChars: 80)) }
+        tipLines.append("点击立即在工作台查看")
+        mailAlertContentBtn.toolTip = tipLines.joined(separator: "\n")
+
+        borderOverlay.isAlerting = true
+        refreshLayout()
+        if panel.isVisible {
+            panel.invalidateShadow()
+            panel.orderFrontRegardless()
+        }
+
+        let work = DispatchWorkItem { [weak self] in
+            self?.dismissMailAlert()
+        }
+        mailAlertDismissWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+    }
+
+    func dismissMailAlert() {
+        mailAlertDismissWork?.cancel()
+        mailAlertDismissWork = nil
+        let wasAlerting = activeMailAlert != nil || borderOverlay.isAlerting
+        activeMailAlert = nil
+        borderOverlay.isAlerting = false
+        if wasAlerting {
+            refreshLayout()
+        }
+    }
+
+    private func updateMailButtonsAppearance() {
+        let isAlerting = activeMailAlert != nil
+        let hasUnread = mailUnreadCount > 0
+        let badgeText = mailUnreadCount > 99 ? "99+" : "\(mailUnreadCount)"
+        let accentTint: NSColor = isAlerting ? .systemOrange : .systemBlue
+
+        var tip = hasUnread ? "有 \(mailUnreadCount) 封未读邮件 · 点击打开邮件工作台" : "打开工作台「邮件」（暂无未读）"
+        if hasUnread && (!latestMailSender.isEmpty || !latestMailSubject.isEmpty) {
+            tip += "\n最新：\(latestMailSender.isEmpty ? "" : "\(latestMailSender) — ")\(latestMailSubject)"
+        }
+
+        if hasUnread || isAlerting {
+            mailBtn.title = hasUnread ? " \(badgeText) " : " 新 "
+            mailBtn.imagePosition = .imageLeading
+            mailBtn.contentTintColor = accentTint
+            buttonTints[ObjectIdentifier(mailBtn)] = accentTint
+            if let img = NSImage(systemSymbolName: "envelope.badge.fill", accessibilityDescription: "未读邮件") {
+                img.isTemplate = true
+                mailBtn.image = img
+            }
+        } else {
+            mailBtn.title = ""
+            mailBtn.imagePosition = .imageOnly
+            mailBtn.contentTintColor = .labelColor
+            buttonTints.removeValue(forKey: ObjectIdentifier(mailBtn))
+            if let img = NSImage(systemSymbolName: "envelope", accessibilityDescription: "邮件") {
+                img.isTemplate = true
+                mailBtn.image = img
+            }
+        }
+        mailBtn.toolTip = tip
+        applyButtonVisualState(mailBtn, pressed: false)
+
+        collapsedMailBtn.title = hasUnread ? " \(badgeText) " : " 新 "
+        collapsedMailBtn.contentTintColor = accentTint
+        collapsedMailBtn.toolTip = tip
+        buttonTints[ObjectIdentifier(collapsedMailBtn)] = accentTint
+        applyButtonVisualState(collapsedMailBtn, pressed: false)
     }
 
     private func formatTimer(_ ms: Int) -> String {
@@ -505,7 +721,11 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         clipSelBtn.isHidden = collapsed
         clipBoardBtn.isHidden = collapsed
         openClipBtn.isHidden = collapsed
+        mailBtn.isHidden = collapsed
+        collapsedMailBtn.isHidden = !collapsed || (mailUnreadCount <= 0 && activeMailAlert == nil)
 
+        updateMailButtonsAppearance()
+        mailAlertRow.isHidden = activeMailAlert == nil
         markerRow.isHidden = collapsed || !isRecording || !markerInputOpen
         resizeToFit()
     }
@@ -518,7 +738,8 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         effectView.layoutSubtreeIfNeeded()
         let fitting = effectView.fittingSize
         let current = panel.frame
-        let newWidth = max(collapsed ? 96 : 360, ceil(fitting.width))
+        let minW: CGFloat = (collapsed && mailAlertRow.isHidden) ? 96 : 360
+        let newWidth = max(minW, ceil(fitting.width))
         let newHeight = max(38, ceil(fitting.height))
         // Keep top-left anchored when expanding downwards for marker input
         let newY = current.maxY - newHeight
@@ -621,6 +842,16 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         callbacks.onOpenClipTab()
     }
 
+    @objc private func openMailAction() {
+        let tid = activeMailAlert?.threadId ?? latestMailThreadId
+        dismissMailAlert()
+        callbacks.onOpenMail(tid)
+    }
+
+    @objc private func dismissMailAlertAction() {
+        dismissMailAlert()
+    }
+
     // MARK: - NSTextFieldDelegate (Enter submits, Esc cancels)
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -656,6 +887,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     private func setDragVisualState(_ active: Bool, cursorPushed: inout Bool, haptic: Bool = false) {
         borderOverlay.isDragging = active
         mainStack.alphaValue = active ? 0.86 : 1.0
+        mailAlertRow.alphaValue = active ? 0.86 : 1.0
         markerRow.alphaValue = active ? 0.86 : 1.0
         if active {
             if !cursorPushed {

@@ -148,6 +148,14 @@ export class MailHub {
     this._lastWakeTick = Date.now()
     this._lastWakeRunAt = 0
     this.chatContexts = new Map() // sessionId -> { version, accountId, folderRole, folderId, threadId, messageId, query, excerpts, updatedAt }
+    this.focusSeq = 0
+    this.focusThreadId = ''
+    this.focusAt = 0
+    this._flagSeq = 0
+    this._pendingLocalFlags = new Map() // `${accountId}::${folderId}::${uid}` -> { isRead?, isStarred?, isReadSeq?, isStarredSeq? }
+    this._bgFlagQueue = new Map() // `${accountId}::${folderId}` -> { accountId, folderId, items: Map<uid, entry> }
+    this._bgFlagTimer = null
+    this._bgFlagFlushPromises = new Set()
     this.disposed = false
   }
 
@@ -224,6 +232,12 @@ export class MailHub {
       clearTimeout(this._bgSyncStartTimer)
       this._bgSyncStartTimer = null
     }
+    if (this._bgFlagTimer) {
+      clearTimeout(this._bgFlagTimer)
+      this._bgFlagTimer = null
+    }
+    this._bgFlagQueue.clear()
+    this._pendingLocalFlags.clear()
     this._maybeStartBackgroundWatchers()
   }
 
@@ -233,6 +247,12 @@ export class MailHub {
       clearTimeout(this._bgSyncStartTimer)
       this._bgSyncStartTimer = null
     }
+    if (this._bgFlagTimer) {
+      clearTimeout(this._bgFlagTimer)
+      this._bgFlagTimer = null
+    }
+    this._bgFlagQueue.clear()
+    this._pendingLocalFlags.clear()
     if (this._wakeTimer) {
       clearInterval(this._wakeTimer)
       this._wakeTimer = null
@@ -779,6 +799,7 @@ export class MailHub {
 
     let probe = null
     try {
+      this.credentials.invalidate?.(accountId)
       if (isOAuthAccount(account)) {
         await this.oauth.ensureAccessToken(account, { forceRefresh: false })
       }
@@ -1096,6 +1117,7 @@ export class MailHub {
       }
       this._updateKeepAlive(accountId, { state: 'syncing' }, { emit: false })
       this.emit('sync.started', { accountId, reason })
+      const newUnreadInbox = []
       try {
         const stats = await this.transport.syncAccount(account, {
           limitPerFolder: limitPerFolder || account.initialSyncLimit || 100,
@@ -1105,26 +1127,44 @@ export class MailHub {
           onFolderState: async (folderId, state) => this.store.updateFolderSyncState(folderId, state),
           onFlagUpdate: (folder, uid, { isRead, isStarred }) => {
             const row = this.store.db
-              .prepare('SELECT id FROM messages WHERE account_id = ? AND folder_id = ? AND uid = ?')
+              .prepare('SELECT id, is_read, is_starred FROM messages WHERE account_id = ? AND folder_id = ? AND uid = ?')
               .get(accountId, folder.id, uid)
-            if (row?.id) this.store.updateMessageFlags(row.id, { isRead, isStarred })
+            if (!row?.id) return
+            const pending = this._pendingLocalFlags.get(`${accountId}::${folder.id}::${uid}`)
+            const effectiveRead = pending?.isRead !== undefined ? pending.isRead : isRead
+            const effectiveStarred = pending?.isStarred !== undefined ? pending.isStarred : isStarred
+            if (Boolean(row.is_read) !== Boolean(effectiveRead) || Boolean(row.is_starred) !== Boolean(effectiveStarred)) {
+              this.store.updateMessageFlags(row.id, { isRead: effectiveRead, isStarred: effectiveStarred })
+            }
           },
           onMessage: async (folder, rawMsg) => {
             const parsed = await parseRawEmail(rawMsg.source)
             const flags = Array.isArray(rawMsg.flags) ? rawMsg.flags : []
-            await this.store.upsertMessage({
+            const isRead = flags.includes('\\Seen')
+            const saved = await this.store.upsertMessage({
               accountId,
               folderId: folder.id,
               folderRole: folder.role,
               uid: rawMsg.uid,
               parsed,
               rawSource: rawMsg.source,
-              isRead: flags.includes('\\Seen'),
+              isRead,
               isStarred: flags.includes('\\Flagged'),
               isDraft: flags.includes('\\Draft') || folder.role === 'drafts',
               flags,
               receivedAt: rawMsg.internalDate || Date.now(),
             })
+            if (saved.isNew && folder.role === 'inbox' && !isRead) {
+              newUnreadInbox.push({
+                messageId: saved.id,
+                threadId: saved.threadId,
+                subject: parsed.subject || '(无主题)',
+                fromName: parsed.from?.name || '',
+                fromAddress: parsed.from?.address || '',
+                snippet: parsed.snippet || '',
+                sentAt: Number(parsed.sentAt || rawMsg.internalDate || Date.now()),
+              })
+            }
           },
         })
 
@@ -1154,6 +1194,27 @@ export class MailHub {
         const enriched = await this.enrichAccount(this.store.getAccount(accountId))
         const counts = this.store.getUnifiedCounts()
         this.emit('sync.completed', { accountId, stats, account: enriched, counts })
+        // Only emit `mail.new` notifications on incremental syncs after initial backfill,
+        // so connecting a new mailbox with 100 historical emails never spams desktop alerts.
+        if (hadPriorSuccess && newUnreadInbox.length > 0) {
+          newUnreadInbox.sort((a, b) => (b.sentAt || 0) - (a.sentAt || 0))
+          const latest = newUnreadInbox[0]
+          this.emit('mail.new', {
+            accountId,
+            accountName: enriched?.name || account.name || '',
+            accountEmail: enriched?.email || account.email || '',
+            accountColor: enriched?.color || account.color || '#2563eb',
+            newCount: newUnreadInbox.length,
+            counts,
+            latest: {
+              ...latest,
+              accountId,
+              accountName: enriched?.name || account.name || '',
+              accountEmail: enriched?.email || account.email || '',
+              accountColor: enriched?.color || account.color || '#2563eb',
+            },
+          })
+        }
         return { ok: true, accountId, stats }
       } catch (err) {
         const classified = classifyImapError(err)
@@ -1234,7 +1295,16 @@ export class MailHub {
   /**
    * Direct local ingest helper (used by tests and EML import).
    */
-  async ingestRawMessage({ accountId, folderRole = 'inbox', folderPath = 'INBOX', uid = 0, rawSource, isRead = false, isStarred = false }) {
+  async ingestRawMessage({
+    accountId,
+    folderRole = 'inbox',
+    folderPath = 'INBOX',
+    uid = 0,
+    rawSource,
+    isRead = false,
+    isStarred = false,
+    notify = true,
+  }) {
     let folder = this.store.findFolderByRole(accountId, folderRole)
     if (!folder) {
       folder = this.store.upsertFolder(accountId, {
@@ -1255,8 +1325,63 @@ export class MailHub {
       isStarred,
       flags: [...(isRead ? ['\\Seen'] : []), ...(isStarred ? ['\\Flagged'] : [])],
     })
-    this.emit('messages.changed', { accountId, counts: this.store.getUnifiedCounts() })
+    const counts = this.store.getUnifiedCounts()
+    this.emit('messages.changed', { accountId, counts })
+    if (notify && res.isNew && folder.role === 'inbox' && !isRead) {
+      const account = this.store.getAccount(accountId)
+      this.emit('mail.new', {
+        accountId,
+        accountName: account?.name || '',
+        accountEmail: account?.email || '',
+        accountColor: account?.color || '#2563eb',
+        newCount: 1,
+        counts,
+        latest: {
+          messageId: res.id,
+          threadId: res.threadId,
+          accountId,
+          accountName: account?.name || '',
+          accountEmail: account?.email || '',
+          accountColor: account?.color || '#2563eb',
+          subject: parsed.subject || '(无主题)',
+          fromName: parsed.from?.name || '',
+          fromAddress: parsed.from?.address || '',
+          snippet: parsed.snippet || '',
+          sentAt: Number(parsed.sentAt || Date.now()),
+        },
+      })
+    }
     return res
+  }
+
+  // ────────────────────────── Desktop Badge & Focus Bridge ──────────────────────────
+
+  getBadgeSummary() {
+    const counts = this.store.getUnifiedCounts()
+    return {
+      inboxUnread: counts.inboxUnread,
+      unreadTotal: counts.unreadTotal,
+      latestUnread: this.store.getLatestUnreadInboxMessage(),
+      focusSeq: this.focusSeq,
+      focusThreadId: this.focusThreadId,
+      focusAt: this.focusAt,
+    }
+  }
+
+  requestFocus({ threadId = '' } = {}) {
+    this.focusSeq += 1
+    this.focusThreadId = String(threadId || '').trim()
+    this.focusAt = Date.now()
+    this.emit('mail.focus', {
+      focusSeq: this.focusSeq,
+      threadId: this.focusThreadId,
+      focusAt: this.focusAt,
+    })
+    return {
+      focusSeq: this.focusSeq,
+      threadId: this.focusThreadId,
+      focusAt: this.focusAt,
+    }
   }
 
   // ────────────────────────── Reading, Flags & Folders ──────────────────────────
@@ -1265,22 +1390,186 @@ export class MailHub {
     return this.store.listThreads(params)
   }
 
+  _recordPendingFlag(accountId, folderId, uid, { isRead, isStarred }) {
+    const key = `${accountId}::${folderId}::${uid}`
+    const seq = ++this._flagSeq
+    const entry = this._pendingLocalFlags.get(key) || {}
+    const tokens = {}
+    if (isRead !== undefined) {
+      entry.isRead = Boolean(isRead)
+      entry.isReadSeq = seq
+      tokens.isReadSeq = seq
+    }
+    if (isStarred !== undefined) {
+      entry.isStarred = Boolean(isStarred)
+      entry.isStarredSeq = seq
+      tokens.isStarredSeq = seq
+    }
+    this._pendingLocalFlags.set(key, entry)
+    return tokens
+  }
+
+  _clearPendingFlag(accountId, folderId, uid, { isReadSeq, isStarredSeq } = {}) {
+    const key = `${accountId}::${folderId}::${uid}`
+    const entry = this._pendingLocalFlags.get(key)
+    if (!entry) return
+    if (isReadSeq !== undefined && entry.isReadSeq === isReadSeq) {
+      delete entry.isRead
+      delete entry.isReadSeq
+    }
+    if (isStarredSeq !== undefined && entry.isStarredSeq === isStarredSeq) {
+      delete entry.isStarred
+      delete entry.isStarredSeq
+    }
+    if (entry.isRead === undefined && entry.isStarred === undefined) {
+      this._pendingLocalFlags.delete(key)
+    }
+  }
+
+  async _writeRemoteFlagBatch(account, folder, items = []) {
+    const warnings = []
+    if (!items.length) return warnings
+    try {
+      if (!this.disposed && account?.enabled && account.imap?.host && folder?.path) {
+        // Group items sharing identical flag mutations so they coalesce into a single IMAP STORE batch.
+        const groups = new Map()
+        for (const it of items) {
+          const gk = `${it.isRead === undefined ? '' : it.isRead ? '1' : '0'}|${it.isStarred === undefined ? '' : it.isStarred ? '1' : '0'}`
+          let grp = groups.get(gk)
+          if (!grp) {
+            grp = { isRead: it.isRead, isStarred: it.isStarred, items: [] }
+            groups.set(gk, grp)
+          }
+          grp.items.push(it)
+        }
+        for (const grp of groups.values()) {
+          if (this.disposed) break
+          const flags = {
+            ...(grp.isRead !== undefined ? { isRead: grp.isRead } : {}),
+            ...(grp.isStarred !== undefined ? { isStarred: grp.isStarred } : {}),
+          }
+          if (grp.items.length > 1 && typeof this.transport.setFlagsBatch === 'function') {
+            try {
+              await this.transport.setFlagsBatch(
+                account,
+                folder.path,
+                grp.items.map((it) => it.uid),
+                flags,
+              )
+            } catch (err) {
+              warnings.push(`远端批量状态写回失败 (${grp.items.length} 封): ${err?.message || err}`)
+            }
+          } else if (typeof this.transport.setFlags === 'function') {
+            for (const it of grp.items) {
+              if (this.disposed) break
+              try {
+                await this.transport.setFlags(account, folder.path, it.uid, flags)
+              } catch (err) {
+                warnings.push(`远端状态写回失败 (${it.subject}): ${err?.message || err}`)
+              }
+            }
+          }
+        }
+      }
+    } finally {
+      for (const it of items) {
+        this._clearPendingFlag(account?.id || it.accountId, folder?.id || it.folderId, it.uid, {
+          isReadSeq: it.isReadSeq,
+          isStarredSeq: it.isStarredSeq,
+        })
+      }
+    }
+    return warnings
+  }
+
+  _enqueueBackgroundFlagWriteback(accountId, folderId, item) {
+    if (this.disposed) {
+      this._clearPendingFlag(accountId, folderId, item.uid, item)
+      return
+    }
+    const key = `${accountId}::${folderId}`
+    let bucket = this._bgFlagQueue.get(key)
+    if (!bucket) {
+      bucket = { accountId, folderId, items: new Map() }
+      this._bgFlagQueue.set(key, bucket)
+    }
+    const prev = bucket.items.get(item.uid)
+    if (prev) {
+      bucket.items.set(item.uid, {
+        ...prev,
+        subject: item.subject || prev.subject,
+        ...(item.isRead !== undefined ? { isRead: item.isRead, isReadSeq: item.isReadSeq } : {}),
+        ...(item.isStarred !== undefined ? { isStarred: item.isStarred, isStarredSeq: item.isStarredSeq } : {}),
+      })
+    } else {
+      bucket.items.set(item.uid, { ...item, accountId, folderId })
+    }
+    if (!this._bgFlagTimer) {
+      this._bgFlagTimer = setTimeout(() => {
+        this._bgFlagTimer = null
+        void this.flushPendingFlagWritebacks().catch(() => {})
+      }, 120)
+      this._bgFlagTimer.unref?.()
+    }
+  }
+
+  async flushPendingFlagWritebacks() {
+    if (this._bgFlagTimer) {
+      clearTimeout(this._bgFlagTimer)
+      this._bgFlagTimer = null
+    }
+    const drained = [...this._bgFlagQueue.values()]
+    this._bgFlagQueue.clear()
+
+    if (drained.length > 0) {
+      const task = (async () => {
+        const warnings = []
+        for (const bucket of drained) {
+          const items = [...bucket.items.values()]
+          if (this.disposed) {
+            for (const it of items) {
+              this._clearPendingFlag(bucket.accountId, bucket.folderId, it.uid, it)
+            }
+            continue
+          }
+          const account = this.store.getAccount(bucket.accountId)
+          const folder = this.store.getFolder(bucket.folderId)
+          const w = await this._writeRemoteFlagBatch(account, folder, items)
+          warnings.push(...w)
+        }
+        return warnings
+      })()
+      this._bgFlagFlushPromises.add(task)
+      task.finally(() => this._bgFlagFlushPromises.delete(task))
+      await task
+    }
+
+    if (this._bgFlagFlushPromises.size > 0) {
+      await Promise.all([...this._bgFlagFlushPromises])
+    }
+  }
+
   async getThread(threadId, { allowRemoteImages = false, markRead = false } = {}) {
-    const thread = this.store.getThread(threadId, { includeBody: true })
+    const wantRemote = Boolean(allowRemoteImages)
+    const thread = this.store.getThread(threadId, { includeBody: true, includeRawHtml: wantRemote })
     if (!thread) return null
 
     for (const msg of thread.messages) {
-      if (msg.rawHtml) {
-        const inlineAtts = []
-        for (const att of msg.attachments || []) {
-          if (att.contentId) {
-            const content = await this.store.readAttachmentContent(att)
-            if (content) inlineAtts.push({ ...att, content })
-          }
-        }
+      const needsRender = wantRemote || !msg.htmlSafe
+      if (needsRender && msg.rawHtml) {
+        const hasCid = /cid:/i.test(msg.rawHtml)
+        const cidAtts = hasCid ? (msg.attachments || []).filter((att) => att.contentId) : []
+        const inlineAtts = (
+          await Promise.all(
+            cidAtts.map(async (att) => {
+              const content = await this.store.readAttachmentContent(att)
+              return content ? { ...att, content } : null
+            }),
+          )
+        ).filter(Boolean)
         const rendered = renderEmailHtmlForViewer(msg.rawHtml, {
           inlineAttachments: inlineAtts,
-          allowRemoteImages: Boolean(allowRemoteImages),
+          allowRemoteImages: wantRemote,
         })
         msg.htmlSafe = rendered.html
         msg.blockedRemoteImages = rendered.blockedRemoteImages
@@ -1292,9 +1581,11 @@ export class MailHub {
     if (markRead) {
       const unread = thread.messages.filter((m) => !m.isRead)
       if (unread.length) {
+        // Optimistic local mark-read + background remote IMAP writeback so opening a locally
+        // cached email never blocks on remote network RTT, IDLE yield, or active background sync.
         await this.setMessagesFlags(
           unread.map((m) => m.id),
-          { isRead: true },
+          { isRead: true, waitForRemote: false },
         )
         for (const m of unread) m.isRead = true
         thread.unreadCount = 0
@@ -1304,11 +1595,12 @@ export class MailHub {
     return thread
   }
 
-  async setMessagesFlags(messageIds = [], { isRead, isStarred, addLabel, removeLabel } = {}) {
+  async setMessagesFlags(messageIds = [], { isRead, isStarred, addLabel, removeLabel, waitForRemote = true } = {}) {
     const ids = Array.isArray(messageIds) ? messageIds : [messageIds]
     const updated = []
     const warnings = []
-    const remoteBatches = new Map() // `${accountId}::${folderId}` -> { account, folder, items: [{ uid, subject }] }
+    const remoteBatches = new Map() // `${accountId}::${folderId}` -> { account, folder, items: [...] }
+    let queuedRemoteCount = 0
 
     for (const id of ids) {
       const msg = this.store.getMessage(id, { includeBody: false })
@@ -1324,48 +1616,47 @@ export class MailHub {
       updated.push(next)
 
       if ((isRead !== undefined || isStarred !== undefined) && msg.uid > 0) {
-        const key = `${msg.accountId}::${msg.folderId}`
-        let batch = remoteBatches.get(key)
-        if (!batch) {
-          batch = {
-            account: this.store.getAccount(msg.accountId),
-            folder: this.store.getFolder(msg.folderId),
-            items: [],
-          }
-          remoteBatches.set(key, batch)
+        const tokens = this._recordPendingFlag(msg.accountId, msg.folderId, msg.uid, { isRead, isStarred })
+        const item = {
+          uid: msg.uid,
+          subject: msg.subject,
+          ...(isRead !== undefined ? { isRead: Boolean(isRead), isReadSeq: tokens.isReadSeq } : {}),
+          ...(isStarred !== undefined ? { isStarred: Boolean(isStarred), isStarredSeq: tokens.isStarredSeq } : {}),
         }
-        batch.items.push({ uid: msg.uid, subject: msg.subject })
+        if (waitForRemote === false) {
+          queuedRemoteCount += 1
+          this._enqueueBackgroundFlagWriteback(msg.accountId, msg.folderId, item)
+        } else {
+          const key = `${msg.accountId}::${msg.folderId}`
+          let batch = remoteBatches.get(key)
+          if (!batch) {
+            batch = {
+              account: this.store.getAccount(msg.accountId),
+              folder: this.store.getFolder(msg.folderId),
+              items: [],
+            }
+            remoteBatches.set(key, batch)
+          }
+          batch.items.push(item)
+        }
       }
     }
 
-    // Best-effort batched remote IMAP writeback over the account's single persistent session
-    for (const { account, folder, items } of remoteBatches.values()) {
-      if (!account?.enabled || !account.imap?.host || !folder?.path) continue
-      if (items.length > 1 && typeof this.transport.setFlagsBatch === 'function') {
-        try {
-          await this.transport.setFlagsBatch(
-            account,
-            folder.path,
-            items.map((it) => it.uid),
-            { isRead, isStarred },
-          )
-        } catch (err) {
-          warnings.push(`远端批量状态写回失败 (${items.length} 封): ${err?.message || err}`)
-        }
-      } else if (typeof this.transport.setFlags === 'function') {
-        for (const it of items) {
-          try {
-            await this.transport.setFlags(account, folder.path, it.uid, { isRead, isStarred })
-          } catch (err) {
-            warnings.push(`远端状态写回失败 (${it.subject}): ${err?.message || err}`)
-          }
-        }
+    if (waitForRemote !== false) {
+      // Best-effort batched remote IMAP writeback over the account's single persistent session
+      for (const { account, folder, items } of remoteBatches.values()) {
+        const w = await this._writeRemoteFlagBatch(account, folder, items)
+        warnings.push(...w)
       }
     }
 
     const counts = this.store.getUnifiedCounts()
-    this.emit('messages.changed', { counts })
-    return { updated: updated.length, warnings, counts }
+    this.emit('messages.changed', {
+      counts,
+      kind: 'flags',
+      messageIds: updated.map((m) => m.id),
+    })
+    return { updated: updated.length, warnings, counts, remotePending: waitForRemote === false && queuedRemoteCount > 0 }
   }
 
   async moveMessages(messageIds = [], { targetRole = 'archive', targetFolderId = '' } = {}) {
@@ -1669,7 +1960,7 @@ export class MailHub {
 
   async exportThreadToNote({ threadId, target = 'notes', group = '外部资料', title = '', summary = '', extraMarkdown = '' }) {
     if (!this.libraryRoot) throw new Error('未配置 Library 根目录，无法保存笔记')
-    const thread = this.store.getThread(threadId, { includeBody: true })
+    const thread = this.store.getThread(threadId, { includeBody: true, includeRawHtml: false })
     if (!thread) throw new Error('邮件对话不存在')
 
     const baseFolder = target === 'journal' ? '具身学习日志' : '普通笔记'
@@ -1812,7 +2103,7 @@ export class MailHub {
     ]
 
     if (effectiveThreadId) {
-      const thread = this.store.getThread(effectiveThreadId, { includeBody: true })
+      const thread = this.store.getThread(effectiveThreadId, { includeBody: true, includeRawHtml: false })
       if (thread) {
         const summaryMsgs = thread.messages.slice(-4).map((m) => ({
           messageId: m.id,
@@ -1922,7 +2213,7 @@ export class MailHub {
     if (action === 'read_thread') {
       const targetThreadId = args.threadId || snap?.threadId
       if (!targetThreadId) throw new Error('请提供 threadId，或先在邮件工作台打开一封邮件')
-      const thread = this.store.getThread(targetThreadId, { includeBody: true })
+      const thread = this.store.getThread(targetThreadId, { includeBody: true, includeRawHtml: false })
       if (!thread) throw new Error(`未找到对话 ${targetThreadId}`)
       const offset = Math.max(0, Number(args.offset) || 0)
       const joined = thread.messages

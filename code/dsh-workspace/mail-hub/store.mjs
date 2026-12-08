@@ -39,6 +39,24 @@ function parseJson(str, fallback) {
   }
 }
 
+const MESSAGE_META_COLUMNS = `
+  id, account_id, folder_id, folder_role, uid,
+  message_id, thread_id, in_reply_to, references_json,
+  subject, subject_norm, from_name, from_address,
+  to_json, cc_json, bcc_json, reply_to_json,
+  sent_at, received_at, snippet,
+  blocked_remote_images, eml_path, size_bytes,
+  is_read, is_starred, is_draft,
+  has_attachments, attachment_names, labels_json, flags_json,
+  created_at, updated_at
+`
+
+const MESSAGE_BODY_NO_RAW_COLUMNS = `
+  ${MESSAGE_META_COLUMNS},
+  plain_text, clean_markdown, html_safe,
+  CASE WHEN html_safe = '' THEN raw_html ELSE '' END AS raw_html
+`
+
 export class MailStore {
   /**
    * @param {{ dataDir: string }} options
@@ -483,8 +501,8 @@ export class MailStore {
     const row = this.db
       .prepare(
         `SELECT f.*,
-          (SELECT COUNT(*) FROM messages m WHERE m.folder_id = f.id) AS total_count,
-          (SELECT COUNT(*) FROM messages m WHERE m.folder_id = f.id AND m.is_read = 0) AS unread_count
+          (SELECT COUNT(*) FROM messages m WHERE m.account_id = f.account_id AND m.folder_id = f.id) AS total_count,
+          (SELECT COUNT(*) FROM messages m WHERE m.account_id = f.account_id AND m.folder_id = f.id AND m.is_read = 0) AS unread_count
          FROM folders f WHERE f.id = ?`,
       )
       .get(folderId)
@@ -501,18 +519,36 @@ export class MailStore {
   listFolders(accountId = null) {
     const sql = accountId
       ? `SELECT f.*,
-          (SELECT COUNT(*) FROM messages m WHERE m.folder_id = f.id) AS total_count,
-          (SELECT COUNT(*) FROM messages m WHERE m.folder_id = f.id AND m.is_read = 0) AS unread_count
-         FROM folders f WHERE f.account_id = ? ORDER BY
+          COALESCE(mc.total_count, 0) AS total_count,
+          COALESCE(mc.unread_count, 0) AS unread_count
+         FROM folders f
+         LEFT JOIN (
+           SELECT folder_id,
+             COUNT(*) AS total_count,
+             SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unread_count
+           FROM messages
+           WHERE account_id = ?
+           GROUP BY folder_id
+         ) mc ON mc.folder_id = f.id
+         WHERE f.account_id = ?
+         ORDER BY
           CASE f.role WHEN 'inbox' THEN 1 WHEN 'starred' THEN 2 WHEN 'drafts' THEN 3 WHEN 'sent' THEN 4 WHEN 'archive' THEN 5 WHEN 'junk' THEN 6 WHEN 'trash' THEN 7 ELSE 20 END,
           f.name ASC`
       : `SELECT f.*,
-          (SELECT COUNT(*) FROM messages m WHERE m.folder_id = f.id) AS total_count,
-          (SELECT COUNT(*) FROM messages m WHERE m.folder_id = f.id AND m.is_read = 0) AS unread_count
-         FROM folders f ORDER BY f.account_id,
+          COALESCE(mc.total_count, 0) AS total_count,
+          COALESCE(mc.unread_count, 0) AS unread_count
+         FROM folders f
+         LEFT JOIN (
+           SELECT account_id, folder_id,
+             COUNT(*) AS total_count,
+             SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unread_count
+           FROM messages
+           GROUP BY account_id, folder_id
+         ) mc ON mc.account_id = f.account_id AND mc.folder_id = f.id
+         ORDER BY f.account_id,
           CASE f.role WHEN 'inbox' THEN 1 WHEN 'starred' THEN 2 WHEN 'drafts' THEN 3 WHEN 'sent' THEN 4 WHEN 'archive' THEN 5 WHEN 'junk' THEN 6 WHEN 'trash' THEN 7 ELSE 20 END,
           f.name ASC`
-    const rows = accountId ? this.db.prepare(sql).all(accountId) : this.db.prepare(sql).all()
+    const rows = accountId ? this.db.prepare(sql).all(accountId, accountId) : this.db.prepare(sql).all()
     return rows.map((r) => this._mapFolder(r))
   }
 
@@ -526,38 +562,64 @@ export class MailStore {
   }
 
   getUnifiedCounts() {
-    const inboxRow = this.db
+    const msgRow = this.db
       .prepare(
-        `SELECT COUNT(*) AS total, SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unread
-         FROM messages WHERE folder_role = 'inbox'`,
+        `SELECT
+          SUM(CASE WHEN folder_role = 'inbox' THEN 1 ELSE 0 END) AS inbox_total,
+          SUM(CASE WHEN folder_role = 'inbox' AND is_read = 0 THEN 1 ELSE 0 END) AS inbox_unread,
+          SUM(CASE WHEN is_read = 0 AND folder_role NOT IN ('trash', 'junk') THEN 1 ELSE 0 END) AS unread_total,
+          SUM(CASE WHEN is_starred = 1 AND folder_role != 'trash' THEN 1 ELSE 0 END) AS starred_total,
+          SUM(CASE WHEN folder_role = 'sent' THEN 1 ELSE 0 END) AS sent_total,
+          SUM(CASE WHEN folder_role = 'archive' THEN 1 ELSE 0 END) AS archive_total,
+          SUM(CASE WHEN folder_role = 'trash' THEN 1 ELSE 0 END) AS trash_total,
+          SUM(CASE WHEN folder_role = 'junk' THEN 1 ELSE 0 END) AS junk_total,
+          SUM(CASE WHEN folder_role NOT IN ('trash', 'junk') THEN 1 ELSE 0 END) AS all_total
+         FROM messages`,
       )
-      .get()
-    const unreadRow = this.db
-      .prepare(`SELECT COUNT(*) AS count FROM messages WHERE is_read = 0 AND folder_role NOT IN ('trash', 'junk')`)
-      .get()
-    const starredRow = this.db
-      .prepare(`SELECT COUNT(*) AS count FROM messages WHERE is_starred = 1 AND folder_role != 'trash'`)
-      .get()
-    const sentRow = this.db.prepare(`SELECT COUNT(*) AS count FROM messages WHERE folder_role = 'sent'`).get()
-    const archiveRow = this.db.prepare(`SELECT COUNT(*) AS count FROM messages WHERE folder_role = 'archive'`).get()
-    const trashRow = this.db.prepare(`SELECT COUNT(*) AS count FROM messages WHERE folder_role = 'trash'`).get()
-    const junkRow = this.db.prepare(`SELECT COUNT(*) AS count FROM messages WHERE folder_role = 'junk'`).get()
-    const allRow = this.db
-      .prepare(`SELECT COUNT(*) AS count FROM messages WHERE folder_role NOT IN ('trash', 'junk')`)
       .get()
     const draftsRow = this.db.prepare(`SELECT COUNT(*) AS count FROM drafts WHERE status = 'draft'`).get()
 
     return {
-      inboxTotal: Number(inboxRow?.total || 0),
-      inboxUnread: Number(inboxRow?.unread || 0),
-      unreadTotal: Number(unreadRow?.count || 0),
-      starredTotal: Number(starredRow?.count || 0),
-      sentTotal: Number(sentRow?.count || 0),
-      archiveTotal: Number(archiveRow?.count || 0),
-      trashTotal: Number(trashRow?.count || 0),
-      junkTotal: Number(junkRow?.count || 0),
-      allTotal: Number(allRow?.count || 0),
+      inboxTotal: Number(msgRow?.inbox_total || 0),
+      inboxUnread: Number(msgRow?.inbox_unread || 0),
+      unreadTotal: Number(msgRow?.unread_total || 0),
+      starredTotal: Number(msgRow?.starred_total || 0),
+      sentTotal: Number(msgRow?.sent_total || 0),
+      archiveTotal: Number(msgRow?.archive_total || 0),
+      trashTotal: Number(msgRow?.trash_total || 0),
+      junkTotal: Number(msgRow?.junk_total || 0),
+      allTotal: Number(msgRow?.all_total || 0),
       draftsTotal: Number(draftsRow?.count || 0),
+    }
+  }
+
+  getLatestUnreadInboxMessage() {
+    const row = this.db
+      .prepare(
+        `SELECT
+          m.id, m.account_id, m.thread_id, m.subject, m.from_name, m.from_address,
+          m.snippet, m.sent_at,
+          a.name AS account_name, a.email AS account_email, a.color AS account_color
+         FROM messages m
+         LEFT JOIN accounts a ON a.id = m.account_id
+         WHERE m.folder_role = 'inbox' AND m.is_read = 0
+         ORDER BY m.sent_at DESC, m.created_at DESC
+         LIMIT 1`,
+      )
+      .get()
+    if (!row) return null
+    return {
+      messageId: row.id,
+      threadId: row.thread_id,
+      accountId: row.account_id,
+      accountName: row.account_name || '',
+      accountEmail: row.account_email || '',
+      accountColor: row.account_color || '#2563eb',
+      subject: row.subject || '(无主题)',
+      fromName: row.from_name || '',
+      fromAddress: row.from_address || '',
+      snippet: row.snippet || '',
+      sentAt: Number(row.sent_at || 0),
     }
   }
 
@@ -842,7 +904,7 @@ export class MailStore {
     }
     vals.push(messageId)
     this.db.prepare(`UPDATE messages SET ${sets.join(', ')} WHERE id = ?`).run(...vals)
-    return this.getMessage(messageId)
+    return this.getMessage(messageId, { includeBody: false })
   }
 
   moveMessageFolder(messageId, targetFolderId, targetRole, newUid = null) {
@@ -856,7 +918,7 @@ export class MailStore {
         .prepare('UPDATE messages SET folder_id = ?, folder_role = ?, updated_at = ? WHERE id = ?')
         .run(targetFolderId, targetRole, now, messageId)
     }
-    return this.getMessage(messageId)
+    return this.getMessage(messageId, { includeBody: false })
   }
 
   deleteMessageLocal(messageId) {
@@ -903,8 +965,13 @@ export class MailStore {
     return base
   }
 
-  getMessage(messageId, { includeBody = true } = {}) {
-    const row = this.db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId)
+  getMessage(messageId, { includeBody = true, includeRawHtml = true } = {}) {
+    const cols = !includeBody
+      ? MESSAGE_META_COLUMNS
+      : includeRawHtml
+        ? '*'
+        : MESSAGE_BODY_NO_RAW_COLUMNS
+    const row = this.db.prepare(`SELECT ${cols} FROM messages WHERE id = ?`).get(messageId)
     if (!row) return null
     const msg = this._mapMessage(row, { includeBody })
     msg.attachments = this.listAttachments(messageId)
@@ -1081,7 +1148,8 @@ export class MailStore {
 
     const accountsById = new Map(this.listAccounts().map((a) => [a.id, a]))
     const getLatestMsg = this.db.prepare(
-      `SELECT * FROM messages WHERE thread_id = ? ORDER BY sent_at DESC, created_at DESC LIMIT 1`,
+      `SELECT id, account_id, folder_id, folder_role, subject, snippet, from_name, from_address, labels_json
+       FROM messages WHERE thread_id = ? ORDER BY sent_at DESC, created_at DESC LIMIT 1`,
     )
     const getParticipants = this.db.prepare(
       `SELECT from_name, from_address FROM messages WHERE thread_id = ? ORDER BY sent_at ASC`,
@@ -1129,15 +1197,48 @@ export class MailStore {
     }
   }
 
-  getThread(threadId, { includeBody = true } = {}) {
+  getThread(threadId, { includeBody = true, includeRawHtml = true } = {}) {
+    const cols = !includeBody
+      ? MESSAGE_META_COLUMNS
+      : includeRawHtml
+        ? '*'
+        : MESSAGE_BODY_NO_RAW_COLUMNS
     const rows = this.db
-      .prepare('SELECT * FROM messages WHERE thread_id = ? ORDER BY sent_at ASC, created_at ASC')
+      .prepare(`SELECT ${cols} FROM messages WHERE thread_id = ? ORDER BY sent_at ASC, created_at ASC`)
       .all(threadId)
     if (!rows.length) return null
     const account = this.getAccount(rows[0].account_id)
+    const attByMsg = new Map()
+    if (rows.length === 1) {
+      attByMsg.set(rows[0].id, this.listAttachments(rows[0].id))
+    } else {
+      const placeholders = rows.map(() => '?').join(', ')
+      const attRows = this.db
+        .prepare(`SELECT * FROM attachments WHERE message_pk IN (${placeholders}) ORDER BY message_pk ASC, ordinal ASC`)
+        .all(...rows.map((r) => r.id))
+      for (const r of attRows) {
+        let list = attByMsg.get(r.message_pk)
+        if (!list) {
+          list = []
+          attByMsg.set(r.message_pk, list)
+        }
+        list.push({
+          id: r.id,
+          messageId: r.message_pk,
+          accountId: r.account_id,
+          ordinal: r.ordinal,
+          filename: r.filename,
+          mimeType: r.mime_type,
+          sizeBytes: r.size_bytes,
+          contentId: r.content_id,
+          isInline: Boolean(r.is_inline),
+          storagePath: r.storage_path,
+        })
+      }
+    }
     const messages = rows.map((r) => {
       const m = this._mapMessage(r, { includeBody })
-      m.attachments = this.listAttachments(r.id)
+      m.attachments = attByMsg.get(r.id) || []
       return m
     })
     return {

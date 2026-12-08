@@ -77,6 +77,10 @@ await writeFile(
           config: { defaultCwd: worktreeRoot },
         },
         {
+          id: 'unified-agent-dsh',
+          name: join(pluginDir, 'agent-plugins/dsh/index.mjs'),
+        },
+        {
           id: 'library-mail-hub',
           name: join(pluginDir, 'mail-hub/index.mjs'),
           config: {
@@ -327,25 +331,41 @@ try {
   await page.locator('.mail-thread-item', { hasText: 'ICLR 2027' }).waitFor({ state: 'visible' })
   await page.locator('.mail-thread-item', { hasText: '电子发票' }).waitFor({ state: 'visible' })
 
-  // 6. Open threaded university email & verify sandboxed HTML iframe + remote image blocker + attachment + native Agent Chat pane
-  await page.locator('.mail-thread-item', { hasText: 'ICRA 2027' }).click()
+  // 6. Open threaded university email & verify sandboxed HTML iframe + remote image blocker + attachment + AgentChatWindow launcher
+  const icraItem = page.locator('.mail-thread-item', { hasText: 'ICRA 2027' })
+  await icraItem.click()
   await page.locator('.mail-thread-subject', { hasText: 'ICRA 2027' }).waitFor({ state: 'visible' })
   await page.locator('.mail-count-pill', { hasText: '2 封往来' }).waitFor({ state: 'visible' })
   const iframe = page.locator('iframe.mail-sandbox-frame').first()
   await iframe.waitFor({ state: 'visible' })
   assert.equal(await iframe.getAttribute('sandbox'), 'allow-popups allow-popups-to-escape-sandbox')
   await page.locator('.mail-remote-img-banner', { hasText: '已拦截 1 张外部图片' }).waitFor({ state: 'visible' })
-  await page.locator('[data-mail-chat-pane]').waitFor({ state: 'visible' })
+  await page.locator('[data-acw-launcher][data-acw-workspace="mail"]').waitFor({ state: 'visible' })
   // Confirm zero XSS execution on window
   assert.equal(await page.evaluate(() => Boolean(window.__MAIL_XSS__)), false)
 
-  // Wait briefly for DSH native chat pane to mount its composer
-  await page.waitForTimeout(900)
+  // 6b. Rapidly click across unread threads -> optimistic read state + zero stale overwrite + instant cached reopen
+  const iclrItem = page.locator('.mail-thread-item', { hasText: 'ICLR 2027' })
+  const invoiceItem = page.locator('.mail-thread-item', { hasText: '电子发票' })
+  await iclrItem.click()
+  await invoiceItem.click()
+  await page.locator('.mail-thread-subject', { hasText: '电子发票' }).waitFor({ state: 'visible', timeout: 4000 })
+  await page.waitForTimeout(250)
+  assert.ok(
+    (await page.locator('.mail-thread-subject').textContent()).includes('电子发票'),
+    'rapidly switching threads must stay on the latest clicked thread without stale overwrite',
+  )
+  // Re-open previously cached ICRA thread
+  await icraItem.click()
+  await page.locator('.mail-thread-subject', { hasText: 'ICRA 2027' }).waitFor({ state: 'visible', timeout: 4000 })
+  await page.locator('.mail-remote-img-banner', { hasText: '已拦截 1 张外部图片' }).waitFor({ state: 'visible' })
+
   if (shotsDir) await page.screenshot({ path: join(shotsDir, '03-mail-unified-reader-and-chat.png') })
 
-  // 7. Test Pinning Excerpt to Agent Chat + Cross-account CJK search
+  // 7. Test Pinning Excerpt to Agent Chat (opens unified AgentChatWindow) + Cross-account CJK search
   await page.locator('button', { hasText: '引用全文到 AI' }).first().click()
-  await page.locator('.mail-chat-excerpts', { hasText: '已引用 1 段邮件内容' }).waitFor({ state: 'visible' })
+  await page.locator('[data-acw-window][data-acw-workspace="mail"]').waitFor({ state: 'visible', timeout: 6000 })
+  await page.locator('.acw-excerpts-bar', { hasText: '已引用 1 段' }).waitFor({ state: 'visible', timeout: 6000 })
 
   const searchBox = page.locator('.mail-search-box input')
   await searchBox.fill('电子发票')

@@ -17,6 +17,7 @@ export const DEFAULT_CLIPPER_CONFIG = Object.freeze({
   followDshLifecycle: true,
   autoStartWorkspace: false,
   autoLaunchOnWorkspaceStart: true,
+  mailNotificationsEnabled: true,
   doubleTapThresholdMs: 420,
 })
 
@@ -25,6 +26,7 @@ const ALLOWED_ACTIONS = new Set([
   'closePanel',
   'openAccessibilitySettings',
   'openAudioSettings',
+  'testMailNotice',
 ])
 
 async function pathExists(p) {
@@ -77,6 +79,9 @@ export function sanitizeClipperPatch(raw = {}) {
   }
   if (typeof src.autoLaunchOnWorkspaceStart === 'boolean') {
     out.autoLaunchOnWorkspaceStart = src.autoLaunchOnWorkspaceStart
+  }
+  if (typeof src.mailNotificationsEnabled === 'boolean') {
+    out.mailNotificationsEnabled = src.mailNotificationsEnabled
   }
   return out
 }
@@ -155,6 +160,8 @@ export class DesktopAssistantController {
       autoStartWorkspace: typeof raw.autoStartWorkspace === 'boolean' ? raw.autoStartWorkspace : false,
       autoLaunchOnWorkspaceStart:
         typeof raw.autoLaunchOnWorkspaceStart === 'boolean' ? raw.autoLaunchOnWorkspaceStart : true,
+      mailNotificationsEnabled:
+        typeof raw.mailNotificationsEnabled === 'boolean' ? raw.mailNotificationsEnabled : true,
       doubleTapThresholdMs: Number(raw.doubleTapThresholdMs) > 0 ? Number(raw.doubleTapThresholdMs) : 420,
     }
   }
@@ -277,6 +284,10 @@ export class DesktopAssistantController {
         bridge.supportsLiveControl && typeof live?.autoLaunchOnWorkspaceStart === 'boolean'
           ? live.autoLaunchOnWorkspaceStart
           : saved.autoLaunchOnWorkspaceStart,
+      mailNotificationsEnabled:
+        bridge.supportsLiveControl && typeof live?.mailNotificationsEnabled === 'boolean'
+          ? live.mailNotificationsEnabled
+          : saved.mailNotificationsEnabled,
     }
 
     return {

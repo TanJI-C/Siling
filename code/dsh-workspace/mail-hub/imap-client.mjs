@@ -1014,7 +1014,7 @@ export class ImapSmtpTransport {
   }
 
   async _resolveAuth(account, { forceRefreshOAuth = false } = {}) {
-    const secrets = await this.credentials.get(account.id)
+    const secrets = await this.credentials.get(account.id, { bypassCache: forceRefreshOAuth })
     let accessToken = ''
     if (isOAuthAccount(account)) {
       accessToken = await this.oauth.ensureAccessToken(account, { forceRefresh: forceRefreshOAuth })
@@ -1277,12 +1277,43 @@ export class ImapSmtpTransport {
     await session.runWithRetry(
       'setFlags',
       async (client) => {
-        const lock = await client.getMailboxLock(folderPath)
+        const lock = await withTimeout(
+          client.getMailboxLock(folderPath),
+          this.opTimeoutMs,
+          'KEEPALIVE_TIMEOUT',
+          `Selecting ${folderPath} for setFlags timed out`,
+        )
         try {
-          if (isRead === true) await client.messageFlagsAdd(uidRange, ['\\Seen'], { uid: true })
-          else if (isRead === false) await client.messageFlagsRemove(uidRange, ['\\Seen'], { uid: true })
-          if (isStarred === true) await client.messageFlagsAdd(uidRange, ['\\Flagged'], { uid: true })
-          else if (isStarred === false) await client.messageFlagsRemove(uidRange, ['\\Flagged'], { uid: true })
+          if (isRead === true) {
+            await withTimeout(
+              client.messageFlagsAdd(uidRange, ['\\Seen'], { uid: true }),
+              this.opTimeoutMs,
+              'KEEPALIVE_TIMEOUT',
+              'IMAP messageFlagsAdd(\\Seen) timed out',
+            )
+          } else if (isRead === false) {
+            await withTimeout(
+              client.messageFlagsRemove(uidRange, ['\\Seen'], { uid: true }),
+              this.opTimeoutMs,
+              'KEEPALIVE_TIMEOUT',
+              'IMAP messageFlagsRemove(\\Seen) timed out',
+            )
+          }
+          if (isStarred === true) {
+            await withTimeout(
+              client.messageFlagsAdd(uidRange, ['\\Flagged'], { uid: true }),
+              this.opTimeoutMs,
+              'KEEPALIVE_TIMEOUT',
+              'IMAP messageFlagsAdd(\\Flagged) timed out',
+            )
+          } else if (isStarred === false) {
+            await withTimeout(
+              client.messageFlagsRemove(uidRange, ['\\Flagged'], { uid: true }),
+              this.opTimeoutMs,
+              'KEEPALIVE_TIMEOUT',
+              'IMAP messageFlagsRemove(\\Flagged) timed out',
+            )
+          }
         } finally {
           try {
             lock.release()
@@ -1304,9 +1335,19 @@ export class ImapSmtpTransport {
     return await session.runWithRetry(
       'moveMessage',
       async (client) => {
-        const lock = await client.getMailboxLock(sourceFolderPath)
+        const lock = await withTimeout(
+          client.getMailboxLock(sourceFolderPath),
+          this.opTimeoutMs,
+          'KEEPALIVE_TIMEOUT',
+          `Selecting ${sourceFolderPath} for moveMessage timed out`,
+        )
         try {
-          const res = await client.messageMove(String(uid), targetFolderPath, { uid: true })
+          const res = await withTimeout(
+            client.messageMove(String(uid), targetFolderPath, { uid: true }),
+            this.opTimeoutMs,
+            'KEEPALIVE_TIMEOUT',
+            'IMAP messageMove timed out',
+          )
           const newUid = res?.uidMap ? [...res.uidMap.values()][0] ?? null : null
           return { moved: true, newUid }
         } finally {
@@ -1369,7 +1410,12 @@ export class ImapSmtpTransport {
         await session.runWithRetry(
           'appendSent',
           async (client) => {
-            await client.append(sentFolderPath, raw, ['\\Seen'])
+            await withTimeout(
+              client.append(sentFolderPath, raw, ['\\Seen']),
+              this.opTimeoutMs,
+              'KEEPALIVE_TIMEOUT',
+              'IMAP append to Sent folder timed out',
+            )
           },
           { maxAttempts: 2 },
         )

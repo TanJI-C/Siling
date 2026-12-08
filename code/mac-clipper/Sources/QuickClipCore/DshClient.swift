@@ -32,6 +32,28 @@ public struct ClipRemoteConfig: Codable, Equatable, Sendable {
     public let preserveSourceMeta: Bool
 }
 
+public struct MailBadgeMessage: Codable, Equatable, Sendable {
+    public let messageId: String
+    public let threadId: String
+    public let accountId: String
+    public let accountName: String
+    public let accountEmail: String
+    public let accountColor: String
+    public let subject: String
+    public let fromName: String
+    public let fromAddress: String
+    public let snippet: String
+    public let sentAt: Int64
+}
+
+public struct MailBadgeSummary: Codable, Equatable, Sendable {
+    public let inboxUnread: Int
+    public let unreadTotal: Int
+    public let latestUnread: MailBadgeMessage?
+    public let focusSeq: Int
+    public let focusThreadId: String
+}
+
 public enum DshClientError: LocalizedError {
     case workspaceOffline
     case authFailed(String)
@@ -206,6 +228,10 @@ public final class DshClient: @unchecked Sendable {
         try await postJsonRaw(path: "api/library.meeting", body: body, retryAuth: retryAuth)
     }
 
+    private func postMailRaw(body: [String: Any], retryAuth: Bool = true) async throws -> [String: Any] {
+        try await postJsonRaw(path: "api/mail.rpc", body: body, retryAuth: retryAuth)
+    }
+
     public func addClip(_ payload: CapturedClipPayload) async throws -> ClipAddResponse {
         let body: [String: Any] = [
             "session": "native-clipper",
@@ -244,6 +270,23 @@ public final class DshClient: @unchecked Sendable {
             "session": "native-clipper",
             "op": "focus",
         ])
+    }
+
+    /// Lightweight unread count + latest unread inbox metadata for syncing the desktop dock badge.
+    public func fetchMailBadge() async throws -> MailBadgeSummary {
+        let parsed = try await postMailRaw(body: ["op": "badge"])
+        let encoded = try JSONSerialization.data(withJSONObject: parsed)
+        return try JSONDecoder().decode(MailBadgeSummary.self, from: encoded)
+    }
+
+    /// Signals any open Web Workspace tab to switch immediately to the Mail workspace (and optionally open a thread).
+    public func notifyFocusMailTab(threadId: String = "") async {
+        var payload: [String: Any] = ["op": "focus"]
+        let trimmed = threadId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            payload["threadId"] = trimmed
+        }
+        _ = try? await postMailRaw(body: payload)
     }
 
     public func startNativeMeeting(mode: String) async throws -> NativeMeetingStartResponse {

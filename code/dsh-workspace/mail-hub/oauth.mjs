@@ -191,7 +191,7 @@ export class OAuthManager {
    * invalidating rotating refresh tokens.
    */
   async ensureAccessToken(account, { forceRefresh = false, minTtlMs = 300_000 } = {}) {
-    const secrets = await this.credentials.get(account.id)
+    const secrets = await this.credentials.get(account.id, { bypassCache: forceRefresh })
     const now = Date.now()
     const safeBuffer = Math.max(60_000, Number(minTtlMs) || 300_000)
     if (!forceRefresh && secrets.oauthAccessToken && Number(secrets.oauthExpiresAt || 0) > now + safeBuffer) {
