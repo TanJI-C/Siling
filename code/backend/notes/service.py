@@ -7,40 +7,20 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
-import tempfile
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from backend.core import atomic_write_text, json_dumps, utc_now
+from backend.db_schema import NOTES_SCHEMA, ensure_schema
 from backend.evolution.store import SQLiteStore
 
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS research_notes (
-    note_id TEXT PRIMARY KEY,
-    revision INTEGER NOT NULL,
-    source_key TEXT UNIQUE,
-    payload_json TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS research_note_revisions (
-    note_id TEXT NOT NULL REFERENCES research_notes(note_id),
-    revision INTEGER NOT NULL,
-    payload_json TEXT NOT NULL,
-    reason TEXT NOT NULL,
-    PRIMARY KEY (note_id, revision)
-);
-CREATE TABLE IF NOT EXISTS research_note_requests (
-    request_id TEXT PRIMARY KEY,
-    input_hash TEXT NOT NULL,
-    note_id TEXT NOT NULL REFERENCES research_notes(note_id),
-    revision INTEGER NOT NULL
-);
-"""
+SCHEMA = NOTES_SCHEMA
 
 TYPES = ("idea", "discussion", "knowledge", "paper", "synthesis")
 STATES = ("inbox", "draft", "organized", "archived")
@@ -63,8 +43,7 @@ class NoteError(ValueError):
         self.code = code
 
 
-def _json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+_json = json_dumps
 
 
 def _hash(value: Any) -> str:
@@ -72,7 +51,7 @@ def _hash(value: Any) -> str:
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    return utc_now(timespec="microseconds")
 
 
 def _id(value: str) -> str:
@@ -91,19 +70,7 @@ def _strings(value: Any, field: str) -> list[str]:
     return list(dict.fromkeys(x.strip() for x in value))
 
 
-def _atomic_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as stream:
-            temporary = Path(stream.name)
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        if temporary and temporary.exists():
-            temporary.unlink()
+_atomic_text = atomic_write_text
 
 
 def _label(text: str) -> str:
@@ -123,7 +90,7 @@ class NotesService:
         self.library_root = Path(__file__).resolve().parents[3]
         self.notes_dir = Path(notes_dir).expanduser().resolve()
         self.views = self.notes_dir / "views"
-        self.connection.executescript(SCHEMA)
+        ensure_schema(self.connection, NOTES_SCHEMA, commit=False)
 
     @contextmanager
     def _transaction(self):

@@ -18,6 +18,8 @@ import urllib.request
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
+from backend.core import env_float, env_int
+
 
 class EmbeddingProvider(Protocol):
     """Minimal provider contract used by :class:`LibrarySearchService`."""
@@ -140,19 +142,6 @@ class OpenAICompatibleEmbeddingProvider:
     @classmethod
     def from_environment(cls) -> "OpenAICompatibleEmbeddingProvider":
         """Build a client without validating credentials or contacting the API."""
-
-        def env_float(name: str, default: float) -> float:
-            try:
-                return float(os.getenv(name, str(default)))
-            except ValueError:
-                return default
-
-        def env_int(name: str, default: int) -> int:
-            try:
-                return int(os.getenv(name, str(default)))
-            except ValueError:
-                return default
-
         return cls(
             api_key=os.getenv("SILING_EMBEDDING_API_KEY"),
             model=os.getenv("SILING_EMBEDDING_MODEL"),

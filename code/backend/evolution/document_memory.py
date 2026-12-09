@@ -4,11 +4,11 @@ import copy
 import json
 import os
 import re
-import tempfile
 import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
+
+from backend.core import atomic_write_text, json_dumps, utc_now
 
 
 SCHEMA_VERSION = 1
@@ -27,12 +27,8 @@ class DocumentMemoryConflict(DocumentMemoryError):
     """Raised when the file changed while an atomic update was being prepared."""
 
 
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
 def _json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True)
+    return json_dumps(value, indent=2)
 
 
 def _default_document() -> dict[str, Any]:
@@ -94,7 +90,7 @@ class DocumentMemory:
         incoming = self._normalize(document)
         merged = self._merge_documents(current, incoming)
         merged["version"] = SCHEMA_VERSION
-        merged["updated_at"] = _utc_now()
+        merged["updated_at"] = utc_now()
         rendered = self._render(merged)
         self._atomic_write(rendered, original_text)
         return copy.deepcopy(merged)
@@ -107,7 +103,7 @@ class DocumentMemory:
         else:
             raise DocumentMemoryError("correction must be a mapping or string")
         record.setdefault("correction_id", uuid.uuid4().hex)
-        record.setdefault("created_at", _utc_now())
+        record.setdefault("created_at", utc_now())
         self.save({"correction_history": [record]})
         return record
 
@@ -272,23 +268,7 @@ class DocumentMemory:
         if current_text != expected_text:
             raise DocumentMemoryConflict("memory document changed while preparing the update")
 
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_path: str | None = None
         try:
-            descriptor, temporary_path = tempfile.mkstemp(
-                prefix=f".{self.path.name}.", suffix=".tmp", dir=str(self.path.parent)
-            )
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                handle.write(rendered)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary_path, self.path)
-            temporary_path = None
+            atomic_write_text(self.path, rendered, suffix=".tmp")
         except OSError as exc:
             raise DocumentMemoryError(f"cannot atomically write memory document: {exc}") from exc
-        finally:
-            if temporary_path is not None:
-                try:
-                    os.unlink(temporary_path)
-                except OSError:
-                    pass

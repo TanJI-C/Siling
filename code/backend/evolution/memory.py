@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 from typing import Any, Iterable, Protocol
 
+from backend.core import env_float, env_int, json_dumps
+
 from .adapters import MemoryMirror, build_mirrors_from_env
 from .llm import JsonLLMClient, OpenAICompatibleClient, PreferenceExtractor
 from .models import FeedbackEvent, MemoryProposal, PaperRecord
@@ -20,22 +22,6 @@ class ProposalExtractor(Protocol):
         profile_id: str = "default",
     ) -> tuple[list[MemoryProposal], str | None]:
         ...
-
-
-def _env_float(name: str, default: float, lower: float, upper: float) -> float:
-    try:
-        value = float(os.getenv(name, str(default)))
-    except ValueError:
-        return default
-    return max(lower, min(upper, value))
-
-
-def _env_int(name: str, default: int, lower: int, upper: int) -> int:
-    try:
-        value = int(os.getenv(name, str(default)))
-    except ValueError:
-        return default
-    return max(lower, min(upper, value))
 
 
 class MemoryService:
@@ -78,10 +64,10 @@ class MemoryService:
             profile_id=profile_id,
             extractor=extractor,
             mirrors=mirrors,
-            auto_accept_confidence=_env_float(
+            auto_accept_confidence=env_float(
                 "SILING_MEMORY_AUTO_ACCEPT_CONFIDENCE", 0.85, 0.0, 1.0
             ),
-            min_support=_env_int("SILING_MEMORY_MIN_SUPPORT", 2, 2, 20),
+            min_support=env_int("SILING_MEMORY_MIN_SUPPORT", 2, 2, 20),
             warnings=warnings,
         )
 
@@ -304,8 +290,6 @@ class MemoryService:
 
     @staticmethod
     def _claim_key(proposal: MemoryProposal) -> tuple[Any, ...]:
-        import json
-
         return (
             proposal.profile_id,
             "forget" if proposal.operation == "forget" else "claim",
@@ -313,7 +297,7 @@ class MemoryService:
             proposal.subject.casefold(),
             proposal.predicate.casefold(),
             proposal.scope,
-            json.dumps(proposal.value, ensure_ascii=False, sort_keys=True),
+            json_dumps(proposal.value),
         )
 
     def _mirror(self, memory: Any) -> list[str]:

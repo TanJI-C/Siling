@@ -6,8 +6,10 @@ from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
 
+from backend.core import json_dumps, parse_utc_timestamp, utc_now
+
 from .memory import MemoryService
-from .models import FeedbackEvent, MemoryItem, PaperRecord, Recommendation, utc_now
+from .models import FeedbackEvent, MemoryItem, PaperRecord, Recommendation
 from .store import SQLiteStore
 
 
@@ -32,7 +34,7 @@ EVENT_POLARITY = {
 def _parse_time(value: str | None) -> datetime:
     if not value:
         return datetime.now(timezone.utc)
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parse_utc_timestamp(value, strict=True)  # type: ignore[return-value]
 
 
 def _decay(weight: float, updated_at: str, now: datetime, half_life_days: float) -> float:
@@ -60,14 +62,12 @@ def extract_features(paper: PaperRecord) -> Counter[str]:
 
 def extract_memory_features(memory: MemoryItem) -> Counter[str]:
     """Map an accepted textual claim to conservative ranking features."""
-    import json
-
     if memory.memory_type not in {"preference", "project", "constraint"}:
         return Counter()
     if isinstance(memory.value, str):
         text = memory.value
     else:
-        text = json.dumps(memory.value, ensure_ascii=False, sort_keys=True)
+        text = json_dumps(memory.value)
     counter: Counter[str] = Counter()
     phrase = re.sub(r"\s+", "_", text.strip().lower())
     if phrase and len(phrase) <= 120:

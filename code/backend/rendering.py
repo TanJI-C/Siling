@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 import re
-import tempfile
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
+
+from backend.core import atomic_write_json, utc_now
 
 
 RENDER_SCHEMA = "research-library.render.v1"
@@ -74,28 +74,7 @@ class RenderDataStore:
         document.setdefault("metadata", dict(metadata or {}))
         if "data" not in document:
             document["data"] = {}
-        rendered = json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-        temporary: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                prefix=f".{path.name}.",
-                suffix=".part",
-                dir=path.parent,
-                delete=False,
-            ) as stream:
-                temporary = Path(stream.name)
-                stream.write(rendered)
-                stream.flush()
-            temporary.replace(path)
-            temporary = None
-        finally:
-            if temporary is not None:
-                try:
-                    temporary.unlink()
-                except FileNotFoundError:
-                    pass
+        atomic_write_json(path, document)
         return document
 
     def list_pages(self) -> list[dict[str, Any]]:
@@ -111,7 +90,7 @@ class RenderDataStore:
 
     @staticmethod
     def _now() -> str:
-        return datetime.now(timezone.utc).isoformat()
+        return utc_now()
 
 
 __all__ = ["RENDER_SCHEMA", "RenderDataError", "RenderDataStore"]

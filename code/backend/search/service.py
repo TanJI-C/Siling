@@ -5,13 +5,20 @@ from __future__ import annotations
 import json
 import math
 import re
-import sqlite3
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import Any, Mapping
 
 from backend.contracts import ParsedDocument, SearchHit, SearchQuery
+from backend.core import (
+    has_table,
+    json_dumps,
+    make_snippet,
+    resolve_connection,
+    table_columns,
+    utc_now,
+)
+from backend.db_schema import SEARCH_SCHEMA, ensure_schema
 
 from .embeddings import (
     EmbeddingError,
@@ -78,28 +85,14 @@ class LibrarySearchService:
     accepted, which keeps the service easy to use from tests and small APIs.
     """
 
-    _EMBEDDING_SCHEMA = """
-        CREATE TABLE IF NOT EXISTS document_embeddings (
-            chunk_id TEXT PRIMARY KEY,
-            vector_json TEXT NOT NULL,
-            provider TEXT NOT NULL,
-            model TEXT NOT NULL,
-            dimensions INTEGER NOT NULL,
-            created_at TEXT NOT NULL
-        )
-    """
+    _EMBEDDING_SCHEMA = SEARCH_SCHEMA
 
     def __init__(
         self,
         store: Any,
         embedding_provider: EmbeddingProvider | None = None,
     ) -> None:
-        if isinstance(store, sqlite3.Connection):
-            self.connection = store
-        else:
-            self.connection = getattr(store, "connection", None)
-        if self.connection is None:
-            raise TypeError("store must expose a sqlite3 connection")
+        self.connection = resolve_connection(store)
         self.embedding_provider = embedding_provider or build_default_embedding_provider()
 
     def search(self, query: SearchQuery) -> list[SearchHit]:
@@ -148,31 +141,18 @@ class LibrarySearchService:
         chunks = self._fetch_chunks()
         return self._index_chunks(chunks, force=True)
 
-    def _has_table(self, table: str) -> bool:
-        row = self.connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-            (table,),
-        ).fetchone()
-        return row is not None
-
-    def _table_columns(self, table: str) -> set[str]:
-        if not self._has_table(table):
-            return set()
-        rows = self.connection.execute(f"PRAGMA table_info({table})").fetchall()
-        return {str(_row_value(row, "name", 1)) for row in rows}
-
     def _fetch_chunks(self, paper_id: str | None = None) -> list[_Chunk]:
-        if not self._has_table("document_chunks"):
+        if not has_table(self.connection, "document_chunks"):
             return []
 
-        chunk_columns = self._table_columns("document_chunks")
+        chunk_columns = table_columns(self.connection, "document_chunks")
         required = {"chunk_id", "paper_id", "content"}
         if not required.issubset(chunk_columns):
             return []
         def column_or_null(name: str, alias: str) -> str:
             return f"c.{name} AS {alias}" if name in chunk_columns else f"NULL AS {alias}"
 
-        papers_columns = self._table_columns("papers")
+        papers_columns = table_columns(self.connection, "papers")
         if papers_columns:
             title_expr = "COALESCE(p.title, c.paper_id)" if "title" in papers_columns else "c.paper_id"
             source_expr = "p.source" if "source" in papers_columns else "''"
@@ -181,7 +161,7 @@ class LibrarySearchService:
         else:
             title_expr, source_expr, path_expr, join = "c.paper_id", "''", "''", ""
 
-        section_columns = self._table_columns("document_sections")
+        section_columns = table_columns(self.connection, "document_sections")
         if "section_id" in chunk_columns and {"section_id", "title"}.issubset(section_columns):
             section_title_expr = "COALESCE(s.title, '')"
             section_join = "LEFT JOIN document_sections s ON s.section_id = c.section_id"
@@ -281,8 +261,7 @@ class LibrarySearchService:
         return chunks
 
     def _ensure_embedding_table(self) -> None:
-        self.connection.execute(self._EMBEDDING_SCHEMA)
-        self.connection.commit()
+        ensure_schema(self.connection, self._EMBEDDING_SCHEMA)
 
     def _provider_identity(self) -> tuple[str, str]:
         provider = getattr(self.embedding_provider, "provider", None)
@@ -293,7 +272,7 @@ class LibrarySearchService:
         return provider, model
 
     def _embedding_rows(self) -> dict[str, Any]:
-        if not self._has_table("document_embeddings"):
+        if not has_table(self.connection, "document_embeddings"):
             return {}
         rows = self.connection.execute(
             """
@@ -396,11 +375,11 @@ class LibrarySearchService:
                 """,
                 (
                     chunk.chunk_id,
-                    json.dumps(vector, ensure_ascii=False, separators=(",", ":")),
+                    json_dumps(vector, sort_keys=False, separators=(",", ":")),
                     provider,
                     model,
                     dimensions,
-                    datetime.now(timezone.utc).isoformat(),
+                    utc_now(),
                 ),
             )
             report["indexed"] += 1
@@ -429,20 +408,7 @@ class LibrarySearchService:
 
     @staticmethod
     def _snippet(content: str, query: str, max_chars: int = 320) -> str:
-        text = re.sub(r"\s+", " ", content).strip()
-        if len(text) <= max_chars:
-            return text
-        query_tokens = tokenize(query)
-        lowered = text.casefold()
-        positions = [lowered.find(token) for token in query_tokens if lowered.find(token) >= 0]
-        anchor = min(positions) if positions else 0
-        start = max(0, anchor - max_chars // 3)
-        end = min(len(text), start + max_chars)
-        if end - start < max_chars:
-            start = max(0, end - max_chars)
-        prefix = "..." if start > 0 else ""
-        suffix = "..." if end < len(text) else ""
-        return f"{prefix}{text[start:end].strip()}{suffix}"
+        return make_snippet(content, tokenize(query), max_chars=max_chars)
 
     _BM25_K1 = 1.2
     _BM25_B = 0.75

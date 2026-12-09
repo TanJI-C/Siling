@@ -14,6 +14,7 @@ from hashlib import sha256
 from typing import Any, ClassVar, Iterable, Mapping, Protocol
 
 from backend.config import load_local_env
+from backend.core import env_float, env_int, json_dumps
 
 from .models import FeedbackEvent, MemoryItem, PaperRecord
 from .proposals import parse_proposals
@@ -94,18 +95,6 @@ class OpenAICompatibleClient:
         model = os.getenv("SILING_LLM_MODEL")
         if not api_key or not model:
             return None
-        try:
-            timeout_seconds = float(os.getenv("SILING_LLM_TIMEOUT", "60"))
-        except ValueError:
-            timeout_seconds = 60.0
-        try:
-            retry_attempts = int(os.getenv("SILING_LLM_MAX_RETRIES", "2"))
-        except ValueError:
-            retry_attempts = 2
-        try:
-            retry_backoff_seconds = float(os.getenv("SILING_LLM_RETRY_BACKOFF", "0.75"))
-        except ValueError:
-            retry_backoff_seconds = 0.75
         model_effort = os.getenv(
             "SILING_LLM_MODEL_EFFORT",
             os.getenv("SILING_LLM_REASONING_EFFORT", ""),
@@ -114,10 +103,10 @@ class OpenAICompatibleClient:
             base_url=os.getenv("SILING_LLM_BASE_URL", "https://api.openai.com/v1"),
             api_key=api_key,
             model=model,
-            timeout_seconds=max(1.0, min(600.0, timeout_seconds)),
+            timeout_seconds=env_float("SILING_LLM_TIMEOUT", 60.0, 1.0, 600.0),
             model_effort=model_effort,
-            retry_attempts=max(0, min(5, retry_attempts)),
-            retry_backoff_seconds=max(0.0, min(30.0, retry_backoff_seconds)),
+            retry_attempts=env_int("SILING_LLM_MAX_RETRIES", 2, 0, 5),
+            retry_backoff_seconds=env_float("SILING_LLM_RETRY_BACKOFF", 0.75, 0.0, 30.0),
         )
 
     def complete_json(self, system_prompt: str, user_prompt: str) -> Any:
@@ -162,6 +151,70 @@ class OpenAICompatibleClient:
 
         return self._stream_json_text(system_prompt, user_prompt, effort=effort)
 
+    def _chat_endpoint(self) -> str:
+        endpoint = self.base_url.rstrip("/")
+        if not endpoint.endswith("/chat/completions"):
+            endpoint = f"{endpoint}/chat/completions"
+        return endpoint
+
+    def _build_request(
+        self,
+        endpoint: str,
+        payload: Mapping[str, Any],
+        *,
+        accept: str,
+    ) -> urllib.request.Request:
+        return urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+                "Accept": accept,
+                # Avoid reusing a provider-side TLS connection that was
+                # already closed while a long JSON request was in flight.
+                "Connection": "close",
+                "User-Agent": "siling/1.0",
+            },
+            method="POST",
+        )
+
+    def _handle_http_error(
+        self,
+        exc: urllib.error.HTTPError,
+        attempt: int,
+        attempts: int,
+        *,
+        yielded: bool = False,
+    ) -> None:
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            detail = str(exc)
+        error = _HTTPAttemptError(exc.code, f"LLM HTTP {exc.code}: {detail[:500]}")
+        if yielded or attempt + 1 >= attempts or not self._retryable_status(exc.code):
+            raise error from exc
+        self._sleep_before_retry(attempt)
+
+    def _handle_transport_error(
+        self,
+        exc: Exception,
+        attempt: int,
+        attempts: int,
+        *,
+        label: str,
+        yielded: bool = False,
+    ) -> None:
+        error = LLMError(f"{label}: {exc}")
+        if (
+            yielded
+            or attempt + 1 >= attempts
+            or not isinstance(exc, urllib.error.URLError)
+            or not self._retryable_network_error(exc)
+        ):
+            raise error from exc
+        self._sleep_before_retry(attempt)
+
     def _complete_json(
         self,
         system_prompt: str,
@@ -169,9 +222,7 @@ class OpenAICompatibleClient:
         *,
         effort: str | None,
     ) -> Any:
-        endpoint = self.base_url.rstrip("/")
-        if not endpoint.endswith("/chat/completions"):
-            endpoint = f"{endpoint}/chat/completions"
+        endpoint = self._chat_endpoint()
         self.last_effort = effort
         payloads = self._payload_candidates(
             system_prompt,
@@ -220,19 +271,16 @@ class OpenAICompatibleClient:
         *,
         effort: str | None,
     ) -> Iterable[str]:
-        endpoint = self.base_url.rstrip("/")
-        if not endpoint.endswith("/chat/completions"):
-            endpoint = f"{endpoint}/chat/completions"
+        endpoint = self._chat_endpoint()
         self.last_effort = effort
+        payloads = self._payload_candidates(
+            system_prompt,
+            user_prompt,
+            effort=effort,
+            stream=True,
+        )
         last_error: Exception | None = None
-        for index, payload in enumerate(
-            self._payload_candidates(
-                system_prompt,
-                user_prompt,
-                effort=effort,
-                stream=True,
-            )
-        ):
+        for index, payload in enumerate(payloads):
             try:
                 yield from self._stream_payload(endpoint, payload)
                 return
@@ -244,12 +292,7 @@ class OpenAICompatibleClient:
                 last_error = exc
                 # Retry with a less provider-specific payload when the endpoint
                 # rejects JSON mode, effort, or streaming options.
-                if index + 1 < len(self._payload_candidates(
-                    system_prompt,
-                    user_prompt,
-                    effort=effort,
-                    stream=True,
-                )):
+                if index + 1 < len(payloads):
                     continue
                 raise
         if last_error is not None:
@@ -261,17 +304,10 @@ class OpenAICompatibleClient:
         endpoint: str,
         payload: Mapping[str, Any],
     ) -> Iterable[str]:
-        request = urllib.request.Request(
+        request = self._build_request(
             endpoint,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-                "Accept": "text/event-stream, application/json",
-                "Connection": "close",
-                "User-Agent": "siling/1.0",
-            },
-            method="POST",
+            payload,
+            accept="text/event-stream, application/json",
         )
         attempts = max(1, int(self.retry_attempts) + 1)
         for attempt in range(attempts):
@@ -339,21 +375,15 @@ class OpenAICompatibleClient:
                                 yield text
                         return
             except urllib.error.HTTPError as exc:
-                try:
-                    detail = exc.read().decode("utf-8", errors="replace")
-                except Exception:
-                    detail = str(exc)
-                error = _HTTPAttemptError(exc.code, f"LLM HTTP {exc.code}: {detail[:500]}")
-                if yielded or attempt + 1 >= attempts or not self._retryable_status(exc.code):
-                    raise error from exc
-                self._sleep_before_retry(attempt)
+                self._handle_http_error(exc, attempt, attempts, yielded=yielded)
             except (urllib.error.URLError, TimeoutError) as exc:
-                error = LLMError(f"LLM stream request failed: {exc}")
-                if yielded or attempt + 1 >= attempts or not isinstance(exc, urllib.error.URLError):
-                    raise error from exc
-                if not self._retryable_network_error(exc):
-                    raise error from exc
-                self._sleep_before_retry(attempt)
+                self._handle_transport_error(
+                    exc,
+                    attempt,
+                    attempts,
+                    label="LLM stream request failed",
+                    yielded=yielded,
+                )
         raise LLMError("LLM stream request failed after retry attempts")
 
     @staticmethod
@@ -446,27 +476,14 @@ class OpenAICompatibleClient:
         unique: list[dict[str, Any]] = []
         seen: set[str] = set()
         for payload in candidates:
-            marker = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+            marker = json_dumps(payload)
             if marker not in seen:
                 seen.add(marker)
                 unique.append(payload)
         return unique
 
     def _request_json(self, endpoint: str, payload: Mapping[str, Any]) -> Any:
-        request = urllib.request.Request(
-            endpoint,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                # Avoid reusing a provider-side TLS connection that was
-                # already closed while a long JSON request was in flight.
-                "Connection": "close",
-                "User-Agent": "siling/1.0",
-            },
-            method="POST",
-        )
+        request = self._build_request(endpoint, payload, accept="application/json")
         attempts = max(1, int(self.retry_attempts) + 1)
         for attempt in range(attempts):
             try:
@@ -474,28 +491,14 @@ class OpenAICompatibleClient:
                     with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
                         return json.loads(response.read().decode("utf-8"))
             except urllib.error.HTTPError as exc:
-                try:
-                    detail = exc.read().decode("utf-8", errors="replace")
-                except Exception:
-                    detail = str(exc)
-                error = _HTTPAttemptError(
-                    exc.code,
-                    f"LLM HTTP {exc.code}: {detail[:500]}",
-                )
-                if attempt + 1 < attempts and self._retryable_status(exc.code):
-                    self._sleep_before_retry(attempt)
-                    continue
-                raise error from exc
+                self._handle_http_error(exc, attempt, attempts)
             except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-                error = LLMError(f"LLM request failed: {exc}")
-                if (
-                    attempt + 1 < attempts
-                    and isinstance(exc, urllib.error.URLError)
-                    and self._retryable_network_error(exc)
-                ):
-                    self._sleep_before_retry(attempt)
-                    continue
-                raise error from exc
+                self._handle_transport_error(
+                    exc,
+                    attempt,
+                    attempts,
+                    label="LLM request failed",
+                )
         raise LLMError("LLM request failed after retry attempts")
 
     @staticmethod
@@ -552,7 +555,7 @@ class PreferenceExtractor:
             "paper": paper.to_dict(),
             "known_memories": [memory.to_dict() for memory in memories[:20]],
         }
-        serialized = json.dumps(context, ensure_ascii=False, sort_keys=True)
+        serialized = json_dumps(context)
         input_hash = sha256(serialized.encode("utf-8")).hexdigest()
         run_id = self.store.start_llm_run(
             purpose="extract_memory_proposals",

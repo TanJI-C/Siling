@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -9,6 +8,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from backend.analysis import DAILY_REPORT_SCHEMA
 from backend.config import LibraryConfig, normalize_schedule_time
+from backend.core import atomic_write_json, json_dumps, to_jsonable, to_mapping
 from backend.evolution.engine import EvolutionEngine
 from backend.evolution.memory import MemoryService
 from backend.evolution.models import PaperRecord
@@ -114,15 +114,62 @@ def _source_cursor(
     return SourceCursor(source_name=source.name, since=since)
 
 
+def _error_text(exc: Any) -> str:
+    return str(exc)[:500]
+
+
+def _record_stage_error(
+    errors: list[dict[str, Any]],
+    stage: str,
+    exc: Any,
+    **extra: Any,
+) -> str:
+    message = _error_text(exc)
+    errors.append({**extra, "stage": stage, "error": message})
+    return message
+
+
+def _record_fallback_analysis_error(
+    errors: list[dict[str, Any]],
+    stage: str,
+    payload: Any,
+    default_message: str,
+    **extra: Any,
+) -> None:
+    if not isinstance(payload, Mapping):
+        return
+    status = payload.get("status")
+    if status not in {"failed", "fallback", "error"}:
+        return
+    errors.append({
+        **extra,
+        "stage": stage,
+        "status": status,
+        "error": payload.get("error") or payload.get("generation_note") or default_message,
+    })
+
+
+def _call_store_list(
+    method: Callable[..., Any],
+    kwargs_call: Callable[[], Any],
+    fallback_call: Callable[[], Any],
+    errors: list[dict[str, Any]],
+    stage: str,
+) -> list[Any]:
+    try:
+        try:
+            values = kwargs_call()
+        except TypeError:
+            values = fallback_call()
+        return [_mapping(value) for value in (values or [])]
+    except Exception as exc:  # noqa: BLE001 - preferences are optional context
+        _record_stage_error(errors, stage, exc)
+        return []
+
+
 def _mapping(value: Any) -> dict[str, Any] | Any:
-    if isinstance(value, Mapping):
-        return dict(value)
-    converter = getattr(value, "to_dict", None)
-    if callable(converter):
-        converted = converter()
-        if isinstance(converted, Mapping):
-            return dict(converted)
-    return value
+    converted = to_mapping(value, allow_none=True)
+    return converted if converted is not None else value
 
 
 def _safe_status(processor: Any, paper_id: str) -> dict[str, Any] | None:
@@ -132,7 +179,7 @@ def _safe_status(processor: Any, paper_id: str) -> dict[str, Any] | None:
     try:
         value = status(paper_id)
     except Exception as exc:  # noqa: BLE001 - status is diagnostic only
-        return {"status_error": str(exc)[:500]}
+        return {"status_error": _error_text(exc)}
     converted = _mapping(value)
     return converted if isinstance(converted, dict) else {"status": str(converted)}
 
@@ -156,44 +203,31 @@ def _preference_context(store: Any, profile_id: str) -> tuple[dict[str, Any], li
                 context["features"] = state.get("features", {})
             context["profile_version"] = version
         except Exception as exc:  # noqa: BLE001 - a report can use empty preferences
-            errors.append({"stage": "load_preferences", "error": str(exc)[:500]})
+            _record_stage_error(errors, "load_preferences", exc)
 
     list_memories = getattr(store, "list_memory_items", None)
     if callable(list_memories):
-        try:
-            values = list_memories(profile_id=profile_id, status="active", limit=100)
-            context["active_memories"] = [_mapping(value) for value in values]
-        except TypeError:
-            try:
-                values = list_memories(profile_id, "active", 100)
-                context["active_memories"] = [_mapping(value) for value in values]
-            except Exception as exc:  # noqa: BLE001 - preferences are optional context
-                errors.append({"stage": "load_memories", "error": str(exc)[:500]})
-        except Exception as exc:  # noqa: BLE001 - preferences are optional context
-            errors.append({"stage": "load_memories", "error": str(exc)[:500]})
+        context["active_memories"] = _call_store_list(
+            list_memories,
+            lambda: list_memories(profile_id=profile_id, status="active", limit=100),
+            lambda: list_memories(profile_id, "active", 100),
+            errors,
+            "load_memories",
+        )
     list_preferences = getattr(store, "list_preferences", None)
     if callable(list_preferences):
-        try:
-            context["structured_preferences"] = [
-                _mapping(value)
-                for value in (
-                    list_preferences(profile_id=profile_id, status="active", limit=200) or []
-                )
-            ]
-        except TypeError:
-            try:
-                context["structured_preferences"] = [
-                    _mapping(value) for value in (list_preferences(profile_id) or [])
-                ]
-            except Exception as exc:  # noqa: BLE001 - preferences are optional context
-                errors.append({"stage": "load_structured_preferences", "error": str(exc)[:500]})
-        except Exception as exc:  # noqa: BLE001 - preferences are optional context
-            errors.append({"stage": "load_structured_preferences", "error": str(exc)[:500]})
+        context["structured_preferences"] = _call_store_list(
+            list_preferences,
+            lambda: list_preferences(profile_id=profile_id, status="active", limit=200),
+            lambda: list_preferences(profile_id),
+            errors,
+            "load_structured_preferences",
+        )
     return context, errors
 
 
 def _daily_report_query(report_date: str, preferences: Mapping[str, Any]) -> str:
-    preference_text = json.dumps(_json_safe(preferences), ensure_ascii=False, sort_keys=True)
+    preference_text = json_dumps(_json_safe(preferences))
     return (
         f"请为 {report_date} 准备一份严格绑定证据的每日研究汇报。"
         "汇报中所有面向用户的字段都必须使用简体中文；论文标题、作者姓名、ID、引用和必要的技术术语，"
@@ -204,14 +238,7 @@ def _daily_report_query(report_date: str, preferences: Mapping[str, Any]) -> str
     )
 
 
-def _json_safe(value: Any) -> Any:
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    if isinstance(value, Mapping):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple, set)):
-        return [_json_safe(item) for item in value]
-    return str(value)
+_json_safe = to_jsonable
 
 
 def _report_directory(value: str | Path | None, project_root: Path, config: LibraryConfig) -> Path:
@@ -312,10 +339,7 @@ def _archive_daily_report(
         archive.update({key: value for key, value in store_result.items() if key != "backend"})
     report["archive"] = archive
     try:
-        path.write_text(
-            json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
+        atomic_write_json(path, report)
     except Exception as exc:  # noqa: BLE001 - caller receives an explicit archive failure
         archive["error"] = str(exc)[:500]
     return archive
@@ -394,9 +418,9 @@ def run_once(
 
                     indexer = LibrarySearchService(store)
                 except Exception as exc:  # noqa: BLE001 - document processing remains usable
-                    document_errors.append({"stage": "initialize_index", "error": str(exc)[:500]})
+                    _record_stage_error(document_errors, "initialize_index", exc)
             except Exception as exc:  # noqa: BLE001 - report and continue with metadata ingestion
-                document_errors.append({"stage": "initialize", "error": str(exc)[:500]})
+                _record_stage_error(document_errors, "initialize", exc)
 
         if auto_analysis and not prepare_only:
             try:
@@ -404,7 +428,7 @@ def run_once(
 
                 analyzer = PaperAnalysisService(store)
             except Exception as exc:  # noqa: BLE001 - deterministic report still gets archived
-                analysis_errors.append({"stage": "initialize", "error": str(exc)[:500]})
+                _record_stage_error(analysis_errors, "initialize", exc)
 
         for source in sources:
             cursor = _source_cursor(source, run_started_at, effective_lookback)
@@ -412,11 +436,12 @@ def run_once(
                 records = source.fetch(cursor)
                 for paper in records:
                     if not isinstance(paper, PaperRecord):
-                        source_errors.append({
-                            "source": source.name,
-                            "stage": "validate",
-                            "error": f"source returned {type(paper).__name__}, expected PaperRecord",
-                        })
+                        _record_stage_error(
+                            source_errors,
+                            "validate",
+                            f"source returned {type(paper).__name__}, expected PaperRecord",
+                            source=source.name,
+                        )
                         continue
                     try:
                         # add_paper is the existing version-independent upsert;
@@ -425,18 +450,15 @@ def run_once(
                         ingested += 1
                         pending[paper.paper_id] = (paper, source.name)
                     except Exception as exc:  # noqa: BLE001 - one bad record must not abort the source
-                        source_errors.append({
-                            "source": source.name,
-                            "paper_id": paper.paper_id,
-                            "stage": "upsert",
-                            "error": str(exc)[:500],
-                        })
+                        _record_stage_error(
+                            source_errors,
+                            "upsert",
+                            exc,
+                            source=source.name,
+                            paper_id=paper.paper_id,
+                        )
             except Exception as exc:  # noqa: BLE001 - later sources still get a chance to run
-                source_errors.append({
-                    "source": source.name,
-                    "stage": "fetch",
-                    "error": str(exc)[:500],
-                })
+                _record_stage_error(source_errors, "fetch", exc, source=source.name)
 
         for paper, source_name in pending.values():
             item: dict[str, Any] = {
@@ -455,17 +477,15 @@ def run_once(
                     item["processing"] = {"status": "processed"}
                 except Exception as exc:  # noqa: BLE001 - DocumentService persists failed status
                     status = _safe_status(processor, paper.paper_id)
+                    message = _record_stage_error(
+                        document_errors, "process", exc, paper_id=paper.paper_id
+                    )
                     item["processing"] = {
                         "status": (status or {}).get("status", "failed"),
-                        "error": str(exc)[:500],
+                        "error": message,
                     }
                     if status:
                         item["processing"]["details"] = status
-                    document_errors.append({
-                        "paper_id": paper.paper_id,
-                        "stage": "process",
-                        "error": str(exc)[:500],
-                    })
 
             if parsed is not None and indexer is not None:
                 try:
@@ -473,12 +493,10 @@ def run_once(
                     indexed += 1
                     item["indexing"] = {"status": "indexed", "result": _json_safe(index_report)}
                 except Exception as exc:  # noqa: BLE001 - analysis can still use persisted chunks
-                    item["indexing"] = {"status": "failed", "error": str(exc)[:500]}
-                    document_errors.append({
-                        "paper_id": paper.paper_id,
-                        "stage": "index",
-                        "error": str(exc)[:500],
-                    })
+                    message = _record_stage_error(
+                        document_errors, "index", exc, paper_id=paper.paper_id
+                    )
+                    item["indexing"] = {"status": "failed", "error": message}
             elif parsed is not None:
                 item["indexing"] = {"status": "skipped", "reason": "indexer_unavailable"}
             elif processor is None:
@@ -498,26 +516,21 @@ def run_once(
                         "status": analysis_status,
                         "result": analysis_result,
                     }
-                    if analysis_status in {"failed", "fallback", "error"}:
-                        analysis_errors.append({
-                            "paper_id": paper.paper_id,
-                            "stage": effective_analysis_kind,
-                            "status": analysis_status,
-                            "error": (
-                                analysis_result.get("error")
-                                or analysis_result.get("generation_note")
-                                or "analysis completed with fallback status"
-                            )
-                            if isinstance(analysis_result, Mapping)
-                            else "analysis completed with fallback status",
-                        })
+                    _record_fallback_analysis_error(
+                        analysis_errors,
+                        effective_analysis_kind,
+                        analysis_result,
+                        "analysis completed with fallback status",
+                        paper_id=paper.paper_id,
+                    )
                 except Exception as exc:  # noqa: BLE001 - report error and continue
-                    item["analysis"] = {"status": "failed", "error": str(exc)[:500]}
-                    analysis_errors.append({
-                        "paper_id": paper.paper_id,
-                        "stage": effective_analysis_kind,
-                        "error": str(exc)[:500],
-                    })
+                    message = _record_stage_error(
+                        analysis_errors,
+                        effective_analysis_kind,
+                        exc,
+                        paper_id=paper.paper_id,
+                    )
+                    item["analysis"] = {"status": "failed", "error": message}
             elif parsed is not None and analyzer is None:
                 item["analysis"] = {"status": "skipped", "reason": "analyzer_unavailable"}
             paper_results.append(item)
@@ -529,8 +542,8 @@ def run_once(
                 except TypeError:
                     cleanup = processor.cleanup_expired()
             except Exception as exc:  # noqa: BLE001 - retention failure is visible in the report
-                cleanup = {"status": "failed", "errors": [{"error": str(exc)[:500]}]}
-                document_errors.append({"stage": "cleanup", "error": str(exc)[:500]})
+                message = _record_stage_error(document_errors, "cleanup", exc)
+                cleanup = {"status": "failed", "errors": [{"error": message}]}
 
         memory_service = None
         engine = None
@@ -549,23 +562,23 @@ def run_once(
                 memory_service=memory_service,
             )
         except Exception as exc:  # noqa: BLE001 - ingestion/reporting remain durable
-            orchestration_errors.append({"stage": "initialize_evolution", "error": str(exc)[:500]})
+            _record_stage_error(orchestration_errors, "initialize_evolution", exc)
 
         if engine is not None:
             try:
                 evolution = engine.evolve()
             except Exception as exc:  # noqa: BLE001 - recommendation can still be attempted
-                orchestration_errors.append({"stage": "evolution", "error": str(exc)[:500]})
+                _record_stage_error(orchestration_errors, "evolution", exc)
             try:
                 recommendation_run_id, recommendation_values = engine.recommend_and_save(limit=limit)
                 recommendations = list(recommendation_values)
             except Exception as exc:  # noqa: BLE001 - report remains available
-                orchestration_errors.append({"stage": "recommendation", "error": str(exc)[:500]})
+                _record_stage_error(orchestration_errors, "recommendation", exc)
         if memory_service is not None and not prepare_only:
             try:
                 memory = memory_service.consolidate()
             except Exception as exc:  # noqa: BLE001 - accepted memory is never mutated here directly
-                orchestration_errors.append({"stage": "memory", "error": str(exc)[:500]})
+                _record_stage_error(orchestration_errors, "memory", exc)
 
         preferences, preference_errors = _preference_context(store, profile_id)
         orchestration_errors.extend(preference_errors)
@@ -596,61 +609,45 @@ def run_once(
         if analyzer is not None and processed_ids:
             daily_report = getattr(analyzer, "daily_report", None)
             discuss = getattr(analyzer, "discuss", None)
-            if callable(daily_report):
+            if callable(daily_report) or callable(discuss):
                 try:
-                    daily_analysis = daily_report(
-                        report_date,
-                        processed_ids,
-                        preferences=preferences,
-                    )
+                    if callable(daily_report):
+                        daily_analysis = daily_report(
+                            report_date,
+                            processed_ids,
+                            preferences=preferences,
+                        )
+                    else:
+                        daily_analysis = discuss(
+                            _daily_report_query(report_date, preferences),
+                            processed_ids,
+                            kind="insight",
+                        )
                 except Exception as exc:  # noqa: BLE001 - file report still records per-paper results
-                    analysis_errors.append({"stage": "daily_report", "error": str(exc)[:500]})
-                    daily_analysis = {"status": "failed", "error": str(exc)[:500]}
-                    daily_analysis_error_recorded = True
-            elif callable(discuss):
-                try:
-                    daily_analysis = discuss(
-                        _daily_report_query(report_date, preferences),
-                        processed_ids,
-                        kind="insight",
-                    )
-                except Exception as exc:  # noqa: BLE001 - file report still records per-paper results
-                    analysis_errors.append({"stage": "daily_report", "error": str(exc)[:500]})
-                    daily_analysis = {"status": "failed", "error": str(exc)[:500]}
+                    message = _record_stage_error(analysis_errors, "daily_report", exc)
+                    daily_analysis = {"status": "failed", "error": message}
                     daily_analysis_error_recorded = True
             else:
                 daily_analysis = {
                     "status": "unavailable",
                     "reason": "analyzer does not expose discuss()",
                 }
-                analysis_errors.append({
-                    "stage": "daily_report",
-                    "error": "analyzer does not expose discuss()",
-                })
+                _record_stage_error(
+                    analysis_errors, "daily_report", "analyzer does not expose discuss()"
+                )
         elif analyzer is None:
             daily_analysis = {"status": "skipped", "reason": "analyzer_unavailable"}
         else:
             daily_analysis = {"status": "skipped", "reason": "no_processed_papers"}
 
         daily_analysis_payload = _json_safe(_mapping(daily_analysis))
-        if (
-            not daily_analysis_error_recorded
-            and isinstance(daily_analysis_payload, Mapping)
-            and daily_analysis_payload.get("status") in {
-                "failed",
-                "fallback",
-                "error",
-            }
-        ):
-            analysis_errors.append({
-                "stage": "daily_report",
-                "status": daily_analysis_payload.get("status"),
-                "error": (
-                    daily_analysis_payload.get("error")
-                    or daily_analysis_payload.get("generation_note")
-                    or "daily report analysis completed with fallback status"
-                ),
-            })
+        if not daily_analysis_error_recorded:
+            _record_fallback_analysis_error(
+                analysis_errors,
+                "daily_report",
+                daily_analysis_payload,
+                "daily report analysis completed with fallback status",
+            )
 
         errors = _error_list(
             source_errors,
@@ -776,42 +773,28 @@ def serve_forever(
     if max_runs is not None and max_runs <= 0:
         return
 
+    run_kwargs: dict[str, Any] = {
+        "sources": sources,
+        "limit": limit,
+        "auto_download": auto_download,
+        "auto_analysis": auto_analysis,
+        "retention_days": retention_days,
+        "project_root": root,
+        "lookback_days": lookback_days,
+        "analysis_kind": analysis_kind,
+        "daily_report_dir": daily_report_dir,
+        "config": runtime_config,
+        "prepare_only": prepare_only,
+    }
     while True:
         if schedule:
             current = _as_aware(clock())
             scheduled_at = next_scheduled_run(current, configured_schedule_time)
             delay = max(0.0, (scheduled_at - current).total_seconds())
             sleeper(delay)
-            result = run_once(
-                db_path,
-                sources=sources,
-                limit=limit,
-                auto_download=auto_download,
-                auto_analysis=auto_analysis,
-                retention_days=retention_days,
-                project_root=root,
-                lookback_days=lookback_days,
-                analysis_kind=analysis_kind,
-                daily_report_dir=daily_report_dir,
-                config=runtime_config,
-                now=scheduled_at,
-                prepare_only=prepare_only,
-            )
+            result = run_once(db_path, now=scheduled_at, **run_kwargs)
         else:
-            result = run_once(
-                db_path,
-                sources=sources,
-                limit=limit,
-                auto_download=auto_download,
-                auto_analysis=auto_analysis,
-                retention_days=retention_days,
-                project_root=root,
-                lookback_days=lookback_days,
-                analysis_kind=analysis_kind,
-                daily_report_dir=daily_report_dir,
-                config=runtime_config,
-                prepare_only=prepare_only,
-            )
+            result = run_once(db_path, **run_kwargs)
         print(result, flush=True)
         run_count += 1
         if max_runs is not None and run_count >= max_runs:

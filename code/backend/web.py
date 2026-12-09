@@ -16,18 +16,25 @@ import mimetypes
 import os
 import re
 import socketserver
-import tempfile
 import threading
 import uuid
-from dataclasses import asdict, dataclass, field, is_dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from backend.contracts import SearchQuery
+from backend.core import (
+    atomic_write_json,
+    event_order,
+    make_snippet,
+    parse_utc_timestamp,
+    to_jsonable,
+    utc_now,
+)
+from backend.documents.context import build_paper_context
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -78,6 +85,85 @@ SERVICE_SPECS: dict[str, tuple[str, str, str]] = {
         "DocumentMemory",
         "document_memory",
     ),
+    "evolution": ("backend.evolution.engine", "EvolutionEngine", "evolution_engine"),
+}
+
+
+@dataclass(frozen=True)
+class _AnnotationSpec:
+    kind: str
+    singular: str
+    id_key: str
+    storage_kind: str
+    storage_types: frozenset[str]
+    service_attrs: tuple[str, ...]
+    list_methods: tuple[str, ...]
+    create_methods: tuple[str, ...]
+    update_methods: tuple[str, ...]
+    delete_methods: tuple[str, ...]
+
+    def mutation_methods(self, operation: str) -> tuple[str, ...]:
+        return {
+            "create": self.create_methods,
+            "update": self.update_methods,
+            "delete": self.delete_methods,
+        }[operation]
+
+
+ANNOTATION_SPECS: dict[str, _AnnotationSpec] = {
+    "notes": _AnnotationSpec(
+        kind="notes",
+        singular="note",
+        id_key="note_id",
+        storage_kind="note",
+        storage_types=frozenset({"note"}),
+        service_attrs=("annotation_service", "notes_service"),
+        list_methods=("list_notes", "get_notes", "notes"),
+        create_methods=("create_note", "add_note"),
+        update_methods=("update_note",),
+        delete_methods=("delete_note",),
+    ),
+    "marks": _AnnotationSpec(
+        kind="marks",
+        singular="mark",
+        id_key="mark_id",
+        storage_kind="mark",
+        storage_types=frozenset({"mark", "marker"}),
+        service_attrs=("annotation_service",),
+        list_methods=("list_marks", "get_marks", "marks"),
+        create_methods=("create_mark", "add_mark"),
+        update_methods=("update_mark",),
+        delete_methods=("delete_mark",),
+    ),
+    "insights": _AnnotationSpec(
+        kind="insights",
+        singular="insight",
+        id_key="insight_id",
+        storage_kind="insight",
+        storage_types=frozenset({"insight"}),
+        service_attrs=("annotation_service", "insight_service"),
+        list_methods=("list_insights", "get_insights", "insights"),
+        create_methods=("create_insight", "add_insight"),
+        update_methods=("update_insight",),
+        delete_methods=("delete_insight",),
+    ),
+    "highlights": _AnnotationSpec(
+        kind="highlights",
+        singular="highlight",
+        id_key="highlight_id",
+        storage_kind="highlight",
+        storage_types=frozenset({"highlight"}),
+        service_attrs=("annotation_service", "notes_service"),
+        list_methods=("list_highlights", "get_highlights", "highlights"),
+        create_methods=("create_highlight", "add_highlight"),
+        update_methods=("update_highlight",),
+        delete_methods=("delete_highlight",),
+    ),
+}
+ANNOTATION_KIND_ALIASES: dict[str, str] = {
+    alias: spec.kind
+    for spec in ANNOTATION_SPECS.values()
+    for alias in (spec.singular, spec.kind)
 }
 
 
@@ -176,25 +262,7 @@ class WebDependencies:
         return result
 
     def resolve_evolution_engine(self) -> tuple[Any, str | None]:
-        if "evolution" in self._resolved:
-            return self._resolved["evolution"]
-        configured = self.evolution_engine
-        if configured is None:
-            result = (None, "disabled by configuration")
-        elif configured is not _UNSET:
-            result = (configured, None)
-        else:
-            try:
-                module = importlib.import_module("backend.evolution.engine")
-                factory = getattr(module, "EvolutionEngine")
-                instance = _construct_service(factory, self)
-            except Exception as exc:
-                result = (None, f"backend.evolution.engine.EvolutionEngine: {str(exc)[:300]}")
-            else:
-                result = (instance, None)
-            self._lazy_services.add("evolution")
-        self._resolved["evolution"] = result
-        return result
+        return self.resolve_service("evolution")
 
     def reset_lazy_services(self) -> None:
         """Drop instances that may hold a request-thread SQLite connection."""
@@ -282,27 +350,10 @@ class _ThreadLocalSQLiteStore:
 
 def _atomic_json_write(path: Path, value: Any) -> None:
     """Persist derived web state without exposing a second database schema."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_path: str | None = None
     try:
-        descriptor, temporary_path = tempfile.mkstemp(
-            prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
-        )
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(_jsonable(value), handle, ensure_ascii=False, indent=2, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary_path, path)
-        temporary_path = None
+        atomic_write_json(path, _jsonable(value), suffix=".tmp")
     except OSError as exc:
         raise WebError(503, "web_state_write_failed", str(exc)[:500]) from exc
-    finally:
-        if temporary_path is not None:
-            try:
-                os.unlink(temporary_path)
-            except OSError:
-                pass
 
 
 class _WebJsonRepository:
@@ -348,21 +399,7 @@ class _WebJsonRepository:
             return value
 
 
-def _jsonable(value: Any) -> Any:
-    """Convert dataclasses, paths, and service results to JSON-safe values."""
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    if isinstance(value, Path):
-        return str(value)
-    if is_dataclass(value):
-        return _jsonable(asdict(value))
-    if hasattr(value, "to_dict") and callable(value.to_dict):
-        return _jsonable(value.to_dict())
-    if isinstance(value, Mapping):
-        return {str(key): _jsonable(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple, set, frozenset)):
-        return [_jsonable(item) for item in value]
-    return str(value)
+_jsonable = to_jsonable
 
 
 def _paper_dict(paper: Any) -> dict[str, Any]:
@@ -421,25 +458,123 @@ class LibraryWebApp:
         frontend_dir: str | Path | None = None,
         owns_store: bool = False,
     ) -> None:
+        del frontend_dir  # Accepted for backward compatibility; UI lives in dsh-workspace.
         self.dependencies = dependencies
-        self.frontend_dir = Path(frontend_dir).resolve() if frontend_dir is not None else None
         self.owns_store = owns_store
         self.request_lock = threading.RLock()
         self._web_repository = _WebJsonRepository(self._resolve_web_state_path())
+
+    def _output_dir(self) -> Path:
+        store_path = getattr(self.dependencies.store, "db_path", None)
+        if store_path is not None:
+            path = Path(store_path).expanduser()
+            if path.parent.name == "runtime":
+                return path.parent.parent / "output"
+            return path.parent
+        return ROOT / "data" / "output"
 
     def _resolve_web_state_path(self) -> Path:
         configured = self.dependencies.web_state_path
         if configured is not None:
             path = Path(configured).expanduser()
             return path if path.suffix.lower() == ".json" else path / "web_state.json"
+        return self._output_dir() / "web_state.json"
 
-        store_path = getattr(self.dependencies.store, "db_path", None)
-        if store_path is not None:
-            path = Path(store_path).expanduser()
-            if path.parent.name == "runtime":
-                return path.parent.parent / "output" / "web_state.json"
-            return path.parent / "web_state.json"
-        return ROOT / "data" / "output" / "web_state.json"
+    @staticmethod
+    def _query_first(
+        query: Mapping[str, list[str]],
+        *names: str,
+        default: str | None = None,
+    ) -> str | None:
+        for name in names:
+            values = query.get(name)
+            if values:
+                return values[0]
+        return default
+
+    @classmethod
+    def _parse_pagination(
+        cls,
+        query: Mapping[str, list[str]],
+        *,
+        default_size: int = 20,
+        max_size: int = MAX_PAGE_SIZE,
+    ) -> tuple[int, int, int]:
+        page = _parse_int(cls._query_first(query, "page"), 1, minimum=1)
+        page_size = _parse_int(
+            cls._query_first(query, "page_size", "limit"),
+            default_size,
+            minimum=1,
+            maximum=max_size,
+        )
+        return page, page_size, (page - 1) * page_size
+
+    @staticmethod
+    def _parse_bool_or_list(values: list[str]) -> bool | list[str]:
+        if values[0] in {"true", "1", "yes", "on"}:
+            return True
+        if values[0] in {"false", "0", "no", "off"}:
+            return False
+        return values
+
+    @staticmethod
+    def _page_envelope(
+        items: Sequence[Any],
+        *,
+        page: int,
+        page_size: int,
+        total: int,
+        has_more: bool,
+        total_pages: int | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "items": list(items),
+            "page": page,
+            "page_size": page_size,
+            "total": total,
+            "total_pages": (
+                total_pages
+                if total_pages is not None
+                else ((total + page_size - 1) // page_size if total else 0)
+            ),
+            "has_more": has_more,
+        }
+
+    def _require_paper(self, paper_id: str) -> Any:
+        paper = self._get_store_paper(paper_id)
+        if paper is None:
+            raise WebError(404, "paper_not_found", f"paper not found: {paper_id}")
+        return paper
+
+    def _require_service(self, name: str, *, message: str) -> Any:
+        service, service_error = self.dependencies.resolve_service(name)
+        if service is None:
+            raise WebError(
+                503,
+                "service_unavailable",
+                message,
+                {"service": SERVICE_SPECS[name][1], "error": service_error},
+            )
+        return service
+
+    @staticmethod
+    def _call_provider(
+        method: Callable[..., Any],
+        candidates: Sequence[tuple[tuple[Any, ...], dict[str, Any]]],
+        *,
+        error_code: str,
+        status: int = 502,
+        details: Any = None,
+    ) -> Any:
+        try:
+            return _invoke(method, candidates)
+        except WebError:
+            raise
+        except Exception as exc:
+            raise WebError(status, error_code, str(exc)[:500], details) from exc
+
+    def _ok(self, data: Any, status: int = 200) -> WebResponse:
+        return self._json(status, self._success(data))
 
     def _web_state(self) -> dict[str, Any]:
         return self._web_repository.load()
@@ -481,10 +616,7 @@ class LibraryWebApp:
         if parts and parts[0] == "api":
             return self._handle_api(method, parts[1:], query, headers, body)
         if method == "GET" and split.path in {"", "/"}:
-            return self._json(
-                200,
-                self._success({"service": "research-library-api", "ui": "dsh-workspace"}),
-            )
+            return self._ok({"service": "research-library-api", "ui": "dsh-workspace"})
         if method == "GET":
             raise WebError(404, "not_found", "resource not found")
         raise WebError(405, "method_not_allowed", f"{method} is not supported for this path")
@@ -498,85 +630,53 @@ class LibraryWebApp:
         body: bytes,
     ) -> WebResponse:
         if parts == ["health"] and method == "GET":
-            return self._json(200, self._success(self._health()))
+            return self._ok(self._health())
         if parts and parts[0] == "papers":
             if len(parts) == 1 and method == "GET":
-                return self._json(200, self._success(self._list_papers(query)))
+                return self._ok(self._list_papers(query))
             if len(parts) == 2 and method == "GET":
-                return self._json(200, self._success(self._paper_detail(parts[1])))
+                return self._ok(self._paper_detail(parts[1]))
             if len(parts) == 3 and parts[2] == "pdf" and method == "GET":
                 return self._paper_pdf(parts[1])
             if len(parts) == 4 and parts[2] in {"resource", "resources", "asset", "assets"} and method == "GET":
                 return self._paper_resource(parts[1], unquote(parts[3]))
             if len(parts) == 3 and parts[2] == "events" and method == "POST":
-                return self._json(200, self._success(self._record_event(parts[1], body)))
+                return self._ok(self._record_event(parts[1], body))
             if len(parts) == 3 and parts[2] == "process" and method == "POST":
-                return self._json(200, self._success(self._process_paper(parts[1], body)))
+                return self._ok(self._process_paper(parts[1], body))
             if len(parts) == 3 and parts[2] == "document" and method == "GET":
-                return self._json(200, self._success(self._paper_document(parts[1])))
+                return self._ok(self._paper_document(parts[1]))
             if len(parts) == 3 and parts[2] in {"workspace", "reader-workspace"}:
-                return self._json(
-                    200,
-                    self._success(self._paper_workspace_route(method, parts[1], body)),
-                )
+                return self._ok(self._paper_workspace_route(method, parts[1], body))
             if len(parts) in {3, 4} and parts[2] == "context":
                 if len(parts) == 3 and method == "GET":
-                    return self._json(200, self._success(self._paper_context(parts[1], query)))
+                    return self._ok(self._paper_context(parts[1], query))
                 if len(parts) == 4 and parts[3] == "search" and method in {"GET", "POST"}:
-                    return self._json(200, self._success(self._paper_context(parts[1], query, body)))
-            if len(parts) in {3, 4} and parts[2] in {
-                "glossary",
-                "terms",
-                "vocabulary",
-            }:
-                return self._json(
-                    200,
-                    self._success(
-                        self._glossary_route(
-                            method,
-                            parts[1],
-                            parts[3] if len(parts) == 4 else None,
-                            query,
-                            body,
-                        )
-                    ),
+                    return self._ok(self._paper_context(parts[1], query, body))
+            if len(parts) in {3, 4} and parts[2] in {"glossary", "terms", "vocabulary"}:
+                return self._ok(
+                    self._glossary_route(
+                        method,
+                        parts[1],
+                        parts[3] if len(parts) == 4 else None,
+                        query,
+                        body,
+                    )
                 )
-            if len(parts) in {3, 4} and parts[2] in {
-                "note",
-                "notes",
-                "mark",
-                "marks",
-                "insight",
-                "insights",
-                "highlight",
-                "highlights",
-            }:
-                annotation_kind = {
-                    "note": "notes",
-                    "notes": "notes",
-                    "mark": "marks",
-                    "marks": "marks",
-                    "insight": "insights",
-                    "insights": "insights",
-                    "highlight": "highlights",
-                    "highlights": "highlights",
-                }[parts[2]]
-                return self._json(
-                    200,
-                    self._success(
-                        self._annotation_route(
-                            method,
-                            parts[1],
-                            annotation_kind,
-                            parts[3] if len(parts) == 4 else None,
-                            body,
-                        )
-                    ),
+            if len(parts) in {3, 4} and parts[2] in ANNOTATION_KIND_ALIASES:
+                return self._ok(
+                    self._annotation_route(
+                        method,
+                        parts[1],
+                        ANNOTATION_KIND_ALIASES[parts[2]],
+                        parts[3] if len(parts) == 4 else None,
+                        body,
+                    )
                 )
             if len(parts) == 3 and parts[2] == "annotations" and method == "GET":
-                return self._json(200, self._success(self._paper_annotations(parts[1])))
+                return self._ok(self._paper_annotations(parts[1]))
             if len(parts) == 3 and parts[2] == "annotations" and method in {"PUT", "POST"}:
-                return self._json(200, self._success(self._replace_annotations(parts[1], body)))
+                return self._ok(self._replace_annotations(parts[1], body))
         if parts and parts[0] in {"daily-reports", "daily-report"}:
             return self._daily_route(method, parts[1:], query, body)
         if parts and parts[0] == "reports" and len(parts) >= 2 and parts[1] == "daily":
@@ -585,106 +685,86 @@ class LibraryWebApp:
             return self._daily_route(method, parts[1:], query, body)
         if parts and parts[0] == "daily-papers" and method == "GET":
             if len(parts) == 1:
-                return self._json(200, self._success(self._daily_papers_response(query)))
+                return self._ok(self._daily_papers_response(query))
             if len(parts) == 2:
-                return self._json(
-                    200,
-                    self._success(self._daily_papers_response(query, date_text=self._date_query_value(parts[1]))),
+                return self._ok(
+                    self._daily_papers_response(query, date_text=self._date_query_value(parts[1]))
                 )
-        if parts and parts[0] in {
-            "insight", "insights", "note", "notes", "mark", "marks",
-            "highlight", "highlights",
-        }:
-            annotation_kind = {
-                "note": "notes",
-                "notes": "notes",
-                "mark": "marks",
-                "marks": "marks",
-                "insight": "insights",
-                "insights": "insights",
-                "highlight": "highlights",
-                "highlights": "highlights",
-            }[parts[0]]
+        if parts and parts[0] in ANNOTATION_KIND_ALIASES:
+            annotation_kind = ANNOTATION_KIND_ALIASES[parts[0]]
             if method == "GET":
-                return self._json(200, self._success(self._annotation_collection_route(annotation_kind, query)))
+                return self._ok(self._annotation_collection_route(annotation_kind, query))
             if method == "POST":
                 payload = self._read_json_object(body)
                 paper_id = str(payload.get("paper_id", "")).strip()
                 if not paper_id:
                     raise WebError(400, "invalid_parameter", "paper_id is required")
-                return self._json(
-                    200,
-                    self._success(self._annotation_route("POST", paper_id, annotation_kind, None, body)),
-                )
+                return self._ok(self._annotation_route("POST", paper_id, annotation_kind, None, body))
         if parts and parts[0] in {"glossary", "terms", "vocabulary"}:
             if method == "GET":
-                paper_id = str(query.get("paper_id", [""])[0]).strip()
+                paper_id = str(self._query_first(query, "paper_id", default="") or "").strip()
                 if not paper_id:
                     raise WebError(400, "invalid_parameter", "paper_id is required")
-                return self._json(200, self._success(self._glossary_route("GET", paper_id, None, query, body)))
+                return self._ok(self._glossary_route("GET", paper_id, None, query, body))
             if method == "POST":
                 payload = self._read_json_object(body)
                 paper_id = str(payload.get("paper_id", "")).strip()
                 if not paper_id:
                     raise WebError(400, "invalid_parameter", "paper_id is required")
-                return self._json(200, self._success(self._glossary_route("POST", paper_id, None, query, body)))
+                return self._ok(self._glossary_route("POST", paper_id, None, query, body))
         if parts in (["preferences"], ["memory", "preferences"]):
             if method == "GET":
-                return self._json(200, self._success(self._get_preferences(query)))
+                return self._ok(self._get_preferences(query))
             if method in {"PUT", "POST"}:
-                return self._json(200, self._success(self._write_preference(body)))
+                return self._ok(self._write_preference(body))
             if method == "DELETE":
-                return self._json(200, self._success(self._delete_preference(query, body)))
+                return self._ok(self._delete_preference(query, body))
         if parts and parts[0] in {"pages", "page-data", "render-data"}:
             if parts == ["render-data"] and method == "GET":
-                return self._json(200, self._success(self._list_render_data()))
-            page_name = parts[1] if len(parts) > 1 else query.get("page", [""])[0]
+                return self._ok(self._list_render_data())
+            page_name = parts[1] if len(parts) > 1 else (self._query_first(query, "page", default="") or "")
             if method == "GET":
-                return self._json(200, self._success(self._get_page_data(page_name, query)))
+                return self._ok(self._get_page_data(page_name, query))
             if method in {"PUT", "POST"}:
-                return self._json(200, self._success(self._save_page_data(page_name, body, query)))
+                return self._ok(self._save_page_data(page_name, body, query))
         if parts and parts[0] == "render" and len(parts) == 2:
             if method == "GET":
-                return self._json(200, self._success(self._get_page_data(parts[1], query)))
+                return self._ok(self._get_page_data(parts[1], query))
             if method in {"PUT", "POST"}:
-                return self._json(200, self._success(self._save_page_data(parts[1], body, query)))
+                return self._ok(self._save_page_data(parts[1], body, query))
         if parts in (["render"], ["page"]):
             if method == "GET":
-                return self._json(200, self._success(self._get_page_data(query.get("page", [""])[0], query)))
+                return self._ok(self._get_page_data(self._query_first(query, "page", default=""), query))
             if method in {"PUT", "POST"}:
-                return self._json(200, self._success(self._save_page_data(None, body, query)))
+                return self._ok(self._save_page_data(None, body, query))
         if parts and parts[0] in {"scheduler", "schedule", "worker"}:
-            if len(parts) == 1 and method == "GET":
-                return self._json(200, self._success(self._scheduler_status()))
-            if len(parts) == 2 and parts[1] in {"status", "health"} and method == "GET":
-                return self._json(200, self._success(self._scheduler_status()))
+            if (len(parts) == 1 or (len(parts) == 2 and parts[1] in {"status", "health"})) and method == "GET":
+                return self._ok(self._scheduler_status())
             if len(parts) == 2 and parts[1] in {"trigger", "run", "manual"} and method in {"POST", "PUT"}:
-                return self._json(202, self._success(self._trigger_scheduler(body)))
+                return self._ok(self._trigger_scheduler(body), status=202)
         if parts == ["memory"]:
             if method == "GET":
-                return self._json(200, self._success(self._get_memory(query)))
+                return self._ok(self._get_memory(query))
             if method == "PUT":
-                return self._json(200, self._success(self._update_memory(body)))
+                return self._ok(self._update_memory(body))
         if parts == ["memory", "correction"] and method == "POST":
-            return self._json(200, self._success(self._correct_memory(body)))
+            return self._ok(self._correct_memory(body))
         if parts == ["analysis"] and method == "POST":
-            return self._json(200, self._success(self._analyze(body)))
+            return self._ok(self._analyze(body))
         if parts == ["analysis", "stream"] and method == "POST":
             return self._analysis_stream(body)
         raise WebError(404, "not_found", "API route not found")
 
     def _health(self) -> dict[str, Any]:
         services: dict[str, Any] = {}
-        for name in SERVICE_SPECS:
+        for name, (module_name, class_name, _attr) in SERVICE_SPECS.items():
             service, error = self.dependencies.resolve_service(name)
             services[name] = {
                 "available": service is not None,
                 "error": error,
-                "module": SERVICE_SPECS[name][0],
-                "class": SERVICE_SPECS[name][1],
+                "module": module_name,
+                "class": class_name,
             }
-        engine, engine_error = self.dependencies.resolve_evolution_engine()
-        services["evolution"] = {"available": engine is not None, "error": engine_error}
 
         storage: dict[str, Any] = {"available": self.dependencies.store is not None}
         if self.dependencies.store is None:
@@ -753,16 +833,9 @@ class LibraryWebApp:
         )
         if view == "daily" and days is None:
             days = 1
-        date_text = self._date_query_value(query.get("date", [None])[0])
+        date_text = self._date_query_value(self._query_first(query, "date"))
         filters = self._paper_filters(query)
-        page = _parse_int(query.get("page", [None])[0], 1, minimum=1)
-        page_size = _parse_int(
-            query.get("page_size", query.get("limit", [None]))[0],
-            20,
-            minimum=1,
-            maximum=MAX_PAGE_SIZE,
-        )
-        offset = (page - 1) * page_size
+        page, page_size, offset = self._parse_pagination(query)
         if text:
             service, service_error = self.dependencies.resolve_service("search")
             if service is not None:
@@ -850,11 +923,13 @@ class LibraryWebApp:
             page_items = [dict(item) for item in items[offset : offset + page_size]]
             resolved_has_more = offset + len(page_items) < resolved_total
         return {
-            "items": page_items,
-            "page": page,
-            "page_size": page_size,
-            "total": resolved_total,
-            "has_more": resolved_has_more,
+            **self._page_envelope(
+                page_items,
+                page=page,
+                page_size=page_size,
+                total=resolved_total,
+                has_more=resolved_has_more,
+            ),
             "query": query,
             "mode": mode,
             "retrieval": retrieval,
@@ -864,9 +939,39 @@ class LibraryWebApp:
             "days": days,
             "date": date_text,
             "filters": dict(filters or {}),
-            "total_pages": (resolved_total + page_size - 1) // page_size if resolved_total else 0,
             "groups": self._group_paper_items(page_items, group_by),
         }
+
+    def _build_paper_flags(
+        self,
+        paper_id: str,
+        status: Mapping[str, Any],
+        *,
+        feedback_map: Mapping[str, Mapping[str, bool]] | None = None,
+        item: Mapping[str, Any] | None = None,
+    ) -> dict[str, bool]:
+        feedback = feedback_map if feedback_map is not None else self._feedback_flags()
+        state = dict(feedback.get(paper_id, self._empty_feedback_flags()))
+        status_name = str(status.get("status", "")).lower()
+        downloaded = (
+            bool(status.get("downloaded"))
+            if "downloaded" in status
+            else status_name in {"downloaded", "processed"}
+        )
+        processed = bool(status.get("parsed")) or status_name == "processed"
+        state.update(
+            {
+                "unread": not bool(state.get("opened") or state.get("viewed")),
+                "downloaded": downloaded,
+                "processed": processed,
+            }
+        )
+        state["marked"] = bool(
+            (item.get("marked") or item.get("marks") if item is not None else False)
+            or state.get("starred")
+            or state.get("saved")
+        )
+        return state
 
     def _decorate_items(self, items: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         """Attach stable UI state without making the store schema a UI contract."""
@@ -919,26 +1024,9 @@ class LibraryWebApp:
                     dict.fromkeys(self._value_list(item.get("methods")) + generated_methods)
                 )
 
-            state = dict(feedback.get(paper_id, self._empty_feedback_flags()))
             status = processing[paper_id]
-            status_name = str(status.get("status", "")).lower()
-            downloaded = bool(status.get("downloaded"))
-            if "downloaded" not in status:
-                downloaded = status_name in {"downloaded", "processed"}
-            processed = bool(status.get("parsed")) or status_name == "processed"
-            read = bool(state.get("opened") or state.get("viewed"))
-            state.update(
-                {
-                    "unread": not read,
-                    "downloaded": downloaded,
-                    "processed": processed,
-                }
-            )
-            state["marked"] = bool(
-                item.get("marked")
-                or item.get("marks")
-                or state.get("starred")
-                or state.get("saved")
+            state = self._build_paper_flags(
+                paper_id, status, feedback_map=feedback, item=item
             )
             item["flags"] = state
             item["processing"] = dict(status)
@@ -952,27 +1040,28 @@ class LibraryWebApp:
             decorated.append(item)
         return decorated
 
-    def _paper_insights(self, paper_id: str) -> dict[str, Any] | None:
+    def _insight_providers(self) -> list[Any]:
         providers: list[Any] = []
         configured = getattr(self.dependencies, "insight_service", _UNSET)
         if configured is not _UNSET and configured is not None:
             providers.append(configured)
         if self.dependencies.store is not None:
             providers.append(self.dependencies.store)
-        for provider in providers:
+        return providers
+
+    def _paper_insights(self, paper_id: str) -> dict[str, Any] | None:
+        for provider in self._insight_providers():
             method = _method(
                 provider,
                 ("get_paper_insights", "get_paper_insight", "get_insights", "paper_insights"),
             )
             if method is None:
                 continue
-            try:
-                value = _invoke(
-                    method,
-                    [((paper_id,), {}), ((), {"paper_id": paper_id})],
-                )
-            except Exception as exc:
-                raise WebError(502, "insight_read_failed", str(exc)[:500]) from exc
+            value = self._call_provider(
+                method,
+                [((paper_id,), {}), ((), {"paper_id": paper_id})],
+                error_code="insight_read_failed",
+            )
             normalized = _jsonable(value)
             if isinstance(normalized, Mapping):
                 result = dict(normalized)
@@ -983,26 +1072,18 @@ class LibraryWebApp:
         return None
 
     def _delete_paper_insights(self, paper_id: str) -> bool:
-        providers: list[Any] = []
-        configured = getattr(self.dependencies, "insight_service", _UNSET)
-        if configured is not _UNSET and configured is not None:
-            providers.append(configured)
-        if self.dependencies.store is not None:
-            providers.append(self.dependencies.store)
         current = self._paper_insights(paper_id)
-        for provider in providers:
+        for provider in self._insight_providers():
             method = _method(
                 provider,
                 ("delete_paper_insights", "delete_paper_insight", "remove_paper_insights"),
             )
             if method is not None:
-                try:
-                    _invoke(
-                        method,
-                        [((paper_id,), {}), ((), {"paper_id": paper_id})],
-                    )
-                except Exception as exc:
-                    raise WebError(502, "insight_write_failed", str(exc)[:500]) from exc
+                self._call_provider(
+                    method,
+                    [((paper_id,), {}), ((), {"paper_id": paper_id})],
+                    error_code="insight_write_failed",
+                )
                 return True
 
         if current is None:
@@ -1018,12 +1099,7 @@ class LibraryWebApp:
         self, paper_id: str, payload: Mapping[str, Any]
     ) -> dict[str, Any] | None:
         """Persist structured model/user labels through the service boundary."""
-        providers: list[Any] = []
-        configured = getattr(self.dependencies, "insight_service", _UNSET)
-        if configured is not _UNSET and configured is not None:
-            providers.append(configured)
-        if self.dependencies.store is not None:
-            providers.append(self.dependencies.store)
+        providers = self._insight_providers()
         if not providers:
             return None
 
@@ -1060,18 +1136,16 @@ class LibraryWebApp:
             )
             if method is None:
                 continue
-            try:
-                value = _invoke(
-                    method,
-                    [
-                        ((paper_id,), fields),
-                        ((record,), {}),
-                        ((paper_id, record), {}),
-                        ((), {"paper_id": paper_id, **fields}),
-                    ],
-                )
-            except Exception as exc:
-                raise WebError(502, "insight_write_failed", str(exc)[:500]) from exc
+            value = self._call_provider(
+                method,
+                [
+                    ((paper_id,), fields),
+                    ((record,), {}),
+                    ((paper_id, record), {}),
+                    ((), {"paper_id": paper_id, **fields}),
+                ],
+                error_code="insight_write_failed",
+            )
             normalized = _jsonable(value)
             if isinstance(normalized, Mapping):
                 return dict(normalized)
@@ -1101,13 +1175,6 @@ class LibraryWebApp:
             for index, raw_event in enumerate(_jsonable(events or []))
             if isinstance(raw_event, Mapping)
         ]
-
-        def event_order(entry: tuple[int, Mapping[str, Any]]) -> tuple[int, int, int]:
-            index, raw_event = entry
-            try:
-                return (0, int(raw_event.get("event_id")), index)
-            except (TypeError, ValueError):
-                return (1, 0, index)
 
         ordered_events.sort(key=event_order)
         for _index, raw_event in ordered_events:
@@ -1242,23 +1309,10 @@ class LibraryWebApp:
         if domains:
             filters["domain"] = domains
 
-        marked_values = self._query_values(query.get("marked"))
-        if marked_values:
-            if marked_values[0] in {"true", "1", "yes", "on"}:
-                filters["marked"] = True
-            elif marked_values[0] in {"false", "0", "no", "off"}:
-                filters["marked"] = False
-            else:
-                filters["marked"] = marked_values
-
-        note_values = self._query_values(query.get("notes"))
-        if note_values:
-            if note_values[0] in {"true", "1", "yes", "on"}:
-                filters["notes"] = True
-            elif note_values[0] in {"false", "0", "no", "off"}:
-                filters["notes"] = False
-            else:
-                filters["notes"] = note_values
+        for flag_field in ("marked", "notes"):
+            values = self._query_values(query.get(flag_field))
+            if values:
+                filters[flag_field] = self._parse_bool_or_list(values)
         return filters
 
     def _paper_matches_date(self, item: Mapping[str, Any], date_text: str) -> bool:
@@ -1375,20 +1429,15 @@ class LibraryWebApp:
 
     def _paper_annotations(self, paper_id: str, *, check_paper: bool = True) -> dict[str, Any]:
         if check_paper:
-            paper = self._get_store_paper(paper_id)
-            if paper is None:
-                raise WebError(404, "paper_not_found", f"paper not found: {paper_id}")
+            self._require_paper(paper_id)
         state = self._web_state()
         annotations = state.get("annotations", {})
         stored = annotations.get(paper_id, {}) if isinstance(annotations, Mapping) else {}
-        result = {
+        result: dict[str, Any] = {
             "paper_id": paper_id,
-            "notes": self._annotation_collection(paper_id, "notes", stored),
-            "marks": self._annotation_collection(paper_id, "marks", stored),
-            "insights": self._annotation_collection(paper_id, "insights", stored),
-            "highlights": self._annotation_collection(paper_id, "highlights", stored),
+            **{kind: self._annotation_collection(paper_id, kind, stored) for kind in ANNOTATION_SPECS},
         }
-        for kind in ("notes", "marks", "insights", "highlights"):
+        for kind in ANNOTATION_SPECS:
             store_values = self._store_annotation_collection(paper_id, kind)
             if store_values:
                 result[kind] = store_values
@@ -1396,22 +1445,20 @@ class LibraryWebApp:
         if generic_service is not None:
             generic = _method(generic_service, ("get_annotations", "list_annotations", "annotations"))
             if generic is not None:
-                try:
-                    raw = _invoke(
-                        generic,
-                        [
-                            ((paper_id,), {}),
-                            ((), {"paper_id": paper_id}),
-                            ((), {}),
-                        ],
-                    )
-                    if isinstance(raw, Mapping):
-                        for kind in ("notes", "marks", "insights", "highlights"):
-                            if kind in raw:
-                                result[kind] = self._normalize_annotation_records(raw[kind], kind)
-                except Exception as exc:
-                    raise WebError(502, "annotation_read_failed", str(exc)[:500]) from exc
-        for kind in ("notes", "marks", "insights", "highlights"):
+                raw = self._call_provider(
+                    generic,
+                    [
+                        ((paper_id,), {}),
+                        ((), {"paper_id": paper_id}),
+                        ((), {}),
+                    ],
+                    error_code="annotation_read_failed",
+                )
+                if isinstance(raw, Mapping):
+                    for kind in ANNOTATION_SPECS:
+                        if kind in raw:
+                            result[kind] = self._normalize_annotation_records(raw[kind], kind)
+        for kind in ANNOTATION_SPECS:
             service = self._annotation_service_for(kind)
             if service is not None:
                 service_values = self._service_annotation_collection(service, paper_id, kind)
@@ -1426,23 +1473,16 @@ class LibraryWebApp:
         method = getattr(store, "list_annotations", None) if store is not None else None
         if not callable(method):
             return None
-        try:
-            raw = _invoke(
-                method,
-                [
-                    ((paper_id,), {"include_deleted": False, "limit": 5000}),
-                    ((paper_id,), {"limit": 5000}),
-                    ((paper_id,), {}),
-                ],
-            )
-        except Exception as exc:
-            raise WebError(502, "annotation_read_failed", str(exc)[:500]) from exc
-        wanted = {
-            "notes": {"note"},
-            "marks": {"mark", "marker"},
-            "insights": {"insight"},
-            "highlights": {"highlight"},
-        }[kind]
+        raw = self._call_provider(
+            method,
+            [
+                ((paper_id,), {"include_deleted": False, "limit": 5000}),
+                ((paper_id,), {"limit": 5000}),
+                ((paper_id,), {}),
+            ],
+            error_code="annotation_read_failed",
+        )
+        wanted = ANNOTATION_SPECS[kind].storage_types
         values = [
             value
             for value in (raw or [])
@@ -1452,13 +1492,7 @@ class LibraryWebApp:
         return self._normalize_annotation_records(values, kind)
 
     def _annotation_service_for(self, kind: str) -> Any | None:
-        names = {
-            "notes": ("annotation_service", "notes_service"),
-            "marks": ("annotation_service",),
-            "insights": ("annotation_service", "insight_service"),
-            "highlights": ("annotation_service", "notes_service"),
-        }[kind]
-        return self._configured_service(names)
+        return self._configured_service(ANNOTATION_SPECS[kind].service_attrs)
 
     def _annotation_collection(
         self, paper_id: str, kind: str, stored: Mapping[str, Any] | Any
@@ -1470,13 +1504,7 @@ class LibraryWebApp:
     def _service_annotation_collection(
         self, service: Any, paper_id: str, kind: str
     ) -> list[dict[str, Any]] | None:
-        names = {
-            "notes": ("list_notes", "get_notes", "notes"),
-            "marks": ("list_marks", "get_marks", "marks"),
-            "insights": ("list_insights", "get_insights", "insights"),
-            "highlights": ("list_highlights", "get_highlights", "highlights"),
-        }[kind]
-        method = _method(service, (*names, "list_annotations"))
+        method = _method(service, (*ANNOTATION_SPECS[kind].list_methods, "list_annotations"))
         if method is None:
             return None
         try:
@@ -1500,12 +1528,7 @@ class LibraryWebApp:
     def _normalize_annotation_records(self, raw: Any, kind: str) -> list[dict[str, Any]]:
         values = raw if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)) else [raw]
         result: list[dict[str, Any]] = []
-        key = {
-            "notes": "note_id",
-            "marks": "mark_id",
-            "insights": "insight_id",
-            "highlights": "highlight_id",
-        }[kind]
+        key = ANNOTATION_SPECS[kind].id_key
         for value in values:
             if isinstance(value, Mapping):
                 item = dict(_jsonable(value))
@@ -1531,6 +1554,17 @@ class LibraryWebApp:
             result.append(item)
         return result
 
+    def _match_structured_insight(
+        self, paper_id: str, kind: str, item_id: str
+    ) -> dict[str, Any] | None:
+        if kind != "insights":
+            return None
+        structured = self._paper_insights(paper_id)
+        if structured is None:
+            return None
+        structured_id = str(structured.get("insight_id", ""))
+        return structured if item_id in {structured_id, paper_id} else None
+
     def _annotation_values(self, annotations: Mapping[str, Any], field_name: str) -> list[str]:
         values: list[str] = []
         for kind in ("insights", "marks"):
@@ -1553,9 +1587,9 @@ class LibraryWebApp:
         item_id: str | None,
         body: bytes,
     ) -> dict[str, Any]:
-        self._paper_annotations(paper_id)
+        singular = ANNOTATION_SPECS[kind].singular
+        annotations = self._paper_annotations(paper_id)
         if method == "GET":
-            annotations = self._paper_annotations(paper_id)
             if item_id is None:
                 result = {"paper_id": paper_id, kind: annotations[kind]}
                 if kind == "insights":
@@ -1565,13 +1599,11 @@ class LibraryWebApp:
                 return result
             item = next((item for item in annotations[kind] if self._annotation_id(item, kind) == item_id), None)
             if item is None:
-                if kind == "insights":
-                    structured = self._paper_insights(paper_id)
-                    structured_id = str(structured.get("insight_id", "")) if structured else ""
-                    if structured is not None and item_id in {structured_id, paper_id}:
-                        return {"paper_id": paper_id, "insight": structured, "paper_insights": structured}
-                raise WebError(404, "annotation_not_found", f"{kind[:-1]} not found: {item_id}")
-            return {"paper_id": paper_id, kind[:-1]: item}
+                structured = self._match_structured_insight(paper_id, kind, item_id)
+                if structured is not None:
+                    return {"paper_id": paper_id, "insight": structured, "paper_insights": structured}
+                raise WebError(404, "annotation_not_found", f"{singular} not found: {item_id}")
+            return {"paper_id": paper_id, singular: item}
 
         if method == "POST":
             payload = self._read_json_object(body)
@@ -1591,8 +1623,8 @@ class LibraryWebApp:
             if result is not None:
                 item = self._normalize_annotation_records([result], kind)[0]
             else:
-                self._write_annotation_collection(paper_id, kind, self._paper_annotations(paper_id)[kind] + [item])
-            response = {"paper_id": paper_id, kind[:-1]: item}
+                self._write_annotation_collection(paper_id, kind, annotations[kind] + [item])
+            response = {"paper_id": paper_id, singular: item}
             if structured is not None:
                 response["paper_insights"] = structured
             return response
@@ -1616,22 +1648,20 @@ class LibraryWebApp:
                 records = self._normalize_annotation_records(values, kind)
                 self._write_annotation_collection(paper_id, kind, records)
                 return {"paper_id": paper_id, kind: records}
-            current = self._paper_annotations(paper_id)[kind]
+            current = annotations[kind]
             existing = next((item for item in current if self._annotation_id(item, kind) == item_id), None)
             if existing is None:
-                if kind == "insights":
-                    structured = self._paper_insights(paper_id)
-                    structured_id = str(structured.get("insight_id", "")) if structured else ""
-                    if structured is not None and item_id in {structured_id, paper_id}:
-                        updated_structured = self._upsert_paper_insights(
-                            paper_id, {**structured, **payload}
-                        )
-                        return {
-                            "paper_id": paper_id,
-                            "insight": updated_structured,
-                            "paper_insights": updated_structured,
-                        }
-                raise WebError(404, "annotation_not_found", f"{kind[:-1]} not found: {item_id}")
+                structured = self._match_structured_insight(paper_id, kind, item_id)
+                if structured is not None:
+                    updated_structured = self._upsert_paper_insights(
+                        paper_id, {**structured, **payload}
+                    )
+                    return {
+                        "paper_id": paper_id,
+                        "insight": updated_structured,
+                        "paper_insights": updated_structured,
+                    }
+                raise WebError(404, "annotation_not_found", f"{singular} not found: {item_id}")
             updated = dict(existing)
             updated.update(payload)
             if kind == "notes" and "text" not in payload and "content" in payload:
@@ -1647,10 +1677,10 @@ class LibraryWebApp:
             else:
                 records = [updated if self._annotation_id(item, kind) == item_id else item for item in current]
                 self._write_annotation_collection(paper_id, kind, records)
-            return {"paper_id": paper_id, kind[:-1]: updated}
+            return {"paper_id": paper_id, singular: updated}
 
         if method == "DELETE":
-            current = self._paper_annotations(paper_id)[kind]
+            current = annotations[kind]
             if item_id is None:
                 result = self._service_annotation_mutation("delete", paper_id, kind, None, None)
                 if result is None:
@@ -1660,18 +1690,15 @@ class LibraryWebApp:
                     response["paper_insights"] = None
                 return response
             if not any(self._annotation_id(item, kind) == item_id for item in current):
-                if kind == "insights":
-                    structured = self._paper_insights(paper_id)
-                    structured_id = str(structured.get("insight_id", "")) if structured else ""
-                    if structured is not None and item_id in {structured_id, paper_id}:
-                        self._delete_paper_insights(paper_id)
-                        return {
-                            "paper_id": paper_id,
-                            "deleted": item_id,
-                            "kind": "insight",
-                            "paper_insights": None,
-                        }
-                raise WebError(404, "annotation_not_found", f"{kind[:-1]} not found: {item_id}")
+                if self._match_structured_insight(paper_id, kind, item_id) is not None:
+                    self._delete_paper_insights(paper_id)
+                    return {
+                        "paper_id": paper_id,
+                        "deleted": item_id,
+                        "kind": "insight",
+                        "paper_insights": None,
+                    }
+                raise WebError(404, "annotation_not_found", f"{singular} not found: {item_id}")
             result = self._service_annotation_mutation("delete", paper_id, kind, item_id, None)
             if result is None:
                 self._write_annotation_collection(
@@ -1679,18 +1706,13 @@ class LibraryWebApp:
                     kind,
                     [item for item in current if self._annotation_id(item, kind) != item_id],
                 )
-            return {"paper_id": paper_id, "deleted": item_id, "kind": kind[:-1]}
+            return {"paper_id": paper_id, "deleted": item_id, "kind": singular}
 
         raise WebError(405, "method_not_allowed", f"{method} is not supported for annotations")
 
     @staticmethod
     def _annotation_key(kind: str) -> str:
-        return {
-            "notes": "note_id",
-            "marks": "mark_id",
-            "insights": "insight_id",
-            "highlights": "highlight_id",
-        }[kind]
+        return ANNOTATION_SPECS[kind].id_key
 
     def _annotation_id(self, item: Mapping[str, Any], kind: str) -> str:
         return str(item.get(self._annotation_key(kind), ""))
@@ -1792,60 +1814,37 @@ class LibraryWebApp:
         service = self._annotation_service_for(kind)
         if service is None:
             return self._store_annotation_mutation(operation, paper_id, kind, item_id, item)
-        name_groups = {
-            "notes": {
-                "create": ("create_note", "add_note"),
-                "update": ("update_note",),
-                "delete": ("delete_note",),
-            },
-            "marks": {
-                "create": ("create_mark", "add_mark"),
-                "update": ("update_mark",),
-                "delete": ("delete_mark",),
-            },
-            "insights": {
-                "create": ("create_insight", "add_insight"),
-                "update": ("update_insight",),
-                "delete": ("delete_insight",),
-            },
-        }
-        method = _method(service, (*name_groups[kind][operation], f"{operation}_annotation"))
+        method = _method(
+            service,
+            (*ANNOTATION_SPECS[kind].mutation_methods(operation), f"{operation}_annotation"),
+        )
         if method is None:
             return None
-        try:
-            if operation == "create":
-                return _invoke(
-                    method,
-                    [
-                        ((paper_id, dict(item or {})), {}),
-                        ((dict(item or {}),), {"paper_id": paper_id}),
-                        ((dict(item or {}),), {}),
-                    ],
-                )
-            if operation == "update":
-                return _invoke(
-                    method,
-                    [
-                        ((paper_id, str(item_id), dict(item or {})), {}),
-                        ((str(item_id), dict(item or {})), {"paper_id": paper_id}),
-                        ((dict(item or {}),), {"paper_id": paper_id, "annotation_id": item_id}),
-                    ],
-                )
-            if item_id is None:
-                candidates = [
-                    ((paper_id,), {}),
-                    ((), {"paper_id": paper_id, "kind": kind}),
-                    ((), {"paper_id": paper_id}),
-                ]
-            else:
-                candidates = [
-                    ((paper_id, str(item_id)), {}),
-                    ((str(item_id),), {"paper_id": paper_id}),
-                    ((), {"paper_id": paper_id, "annotation_id": item_id}),
-                ]
-            return _invoke(method, candidates)
-        except Exception as exc:
-            raise WebError(502, "annotation_write_failed", str(exc)[:500]) from exc
+        if operation == "create":
+            candidates = [
+                ((paper_id, dict(item or {})), {}),
+                ((dict(item or {}),), {"paper_id": paper_id}),
+                ((dict(item or {}),), {}),
+            ]
+        elif operation == "update":
+            candidates = [
+                ((paper_id, str(item_id), dict(item or {})), {}),
+                ((str(item_id), dict(item or {})), {"paper_id": paper_id}),
+                ((dict(item or {}),), {"paper_id": paper_id, "annotation_id": item_id}),
+            ]
+        elif item_id is None:
+            candidates = [
+                ((paper_id,), {}),
+                ((), {"paper_id": paper_id, "kind": kind}),
+                ((), {"paper_id": paper_id}),
+            ]
+        else:
+            candidates = [
+                ((paper_id, str(item_id)), {}),
+                ((str(item_id),), {"paper_id": paper_id}),
+                ((), {"paper_id": paper_id, "annotation_id": item_id}),
+            ]
+        return self._call_provider(method, candidates, error_code="annotation_write_failed")
 
     def _store_annotation_mutation(
         self,
@@ -1862,12 +1861,7 @@ class LibraryWebApp:
             return None
         if operation == "delete" and not callable(delete):
             return None
-        storage_kind = {
-            "notes": "note",
-            "marks": "mark",
-            "insights": "insight",
-            "highlights": "highlight",
-        }[kind]
+        storage_kind = ANNOTATION_SPECS[kind].storage_kind
         try:
             if operation in {"create", "update"}:
                 value = dict(item or {})
@@ -1908,7 +1902,7 @@ class LibraryWebApp:
         self._paper_annotations(paper_id)
         payload = self._read_json_object(body)
         result: dict[str, Any] = {"paper_id": paper_id}
-        for kind in ("notes", "marks", "insights", "highlights"):
+        for kind in ANNOTATION_SPECS:
             if kind in payload:
                 values = payload[kind]
                 if not isinstance(values, list):
@@ -1919,7 +1913,7 @@ class LibraryWebApp:
         return result
 
     def _annotation_collection_route(self, kind: str, query: Mapping[str, list[str]]) -> dict[str, Any]:
-        paper_id = str(query.get("paper_id", [""])[0]).strip()
+        paper_id = str(self._query_first(query, "paper_id", default="") or "").strip()
         if not paper_id:
             raise WebError(400, "invalid_parameter", "paper_id is required")
         return self._annotation_route("GET", paper_id, kind, None, b"")
@@ -1933,20 +1927,20 @@ class LibraryWebApp:
     ) -> WebResponse:
         if not parts:
             if method == "GET":
-                return self._json(200, self._success(self._list_daily_reports(query)))
+                return self._ok(self._list_daily_reports(query))
             if method in {"POST", "PUT"}:
-                return self._json(200, self._success(self._save_daily_report(None, body)))
+                return self._ok(self._save_daily_report(None, body))
             raise WebError(405, "method_not_allowed", "daily report collection does not support this method")
         date_text = self._date_query_value(parts[0])
         if len(parts) == 1:
             if method == "GET":
-                return self._json(200, self._success(self._daily_report_detail(date_text, query)))
+                return self._ok(self._daily_report_detail(date_text, query))
             if method in {"POST", "PUT"}:
-                return self._json(200, self._success(self._save_daily_report(date_text, body)))
+                return self._ok(self._save_daily_report(date_text, body))
         if len(parts) == 2 and parts[1] in {"papers", "paper"} and method == "GET":
-            return self._json(200, self._success(self._daily_papers_response(query, date_text=date_text)))
+            return self._ok(self._daily_papers_response(query, date_text=date_text))
         if len(parts) == 2 and parts[1] == "report" and method == "GET":
-            return self._json(200, self._success(self._daily_report_detail(date_text, query)))
+            return self._ok(self._daily_report_detail(date_text, query))
         raise WebError(404, "not_found", "daily report route not found")
 
     def _daily_report_dir(self) -> Path:
@@ -2005,17 +1999,15 @@ class LibraryWebApp:
         if service is not None:
             method = _method(service, ("get_daily_report", "get_report", "read_report", "report", "get"))
             if method is not None:
-                try:
-                    raw = _invoke(
-                        method,
-                        [
-                            ((date_text,), {}),
-                            ((), {"date": date_text}),
-                            ((), {"date_text": date_text}),
-                        ],
-                    )
-                except Exception as exc:
-                    raise WebError(502, "daily_report_read_failed", str(exc)[:500]) from exc
+                raw = self._call_provider(
+                    method,
+                    [
+                        ((date_text,), {}),
+                        ((), {"date": date_text}),
+                        ((), {"date_text": date_text}),
+                    ],
+                    error_code="daily_report_read_failed",
+                )
                 if raw is not None:
                     return self._normalize_daily_report(date_text, raw)
         file_record = self._read_daily_report_file(date_text)
@@ -2029,42 +2021,34 @@ class LibraryWebApp:
 
     def _list_daily_reports(self, query: Mapping[str, list[str]]) -> dict[str, Any]:
         start_text = self._date_query_value(
-            query.get("from", query.get("start_date", query.get("date_from", [None])))[0]
+            self._query_first(query, "from", "start_date", "date_from")
         )
         end_text = self._date_query_value(
-            query.get("to", query.get("end_date", query.get("date_to", [None])))[0]
+            self._query_first(query, "to", "end_date", "date_to")
         )
-        page = _parse_int(query.get("page", [None])[0], 1, minimum=1)
-        page_size = _parse_int(
-            query.get("page_size", query.get("limit", [None]))[0],
-            20,
-            minimum=1,
-            maximum=MAX_PAGE_SIZE,
-        )
+        page, page_size, offset = self._parse_pagination(query)
         records: list[dict[str, Any]] = []
         service_page: Mapping[str, Any] | None = None
         service = self._daily_service()
         if service is not None:
             method = _method(service, ("list_daily_reports", "list_reports", "reports", "list"))
             if method is not None:
-                try:
-                    raw = _invoke(
-                        method,
-                        [
-                            ((), {
-                                "page": page,
-                                "page_size": page_size,
-                                "start_date": start_text,
-                                "end_date": end_text,
-                                "status": query.get("status", [None])[0],
-                            }),
-                            ((), {"from_date": start_text, "to_date": end_text}),
-                            ((), {"start_date": start_text, "end_date": end_text}),
-                            ((), {}),
-                        ],
-                    )
-                except Exception as exc:
-                    raise WebError(502, "daily_report_read_failed", str(exc)[:500]) from exc
+                raw = self._call_provider(
+                    method,
+                    [
+                        ((), {
+                            "page": page,
+                            "page_size": page_size,
+                            "start_date": start_text,
+                            "end_date": end_text,
+                            "status": self._query_first(query, "status"),
+                        }),
+                        ((), {"from_date": start_text, "to_date": end_text}),
+                        ((), {"start_date": start_text, "end_date": end_text}),
+                        ((), {}),
+                    ],
+                    error_code="daily_report_read_failed",
+                )
                 if isinstance(raw, Mapping):
                     service_page = raw
                     raw = raw.get("reports", raw.get("items", []))
@@ -2108,7 +2092,6 @@ class LibraryWebApp:
         ]
         unique = {item["date"]: item for item in records}
         ordered = [unique[key] for key in sorted(unique, reverse=True)]
-        offset = (page - 1) * page_size
         page_items = ordered[offset : offset + page_size]
         summaries = [self._daily_report_summary(item) for item in page_items]
         total = len(ordered)
@@ -2124,28 +2107,23 @@ class LibraryWebApp:
         if service_already_paged:
             total = int(service_page.get("total", len(ordered)))
             summaries = [self._daily_report_summary(item) for item in records]
-            return {
-                "items": summaries,
-                "reports": summaries,
-                "page": page,
-                "page_size": page_size,
-                "total": total,
-                "total_pages": int(service_page.get("total_pages", (total + page_size - 1) // page_size)),
-                "has_more": bool(service_page.get("has_more", service_page.get("has_next", False))),
-                "from": start_text,
-                "to": end_text,
-            }
-        return {
-            "items": summaries,
-            "reports": summaries,
-            "page": page,
-            "page_size": page_size,
-            "total": total,
-            "total_pages": (total + page_size - 1) // page_size if total else 0,
-            "has_more": offset + len(page_items) < total,
-            "from": start_text,
-            "to": end_text,
-        }
+            envelope = self._page_envelope(
+                summaries,
+                page=page,
+                page_size=page_size,
+                total=total,
+                total_pages=int(service_page.get("total_pages", (total + page_size - 1) // page_size)),
+                has_more=bool(service_page.get("has_more", service_page.get("has_next", False))),
+            )
+        else:
+            envelope = self._page_envelope(
+                summaries,
+                page=page,
+                page_size=page_size,
+                total=total,
+                has_more=offset + len(page_items) < total,
+            )
+        return {**envelope, "reports": summaries, "from": start_text, "to": end_text}
 
     def _daily_report_summary(self, record: Mapping[str, Any]) -> dict[str, Any]:
         report = record.get("report", {})
@@ -2238,16 +2216,10 @@ class LibraryWebApp:
         *,
         date_text: str | None = None,
     ) -> dict[str, Any]:
-        resolved_date = date_text or self._date_query_value(query.get("date", [None])[0])
+        resolved_date = date_text or self._date_query_value(self._query_first(query, "date"))
         if resolved_date is None:
             raise WebError(400, "invalid_parameter", "date is required")
-        page = _parse_int(query.get("page", [None])[0], 1, minimum=1)
-        page_size = _parse_int(
-            query.get("page_size", query.get("limit", [None]))[0],
-            20,
-            minimum=1,
-            maximum=MAX_PAGE_SIZE,
-        )
+        page, page_size, offset = self._parse_pagination(query)
         filters = self._paper_filters(query)
         items: list[dict[str, Any]] = []
         service_page: Mapping[str, Any] | None = None
@@ -2266,26 +2238,17 @@ class LibraryWebApp:
                 ),
             )
             if method is not None:
-                try:
-                    raw = _invoke(
-                        method,
-                        [
-                            (
-                                (),
-                                {
-                                    "report_date": resolved_date,
-                                    "page": page,
-                                    "page_size": page_size,
-                                },
-                            ),
-                            ((resolved_date,), {"page": page, "page_size": page_size}),
-                            ((resolved_date,), {}),
-                            ((), {"date": resolved_date}),
-                            ((), {"date_text": resolved_date}),
-                        ],
-                    )
-                except Exception as exc:
-                    raise WebError(502, "daily_papers_read_failed", str(exc)[:500]) from exc
+                raw = self._call_provider(
+                    method,
+                    [
+                        ((), {"report_date": resolved_date, "page": page, "page_size": page_size}),
+                        ((resolved_date,), {"page": page, "page_size": page_size}),
+                        ((resolved_date,), {}),
+                        ((), {"date": resolved_date}),
+                        ((), {"date_text": resolved_date}),
+                    ],
+                    error_code="daily_papers_read_failed",
+                )
                 if isinstance(raw, Mapping):
                     service_page = raw
                     service_already_paged = (
@@ -2328,7 +2291,6 @@ class LibraryWebApp:
         if filters:
             items = [item for item in items if self._paper_matches_filters(item, filters)]
         items = self._sort_paper_items(items, "published")
-        offset = (page - 1) * page_size
         if service_already_paged and not filters:
             page_items = items
             total = int(service_page.get("total", len(items))) if service_page else len(items)
@@ -2337,19 +2299,17 @@ class LibraryWebApp:
             total = len(items)
         if service_already_paged and service_page is not None and isinstance(service_page.get("total"), (int, float)):
             total = int(service_page["total"])
+        has_more = bool(
+            service_page.get("has_more", service_page.get("has_next", offset + len(page_items) < total))
+            if service_page is not None and service_already_paged
+            else offset + len(page_items) < total
+        )
         return {
             "date": resolved_date,
-            "items": page_items,
-            "papers": page_items,
-            "page": page,
-            "page_size": page_size,
-            "total": total,
-            "total_pages": (total + page_size - 1) // page_size if total else 0,
-            "has_more": bool(
-                service_page.get("has_more", service_page.get("has_next", offset + len(page_items) < total))
-                if service_page is not None and service_already_paged
-                else offset + len(page_items) < total
+            **self._page_envelope(
+                page_items, page=page, page_size=page_size, total=total, has_more=has_more
             ),
+            "papers": page_items,
             "source": source,
             "report": self._daily_report_summary(report) if report else None,
             "filters": filters,
@@ -2385,26 +2345,16 @@ class LibraryWebApp:
             return configured
         from backend.rendering import RenderDataStore
 
-        store_path = getattr(self.dependencies.store, "db_path", None)
-        if store_path is not None:
-            path = Path(store_path).expanduser()
-            if path.parent.name == "runtime":
-                root = path.parent.parent / "output" / "render"
-            else:
-                root = path.parent / "render"
-        else:
-            root = ROOT / "data" / "output" / "render"
-        return RenderDataStore(root)
+        return RenderDataStore(self._output_dir() / "render")
 
     def _list_render_data(self) -> dict[str, Any]:
         service = self._render_data_store()
         method = _method(service, ("list_pages", "list_page_data", "pages", "list"))
         if method is None:
             return {"items": [], "pages": [], "total": 0}
-        try:
-            raw = _invoke(method, [((), {}), ((self._page_dir(),), {})])
-        except Exception as exc:
-            raise WebError(502, "page_data_read_failed", str(exc)[:500]) from exc
+        raw = self._call_provider(
+            method, [((), {}), ((self._page_dir(),), {})], error_code="page_data_read_failed"
+        )
         values = [dict(_jsonable(item)) for item in (raw or []) if isinstance(_jsonable(item), Mapping)]
         return {"items": values, "pages": values, "total": len(values)}
 
@@ -2436,18 +2386,16 @@ class LibraryWebApp:
         if service is not None:
             method = _method(service, ("load", "get_page_data", "read_page_data", "render", "read", "get"))
             if method is not None:
-                try:
-                    raw = _invoke(
-                        method,
-                        [
-                            ((page_name, query_value), {}),
-                            ((page_name,), {"query": query_value}),
-                            ((), {"page": page_name, "query": query_value}),
-                            ((page_name,), {}),
-                        ],
-                    )
-                except Exception as exc:
-                    raise WebError(502, "page_data_read_failed", str(exc)[:500]) from exc
+                raw = self._call_provider(
+                    method,
+                    [
+                        ((page_name, query_value), {}),
+                        ((page_name,), {"query": query_value}),
+                        ((), {"page": page_name, "query": query_value}),
+                        ((page_name,), {}),
+                    ],
+                    error_code="page_data_read_failed",
+                )
                 if raw is not None:
                     return self._normalize_page_record(page_name, query_value, raw) | {
                         "source": "render_store"
@@ -2490,20 +2438,18 @@ class LibraryWebApp:
         if service is not None:
             method = _method(service, ("save", "save_page_data", "write_page_data", "write", "put"))
             if method is not None:
-                try:
-                    result = _invoke(
-                        method,
-                        [
-                            ((page_name, record), {}),
-                            ((page_name,), {"data": record.get("data"), "source": record.get("source", "codex"), "version": record.get("version", 1), "metadata": record.get("metadata", {})}),
-                            ((record,), {"page": page_name}),
-                            ((record,), {}),
-                        ],
-                    )
-                    if result is not None:
-                        record = self._normalize_page_record(page_name, dict(query_value), result)
-                except Exception as exc:
-                    raise WebError(502, "page_data_write_failed", str(exc)[:500]) from exc
+                result = self._call_provider(
+                    method,
+                    [
+                        ((page_name, record), {}),
+                        ((page_name,), {"data": record.get("data"), "source": record.get("source", "codex"), "version": record.get("version", 1), "metadata": record.get("metadata", {})}),
+                        ((record,), {"page": page_name}),
+                        ((record,), {}),
+                    ],
+                    error_code="page_data_write_failed",
+                )
+                if result is not None:
+                    record = self._normalize_page_record(page_name, dict(query_value), result)
         _atomic_json_write(self._page_path(page_name, query_value), record)
         _atomic_json_write(self._page_path(page_name), record)
         state = self._web_state()
@@ -2513,31 +2459,33 @@ class LibraryWebApp:
         self._save_web_state(state)
         return record | {"source": "render_store"}
 
-    def _preference_items_from_service(self, query: Mapping[str, list[str]]) -> list[dict[str, Any]] | None:
+    def _preference_provider(self, store_method: str) -> Any | None:
         service = self._configured_service(("preference_service",))
-        if service is None and callable(getattr(self.dependencies.store, "list_preferences", None)):
+        if service is None and callable(getattr(self.dependencies.store, store_method, None)):
             service = self.dependencies.store
+        return service
+
+    def _preference_items_from_service(self, query: Mapping[str, list[str]]) -> list[dict[str, Any]] | None:
+        service = self._preference_provider("list_preferences")
         if service is None:
             return None
         method = _method(service, ("list_preferences", "get_preferences", "preferences", "list"))
         if method is None:
             return None
-        scope = query.get("scope", [None])[0]
-        category = query.get("category", [None])[0]
-        status = query.get("status", [None])[0]
-        try:
-            raw = _invoke(
-                method,
-                [
-                    ((), {"profile_id": self.dependencies.profile_id, "scope": scope, "category": category, "status": status or "active"}),
-                    ((self.dependencies.profile_id,), {"scope": scope, "category": category, "status": status or "active"}),
-                    ((), {"profile_id": self.dependencies.profile_id, "scope": scope, "category": category}),
-                    ((self.dependencies.profile_id,), {"scope": scope, "category": category}),
-                    ((), {}),
-                ],
-            )
-        except Exception as exc:
-            raise WebError(502, "preference_read_failed", str(exc)[:500]) from exc
+        scope = self._query_first(query, "scope")
+        category = self._query_first(query, "category")
+        status = self._query_first(query, "status")
+        raw = self._call_provider(
+            method,
+            [
+                ((), {"profile_id": self.dependencies.profile_id, "scope": scope, "category": category, "status": status or "active"}),
+                ((self.dependencies.profile_id,), {"scope": scope, "category": category, "status": status or "active"}),
+                ((), {"profile_id": self.dependencies.profile_id, "scope": scope, "category": category}),
+                ((self.dependencies.profile_id,), {"scope": scope, "category": category}),
+                ((), {}),
+            ],
+            error_code="preference_read_failed",
+        )
         if isinstance(raw, Mapping):
             raw = raw.get("items", raw.get("preferences", []))
         items = [dict(item) for item in _jsonable(raw or []) if isinstance(item, Mapping)]
@@ -2591,25 +2539,21 @@ class LibraryWebApp:
         item["key"] = str(payload.get("key", payload.get("preference_key", "default"))).strip() or "default"
         item.setdefault("preference_id", uuid.uuid4().hex)
         item["updated_at"] = _utc_now()
-        service = self._configured_service(("preference_service",))
-        if service is None and callable(getattr(self.dependencies.store, "save_preference", None)):
-            service = self.dependencies.store
+        service = self._preference_provider("save_preference")
         if service is not None:
             method = _method(service, ("set_preference", "save_preference", "upsert_preference", "create_preference"))
             if method is not None:
-                try:
-                    result = _invoke(
-                        method,
-                        [
-                            ((item,), {}),
-                            ((scope, category, item.get("value")), {"profile_id": item["profile_id"], "key": item.get("key", "default")}),
-                            ((item,), {"profile_id": item["profile_id"]}),
-                        ],
-                    )
-                    if result is not None:
-                        return dict(_jsonable(result))
-                except Exception as exc:
-                    raise WebError(502, "preference_write_failed", str(exc)[:500]) from exc
+                result = self._call_provider(
+                    method,
+                    [
+                        ((item,), {}),
+                        ((scope, category, item.get("value")), {"profile_id": item["profile_id"], "key": item.get("key", "default")}),
+                        ((item,), {"profile_id": item["profile_id"]}),
+                    ],
+                    error_code="preference_write_failed",
+                )
+                if result is not None:
+                    return dict(_jsonable(result))
         state = self._web_state()
         preferences = [dict(value) for value in state.get("preferences", []) if isinstance(value, Mapping)]
         positions = {
@@ -2643,26 +2587,22 @@ class LibraryWebApp:
         preference_id = str(payload.get("preference_id", query.get("preference_id", [""])[0])).strip()
         scope = str(payload.get("scope", query.get("scope", [""])[0])).strip()
         category = str(payload.get("category", query.get("category", [""])[0])).strip()
-        service = self._configured_service(("preference_service",))
-        if service is None and callable(getattr(self.dependencies.store, "delete_preference", None)):
-            service = self.dependencies.store
+        service = self._preference_provider("delete_preference")
         if service is not None:
             method = _method(service, ("delete_preference", "remove_preference"))
             if method is not None:
-                try:
-                    result = _invoke(
-                        method,
-                        [
-                            ((preference_id,), {"profile_id": self.dependencies.profile_id, "scope": scope, "category": category}),
-                            ((), {"preference_id": preference_id, "profile_id": self.dependencies.profile_id, "scope": scope, "category": category}),
-                        ],
-                    )
-                    value = _jsonable(result)
-                    if isinstance(value, Mapping) and "removed" in value:
-                        return dict(value)
-                    return {"profile_id": self.dependencies.profile_id, "deleted": value}
-                except Exception as exc:
-                    raise WebError(502, "preference_write_failed", str(exc)[:500]) from exc
+                result = self._call_provider(
+                    method,
+                    [
+                        ((preference_id,), {"profile_id": self.dependencies.profile_id, "scope": scope, "category": category}),
+                        ((), {"preference_id": preference_id, "profile_id": self.dependencies.profile_id, "scope": scope, "category": category}),
+                    ],
+                    error_code="preference_write_failed",
+                )
+                value = _jsonable(result)
+                if isinstance(value, Mapping) and "removed" in value:
+                    return dict(value)
+                return {"profile_id": self.dependencies.profile_id, "deleted": value}
         state = self._web_state()
         preferences = [dict(value) for value in state.get("preferences", []) if isinstance(value, Mapping)]
         kept: list[dict[str, Any]] = []
@@ -2685,10 +2625,13 @@ class LibraryWebApp:
         if service is not None:
             method = _method(service, ("status", "get_status", "inspect"))
             if method is not None:
-                try:
-                    result = _jsonable(_invoke(method, [((), {}), ((self.dependencies.profile_id,), {})]))
-                except Exception as exc:
-                    raise WebError(502, "scheduler_status_failed", str(exc)[:500]) from exc
+                result = _jsonable(
+                    self._call_provider(
+                        method,
+                        [((), {}), ((self.dependencies.profile_id,), {})],
+                        error_code="scheduler_status_failed",
+                    )
+                )
                 if isinstance(result, Mapping):
                     status = dict(result)
                     status.setdefault(
@@ -2867,21 +2810,7 @@ class LibraryWebApp:
 
     @staticmethod
     def _parse_timestamp(value: Any) -> datetime | None:
-        if isinstance(value, datetime):
-            parsed = value
-        elif value:
-            text = str(value).strip()
-            if text.endswith("Z"):
-                text = text[:-1] + "+00:00"
-            try:
-                parsed = datetime.fromisoformat(text)
-            except ValueError:
-                return None
-        else:
-            return None
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return parsed.astimezone(timezone.utc)
+        return parse_utc_timestamp(value)
 
     def _service_search(
         self,
@@ -2913,10 +2842,7 @@ class LibraryWebApp:
         )
         search_limit = min(1000, max(offset + page_size, 1000 if post_filter else offset + page_size))
         request = SearchQuery(text=text, mode=mode, limit=search_limit)
-        try:
-            result = _invoke(search, [((request,), {})])
-        except Exception as exc:
-            raise WebError(502, "search_failed", str(exc)[:500]) from exc
+        result = self._call_provider(search, [((request,), {})], error_code="search_failed")
         hits, reported_total = _extract_hits(result)
         raw_items = [self._search_item(hit) for hit in hits]
         items = self._collapse_search_items(raw_items)
@@ -3084,20 +3010,10 @@ class LibraryWebApp:
         return [item for _score, item in scored]
 
     def _paper_detail(self, paper_id: str) -> dict[str, Any]:
-        paper = self._get_store_paper(paper_id)
-        if paper is None:
-            raise WebError(404, "paper_not_found", f"paper not found: {paper_id}")
+        paper = self._require_paper(paper_id)
         paper_data = _paper_dict(paper)
         status = self._processing_status(paper)
-        flags = dict(self._feedback_flags().get(paper_id, self._empty_feedback_flags()))
-        flags.update(
-            {
-                "unread": not bool(flags.get("opened") or flags.get("viewed")),
-                "downloaded": bool(status.get("downloaded")),
-                "processed": bool(status.get("parsed")),
-            }
-        )
-        flags["marked"] = bool(flags.get("starred") or flags.get("saved"))
+        flags = self._build_paper_flags(paper_id, status)
         paper_data["flags"] = flags
         events = []
         if self.dependencies.store is not None:
@@ -3126,19 +3042,52 @@ class LibraryWebApp:
             },
         }
 
+    @staticmethod
+    def _resolve_artifact_file(
+        artifact_root: Any,
+        raw_path: Any,
+        *,
+        error_prefix: str,
+        required_suffix: str | None = None,
+        not_found_message: str,
+        outside_message: str | None = None,
+    ) -> bytes:
+        try:
+            root = Path(artifact_root).expanduser().resolve()
+            candidate = Path(str(raw_path)).expanduser()
+            if not candidate.is_absolute():
+                candidate = root / candidate
+            resolved = candidate.resolve()
+            resolved.relative_to(root)
+        except (OSError, RuntimeError) as exc:
+            raise WebError(
+                403,
+                f"{error_prefix}_forbidden",
+                f"{error_prefix} path cannot be resolved safely",
+            ) from exc
+        except ValueError as exc:
+            raise WebError(
+                403,
+                f"{error_prefix}_forbidden",
+                outside_message or f"{error_prefix} path cannot be resolved safely",
+            ) from exc
+        if required_suffix and resolved.suffix.lower() != required_suffix:
+            raise WebError(
+                403,
+                f"{error_prefix}_forbidden",
+                f"only {required_suffix} artifacts may be served",
+            )
+        if not resolved.is_file():
+            raise WebError(404, f"{error_prefix}_not_found", not_found_message)
+        try:
+            return resolved.read_bytes()
+        except OSError as exc:
+            raise WebError(500, f"{error_prefix}_read_failed", str(exc)[:500]) from exc
+
     def _paper_pdf(self, paper_id: str) -> WebResponse:
         """Serve only the processed PDF selected by DocumentService."""
-        paper = self._get_store_paper(paper_id)
-        if paper is None:
-            raise WebError(404, "paper_not_found", f"paper not found: {paper_id}")
-        service, service_error = self.dependencies.resolve_service("document")
-        if service is None:
-            raise WebError(
-                503,
-                "service_unavailable",
-                "local PDF serving requires DocumentService",
-                {"service": "DocumentService", "error": service_error},
-            )
+        paper = self._require_paper(paper_id)
+        service = self._require_service("document", message="local PDF serving requires DocumentService")
         artifact_root = getattr(service, "artifact_root", None)
         status_method = _method(service, ("status", "get_status", "inspect"))
         if artifact_root is None or status_method is None:
@@ -3147,15 +3096,13 @@ class LibraryWebApp:
                 "service_contract_error",
                 "DocumentService must expose artifact_root and status",
             )
-        try:
-            status = _jsonable(
-                _invoke(
-                    status_method,
-                    [((paper,), {}), ((paper_id,), {})],
-                )
+        status = _jsonable(
+            self._call_provider(
+                status_method,
+                [((paper,), {}), ((paper_id,), {})],
+                error_code="pdf_status_failed",
             )
-        except Exception as exc:
-            raise WebError(502, "pdf_status_failed", str(exc)[:500]) from exc
+        )
         if not isinstance(status, Mapping):
             raise WebError(502, "invalid_processing_status", "DocumentService status must be an object")
         raw_path = status.get("pdf_path")
@@ -3165,35 +3112,14 @@ class LibraryWebApp:
                 "pdf_not_found",
                 f"local PDF is not available for paper: {paper_id}",
             )
-
-        try:
-            root = Path(artifact_root).expanduser().resolve()
-            candidate = Path(str(raw_path)).expanduser()
-            if not candidate.is_absolute():
-                candidate = root / candidate
-            resolved = candidate.resolve()
-            resolved.relative_to(root)
-        except (OSError, RuntimeError) as exc:
-            raise WebError(403, "pdf_forbidden", "local PDF path cannot be resolved safely") from exc
-        except ValueError as exc:
-            raise WebError(
-                403,
-                "pdf_forbidden",
-                "local PDF path is outside DocumentService.artifact_root",
-            ) from exc
-        if resolved.suffix.lower() != ".pdf":
-            raise WebError(403, "pdf_forbidden", "only .pdf artifacts may be served")
-        if not resolved.is_file():
-            raise WebError(
-                404,
-                "pdf_not_found",
-                f"local PDF is not available for paper: {paper_id}",
-            )
-        try:
-            content = resolved.read_bytes()
-        except OSError as exc:
-            raise WebError(500, "pdf_read_failed", str(exc)[:500]) from exc
-
+        content = self._resolve_artifact_file(
+            artifact_root,
+            raw_path,
+            error_prefix="pdf",
+            required_suffix=".pdf",
+            not_found_message=f"local PDF is not available for paper: {paper_id}",
+            outside_message="local PDF path is outside DocumentService.artifact_root",
+        )
         filename = re.sub(r"[^A-Za-z0-9._-]+", "_", str(paper_id)).strip("._") or "paper"
         if not filename.lower().endswith(".pdf"):
             filename += ".pdf"
@@ -3210,9 +3136,7 @@ class LibraryWebApp:
 
     def _paper_resource(self, paper_id: str, resource_id: str) -> WebResponse:
         """Serve one parser-produced image asset under the artifact root."""
-        paper = self._get_store_paper(paper_id)
-        if paper is None:
-            raise WebError(404, "paper_not_found", f"paper not found: {paper_id}")
+        paper = self._require_paper(paper_id)
         service, _service_error = self.dependencies.resolve_service("document")
         artifact_root = getattr(service, "artifact_root", None)
         if artifact_root is None:
@@ -3224,22 +3148,13 @@ class LibraryWebApp:
         )
         if item is None or item.get("status") != "available" or not item.get("local_path"):
             raise WebError(404, "resource_not_found", f"resource not found: {resource_id}")
-        try:
-            root = Path(artifact_root).expanduser().resolve()
-            candidate = Path(str(item["local_path"])).expanduser()
-            if not candidate.is_absolute():
-                candidate = root / candidate
-            resolved = candidate.resolve()
-            resolved.relative_to(root)
-        except (OSError, RuntimeError, ValueError) as exc:
-            raise WebError(403, "resource_forbidden", "resource path cannot be resolved safely") from exc
-        if not resolved.is_file():
-            raise WebError(404, "resource_not_found", "resource is no longer available")
-        try:
-            content = resolved.read_bytes()
-        except OSError as exc:
-            raise WebError(500, "resource_read_failed", str(exc)[:500]) from exc
-        content_type = mimetypes.guess_type(resolved.name)[0] or "application/octet-stream"
+        content = self._resolve_artifact_file(
+            artifact_root,
+            item["local_path"],
+            error_prefix="resource",
+            not_found_message="resource is no longer available",
+        )
+        content_type = mimetypes.guess_type(Path(str(item["local_path"])).name)[0] or "application/octet-stream"
         return WebResponse(
             200,
             content,
@@ -3325,26 +3240,18 @@ class LibraryWebApp:
         return {"event_id": method(FeedbackEvent(paper_id, event_type, payload))}
 
     def _process_paper(self, paper_id: str, body: bytes) -> dict[str, Any]:
-        paper = self._get_store_paper(paper_id)
-        if paper is None:
-            raise WebError(404, "paper_not_found", f"paper not found: {paper_id}")
-        service, service_error = self.dependencies.resolve_service("document")
-        if service is None:
-            raise WebError(
-                503,
-                "service_unavailable",
-                "PDF processing requires DocumentService",
-                {"service": "DocumentService", "error": service_error},
-            )
+        paper = self._require_paper(paper_id)
+        service = self._require_service("document", message="PDF processing requires DocumentService")
         process = _method(service, ("process",))
         if process is None:
             raise WebError(500, "service_contract_error", "DocumentService has no process method")
         options = self._read_json_object(body)
         force = bool(options.get("force", False))
-        try:
-            result = _invoke(process, [((paper,), {"force": force}), ((paper,), {})])
-        except Exception as exc:
-            raise WebError(502, "processing_failed", str(exc)[:500]) from exc
+        result = self._call_provider(
+            process,
+            [((paper,), {"force": force}), ((paper,), {})],
+            error_code="processing_failed",
+        )
         return {"paper_id": paper_id, "force": force, "document": _jsonable(result)}
 
     def _paper_workspace_state(self, paper_id: str) -> dict[str, Any] | None:
@@ -3352,16 +3259,16 @@ class LibraryWebApp:
         getter = _method(store, ("get_paper_workspace_state", "get_workspace_state"))
         if getter is None:
             return None
-        try:
-            result = _invoke(getter, [((paper_id,), {}), ((), {"paper_id": paper_id})])
-        except Exception as exc:
-            raise WebError(502, "workspace_state_read_failed", str(exc)[:500]) from exc
+        result = self._call_provider(
+            getter,
+            [((paper_id,), {}), ((), {"paper_id": paper_id})],
+            error_code="workspace_state_read_failed",
+        )
         value = _jsonable(result)
         return dict(value) if isinstance(value, Mapping) else None
 
     def _paper_workspace_route(self, method: str, paper_id: str, body: bytes) -> dict[str, Any]:
-        if self._get_store_paper(paper_id) is None:
-            raise WebError(404, "paper_not_found", f"paper not found: {paper_id}")
+        self._require_paper(paper_id)
         store = self.dependencies.store
         if store is None:
             raise WebError(503, "storage_unavailable", "paper workspace storage is not configured")
@@ -3414,9 +3321,7 @@ class LibraryWebApp:
 
     def _paper_document(self, paper_id: str) -> dict[str, Any]:
         """Return the renderer-facing, source-positioned paper workspace."""
-        paper = self._get_store_paper(paper_id)
-        if paper is None:
-            raise WebError(404, "paper_not_found", f"paper not found: {paper_id}")
+        paper = self._require_paper(paper_id)
         service, _service_error = self.dependencies.resolve_service("document")
         status = self._processing_status(paper)
         markdown = ""
@@ -3461,15 +3366,7 @@ class LibraryWebApp:
                 replacement = f"/api/papers/{quote(paper_id, safe='')}/resources/{quote(resource_id, safe='')}"
                 markdown = markdown.replace(reference, replacement)
         paper_data = _paper_dict(paper)
-        flags = dict(self._feedback_flags().get(paper_id, self._empty_feedback_flags()))
-        flags.update(
-            {
-                "unread": not bool(flags.get("opened") or flags.get("viewed")),
-                "downloaded": bool(status.get("downloaded")),
-                "processed": bool(status.get("parsed")),
-            }
-        )
-        flags["marked"] = bool(flags.get("starred") or flags.get("saved"))
+        flags = self._build_paper_flags(paper_id, status)
         return {
             "schema": "research-library.paper-reading-workspace.v1",
             "version": 1,
@@ -3489,16 +3386,19 @@ class LibraryWebApp:
             "workspace": self._paper_workspace_state(paper_id),
         }
 
-    def _list_document_sections(self, paper_id: str, paper: Any) -> list[dict[str, Any]]:
-        providers = [
-            self.dependencies.resolve_service("document")[0],
-            self.dependencies.store,
-        ]
+    def _fetch_document_items(
+        self,
+        paper_id: str,
+        paper: Any,
+        *,
+        providers: Sequence[Any],
+        method_names: Sequence[str],
+        map_keys: Sequence[str],
+        normalize: Callable[[Mapping[str, Any]], dict[str, Any] | None],
+        sort_id_key: str,
+    ) -> list[dict[str, Any]]:
         for provider in providers:
-            method = _method(
-                provider,
-                ("list_document_sections", "get_document_sections", "list_sections", "get_sections"),
-            )
+            method = _method(provider, method_names)
             if method is None:
                 continue
             try:
@@ -3514,87 +3414,79 @@ class LibraryWebApp:
             except Exception:
                 continue
             if isinstance(result, Mapping):
-                result = result.get("sections", result.get("items", []))
+                for key in map_keys:
+                    if key in result:
+                        result = result[key]
+                        break
+                else:
+                    result = []
             normalized: list[dict[str, Any]] = []
             for raw in _jsonable(result or []):
-                if not isinstance(raw, Mapping):
+                if not isinstance(raw, Mapping) or str(raw.get("paper_id", paper_id)) != paper_id:
                     continue
-                if str(raw.get("paper_id", paper_id)) != paper_id:
-                    continue
-                section_id = str(raw.get("section_id", "")).strip()
-                if not section_id:
-                    continue
-                normalized.append(
-                    {
-                        "section_id": section_id,
-                        "paper_id": paper_id,
-                        "title": str(raw.get("title", "")),
-                        "level": raw.get("level", 1),
-                        "content": str(raw.get("content", "")),
-                        "page_start": raw.get("page_start"),
-                        "page_end": raw.get("page_end"),
-                        "ordinal": raw.get("ordinal", 0),
-                    }
-                )
+                item = normalize(raw)
+                if item is not None:
+                    normalized.append(item)
             if normalized:
-                return sorted(normalized, key=lambda item: (item.get("ordinal", 0), item["section_id"]))
+                return sorted(normalized, key=lambda item: (item.get("ordinal", 0), item[sort_id_key]))
         return []
 
+    def _list_document_sections(self, paper_id: str, paper: Any) -> list[dict[str, Any]]:
+        def normalize(raw: Mapping[str, Any]) -> dict[str, Any] | None:
+            section_id = str(raw.get("section_id", "")).strip()
+            if not section_id:
+                return None
+            return {
+                "section_id": section_id,
+                "paper_id": paper_id,
+                "title": str(raw.get("title", "")),
+                "level": raw.get("level", 1),
+                "content": str(raw.get("content", "")),
+                "page_start": raw.get("page_start"),
+                "page_end": raw.get("page_end"),
+                "ordinal": raw.get("ordinal", 0),
+            }
+
+        return self._fetch_document_items(
+            paper_id,
+            paper,
+            providers=(self.dependencies.resolve_service("document")[0], self.dependencies.store),
+            method_names=("list_document_sections", "get_document_sections", "list_sections", "get_sections"),
+            map_keys=("sections", "items"),
+            normalize=normalize,
+            sort_id_key="section_id",
+        )
+
     def _list_document_resources(self, paper_id: str, paper: Any) -> list[dict[str, Any]]:
-        providers = [
-            self.dependencies.resolve_service("document")[0],
-            self.dependencies.store,
-        ]
-        for provider in providers:
-            method = _method(
-                provider,
-                ("list_document_resources", "get_document_resources", "list_resources", "get_resources"),
-            )
-            if method is None:
-                continue
-            try:
-                result = _invoke(
-                    method,
-                    [
-                        ((paper_id,), {}),
-                        ((paper,), {}),
-                        ((), {"paper_id": paper_id}),
-                        ((), {}),
-                    ],
-                )
-            except Exception:
-                continue
-            if isinstance(result, Mapping):
-                result = result.get("resources", result.get("items", []))
-            normalized: list[dict[str, Any]] = []
-            for raw in _jsonable(result or []):
-                if not isinstance(raw, Mapping):
-                    continue
-                if str(raw.get("paper_id", paper_id)) != paper_id:
-                    continue
-                resource_type = str(raw.get("resource_type", raw.get("type", ""))).lower()
-                reference = str(raw.get("reference", raw.get("src", ""))).strip()
-                if resource_type not in {"image", "table"} or not reference:
-                    continue
-                normalized.append(
-                    {
-                        "resource_id": str(raw.get("resource_id", "")),
-                        "paper_id": paper_id,
-                        "resource_type": resource_type,
-                        "reference": reference,
-                        "alt_text": str(raw.get("alt_text", raw.get("alt", "")) or ""),
-                        "local_path": raw.get("local_path"),
-                        "section_id": raw.get("section_id"),
-                        "page_start": raw.get("page_start"),
-                        "page_end": raw.get("page_end"),
-                        "ordinal": raw.get("ordinal", 0),
-                        "status": str(raw.get("status", "missing") or "missing"),
-                        "metadata": raw.get("metadata", {}),
-                    }
-                )
-            if normalized:
-                return sorted(normalized, key=lambda item: (item.get("ordinal", 0), item["resource_id"]))
-        return []
+        def normalize(raw: Mapping[str, Any]) -> dict[str, Any] | None:
+            resource_type = str(raw.get("resource_type", raw.get("type", ""))).lower()
+            reference = str(raw.get("reference", raw.get("src", ""))).strip()
+            if resource_type not in {"image", "table"} or not reference:
+                return None
+            return {
+                "resource_id": str(raw.get("resource_id", "")),
+                "paper_id": paper_id,
+                "resource_type": resource_type,
+                "reference": reference,
+                "alt_text": str(raw.get("alt_text", raw.get("alt", "")) or ""),
+                "local_path": raw.get("local_path"),
+                "section_id": raw.get("section_id"),
+                "page_start": raw.get("page_start"),
+                "page_end": raw.get("page_end"),
+                "ordinal": raw.get("ordinal", 0),
+                "status": str(raw.get("status", "missing") or "missing"),
+                "metadata": raw.get("metadata", {}),
+            }
+
+        return self._fetch_document_items(
+            paper_id,
+            paper,
+            providers=(self.dependencies.resolve_service("document")[0], self.dependencies.store),
+            method_names=("list_document_resources", "get_document_resources", "list_resources", "get_resources"),
+            map_keys=("resources", "items"),
+            normalize=normalize,
+            sort_id_key="resource_id",
+        )
 
     @staticmethod
     def _resource_payload(resources: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -3625,24 +3517,20 @@ class LibraryWebApp:
         query: Mapping[str, list[str]],
         body: bytes = b"",
     ) -> dict[str, Any]:
-        paper = self._get_store_paper(paper_id)
-        if paper is None:
-            raise WebError(404, "paper_not_found", f"paper not found: {paper_id}")
-        payload: dict[str, Any] = {}
-        if body:
-            payload = self._read_json_object(body)
-        mode = str(payload.get("mode", query.get("mode", ["keyword"])[0]) or "keyword")
+        paper = self._require_paper(paper_id)
+        payload = self._read_json_object(body) if body else {}
+        mode = str(payload.get("mode", self._query_first(query, "mode", default="keyword")) or "keyword")
         text = str(
-            payload.get("query", payload.get("q", query.get("q", query.get("query", [""]))[0]))
+            payload.get("query", payload.get("q", self._query_first(query, "q", "query", default="")))
             or ""
         )
         section_id = str(
-            payload.get("section_id", query.get("section_id", [""])[0]) or ""
+            payload.get("section_id", self._query_first(query, "section_id", default="")) or ""
         ).strip() or None
-        page_value = payload.get("page", query.get("page", [None])[0])
+        page_value = payload.get("page", self._query_first(query, "page"))
         page = None if page_value in (None, "") else _parse_int(str(page_value), 1, minimum=1)
         limit = _parse_int(
-            str(payload.get("limit", query.get("limit", [20])[0])),
+            str(payload.get("limit", self._query_first(query, "limit", default="20"))),
             20,
             minimum=1,
             maximum=100,
@@ -3694,103 +3582,128 @@ class LibraryWebApp:
         page: int | None,
         limit: int,
     ) -> dict[str, Any]:
-        sections = self._list_document_sections(paper_id, paper)
-        chunks = self._list_document_chunks(paper_id, paper)
-        if page is not None:
-            chunks = [
-                item
-                for item in chunks
-                if item.get("page_start") is not None
-                and item["page_start"] <= page
-                and (item.get("page_end") is None or item["page_end"] >= page)
-            ]
-        mode = {"text": "full", "全文": "full", "章节": "section", "关键词": "keyword"}.get(
-            mode.lower(), mode.lower()
+        return build_paper_context(
+            paper_id,
+            self._list_document_sections(paper_id, paper),
+            self._list_document_chunks(paper_id, paper),
+            mode=mode,
+            query=query,
+            section_id=section_id,
+            page=page,
+            limit=limit,
+            error_cls=ValueError,
         )
-        section_map = {item["section_id"]: item for item in sections}
 
-        def item(raw: Mapping[str, Any]) -> dict[str, Any]:
-            section = section_map.get(str(raw.get("section_id", ""))) or {}
-            return {
-                "paper_id": paper_id,
-                "chunk_id": raw.get("chunk_id"),
-                "section_id": raw.get("section_id"),
-                "section_title": section.get("title", ""),
-                "content": raw.get("content", ""),
-                "page_start": raw.get("page_start"),
-                "page_end": raw.get("page_end"),
-                "ordinal": raw.get("ordinal", 0),
-                "metadata": raw.get("metadata", {}),
-                "source_location": {
-                    "paper_id": paper_id,
-                    "chunk_id": raw.get("chunk_id"),
-                    "section_id": raw.get("section_id"),
-                    "page_start": raw.get("page_start"),
-                    "page_end": raw.get("page_end"),
-                },
-            }
-
-        if mode == "full":
-            full_text = "\n\n".join(str(section.get("content", "")) for section in sections).strip()
-            return {
-                "schema": "research-library.paper-context.v1",
-                "version": 1,
-                "paper_id": paper_id,
-                "mode": "full",
-                "query": query,
-                "full_text": full_text or "\n\n".join(str(raw.get("content", "")) for raw in chunks),
-                "text_source": "sections" if full_text else ("chunks" if chunks else "missing"),
-                "complete": bool(full_text),
-                "sections": sections,
-                "items": [item(raw) for raw in chunks[:limit]],
-                "total": len(chunks),
-                "returned": min(len(chunks), limit),
-            }
-        if mode == "section":
-            if not section_id:
-                raise ValueError("section_id is required for section mode")
-            selected = section_map.get(section_id)
-            if selected is None:
-                raise ValueError(f"unknown section_id: {section_id}")
-            selected_chunks = [raw for raw in chunks if raw.get("section_id") == section_id]
-            return {
-                "schema": "research-library.paper-context.v1",
-                "version": 1,
-                "paper_id": paper_id,
-                "mode": "section",
-                "query": query,
-                "section_id": section_id,
-                "section": selected,
-                "full_text": selected.get("content", ""),
-                "text_source": "section",
-                "complete": True,
-                "items": [item(raw) for raw in selected_chunks[:limit]],
-                "total": len(selected_chunks),
-                "returned": min(len(selected_chunks), limit),
-            }
-        if mode != "keyword" or not query.strip():
-            raise ValueError("query is required for keyword mode")
-        terms = _tokens(query)
-        matches: list[dict[str, Any]] = []
-        for raw in chunks:
-            for paragraph in re.split(r"\n{2,}", str(raw.get("content", ""))):
-                paragraph = paragraph.strip()
-                score = sum(paragraph.lower().count(term) for term in terms)
-                if paragraph and score:
-                    current = item(raw)
-                    current.update({"content": paragraph, "snippet": paragraph, "match_score": score})
-                    matches.append(current)
-        matches.sort(key=lambda current: (-current["match_score"], current["ordinal"], current["chunk_id"]))
+    @staticmethod
+    def _glossary_envelope(paper_id: str, **extra: Any) -> dict[str, Any]:
         return {
-            "schema": "research-library.paper-context.v1",
+            "schema": "research-library.paper-glossary.v1",
             "version": 1,
             "paper_id": paper_id,
-            "mode": "keyword",
-            "query": query,
-            "items": matches[:limit],
-            "total": len(matches),
-            "returned": min(len(matches), limit),
-            "complete": True,
+            **extra,
+        }
+
+    @staticmethod
+    def _get_glossary_term_or_404(
+        getter: Callable[..., Any],
+        paper_id: str,
+        term_id: str,
+    ) -> Mapping[str, Any]:
+        record = _invoke(getter, [((term_id,), {"paper_id": paper_id}), ((term_id,), {})])
+        if not isinstance(record, Mapping) or record.get("paper_id") != paper_id:
+            raise WebError(404, "glossary_term_not_found", f"glossary term not found: {term_id}")
+        return record
+
+    def _populate_glossary_explanation(self, paper_id: str, payload: dict[str, Any]) -> None:
+        analysis_service, analysis_error = self.dependencies.resolve_service("analysis")
+        ask = _method(analysis_service, ("ask",))
+        if ask is None:
+            raise WebError(
+                503,
+                "glossary_analysis_unavailable",
+                "词汇解释需要 PaperAnalysisService.ask",
+                {"service": "PaperAnalysisService", "error": analysis_error},
+            )
+        term = str(payload.get("term", payload.get("selected_text", "")) or "").strip()
+        selected_text = str(payload.get("selected_text", term) or term).strip()
+        if not term:
+            raise WebError(400, "invalid_glossary_term", "term or selected_text is required")
+        locations = payload.get("source_locations", payload.get("locations", []))
+        if isinstance(locations, Mapping):
+            locations = [locations]
+        if not isinstance(locations, list):
+            locations = []
+        if not locations and payload.get("chunk_id"):
+            locations = [
+                {
+                    "paper_id": paper_id,
+                    "chunk_id": payload.get("chunk_id"),
+                    "section_id": payload.get("section_id"),
+                    "page_start": payload.get("page_start"),
+                    "page_end": payload.get("page_end"),
+                }
+            ]
+        selected_context = [{"paper_id": paper_id, "text": selected_text, "source_locations": locations}]
+        question = str(payload.get("prompt", "") or "").strip() or (
+            f"请用简体中文的大白话解释论文术语“{term}”，说明它在当前论文中具体指什么、"
+            "为什么重要；如果原文证据不足，请明确说明。"
+        )
+        result = self._call_provider(
+            ask,
+            [
+                (
+                    (paper_id,),
+                    {
+                        "question": question,
+                        "selected_text": selected_text,
+                        "selected_context": selected_context,
+                        "force": False,
+                    },
+                ),
+                ((paper_id,), {"question": question, "selected_text": selected_text}),
+                ((paper_id,), {"question": question}),
+            ],
+            error_code="glossary_analysis_failed",
+        )
+        analysis = _jsonable(result)
+        content = analysis.get("content", analysis) if isinstance(analysis, Mapping) else {}
+        if not isinstance(content, Mapping):
+            content = {}
+        answer = str(content.get("answer", content.get("summary", "")) or "").strip()
+        if not answer:
+            raise WebError(502, "glossary_analysis_empty", "模型没有返回可用的词汇解释")
+
+        def lines(value: Any) -> list[str]:
+            if isinstance(value, str):
+                return [value.strip()] if value.strip() else []
+            if not isinstance(value, (list, tuple)):
+                return []
+            return [str(item).strip() for item in value if str(item).strip()]
+
+        explanation_parts = [f"### 大白话解释\n\n{answer}"]
+        fact_lines = lines(content.get("source_facts", []))
+        inference_lines = lines(content.get("model_inferences", []))
+        uncertainty_lines = lines(content.get("unverified_questions", []))
+        for heading, section_lines in (
+            ("对应原文", fact_lines),
+            ("补充理解", inference_lines),
+            ("还需注意", uncertainty_lines),
+        ):
+            if section_lines:
+                explanation_parts.append(
+                    f"### {heading}\n\n" + "\n".join(f"- {item}" for item in section_lines)
+                )
+        payload["explanation"] = "\n\n".join(explanation_parts)
+        payload["source"] = "llm" if analysis.get("model") else "fallback"
+        payload["model"] = analysis.get("model")
+        payload["status"] = analysis.get("status", "completed")
+        payload["source_locations"] = analysis.get("source_locations", locations)
+        payload["metadata"] = {
+            **(payload.get("metadata") if isinstance(payload.get("metadata"), Mapping) else {}),
+            "plain_language": answer,
+            "technical_definition": "",
+            "why_it_matters": inference_lines,
+            "analysis_id": analysis.get("analysis_id"),
         }
 
     def _glossary_route(
@@ -3801,8 +3714,7 @@ class LibraryWebApp:
         query: Mapping[str, list[str]],
         body: bytes,
     ) -> dict[str, Any]:
-        if self._get_store_paper(paper_id) is None:
-            raise WebError(404, "paper_not_found", f"paper not found: {paper_id}")
+        self._require_paper(paper_id)
         store = self.dependencies.store
         if store is None:
             raise WebError(503, "storage_unavailable", "paper glossary storage is not configured")
@@ -3810,25 +3722,18 @@ class LibraryWebApp:
         get_term = _method(store, ("get_glossary_term", "get_paper_glossary_term"))
         save_term = _method(store, ("save_glossary_term", "upsert_glossary_term"))
         delete_term = _method(store, ("delete_glossary_term",))
+
         if method == "GET":
             if item_id:
                 if get_term is None:
                     raise WebError(500, "storage_contract_error", "store has no glossary read method")
-                record = _invoke(
-                    get_term,
-                    [
-                        ((item_id,), {"paper_id": paper_id}),
-                        ((item_id,), {}),
-                    ],
-                )
-                if not isinstance(record, Mapping) or record.get("paper_id") != paper_id:
-                    raise WebError(404, "glossary_term_not_found", f"glossary term not found: {item_id}")
-                return {"schema": "research-library.paper-glossary.v1", "version": 1, "paper_id": paper_id, "term": _jsonable(record)}
+                record = self._get_glossary_term_or_404(get_term, paper_id, item_id)
+                return self._glossary_envelope(paper_id, term=_jsonable(record))
             if list_terms is None:
                 raise WebError(500, "storage_contract_error", "store has no glossary list method")
-            text = str(query.get("q", query.get("term", [""]))[0] or "")
-            section_id = str(query.get("section_id", [""])[0] or "").strip() or None
-            limit = _parse_int(query.get("limit", ["500"])[0], 500, minimum=1, maximum=5000)
+            text = str(self._query_first(query, "q", "term", default="") or "")
+            section_id = str(self._query_first(query, "section_id", default="") or "").strip() or None
+            limit = _parse_int(self._query_first(query, "limit", default="500"), 500, minimum=1, maximum=5000)
             records = _invoke(
                 list_terms,
                 [
@@ -3838,133 +3743,20 @@ class LibraryWebApp:
                 ],
             )
             items = [dict(item) for item in _jsonable(records or []) if isinstance(item, Mapping)]
-            return {
-                "schema": "research-library.paper-glossary.v1",
-                "version": 1,
-                "paper_id": paper_id,
-                "query": text,
-                "items": items,
-                "total": len(items),
-            }
+            return self._glossary_envelope(paper_id, query=text, items=items, total=len(items))
 
         if method in {"POST", "PUT"}:
             if save_term is None:
                 raise WebError(500, "storage_contract_error", "store has no glossary write method")
             payload = self._read_json_object(body)
             if method == "PUT" and item_id and get_term is not None:
-                current = _invoke(
-                    get_term,
-                    [
-                        ((item_id,), {"paper_id": paper_id}),
-                        ((item_id,), {}),
-                    ],
-                )
-                if not isinstance(current, Mapping) or current.get("paper_id") != paper_id:
-                    raise WebError(404, "glossary_term_not_found", f"glossary term not found: {item_id}")
-                payload = {**dict(current), **payload}
-                payload["term_id"] = item_id
+                current = self._get_glossary_term_or_404(get_term, paper_id, item_id)
+                payload = {**dict(current), **payload, "term_id": item_id}
             payload["paper_id"] = paper_id
             if method == "POST" and not str(
                 payload.get("explanation", payload.get("definition", "")) or ""
             ).strip():
-                analysis_service, analysis_error = self.dependencies.resolve_service("analysis")
-                ask = _method(analysis_service, ("ask",))
-                if ask is None:
-                    raise WebError(
-                        503,
-                        "glossary_analysis_unavailable",
-                        "词汇解释需要 PaperAnalysisService.ask",
-                        {"service": "PaperAnalysisService", "error": analysis_error},
-                    )
-                term = str(payload.get("term", payload.get("selected_text", "")) or "").strip()
-                selected_text = str(payload.get("selected_text", term) or term).strip()
-                if not term:
-                    raise WebError(400, "invalid_glossary_term", "term or selected_text is required")
-                locations = payload.get("source_locations", payload.get("locations", []))
-                if isinstance(locations, Mapping):
-                    locations = [locations]
-                if not isinstance(locations, list):
-                    locations = []
-                if not locations and payload.get("chunk_id"):
-                    locations = [
-                        {
-                            "paper_id": paper_id,
-                            "chunk_id": payload.get("chunk_id"),
-                            "section_id": payload.get("section_id"),
-                            "page_start": payload.get("page_start"),
-                            "page_end": payload.get("page_end"),
-                        }
-                    ]
-                selected_context = [
-                    {
-                        "paper_id": paper_id,
-                        "text": selected_text,
-                        "source_locations": locations,
-                    }
-                ]
-                question = str(payload.get("prompt", "") or "").strip() or (
-                    f"请用简体中文的大白话解释论文术语“{term}”，说明它在当前论文中具体指什么、"
-                    "为什么重要；如果原文证据不足，请明确说明。"
-                )
-                try:
-                    result = _invoke(
-                        ask,
-                        [
-                            (
-                                (paper_id,),
-                                {
-                                    "question": question,
-                                    "selected_text": selected_text,
-                                    "selected_context": selected_context,
-                                    "force": False,
-                                },
-                            ),
-                            ((paper_id,), {"question": question, "selected_text": selected_text}),
-                            ((paper_id,), {"question": question}),
-                        ],
-                    )
-                except Exception as exc:
-                    raise WebError(502, "glossary_analysis_failed", str(exc)[:500]) from exc
-                analysis = _jsonable(result)
-                content = analysis.get("content", analysis) if isinstance(analysis, Mapping) else {}
-                if not isinstance(content, Mapping):
-                    content = {}
-                answer = str(content.get("answer", content.get("summary", "")) or "").strip()
-                if not answer:
-                    raise WebError(502, "glossary_analysis_empty", "模型没有返回可用的词汇解释")
-                facts = content.get("source_facts", [])
-                inferences = content.get("model_inferences", [])
-                uncertainties = content.get("unverified_questions", [])
-
-                def lines(value: Any) -> list[str]:
-                    if isinstance(value, str):
-                        return [value.strip()] if value.strip() else []
-                    if not isinstance(value, (list, tuple)):
-                        return []
-                    return [str(item).strip() for item in value if str(item).strip()]
-
-                explanation_parts = [f"### 大白话解释\n\n{answer}"]
-                fact_lines = lines(facts)
-                inference_lines = lines(inferences)
-                uncertainty_lines = lines(uncertainties)
-                if fact_lines:
-                    explanation_parts.append("### 对应原文\n\n" + "\n".join(f"- {item}" for item in fact_lines))
-                if inference_lines:
-                    explanation_parts.append("### 补充理解\n\n" + "\n".join(f"- {item}" for item in inference_lines))
-                if uncertainty_lines:
-                    explanation_parts.append("### 还需注意\n\n" + "\n".join(f"- {item}" for item in uncertainty_lines))
-                payload["explanation"] = "\n\n".join(explanation_parts)
-                payload["source"] = "llm" if analysis.get("model") else "fallback"
-                payload["model"] = analysis.get("model")
-                payload["status"] = analysis.get("status", "completed")
-                payload["source_locations"] = analysis.get("source_locations", locations)
-                payload["metadata"] = {
-                    **(payload.get("metadata") if isinstance(payload.get("metadata"), Mapping) else {}),
-                    "plain_language": answer,
-                    "technical_definition": "",
-                    "why_it_matters": inference_lines,
-                    "analysis_id": analysis.get("analysis_id"),
-                }
+                self._populate_glossary_explanation(paper_id, payload)
             try:
                 record = _invoke(
                     save_term,
@@ -3978,22 +3770,15 @@ class LibraryWebApp:
             normalized = _jsonable(record)
             if not isinstance(normalized, Mapping):
                 raise WebError(502, "invalid_glossary_response", "glossary write must return an object")
-            return {
-                "schema": "research-library.paper-glossary.v1",
-                "version": 1,
-                "paper_id": paper_id,
-                "term": dict(normalized),
-                "item": dict(normalized),
-            }
+            return self._glossary_envelope(paper_id, term=dict(normalized), item=dict(normalized))
 
         if method == "DELETE":
-            target = item_id
             payload = self._read_json_object(body) if body else {}
-            target = target or str(
-                query.get("term_id", [""])[0] or payload.get("term_id", "")
+            target = item_id or str(
+                self._query_first(query, "term_id", default="") or payload.get("term_id", "")
             ).strip()
             if not target and (query.get("term") or payload.get("term")) and list_terms is not None:
-                text = str(query.get("term", [""])[0] or payload.get("term", ""))
+                text = str(self._query_first(query, "term", default="") or payload.get("term", ""))
                 records = _invoke(list_terms, [((paper_id,), {"query": text, "limit": 10_000}), ((paper_id,), {})])
                 candidates = [item for item in records or () if str(item.get("term", "")).casefold() == text.casefold()]
                 target = str(candidates[0].get("term_id", "")) if candidates else ""
@@ -4001,114 +3786,82 @@ class LibraryWebApp:
                 raise WebError(400, "invalid_parameter", "term_id is required")
             if delete_term is None:
                 raise WebError(500, "storage_contract_error", "store has no glossary delete method")
-            record = _invoke(
-                delete_term,
-                [
-                    ((target,), {"paper_id": paper_id}),
-                    ((target,), {}),
-                ],
-            )
-            if not isinstance(record, Mapping) or record.get("paper_id") != paper_id:
-                raise WebError(404, "glossary_term_not_found", f"glossary term not found: {target}")
-            return {
-                "schema": "research-library.paper-glossary.v1",
-                "version": 1,
-                "paper_id": paper_id,
-                "deleted": target,
-                "term": _jsonable(record),
-            }
+            record = self._get_glossary_term_or_404(delete_term, paper_id, target)
+            return self._glossary_envelope(paper_id, deleted=target, term=_jsonable(record))
         raise WebError(405, "method_not_allowed", f"{method} is not supported for glossary")
 
     def _list_document_chunks(self, paper_id: str, paper: Any) -> list[dict[str, Any]]:
-        providers = [
-            self.dependencies.resolve_service("document")[0],
-            self.dependencies.store,
-            self.dependencies.resolve_service("analysis")[0],
-        ]
-        method_names = (
-            "list_document_chunks",
-            "get_document_chunks",
-            "list_chunks",
-            "get_chunks",
-            "document_chunks",
-            "_list_chunks",
-            "document",
+        def normalize(raw: Mapping[str, Any]) -> dict[str, Any] | None:
+            content = str(raw.get("content", ""))
+            chunk_id = str(raw.get("chunk_id", "")).strip()
+            if not chunk_id or not content:
+                return None
+            return {
+                "chunk_id": chunk_id,
+                "section_id": raw.get("section_id"),
+                "content": content,
+                "page_start": raw.get("page_start"),
+                "page_end": raw.get("page_end"),
+                "ordinal": raw.get("ordinal", 0),
+                "metadata": raw.get("metadata", raw.get("metadata_json", {})),
+            }
+
+        return self._fetch_document_items(
+            paper_id,
+            paper,
+            providers=(
+                self.dependencies.resolve_service("document")[0],
+                self.dependencies.store,
+                self.dependencies.resolve_service("analysis")[0],
+            ),
+            method_names=(
+                "list_document_chunks",
+                "get_document_chunks",
+                "list_chunks",
+                "get_chunks",
+                "document_chunks",
+                "_list_chunks",
+                "document",
+            ),
+            map_keys=("chunks", "items", "document"),
+            normalize=normalize,
+            sort_id_key="chunk_id",
         )
-        for provider in providers:
-            method = _method(provider, method_names)
-            if method is None:
-                continue
-            try:
-                result = _invoke(
-                    method,
-                    [
-                        ((paper_id,), {}),
-                        ((paper,), {}),
-                        ((), {"paper_id": paper_id}),
-                        ((), {}),
-                    ],
-                )
-            except Exception:
-                continue
-            if isinstance(result, Mapping):
-                result = result.get("chunks", result.get("items", result.get("document", [])))
-            normalized: list[dict[str, Any]] = []
-            for raw in _jsonable(result or []):
-                if not isinstance(raw, Mapping):
-                    continue
-                if str(raw.get("paper_id", paper_id)) != paper_id:
-                    continue
-                content = str(raw.get("content", ""))
-                chunk_id = str(raw.get("chunk_id", "")).strip()
-                if not chunk_id or not content:
-                    continue
-                normalized.append(
-                    {
-                        "chunk_id": chunk_id,
-                        "section_id": raw.get("section_id"),
-                        "content": content,
-                        "page_start": raw.get("page_start"),
-                        "page_end": raw.get("page_end"),
-                        "ordinal": raw.get("ordinal", 0),
-                        "metadata": raw.get("metadata", raw.get("metadata_json", {})),
-                    }
-                )
-            if normalized:
-                return sorted(normalized, key=lambda item: (item.get("ordinal", 0), item["chunk_id"]))
-        return []
+
+    @staticmethod
+    def _format_document_memory_response(profile_id: str, raw: Any) -> dict[str, Any]:
+        memory = _jsonable(raw)
+        if isinstance(memory, dict):
+            memory.setdefault("items", memory.get("accepted_memories", []))
+            memory.setdefault("pending", memory.get("pending_proposals", []))
+        return {
+            "profile_id": profile_id,
+            "version": memory.get("version") if isinstance(memory, dict) else None,
+            "source": "document_memory",
+            "memory": memory,
+        }
 
     def _get_memory(self, query: Mapping[str, list[str]]) -> dict[str, Any]:
-        profile_id = query.get("profile_id", [self.dependencies.profile_id])[0]
-        limit = _parse_int(query.get("limit", [None])[0], 100, minimum=1, maximum=500)
-        status = query.get("status", ["active"])[0]
-        text = query.get("q", [""])[0].strip()
+        profile_id = str(self._query_first(query, "profile_id", default=self.dependencies.profile_id))
+        limit = _parse_int(self._query_first(query, "limit"), 100, minimum=1, maximum=500)
+        status = str(self._query_first(query, "status", default="active"))
+        text = str(self._query_first(query, "q", default="") or "").strip()
         service, service_error = self.dependencies.resolve_service("memory")
         if service is not None:
             method = _method(service, ("snapshot", "read", "load", "list", "get"))
             if method is not None:
                 request = {"profile_id": profile_id, "status": status, "query": text, "limit": limit}
-                try:
-                    result = _invoke(
-                        method,
-                        [
-                            ((), request),
-                            ((profile_id,), {"status": status, "query": text, "limit": limit}),
-                            ((profile_id,), {}),
-                            ((), {}),
-                        ],
-                    )
-                except Exception as exc:
-                    raise WebError(502, "memory_read_failed", str(exc)[:500]) from exc
-                memory = _jsonable(result)
-                if isinstance(memory, dict):
-                    memory.setdefault("items", memory.get("accepted_memories", []))
-                    memory.setdefault("pending", memory.get("pending_proposals", []))
-                return {
-                    "profile_id": profile_id,
-                    "version": memory.get("version") if isinstance(memory, dict) else None,
-                    "source": "document_memory",
-                    "memory": memory,
-                }
+                result = self._call_provider(
+                    method,
+                    [
+                        ((), request),
+                        ((profile_id,), {"status": status, "query": text, "limit": limit}),
+                        ((profile_id,), {}),
+                        ((), {}),
+                    ],
+                    error_code="memory_read_failed",
+                )
+                return self._format_document_memory_response(profile_id, result)
             service_error = "DocumentMemory has no snapshot/read/load/list/get method"
 
         state, version = self._load_profile(profile_id)
@@ -4139,27 +3892,16 @@ class LibraryWebApp:
                     for key, value in document.items()
                     if key not in {"profile_id", "version"}
                 }
-                try:
-                    result = _invoke(
-                        method,
-                        [
-                            ((document,), {"profile_id": profile_id}),
-                            ((document,), {}),
-                            ((), {"profile_id": profile_id, "memory": document}),
-                        ],
-                    )
-                except Exception as exc:
-                    raise WebError(502, "memory_update_failed", str(exc)[:500]) from exc
-                memory = _jsonable(result)
-                if isinstance(memory, dict):
-                    memory.setdefault("items", memory.get("accepted_memories", []))
-                    memory.setdefault("pending", memory.get("pending_proposals", []))
-                return {
-                    "profile_id": profile_id,
-                    "version": memory.get("version") if isinstance(memory, dict) else None,
-                    "source": "document_memory",
-                    "memory": memory,
-                }
+                result = self._call_provider(
+                    method,
+                    [
+                        ((document,), {"profile_id": profile_id}),
+                        ((document,), {}),
+                        ((), {"profile_id": profile_id, "memory": document}),
+                    ],
+                    error_code="memory_update_failed",
+                )
+                return self._format_document_memory_response(profile_id, result)
             service_error = "DocumentMemory has no update/replace/save/put method"
 
         current, version = self._load_profile(profile_id)
@@ -4204,18 +3946,16 @@ class LibraryWebApp:
                 ("correct", "apply_correction", "record_correction", "append_correction"),
             )
             if method is not None:
-                try:
-                    result = _invoke(
-                        method,
-                        [
-                            ((str(correction),), {"profile_id": profile_id, "context": payload}),
-                            ((str(correction),), {"profile_id": profile_id}),
-                            ((str(correction),), {}),
-                            ((payload,), {}),
-                        ],
-                    )
-                except Exception as exc:
-                    raise WebError(502, "memory_correction_failed", str(exc)[:500]) from exc
+                result = self._call_provider(
+                    method,
+                    [
+                        ((str(correction),), {"profile_id": profile_id, "context": payload}),
+                        ((str(correction),), {"profile_id": profile_id}),
+                        ((str(correction),), {}),
+                        ((payload,), {}),
+                    ],
+                    error_code="memory_correction_failed",
+                )
                 return {
                     "profile_id": profile_id,
                     "source": "document_memory",
@@ -4312,17 +4052,8 @@ class LibraryWebApp:
         ).strip()
         if not paper_id and not (paper_ids and query_text) and not (daily_date and query_text):
             raise WebError(400, "invalid_parameter", "paper_id or (paper_ids and query) is required")
-        paper = self._get_store_paper(paper_id) if paper_id else None
-        if paper_id and paper is None:
-            raise WebError(404, "paper_not_found", f"paper not found: {paper_id}")
-        service, service_error = self.dependencies.resolve_service("analysis")
-        if service is None:
-            raise WebError(
-                503,
-                "service_unavailable",
-                "LLM paper analysis requires PaperAnalysisService",
-                {"service": "PaperAnalysisService", "error": service_error},
-            )
+        paper = self._require_paper(paper_id) if paper_id else None
+        service = self._require_service("analysis", message="LLM paper analysis requires PaperAnalysisService")
         analyze = _method(service, ("analyze", "run", "summarize", "discuss"))
         daily_chat = _method(service, ("daily_chat", "discuss_daily"))
         if daily_date and daily_chat is None:
@@ -4363,6 +4094,21 @@ class LibraryWebApp:
                 },
             }
         )
+
+        def build_envelope(result: Any, **extra: Any) -> dict[str, Any]:
+            return {
+                "paper_id": paper_id or None,
+                "paper_ids": paper_ids,
+                "query": query_text,
+                "kind": kind,
+                "prompt": prompt,
+                "selected_text": selected_text,
+                "selected_context": _jsonable(selected_context),
+                "user_context": request["user_context"],
+                "analysis": _jsonable(result),
+                **extra,
+            }
+
         try:
             if daily_date and daily_chat is not None:
                 result = _invoke(
@@ -4397,18 +4143,12 @@ class LibraryWebApp:
                         ((daily_date, query_text), {}),
                     ],
                 )
-                return {
-                    "paper_id": None,
-                    "paper_ids": paper_ids,
-                    "daily_date": daily_date,
-                    "query": query_text,
-                    "kind": kind or "daily_chat",
-                    "prompt": prompt,
-                    "selected_text": selected_text,
-                    "selected_context": _jsonable(selected_context),
-                    "user_context": request["user_context"],
-                    "analysis": _jsonable(result),
-                }
+                return build_envelope(
+                    result,
+                    paper_id=None,
+                    daily_date=daily_date,
+                    kind=kind or "daily_chat",
+                )
             contextual_analyze = _method(service, ("analyze_with_context", "analyze_request"))
             if contextual_analyze is not None:
                 result = _invoke(
@@ -4419,17 +4159,7 @@ class LibraryWebApp:
                         ((), {"request": request}),
                     ],
                 )
-                return {
-                    "paper_id": paper_id or None,
-                    "paper_ids": paper_ids,
-                    "query": query_text,
-                    "kind": kind,
-                    "prompt": prompt,
-                    "selected_text": selected_text,
-                    "selected_context": _jsonable(selected_context),
-                    "user_context": request["user_context"],
-                    "analysis": _jsonable(result),
-                }
+                return build_envelope(result)
             if paper_ids and query_text and hasattr(service, "discuss"):
                 result = _invoke(
                     service.discuss,
@@ -4500,18 +4230,7 @@ class LibraryWebApp:
                 )
         except Exception as exc:
             raise WebError(502, "analysis_failed", str(exc)[:500]) from exc
-        return {
-            "paper_id": paper_id or None,
-            "paper_ids": paper_ids,
-            "query": query_text,
-            "kind": kind,
-            "prompt": prompt,
-            "selected_text": selected_text,
-            "selected_context": _jsonable(selected_context),
-            "retrieval_context": _jsonable(retrieval_context),
-            "user_context": request["user_context"],
-            "analysis": _jsonable(result),
-        }
+        return build_envelope(result, retrieval_context=_jsonable(retrieval_context))
 
     def _list_store_papers(self) -> list[Any]:
         store = self.dependencies.store
@@ -4764,24 +4483,10 @@ def _extract_hits(result: Any) -> tuple[list[Any], int | None]:
 
 
 def _snippet(text: str, terms: Sequence[str], width: int = 280) -> str:
-    clean = " ".join(text.split())
-    if len(clean) <= width:
-        return clean
-    start = 0
-    lowered = clean.lower()
-    for term in terms:
-        position = lowered.find(term.lower())
-        if position >= 0:
-            start = max(0, position - 80)
-            break
-    excerpt = clean[start : start + width]
-    return ("..." if start else "") + excerpt + ("..." if start + width < len(clean) else "")
+    return make_snippet(text, terms, max_chars=width)
 
 
-def _utc_now() -> str:
-    from datetime import datetime, timezone
-
-    return datetime.now(timezone.utc).isoformat()
+_utc_now = utc_now
 
 
 def create_server(
@@ -4823,6 +4528,8 @@ def serve(
     port: int = 8787,
     db_path: str | Path | None = DEFAULT_DB_PATH,
     root: str | Path | None = None,
+    *,
+    announce: bool = False,
 ) -> None:
     """Start the local API server until interrupted."""
     server = create_server(
@@ -4831,6 +4538,8 @@ def serve(
         db_path=db_path,
         frontend_dir=root,
     )
+    if announce:
+        print(f"Research library web server: http://{host}:{port}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -4845,14 +4554,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--db", type=Path, default=None)
     args = parser.parse_args(argv)
-    server = create_server(args.host, args.port, db_path=args.db)
-    print(f"Research library web server: http://{args.host}:{args.port}", flush=True)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
+    serve(args.host, args.port, db_path=args.db, announce=True)
 
 
 if __name__ == "__main__":

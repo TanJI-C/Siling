@@ -8,17 +8,13 @@ import re
 import tempfile
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from backend.contracts import DownloadResult
-
-
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+from backend.core import utc_now
 
 
 def safe_filename(value: str, *, suffix: str = "") -> str:
@@ -116,7 +112,7 @@ class Downloader:
                 path=target,
                 sha256=digest,
                 size_bytes=size,
-                downloaded_at=_utc_now(),
+                downloaded_at=utc_now(),
                 reused=True,
             )
 
@@ -169,7 +165,7 @@ class Downloader:
                     path=target,
                     sha256=digest.hexdigest(),
                     size_bytes=size,
-                    downloaded_at=_utc_now(),
+                    downloaded_at=utc_now(),
                     reused=False,
                 )
             except Exception as exc:  # noqa: BLE001 - downloader must record all I/O failures

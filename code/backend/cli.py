@@ -7,22 +7,38 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
+from typing import Any, Callable, TypeVar
 
+from backend.config import LibraryConfig
+from backend.core import env_bool
 from backend.evolution.engine import EvolutionEngine
 from backend.evolution.memory import MemoryService
 from backend.evolution.models import PaperRecord
 from backend.evolution.store import SQLiteStore
-from backend.config import LibraryConfig
 from backend.sources.arxiv import ArxivConfig, ArxivSource, configured_sources
 from backend.worker import _preference_context, run_once, serve_forever
 
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DB = ROOT / "data" / "runtime" / "siling.db"
+_T = TypeVar("_T")
 
 
 def _csv(value: str) -> tuple[str, ...]:
     return tuple(item.strip() for item in value.split(",") if item.strip())
+
+
+def _emit_json(payload: Any) -> None:
+    print(json.dumps(payload, ensure_ascii=False, default=str))
+
+
+def _with_store(db_path: Path, fn: Callable[[SQLiteStore], _T]) -> _T:
+    with SQLiteStore(db_path) as store:
+        return fn(store)
+
+
+def _add_limit(parser: argparse.ArgumentParser, default: int) -> None:
+    parser.add_argument("--limit", type=int, default=default)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -57,13 +73,13 @@ def build_parser() -> argparse.ArgumentParser:
     feedback.add_argument("--no-model", action="store_true", help="Record feedback without backend model extraction")
 
     recommend = sub.add_parser("recommend")
-    recommend.add_argument("--limit", type=int, default=10)
+    _add_limit(recommend, 10)
     recommend.add_argument("--include-seen", action="store_true")
 
     search_papers = sub.add_parser("search")
     search_papers.add_argument("--query", required=True)
     search_papers.add_argument("--mode", choices=["keyword", "semantic", "hybrid"], default="hybrid")
-    search_papers.add_argument("--limit", type=int, default=20)
+    _add_limit(search_papers, 20)
 
     process = sub.add_parser("process")
     process.add_argument("--paper-id", required=True)
@@ -162,10 +178,9 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["active", "conflict", "expired", "superseded", "all"],
         default="active",
     )
-    memory_list.add_argument("--limit", type=int, default=100)
+    _add_limit(memory_list, 100)
 
-    pending = memory_sub.add_parser("pending")
-    pending.add_argument("--limit", type=int, default=100)
+    _add_limit(memory_sub.add_parser("pending"), 100)
 
     accept = memory_sub.add_parser("accept")
     accept.add_argument("--proposal-id", required=True)
@@ -176,14 +191,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     search = memory_sub.add_parser("search")
     search.add_argument("--query", required=True)
-    search.add_argument("--limit", type=int, default=20)
+    _add_limit(search, 20)
 
-    consolidate = memory_sub.add_parser("consolidate")
-    consolidate.add_argument("--limit", type=int, default=100)
+    _add_limit(memory_sub.add_parser("consolidate"), 100)
 
     history = memory_sub.add_parser("history")
     history.add_argument("--memory-id", required=True)
-    history.add_argument("--limit", type=int, default=50)
+    _add_limit(history, 50)
     propose = memory_sub.add_parser("propose", help="Import audited Codex proposals for later review; no model call")
     propose.add_argument("--file", type=Path, required=True)
     propose.add_argument("--model", help="Actual Codex model, when known")
@@ -192,30 +206,167 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _run_daily_report(store: SQLiteStore, args: argparse.Namespace) -> dict[str, Any]:
+    from backend.analysis.service import PaperAnalysisService
+
+    paper_ids = [paper_id for value in args.paper_id for paper_id in _csv(value)]
+    if not paper_ids:
+        archived = store.get_daily_report(args.date)
+        if isinstance(archived, dict):
+            paper_ids = [
+                str(paper_id)
+                for paper_id in archived.get("paper_ids", [])
+                if str(paper_id).strip()
+            ]
+    if not paper_ids:
+        daily_papers = store.get_daily_papers(args.date, page=1, page_size=5000)
+        paper_ids = [
+            str(item.get("paper_id"))
+            for item in daily_papers.get("items", [])
+            if isinstance(item, dict) and item.get("paper_id")
+        ]
+    if not paper_ids:
+        raise SystemExit(f"no papers found for date: {args.date}")
+
+    preferences, preference_errors = _preference_context(store, "default")
+    result = PaperAnalysisService(store).daily_report(
+        args.date,
+        paper_ids,
+        preferences=preferences,
+        force=args.force,
+        reuse_cached=args.reuse_cached,
+    )
+    payload = result.to_dict()
+    content = payload.get("content", {})
+    stored = store.save_daily_report(
+        report_date=args.date,
+        report=payload,
+        paper_ids=payload.get("paper_ids", paper_ids),
+        status=payload.get("status", "completed"),
+        window_days=3,
+        errors=preference_errors,
+        metadata={
+            "schema": payload.get("schema"),
+            "model": payload.get("model"),
+            "model_metadata": payload.get("model_metadata", {}),
+            "prompt_version": payload.get("prompt_version"),
+            "source_locations": payload.get("source_locations", []),
+            "manual_regeneration": True,
+        },
+        report_id=payload.get("report_id"),
+        summary=content.get("overview", "") if isinstance(content, dict) else "",
+        generated_at=payload.get("generated_at"),
+    )
+    return {"analysis": payload, "report": stored}
+
+
+def _run_memory(store: SQLiteStore, args: argparse.Namespace) -> Any:
+    service = MemoryService.from_environment(store, profile_id=args.profile_id)
+    cmd = args.memory_command
+    if cmd == "propose":
+        from backend.codex_workflow import propose_memory
+
+        return propose_memory(store, args.file, args.profile_id, args.model)
+    if cmd == "list":
+        status = None if args.status == "all" else args.status
+        return [
+            item.to_dict()
+            for item in store.list_memory_items(
+                profile_id=args.profile_id,
+                status=status,
+                limit=args.limit,
+            )
+        ]
+    if cmd == "pending":
+        return [
+            item.to_dict()
+            for item in store.list_memory_proposals(
+                profile_id=args.profile_id,
+                status="pending",
+                limit=args.limit,
+            )
+        ]
+    if cmd == "accept":
+        return service.accept(args.proposal_id)
+    if cmd == "reject":
+        return service.reject(args.proposal_id, args.reason)
+    if cmd == "search":
+        return [
+            item.to_dict()
+            for item in store.search_memory_items(
+                args.query,
+                profile_id=args.profile_id,
+                limit=args.limit,
+            )
+        ]
+    if cmd == "consolidate":
+        return service.consolidate(args.limit)
+    return store.memory_history(args.memory_id, args.limit)
+
+
+def _run_worker(args: argparse.Namespace) -> None:
+    sources = () if args.no_arxiv else _arxiv_sources(args)
+    config = _worker_config_overrides(LibraryConfig.from_environment(ROOT), args)
+    common_kwargs = {
+        "sources": sources,
+        "auto_download": config.auto_download and not args.no_download,
+        "auto_analysis": config.auto_analysis and not args.no_analysis,
+        "retention_days": args.retention_days or config.retention_days,
+        "project_root": config.root,
+        "config": config,
+        "prepare_only": args.prepare_only,
+    }
+    with _temporary_worker_environment(args):
+        if args.once:
+            _emit_json(run_once(args.db, limit=args.limit, **common_kwargs))
+        else:
+            serve_forever(args.db, args.interval, args.limit, **common_kwargs)
+
+
 def main() -> None:
     args = build_parser().parse_args()
-    if args.command == "notes":
+    cmd = args.command
+    if cmd == "notes":
         from backend.notes.cli import run as run_notes
+
         run_notes(args, ROOT, DEFAULT_DB)
         return
-    if args.command in {"daily-input", "archive-report"}:
+    if cmd == "web":
+        from backend.web import serve
+
+        config = LibraryConfig.from_environment(ROOT)
+        serve(
+            host=args.host or config.web_host,
+            port=args.port or config.web_port,
+            db_path=args.db,
+        )
+        return
+    if cmd == "worker":
+        _run_worker(args)
+        return
+    if cmd == "config":
+        config = LibraryConfig.from_environment(ROOT)
+        _emit_json({"mineru": config.mineru_public_dict()})
+        return
+    if cmd == "init-db":
+        _with_store(args.db, lambda _store: None)
+        _emit_json({"db": str(args.db), "initialized": True})
+        return
+    if cmd in {"daily-input", "archive-report"}:
         from backend.codex_workflow import archive_report, export_daily_input
 
         config = LibraryConfig.from_environment(ROOT)
-        with SQLiteStore(args.db) as store:
-            if args.command == "daily-input":
-                result = export_daily_input(store, config, args.date, args.output)
-            else:
-                result = archive_report(store, args.date, args.file, args.paper_id, args.status)
-        print(json.dumps(result, ensure_ascii=False, default=str))
+        result = _with_store(
+            args.db,
+            lambda store: (
+                export_daily_input(store, config, args.date, args.output)
+                if cmd == "daily-input"
+                else archive_report(store, args.date, args.file, args.paper_id, args.status)
+            ),
+        )
+        _emit_json(result)
         return
-    if args.command == "init-db":
-        with SQLiteStore(args.db):
-            pass
-        print(json.dumps({"db": str(args.db), "initialized": True}, ensure_ascii=False))
-        return
-
-    if args.command == "ingest":
+    if cmd == "ingest":
         paper = PaperRecord(
             paper_id=args.paper_id,
             title=args.title,
@@ -229,13 +380,11 @@ def main() -> None:
             doi=args.doi,
             path=args.path,
         )
-        with SQLiteStore(args.db) as store:
-            store.add_paper(paper)
-        print(json.dumps({"ingested": paper.to_dict()}, ensure_ascii=False))
+        _with_store(args.db, lambda store: store.add_paper(paper))
+        _emit_json({"ingested": paper.to_dict()})
         return
-
-    if args.command == "feedback":
-        payload = {}
+    if cmd == "feedback":
+        payload: dict[str, Any] = {}
         if args.weight is not None:
             payload["weight"] = args.weight
         if args.duration_seconds is not None:
@@ -244,282 +393,134 @@ def main() -> None:
             payload["topics"] = list(_csv(args.topics))
         if args.note:
             payload["note"] = args.note
-        with SQLiteStore(args.db) as store:
-            memory_service = MemoryService(store) if args.no_model else None
-            result = EvolutionEngine(store, memory_service=memory_service).apply_feedback(args.paper_id, args.event, payload)
-        print(json.dumps(result, ensure_ascii=False))
+        result = _with_store(
+            args.db,
+            lambda store: EvolutionEngine(
+                store,
+                memory_service=MemoryService(store) if args.no_model else None,
+            ).apply_feedback(args.paper_id, args.event, payload),
+        )
+        _emit_json(result)
         return
-
-    if args.command == "recommend":
-        with SQLiteStore(args.db) as store:
-            engine = EvolutionEngine(store)
-            run_id, recommendations = engine.recommend_and_save(args.limit, args.include_seen)
-        print(json.dumps({"run_id": run_id, "recommendations": [item.to_dict() for item in recommendations]}, ensure_ascii=False))
+    if cmd == "recommend":
+        run_id, recommendations = _with_store(
+            args.db,
+            lambda store: EvolutionEngine(store).recommend_and_save(args.limit, args.include_seen),
+        )
+        _emit_json({"run_id": run_id, "recommendations": [item.to_dict() for item in recommendations]})
         return
-
-    if args.command == "search":
+    if cmd == "search":
         from backend.contracts import SearchQuery
         from backend.search.service import LibrarySearchService
 
-        with SQLiteStore(args.db) as store:
-            hits = LibrarySearchService(store).search(SearchQuery(
-                text=args.query,
-                mode=args.mode,
-                limit=max(1, args.limit),
-            ))
-        print(json.dumps([hit.__dict__ for hit in hits], ensure_ascii=False, default=str))
+        hits = _with_store(
+            args.db,
+            lambda store: LibrarySearchService(store).search(
+                SearchQuery(text=args.query, mode=args.mode, limit=max(1, args.limit))
+            ),
+        )
+        _emit_json([hit.__dict__ for hit in hits])
         return
-
-    if args.command == "process":
+    if cmd in {"process", "cleanup"}:
         from backend.documents.service import DocumentService
 
         config = LibraryConfig.from_environment(ROOT)
-        with SQLiteStore(args.db) as store:
+        retention_days = (args.retention_days or config.retention_days) if cmd == "cleanup" else config.retention_days
+
+        def run_document(store: SQLiteStore) -> Any:
+            service = DocumentService(store, root=config.root, retention_days=retention_days)
+            if cmd == "cleanup":
+                return service.cleanup_expired()
             paper = store.get_paper(args.paper_id)
             if paper is None:
                 raise SystemExit(f"unknown paper_id: {args.paper_id}")
-            result = DocumentService(
-                store,
-                root=config.root,
-                retention_days=config.retention_days,
-            ).process(paper, force=args.force)
-        print(json.dumps(result, ensure_ascii=False, default=str))
-        return
+            return service.process(paper, force=args.force)
 
-    if args.command == "analyze":
+        _emit_json(_with_store(args.db, run_document))
+        return
+    if cmd == "analyze":
         from backend.analysis.service import PaperAnalysisService
 
-        with SQLiteStore(args.db) as store:
-            result = PaperAnalysisService(store).analyze(
+        result = _with_store(
+            args.db,
+            lambda store: PaperAnalysisService(store).analyze(
                 args.paper_id,
                 kind=args.kind,
                 force=args.force,
-            )
-        print(json.dumps(result, ensure_ascii=False, default=str))
-        return
-
-    if args.command == "daily-report":
-        from backend.analysis.service import PaperAnalysisService
-
-        with SQLiteStore(args.db) as store:
-            paper_ids = [paper_id for value in args.paper_id for paper_id in _csv(value)]
-            if not paper_ids:
-                archived = store.get_daily_report(args.date)
-                if isinstance(archived, dict):
-                    paper_ids = [
-                        str(paper_id)
-                        for paper_id in archived.get("paper_ids", [])
-                        if str(paper_id).strip()
-                    ]
-            if not paper_ids:
-                daily_papers = store.get_daily_papers(args.date, page=1, page_size=5000)
-                paper_ids = [
-                    str(item.get("paper_id"))
-                    for item in daily_papers.get("items", [])
-                    if isinstance(item, dict) and item.get("paper_id")
-                ]
-            if not paper_ids:
-                raise SystemExit(f"no papers found for date: {args.date}")
-
-            preferences, preference_errors = _preference_context(store, "default")
-            result = PaperAnalysisService(store).daily_report(
-                args.date,
-                paper_ids,
-                preferences=preferences,
-                force=args.force,
-                reuse_cached=args.reuse_cached,
-            )
-            payload = result.to_dict()
-            content = payload.get("content", {})
-            stored = store.save_daily_report(
-                report_date=args.date,
-                report=payload,
-                paper_ids=payload.get("paper_ids", paper_ids),
-                status=payload.get("status", "completed"),
-                window_days=3,
-                errors=preference_errors,
-                metadata={
-                    "schema": payload.get("schema"),
-                    "model": payload.get("model"),
-                    "model_metadata": payload.get("model_metadata", {}),
-                    "prompt_version": payload.get("prompt_version"),
-                    "source_locations": payload.get("source_locations", []),
-                    "manual_regeneration": True,
-                },
-                report_id=payload.get("report_id"),
-                summary=content.get("overview", "") if isinstance(content, dict) else "",
-                generated_at=payload.get("generated_at"),
-            )
-        print(json.dumps({"analysis": payload, "report": stored}, ensure_ascii=False, default=str))
-        return
-
-    if args.command == "cleanup":
-        from backend.documents.service import DocumentService
-
-        config = LibraryConfig.from_environment(ROOT)
-        retention_days = args.retention_days or config.retention_days
-        with SQLiteStore(args.db) as store:
-            result = DocumentService(
-                store,
-                root=config.root,
-                retention_days=retention_days,
-            ).cleanup_expired()
-        print(json.dumps(result, ensure_ascii=False, default=str))
-        return
-
-    if args.command == "web":
-        from backend.web import serve
-
-        config = LibraryConfig.from_environment(ROOT)
-        serve(
-            host=args.host or config.web_host,
-            port=args.port or config.web_port,
-            db_path=args.db,
-            root=config.root / "code" / "frontend",
+            ),
         )
+        _emit_json(result)
         return
-
-    if args.command == "config":
-        config = LibraryConfig.from_environment(ROOT)
-        print(json.dumps({"mineru": config.mineru_public_dict()}, ensure_ascii=False))
+    if cmd == "daily-report":
+        _emit_json(_with_store(args.db, lambda store: _run_daily_report(store, args)))
         return
-
-    if args.command == "profile":
-        with SQLiteStore(args.db) as store:
-            state, version = store.load_profile()
+    if cmd == "profile":
+        state, version = _with_store(args.db, lambda store: store.load_profile())
         features = state.get("features", {})
         ranked = sorted(
-            (
-                {"feature": feature, **item}
-                for feature, item in features.items()
-            ),
+            ({"feature": feature, **item} for feature, item in features.items()),
             key=lambda item: (-abs(float(item.get("weight", 0.0))), item["feature"]),
         )
-        print(json.dumps({
+        _emit_json({
             "version": version,
             "stats": state.get("stats", {}),
             "top_features": ranked[: max(0, args.top)],
-        }, ensure_ascii=False))
+        })
         return
-
-    if args.command == "evolve":
-        with SQLiteStore(args.db) as store:
-            result = EvolutionEngine(store).evolve()
-        print(json.dumps(result, ensure_ascii=False))
+    if cmd == "evolve":
+        _emit_json(_with_store(args.db, lambda store: EvolutionEngine(store).evolve()))
         return
+    if cmd == "memory":
+        _emit_json(_with_store(args.db, lambda store: _run_memory(store, args)))
 
-    if args.command == "worker":
-        sources = () if args.no_arxiv else _arxiv_sources(args)
-        config = LibraryConfig.from_environment(ROOT)
-        config = _worker_config_overrides(config, args)
-        auto_download = config.auto_download and not args.no_download
-        auto_analysis = config.auto_analysis and not args.no_analysis
-        retention_days = args.retention_days or config.retention_days
-        with _temporary_worker_environment(args):
-            if args.once:
-                print(json.dumps(
-                    run_once(
-                        args.db,
-                        sources=sources,
-                        limit=args.limit,
-                        auto_download=auto_download,
-                        auto_analysis=auto_analysis,
-                        retention_days=retention_days,
-                        project_root=config.root,
-                        config=config,
-                        prepare_only=args.prepare_only,
-                    ),
-                    ensure_ascii=False,
-                ))
-            else:
-                serve_forever(
-                    args.db,
-                    args.interval,
-                    args.limit,
-                    sources=sources,
-                    auto_download=auto_download,
-                    auto_analysis=auto_analysis,
-                    retention_days=retention_days,
-                    project_root=config.root,
-                    config=config,
-                    prepare_only=args.prepare_only,
-                )
-        return
 
-    if args.command == "memory":
-        with SQLiteStore(args.db) as store:
-            service = MemoryService.from_environment(store, profile_id=args.profile_id)
-            if args.memory_command == "propose":
-                from backend.codex_workflow import propose_memory
+_WORKER_PARSER_ENV_MAP: tuple[tuple[str, str], ...] = (
+    ("document_parser", "SILING_DOCUMENT_PARSER"),
+    ("mineru_api_url", "MINERU_API_URL"),
+    ("mineru_backend", "MINERU_BACKEND"),
+    ("mineru_timeout", "MINERU_TIMEOUT"),
+)
 
-                result = propose_memory(store, args.file, args.profile_id, args.model)
-            elif args.memory_command == "list":
-                status = None if args.status == "all" else args.status
-                result = [
-                    item.to_dict()
-                    for item in store.list_memory_items(
-                        profile_id=args.profile_id,
-                        status=status,
-                        limit=args.limit,
-                    )
-                ]
-            elif args.memory_command == "pending":
-                result = [
-                    item.to_dict()
-                    for item in store.list_memory_proposals(
-                        profile_id=args.profile_id,
-                        status="pending",
-                        limit=args.limit,
-                    )
-                ]
-            elif args.memory_command == "accept":
-                result = service.accept(args.proposal_id)
-            elif args.memory_command == "reject":
-                result = service.reject(args.proposal_id, args.reason)
-            elif args.memory_command == "search":
-                result = [
-                    item.to_dict()
-                    for item in store.search_memory_items(
-                        args.query,
-                        profile_id=args.profile_id,
-                        limit=args.limit,
-                    )
-                ]
-            elif args.memory_command == "consolidate":
-                result = service.consolidate(args.limit)
-            else:
-                result = store.memory_history(args.memory_id, args.limit)
-        print(json.dumps(result, ensure_ascii=False))
+
+def _worker_parser_overrides(args: argparse.Namespace) -> dict[str, Any]:
+    overrides: dict[str, Any] = {}
+    for arg_name, _env_name in _WORKER_PARSER_ENV_MAP:
+        value = getattr(args, arg_name, None)
+        if value is None:
+            continue
+        if arg_name == "mineru_timeout":
+            if not 0 < value <= 3600:
+                raise SystemExit("--mineru-timeout must be between 1 and 3600 seconds")
+            overrides[arg_name] = value
+        elif isinstance(value, str):
+            overrides[arg_name] = value.strip()
+        else:
+            overrides[arg_name] = value
+    return overrides
 
 
 def _worker_config_overrides(config: LibraryConfig, args: argparse.Namespace) -> LibraryConfig:
     """Apply non-secret one-run overrides without accepting a token on argv."""
-    overrides = {}
-    if args.document_parser is not None:
-        overrides["document_parser"] = args.document_parser
-    if args.mineru_api_url is not None:
-        overrides["mineru_api_url"] = args.mineru_api_url.strip() or None
-    if args.mineru_backend is not None:
-        overrides["mineru_backend"] = args.mineru_backend.strip() or config.mineru_backend
-    if args.mineru_timeout is not None:
-        if not 0 < args.mineru_timeout <= 3600:
-            raise SystemExit("--mineru-timeout must be between 1 and 3600 seconds")
-        overrides["mineru_timeout"] = args.mineru_timeout
-    return replace(config, **overrides) if overrides else config
+    raw = _worker_parser_overrides(args)
+    if not raw:
+        return config
+    overrides = dict(raw)
+    if "mineru_api_url" in overrides:
+        overrides["mineru_api_url"] = overrides["mineru_api_url"] or None
+    if "mineru_backend" in overrides:
+        overrides["mineru_backend"] = overrides["mineru_backend"] or config.mineru_backend
+    return replace(config, **overrides)
 
 
 @contextmanager
 def _temporary_worker_environment(args: argparse.Namespace):
     """Make one-run parser flags visible to the env-driven document factory."""
-    values = {}
-    if args.document_parser is not None:
-        values["SILING_DOCUMENT_PARSER"] = args.document_parser
-    if args.mineru_api_url is not None:
-        values["MINERU_API_URL"] = args.mineru_api_url.strip()
-    if args.mineru_backend is not None:
-        values["MINERU_BACKEND"] = args.mineru_backend.strip()
-    if args.mineru_timeout is not None:
-        values["MINERU_TIMEOUT"] = str(args.mineru_timeout)
+    overrides = _worker_parser_overrides(args)
+    values = {
+        env_name: str(overrides[arg_name])
+        for arg_name, env_name in _WORKER_PARSER_ENV_MAP
+        if arg_name in overrides
+    }
     previous = {name: os.environ.get(name) for name in values}
     try:
         for name, value in values.items():
@@ -534,8 +535,7 @@ def _temporary_worker_environment(args: argparse.Namespace):
 
 
 def _arxiv_sources(args: argparse.Namespace):
-    enabled = os.getenv("SILING_ARXIV_ENABLED", "true").lower()
-    if enabled in {"0", "false", "no", "off"}:
+    if not env_bool("SILING_ARXIV_ENABLED", True):
         return ()
     has_override = any(
         value is not None
@@ -550,11 +550,7 @@ def _arxiv_sources(args: argparse.Namespace):
         return configured_sources()
     config = ArxivConfig.from_environment()
     if args.arxiv_categories:
-        categories = tuple(
-            item.strip()
-            for item in args.arxiv_categories.split(",")
-            if item.strip()
-        )
+        categories = _csv(args.arxiv_categories)
         if categories:
             config = replace(config, categories=categories)
     if args.arxiv_lookback_days is not None:

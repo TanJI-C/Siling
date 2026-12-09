@@ -6,15 +6,32 @@ import re
 import sqlite3
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Any, Callable, Mapping, Protocol, Sequence
+from datetime import datetime
+from typing import Any, Callable, Mapping, Protocol, Sequence, TypeVar
 
-from backend.contracts import DocumentChunk, SearchHit, SearchQuery
+from backend.contracts import DocumentChunk, SearchQuery
+from backend.core import (
+    has_table,
+    json_dumps,
+    json_loads,
+    resolve_connection,
+    table_columns,
+    to_mapping,
+    utc_now,
+)
+from backend.db_schema import ANALYSIS_SCHEMA, ensure_schema
+from backend.documents.context import (
+    PAPER_CONTEXT_SCHEMA,
+    build_paper_context,
+    extract_query_terms,
+    score_paragraph,
+)
 from backend.evolution.models import PaperRecord
 
 
+_T = TypeVar("_T")
+
 PAPER_READING_SCHEMA = "research-library.paper-reading.v1"
-PAPER_CONTEXT_SCHEMA = "research-library.paper-context.v1"
 DAILY_REPORT_SCHEMA = "research-library.daily-report.v2"
 ANALYSIS_PROMPT_VERSION = "paper-analysis-v5-chinese-full-document"
 DAILY_REPORT_PROMPT_VERSION = "daily-report-v6-detailed-paper-intros"
@@ -252,35 +269,13 @@ class AnalysisLLMClient(Protocol):
         ...
 
 
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def _json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True)
-
-
-def _loads(value: Any, default: Any) -> Any:
-    if value is None:
-        return default
-    try:
-        return json.loads(value) if isinstance(value, str) else value
-    except (TypeError, json.JSONDecodeError):
-        return default
+_utc_now = utc_now
+_json = json_dumps
+_loads = json_loads
 
 
 def _as_mapping(value: Any) -> Mapping[str, Any] | None:
-    if isinstance(value, Mapping):
-        return value
-    if hasattr(value, "keys"):
-        try:
-            return {key: value[key] for key in value.keys()}
-        except (KeyError, TypeError):
-            return None
-    if hasattr(value, "to_dict"):
-        converted = value.to_dict()
-        return converted if isinstance(converted, Mapping) else None
-    return None
+    return to_mapping(value, allow_none=True)
 
 
 @dataclass(frozen=True)
@@ -390,36 +385,11 @@ class PaperAnalysisService:
             except Exception:
                 llm_client = None
         self.llm_client = llm_client
-        self.connection = self._resolve_connection(store)
+        self.connection = resolve_connection(store)
         self._ensure_schema()
 
-    @staticmethod
-    def _resolve_connection(store: Any) -> sqlite3.Connection:
-        connection = getattr(store, "connection", store)
-        if not isinstance(connection, sqlite3.Connection):
-            raise TypeError("store must expose a sqlite3.Connection as .connection")
-        return connection
-
     def _ensure_schema(self) -> None:
-        self.connection.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS paper_analyses (
-                analysis_id TEXT PRIMARY KEY,
-                paper_id TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                content_json TEXT NOT NULL,
-                model TEXT,
-                prompt_version TEXT NOT NULL,
-                source_chunk_ids_json TEXT NOT NULL DEFAULT '[]',
-                status TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_paper_analyses_lookup
-                ON paper_analyses(paper_id, kind, updated_at);
-            """
-        )
-        self.connection.commit()
+        ensure_schema(self.connection, ANALYSIS_SCHEMA)
 
     def search_paper_context(
         self,
@@ -441,129 +411,21 @@ class PaperAnalysisService:
         paper_id = str(paper_id or "").strip()
         if self._get_paper(paper_id) is None:
             raise AnalysisError(f"unknown paper_id: {paper_id}")
-        normalized_mode = str(mode or "keyword").strip().lower()
-        aliases = {
-            "text": "full",
-            "全文": "full",
-            "section": "section",
-            "章节": "section",
-            "keyword": "keyword",
-            "keywords": "keyword",
-            "关键词": "keyword",
-        }
-        normalized_mode = aliases.get(normalized_mode, normalized_mode)
-        if normalized_mode not in {"full", "section", "keyword"}:
-            raise AnalysisError("mode must be full, section, or keyword")
-        try:
-            normalized_limit = max(1, min(100, int(limit)))
-        except (TypeError, ValueError) as exc:
-            raise AnalysisError("limit must be an integer") from exc
-        normalized_query = " ".join(str(query or "").split())
+        return build_paper_context(
+            paper_id,
+            self._list_sections(paper_id, page=page),
+            self._list_chunks(paper_id),
+            mode=mode,
+            query=query,
+            section_id=section_id,
+            page=page,
+            limit=limit,
+            error_cls=AnalysisError,
+            terms_fn=self._question_terms,
+            score_fn=self._question_text_score,
+        )
 
-        sections = self._list_sections(paper_id, page=page)
-        section_by_id = {str(item.get("section_id")): item for item in sections}
-        chunks = self._list_chunks(paper_id)
-        if page is not None:
-            chunks = [
-                chunk
-                for chunk in chunks
-                if chunk.page_start is not None
-                and chunk.page_start <= int(page)
-                and (chunk.page_end is None or chunk.page_end >= int(page))
-            ]
-
-        if normalized_mode == "full":
-            full_sections = sections
-            full_text = "\n\n".join(
-                str(item.get("content", "")).strip()
-                for item in full_sections
-                if str(item.get("content", "")).strip()
-            ).strip()
-            text_source = "sections" if full_text else "chunks"
-            if not full_text:
-                full_text = "\n\n".join(chunk.content.strip() for chunk in chunks if chunk.content.strip())
-            items = [self._context_item(chunk, section_by_id) for chunk in chunks[:normalized_limit]]
-            return {
-                "schema": PAPER_CONTEXT_SCHEMA,
-                "version": 1,
-                "paper_id": paper_id,
-                "mode": "full",
-                "query": normalized_query,
-                "section_id": None,
-                "full_text": full_text,
-                "text_source": text_source if full_text else "missing",
-                "complete": bool(full_text and (sections or chunks)),
-                "sections": full_sections,
-                "items": items,
-                "total": len(chunks),
-                "returned": len(items),
-            }
-
-        if normalized_mode == "section":
-            requested_section = str(section_id or "").strip()
-            if not requested_section:
-                raise AnalysisError("section_id is required for section mode")
-            selected_section = section_by_id.get(requested_section)
-            if selected_section is None:
-                raise AnalysisError(f"unknown section_id: {requested_section}")
-            selected_chunks = [
-                chunk for chunk in chunks if str(chunk.section_id or "") == requested_section
-            ]
-            items = [self._context_item(chunk, section_by_id) for chunk in selected_chunks[:normalized_limit]]
-            return {
-                "schema": PAPER_CONTEXT_SCHEMA,
-                "version": 1,
-                "paper_id": paper_id,
-                "mode": "section",
-                "query": normalized_query,
-                "section_id": requested_section,
-                "section": selected_section,
-                "full_text": str(selected_section.get("content", "")),
-                "text_source": "section",
-                "complete": True,
-                "items": items,
-                "total": len(selected_chunks),
-                "returned": len(items),
-            }
-
-        if not normalized_query:
-            raise AnalysisError("query is required for keyword mode")
-        terms = self._question_terms(normalized_query)
-        matches: list[dict[str, Any]] = []
-        for chunk in chunks:
-            for paragraph in re.split(r"\n{2,}", chunk.content):
-                paragraph = paragraph.strip()
-                if not paragraph:
-                    continue
-                score = self._question_text_score(normalized_query, terms, paragraph)
-                if score <= 0:
-                    continue
-                item = self._context_item(chunk, section_by_id)
-                item.update(
-                    {
-                        "content": paragraph,
-                        "snippet": paragraph,
-                        "match_score": score,
-                        "match_terms": [term for term in terms if term in paragraph.lower()],
-                    }
-                )
-                matches.append(item)
-        matches.sort(key=lambda item: (-int(item["match_score"]), item["ordinal"], item["chunk_id"]))
-        return {
-            "schema": PAPER_CONTEXT_SCHEMA,
-            "version": 1,
-            "paper_id": paper_id,
-            "mode": "keyword",
-            "query": normalized_query,
-            "section_id": None,
-            "items": matches[:normalized_limit],
-            "total": len(matches),
-            "returned": min(len(matches), normalized_limit),
-            "complete": True,
-        }
-
-    def retrieve_paper_context(self, paper_id: str, **kwargs: Any) -> dict[str, Any]:
-        return self.search_paper_context(paper_id, **kwargs)
+    retrieve_paper_context = search_paper_context
 
     def _list_sections(
         self, paper_id: str, *, page: int | None = None
@@ -575,30 +437,6 @@ class PaperAnalysisService:
             return [dict(item) for item in provider(paper_id, page=page)]
         except TypeError:
             return [dict(item) for item in provider(paper_id)]
-
-    @staticmethod
-    def _context_item(
-        chunk: DocumentChunk, section_by_id: Mapping[str, Mapping[str, Any]]
-    ) -> dict[str, Any]:
-        section = section_by_id.get(str(chunk.section_id or ""))
-        return {
-            "paper_id": chunk.paper_id,
-            "chunk_id": chunk.chunk_id,
-            "section_id": chunk.section_id,
-            "section_title": section.get("title", "") if section else "",
-            "content": chunk.content,
-            "page_start": chunk.page_start,
-            "page_end": chunk.page_end,
-            "ordinal": chunk.ordinal,
-            "metadata": dict(chunk.metadata),
-            "source_location": {
-                "paper_id": chunk.paper_id,
-                "chunk_id": chunk.chunk_id,
-                "section_id": chunk.section_id,
-                "page_start": chunk.page_start,
-                "page_end": chunk.page_end,
-            },
-        }
 
     def analyze(
         self,
@@ -833,11 +671,7 @@ class PaperAnalysisService:
     ) -> dict[str, Any]:
         """Discuss one archived daily report with bounded paper evidence."""
 
-        report_date = str(report_date or "").strip()
-        try:
-            datetime.fromisoformat(report_date)
-        except ValueError as exc:
-            raise AnalysisError("report_date must be an ISO date") from exc
+        report_date = self._validate_report_date(report_date)
         query = str(query or "").strip()
         if not query:
             raise AnalysisError("query must not be empty")
@@ -1011,66 +845,63 @@ class PaperAnalysisService:
             },
         }
 
-        model_name = getattr(self.llm_client, "model", None) if self.llm_client else None
-        if self.llm_client is not None and model_name and callable(
-            getattr(self.llm_client, "complete_json", None)
-        ):
-            try:
-                raw = self._complete_daily_chat_json(
-                    self._daily_chat_system_prompt(str(model_name), report_date),
-                    self._user_prompt(prompt_data),
-                    on_delta=on_delta,
-                )
-                content, source_ids, source_locations = self._validate_daily_chat_output(
-                    raw,
-                    model_name=str(model_name),
-                    report_date=report_date,
-                    available_locations=available_locations,
-                )
-                return {
-                    "schema": DAILY_CHAT_SCHEMA,
-                    "version": 1,
-                    "kind": DAILY_CHAT_ANALYSIS_KIND,
-                    "report_date": report_date,
-                    "query": query,
-                    "content": content,
-                    "source_chunk_ids": list(source_ids),
-                    "source_locations": [dict(location) for location in source_locations],
-                    "model": str(model_name),
-                    "model_metadata": self._model_metadata(),
-                    "prompt_version": DAILY_CHAT_PROMPT_VERSION,
-                    "status": "succeeded",
-                    "generated_at": _utc_now(),
-                }
-            except Exception as exc:
-                reason = f"LLM daily chat unavailable: {str(exc)[:500]}"
-        elif self.llm_client is None:
-            reason = "LLM client not configured"
-        else:
-            reason = "LLM client has no usable model or complete_json method"
+        def run_llm(model_name: str) -> dict[str, Any]:
+            raw = self._complete_context_json(
+                self._daily_chat_system_prompt(model_name, report_date),
+                self._user_prompt(prompt_data),
+                on_delta=on_delta,
+            )
+            content, source_ids, source_locations = self._validate_daily_chat_output(
+                raw,
+                model_name=model_name,
+                report_date=report_date,
+                available_locations=available_locations,
+            )
+            return {
+                "schema": DAILY_CHAT_SCHEMA,
+                "version": 1,
+                "kind": DAILY_CHAT_ANALYSIS_KIND,
+                "report_date": report_date,
+                "query": query,
+                "content": content,
+                "source_chunk_ids": list(source_ids),
+                "source_locations": [dict(location) for location in source_locations],
+                "model": model_name,
+                "model_metadata": self._model_metadata(),
+                "prompt_version": DAILY_CHAT_PROMPT_VERSION,
+                "status": "succeeded",
+                "generated_at": _utc_now(),
+            }
 
-        fallback_content, source_ids, source_locations = self._daily_chat_fallback(
-            report_date=report_date,
-            query=query,
-            report_content=report_content,
-            context=context,
-            reason=reason,
+        def build_fallback(reason: str) -> dict[str, Any]:
+            fallback_content, source_ids, source_locations = self._daily_chat_fallback(
+                report_date=report_date,
+                query=query,
+                report_content=report_content,
+                context=context,
+                reason=reason,
+            )
+            return {
+                "schema": DAILY_CHAT_SCHEMA,
+                "version": 1,
+                "kind": DAILY_CHAT_ANALYSIS_KIND,
+                "report_date": report_date,
+                "query": query,
+                "content": fallback_content,
+                "source_chunk_ids": list(source_ids),
+                "source_locations": [dict(location) for location in source_locations],
+                "model": None,
+                "model_metadata": self._model_metadata(),
+                "prompt_version": DAILY_CHAT_PROMPT_VERSION,
+                "status": "fallback",
+                "generated_at": _utc_now(),
+            }
+
+        return self._run_llm_or_fallback(
+            run=run_llm,
+            fallback=build_fallback,
+            error_prefix="LLM daily chat unavailable",
         )
-        return {
-            "schema": DAILY_CHAT_SCHEMA,
-            "version": 1,
-            "kind": DAILY_CHAT_ANALYSIS_KIND,
-            "report_date": report_date,
-            "query": query,
-            "content": fallback_content,
-            "source_chunk_ids": list(source_ids),
-            "source_locations": [dict(location) for location in source_locations],
-            "model": None,
-            "model_metadata": self._model_metadata(),
-            "prompt_version": DAILY_CHAT_PROMPT_VERSION,
-            "status": "fallback",
-            "generated_at": _utc_now(),
-        }
 
     def daily_report(
         self,
@@ -1088,11 +919,7 @@ class PaperAnalysisService:
         small lexical slice of each paper. ``reuse_cached`` keeps existing
         fallback readings when only the cross-paper report needs regeneration.
         """
-        report_date = str(report_date or "").strip()
-        try:
-            datetime.fromisoformat(report_date)
-        except ValueError as exc:
-            raise AnalysisError("report_date must be an ISO date") from exc
+        report_date = self._validate_report_date(report_date)
         normalized_ids = tuple(
             dict.fromkeys(str(paper_id).strip() for paper_id in paper_ids if str(paper_id).strip())
         )
@@ -1182,60 +1009,53 @@ class PaperAnalysisService:
                 "page_numbers_are_authoritative": True,
             },
         }
-        model_name = getattr(self.llm_client, "model", None) if self.llm_client else None
-        if self.llm_client is not None and model_name and callable(
-            getattr(self.llm_client, "complete_json", None)
-        ):
-            try:
-                raw = self._complete_context_json(
-                    self._daily_system_prompt(str(model_name), report_date),
-                    self._user_prompt(prompt_data),
-                )
-                content, source_locations = self._validate_daily_llm_output(
-                    raw,
-                    model_name=str(model_name),
-                    report_date=report_date,
-                    paper_ids=normalized_ids,
-                    available_locations=available_locations,
-                )
-                return DailyReportResult(
-                    report_id=uuid.uuid4().hex,
-                    report_date=report_date,
-                    paper_ids=normalized_ids,
-                    content=content,
-                    model=str(model_name),
-                    prompt_version=DAILY_REPORT_PROMPT_VERSION,
-                    source_locations=source_locations,
-                    status="succeeded",
-                    generated_at=_utc_now(),
-                    model_metadata=self._model_metadata(),
-                )
-            except Exception as exc:
-                reason = f"LLM output unavailable: {str(exc)[:500]}"
-        elif self.llm_client is None:
-            reason = "LLM client not configured"
-        else:
-            reason = "LLM client has no usable model or complete_json method"
+        def run_llm(model_name: str) -> DailyReportResult:
+            raw = self._complete_context_json(
+                self._daily_system_prompt(model_name, report_date),
+                self._user_prompt(prompt_data),
+            )
+            content, source_locations = self._validate_daily_llm_output(
+                raw,
+                model_name=model_name,
+                report_date=report_date,
+                paper_ids=normalized_ids,
+                available_locations=available_locations,
+            )
+            return DailyReportResult(
+                report_id=uuid.uuid4().hex,
+                report_date=report_date,
+                paper_ids=normalized_ids,
+                content=content,
+                model=model_name,
+                prompt_version=DAILY_REPORT_PROMPT_VERSION,
+                source_locations=source_locations,
+                status="succeeded",
+                generated_at=_utc_now(),
+                model_metadata=self._model_metadata(),
+            )
 
-        content, source_locations = self._daily_fallback(
-            report_date=report_date,
-            papers=papers,
-            readings=readings,
-            available_locations=available_locations,
-            reason=reason,
-        )
-        return DailyReportResult(
-            report_id=uuid.uuid4().hex,
-            report_date=report_date,
-            paper_ids=normalized_ids,
-            content=content,
-            model=None,
-            prompt_version=DAILY_REPORT_PROMPT_VERSION,
-            source_locations=source_locations,
-            status="fallback",
-            generated_at=_utc_now(),
-            model_metadata=self._model_metadata(),
-        )
+        def build_fallback(reason: str) -> DailyReportResult:
+            content, source_locations = self._daily_fallback(
+                report_date=report_date,
+                papers=papers,
+                readings=readings,
+                available_locations=available_locations,
+                reason=reason,
+            )
+            return DailyReportResult(
+                report_id=uuid.uuid4().hex,
+                report_date=report_date,
+                paper_ids=normalized_ids,
+                content=content,
+                model=None,
+                prompt_version=DAILY_REPORT_PROMPT_VERSION,
+                source_locations=source_locations,
+                status="fallback",
+                generated_at=_utc_now(),
+                model_metadata=self._model_metadata(),
+            )
+
+        return self._run_llm_or_fallback(run=run_llm, fallback=build_fallback)
 
     @classmethod
     def _daily_paper_payload(cls, paper: PaperRecord) -> dict[str, Any]:
@@ -1253,6 +1073,51 @@ class PaperAnalysisService:
         }
 
     @classmethod
+    def _compact_reading_payload(
+        cls,
+        raw_content: Mapping[str, Any],
+        fields: Sequence[str],
+        *,
+        max_items: int,
+        max_chars: int,
+        text_transform: Callable[[str], str] | None = None,
+        compact_coverage: bool = False,
+    ) -> dict[str, Any]:
+        transform = text_transform or (lambda value: value)
+        compact: dict[str, Any] = {}
+        for field in fields:
+            if field not in raw_content:
+                continue
+            value = raw_content[field]
+            if compact_coverage and field == "document_coverage" and isinstance(value, Mapping):
+                compact[field] = {
+                    key: value[key]
+                    for key in (
+                        "complete",
+                        "reading_strategy",
+                        "batch_count",
+                        "total_chunks",
+                        "included_chunks",
+                        "total_chars",
+                        "included_chars",
+                        "truncated",
+                    )
+                    if key in value
+                }
+            elif isinstance(value, (list, tuple)):
+                compact[field] = [
+                    transform(item.strip())[:max_chars]
+                    if isinstance(item, str)
+                    else cls._context_value(item)
+                    for item in value[:max_items]
+                ]
+            elif isinstance(value, str):
+                compact[field] = transform(value.strip())[:max_chars]
+            else:
+                compact[field] = cls._context_value(value)
+        return compact
+
+    @classmethod
     def _daily_reading_payload(cls, reading: PaperAnalysis) -> dict[str, Any]:
         """Keep the daily synthesis input structured without repeating large mirrors.
 
@@ -1263,39 +1128,17 @@ class PaperAnalysisService:
 
         data = reading.to_dict()
         raw_content = data.get("content", {})
-        compact_content: dict[str, Any] = {}
-        if isinstance(raw_content, Mapping):
-            for field in DAILY_READING_CONTENT_FIELDS:
-                if field not in raw_content:
-                    continue
-                value = raw_content[field]
-                if field == "document_coverage" and isinstance(value, Mapping):
-                    compact_content[field] = {
-                        key: value[key]
-                        for key in (
-                            "complete",
-                            "reading_strategy",
-                            "batch_count",
-                            "total_chunks",
-                            "included_chunks",
-                            "total_chars",
-                            "included_chars",
-                            "truncated",
-                        )
-                        if key in value
-                    }
-                elif isinstance(value, (list, tuple)):
-                    compact_content[field] = [
-                        item.strip()[:MAX_DAILY_READING_STRING_CHARS]
-                        if isinstance(item, str)
-                        else cls._context_value(item)
-                        for item in value[:MAX_DAILY_READING_LIST_ITEMS]
-                    ]
-                elif isinstance(value, str):
-                    compact_content[field] = value.strip()[:MAX_DAILY_READING_STRING_CHARS]
-                else:
-                    compact_content[field] = cls._context_value(value)
-
+        compact_content = (
+            cls._compact_reading_payload(
+                raw_content,
+                DAILY_READING_CONTENT_FIELDS,
+                max_items=MAX_DAILY_READING_LIST_ITEMS,
+                max_chars=MAX_DAILY_READING_STRING_CHARS,
+                compact_coverage=True,
+            )
+            if isinstance(raw_content, Mapping)
+            else {}
+        )
         return {
             "schema": data.get("schema", PAPER_READING_SCHEMA),
             "version": data.get("version", 1),
@@ -1320,39 +1163,27 @@ class PaperAnalysisService:
             payload.get("source_chunk_ids", [])
         )[:MAX_CACHED_DAILY_SOURCE_LOCATIONS_PER_PAPER]
         allowed_chunk_ids = set(payload["source_chunk_ids"])
-
-        def compact_text(value: str) -> str:
-            return cls._remove_unavailable_citation_markers(value, allowed_chunk_ids)
-
-        compact_content: dict[str, Any] = {}
-        for field in (
-            "core_question",
-            "method",
-            "contributions",
-            "evidence",
-            "limitations",
-            "key_findings",
-            "insights",
-            "keywords",
-            "domains",
-            "methods",
-            "document_coverage",
-        ):
-            if field not in raw_content:
-                continue
-            value = raw_content[field]
-            if isinstance(value, (list, tuple)):
-                compact_content[field] = [
-                    compact_text(item.strip())[:MAX_CACHED_DAILY_READING_STRING_CHARS]
-                    if isinstance(item, str)
-                    else cls._context_value(item)
-                    for item in value[:MAX_CACHED_DAILY_READING_ITEMS]
-                ]
-            elif isinstance(value, str):
-                compact_content[field] = compact_text(value.strip())[:MAX_CACHED_DAILY_READING_STRING_CHARS]
-            else:
-                compact_content[field] = cls._context_value(value)
-        payload["content"] = compact_content
+        payload["content"] = cls._compact_reading_payload(
+            raw_content,
+            (
+                "core_question",
+                "method",
+                "contributions",
+                "evidence",
+                "limitations",
+                "key_findings",
+                "insights",
+                "keywords",
+                "domains",
+                "methods",
+                "document_coverage",
+            ),
+            max_items=MAX_CACHED_DAILY_READING_ITEMS,
+            max_chars=MAX_CACHED_DAILY_READING_STRING_CHARS,
+            text_transform=lambda value: cls._remove_unavailable_citation_markers(
+                value, allowed_chunk_ids
+            ),
+        )
         payload["cached_for_daily_synthesis"] = True
         return payload
 
@@ -1400,6 +1231,15 @@ class PaperAnalysisService:
         )
 
     @staticmethod
+    def _validate_report_date(report_date: str) -> str:
+        normalized = str(report_date or "").strip()
+        try:
+            datetime.fromisoformat(normalized)
+        except ValueError as exc:
+            raise AnalysisError("report_date must be an ISO date") from exc
+        return normalized
+
+    @staticmethod
     def _validate_kind(kind: str) -> str:
         kind = str(kind).strip()
         if kind not in ANALYSIS_KINDS:
@@ -1413,6 +1253,25 @@ class PaperAnalysisService:
             and getattr(self.llm_client, "model", None)
             and callable(getattr(self.llm_client, "complete_json", None))
         )
+
+    def _run_llm_or_fallback(
+        self,
+        *,
+        run: Callable[[str], _T],
+        fallback: Callable[[str], _T],
+        error_prefix: str = "LLM output unavailable",
+    ) -> _T:
+        model_name = getattr(self.llm_client, "model", None) if self.llm_client is not None else None
+        if self._llm_available() and model_name:
+            try:
+                return run(str(model_name))
+            except Exception as exc:
+                reason = f"{error_prefix}: {str(exc)[:500]}"
+        elif self.llm_client is None:
+            reason = "LLM client not configured"
+        else:
+            reason = "LLM client has no usable model or complete_json method"
+        return fallback(reason)
 
     def _reader_context(
         self,
@@ -1788,10 +1647,7 @@ class PaperAnalysisService:
         return context
 
     def _has_table(self, table: str) -> bool:
-        return self.connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-            (table,),
-        ).fetchone() is not None
+        return has_table(self.connection, table)
 
     def _get_paper(self, paper_id: str) -> PaperRecord | None:
         getter = getattr(self.store, "get_paper", None)
@@ -1838,15 +1694,9 @@ class PaperAnalysisService:
                 raw_chunks = [chunk for chunk in provider() if getattr(chunk, "paper_id", None) == paper_id]
             return self._coerce_chunks(raw_chunks, paper_id)
 
-        table = self.connection.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'document_chunks'"
-        ).fetchone()
-        if table is None:
+        if not has_table(self.connection, "document_chunks"):
             return []
-        columns = {
-            row[1]
-            for row in self.connection.execute("PRAGMA table_info(document_chunks)").fetchall()
-        }
+        columns = table_columns(self.connection, "document_chunks")
         required = {"chunk_id", "paper_id", "content"}
         if not required.issubset(columns):
             return []
@@ -1994,8 +1844,18 @@ class PaperAnalysisService:
             and len(context.text) > MAX_LLM_DOCUMENT_BATCH_CHARS
         )
 
-    def _complete_context_json(self, system_prompt: str, user_prompt: str) -> Any:
-        """Prefer streaming for long-context calls when the provider supports it."""
+    @staticmethod
+    def _strip_json_fences(raw: str) -> str:
+        return re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.IGNORECASE)
+
+    def _complete_context_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        on_delta: Callable[[str], None] | None = None,
+    ) -> Any:
+        """Prefer streaming for long-context calls, optionally emitting answer deltas."""
 
         configured_effort = getattr(self.llm_client, "model_effort", None)
         stream = getattr(self.llm_client, "stream_json_text", None)
@@ -2007,22 +1867,21 @@ class PaperAnalysisService:
                     user,
                     effort=LONG_CONTEXT_EFFORT,
                 )
+            emitter = _IncrementalAnswerEmitter(on_delta) if on_delta is not None else None
             try:
-                raw = "".join(
-                    str(chunk)
-                    for chunk in stream(system_prompt, user_prompt)
-                )
-                cleaned = re.sub(
-                    r"^```(?:json)?\s*|\s*```$",
-                    "",
-                    raw.strip(),
-                    flags=re.IGNORECASE,
-                )
-                return json.loads(cleaned)
+                chunks: list[str] = []
+                for chunk in stream(system_prompt, user_prompt):
+                    text = str(chunk)
+                    chunks.append(text)
+                    if emitter is not None:
+                        emitter.feed(text)
+                return json.loads(self._strip_json_fences("".join(chunks)))
             except Exception as exc:
-                # A timed-out stream should be split by the document runner;
-                # other stream incompatibilities can use the sync fallback.
-                if self._can_split_context_error(exc):
+                # Never replay partial streamed output; re-raise split-worthy
+                # timeouts for the document batch runner.
+                if emitter is not None and emitter.emitted:
+                    raise
+                if emitter is None and self._can_split_context_error(exc):
                     raise
 
         override = getattr(self.llm_client, "complete_json_with_effort", None)
@@ -2033,52 +1892,6 @@ class PaperAnalysisService:
                 effort=LONG_CONTEXT_EFFORT,
             )
         return self.llm_client.complete_json(system_prompt, user_prompt)
-
-    def _complete_daily_chat_json(
-        self,
-        system_prompt: str,
-        user_prompt: str,
-        *,
-        on_delta: Callable[[str], None] | None = None,
-    ) -> Any:
-        """Stream the answer field while retaining strict final JSON validation."""
-
-        if on_delta is None:
-            return self._complete_context_json(system_prompt, user_prompt)
-        stream = getattr(self.llm_client, "stream_json_text", None)
-        if not callable(stream):
-            return self._complete_context_json(system_prompt, user_prompt)
-
-        emitter = _IncrementalAnswerEmitter(on_delta)
-        chunks: list[str] = []
-        try:
-            configured_effort = getattr(self.llm_client, "model_effort", None)
-            stream_override = getattr(self.llm_client, "stream_json_text_with_effort", None)
-            if configured_effort == "max" and callable(stream_override):
-                stream = lambda system, user: stream_override(  # type: ignore[assignment]
-                    system,
-                    user,
-                    effort=LONG_CONTEXT_EFFORT,
-                )
-            for chunk in stream(system_prompt, user_prompt):
-                text = str(chunk)
-                chunks.append(text)
-                emitter.feed(text)
-            raw = "".join(chunks)
-            cleaned = re.sub(
-                r"^```(?:json)?\s*|\s*```$",
-                "",
-                raw.strip(),
-                flags=re.IGNORECASE,
-            )
-            return json.loads(cleaned)
-        except Exception:
-            # A provider may advertise chat completions but reject streaming.
-            # If no answer delta escaped, retry once through the established
-            # synchronous compatibility path. Partial output is not replayed.
-            if not emitter.emitted:
-                return self._complete_context_json(system_prompt, user_prompt)
-            raise
 
     def _complete_light_reading(
         self,
@@ -2212,82 +2025,6 @@ class PaperAnalysisService:
                 )
             },
         }
-
-    def _complete_validated_reading(
-        self,
-        *,
-        system_prompt: str,
-        prompt_data: Mapping[str, Any],
-        kind: str,
-        model_name: str,
-        available_ids: Sequence[str],
-        available_locations: Sequence[Mapping[str, Any]],
-    ) -> tuple[dict[str, Any], tuple[str, ...], tuple[dict[str, Any], ...]]:
-        """Retry one malformed citation envelope with an explicit local ID list."""
-
-        locations_by_id = {
-            str(location["chunk_id"]): dict(location)
-            for location in available_locations
-            if location.get("chunk_id") is not None
-        }
-        raw = self._complete_context_json(
-            system_prompt,
-            self._user_prompt(dict(prompt_data)),
-        )
-        raw = self._complete_merge_citations(raw, locations_by_id)
-        try:
-            return self._validate_llm_output(
-                raw,
-                kind=kind,
-                model_name=model_name,
-                available_ids=available_ids,
-                available_locations=available_locations,
-            )
-        except AnalysisError as first_error:
-            if self._is_citation_validation_error(first_error) and isinstance(raw, Mapping):
-                # Citation-shape errors do not justify another long model call:
-                # keep the model content and scope references to this request's
-                # exact local chunks.
-                scoped = dict(raw)
-                scoped["source_chunk_ids"] = list(available_ids)
-                scoped["source_locations"] = [
-                    dict(location) for location in available_locations
-                ]
-                content, source_ids, locations = self._validate_llm_output(
-                    scoped,
-                    kind=kind,
-                    model_name=model_name,
-                    available_ids=available_ids,
-                    available_locations=available_locations,
-                )
-                content = dict(content)
-                content["citation_scope"] = "all_available_chunks_after_repair"
-                return content, source_ids, locations
-            repaired_prompt = dict(prompt_data)
-            repaired_prompt["citation_repair"] = {
-                "previous_validation_error": str(first_error),
-                "valid_chunk_ids": list(available_ids),
-                "instruction": (
-                    "请重新返回同一份分析结果。source_chunk_ids 中的每一项以及 "
-                    "source_locations.chunk_id 都必须来自 valid_chunk_ids，并且两个列表必须准确描述"
-                    "同一组不重复的 chunk。"
-                ),
-            }
-            raw = self._complete_context_json(
-                system_prompt,
-                self._user_prompt(repaired_prompt),
-            )
-            raw = self._complete_merge_citations(raw, locations_by_id)
-            try:
-                return self._validate_llm_output(
-                    raw,
-                    kind=kind,
-                    model_name=model_name,
-                    available_ids=available_ids,
-                    available_locations=available_locations,
-                )
-            except AnalysisError:
-                raise
 
     @staticmethod
     def _is_citation_validation_error(error: Exception) -> bool:
@@ -2551,42 +2288,48 @@ class PaperAnalysisService:
                 context.source_locations,
             )
 
-    @staticmethod
-    def _complete_merge_citations(
-        raw: Any,
-        locations_by_id: Mapping[str, Mapping[str, Any]],
-    ) -> Any:
-        if not isinstance(raw, Mapping):
-            return raw
-        source_ids = raw.get("source_chunk_ids")
-        raw_locations = raw.get("source_locations")
-        if not isinstance(source_ids, list) or not isinstance(raw_locations, list):
-            return raw
-        location_ids = [
-            value.get("chunk_id")
-            for value in raw_locations
-            if isinstance(value, Mapping) and isinstance(value.get("chunk_id"), str)
-        ]
-        known_ids = set(locations_by_id)
-        if (
-            not source_ids
-            or any(not isinstance(value, str) or value not in known_ids for value in source_ids)
-            or len(set(location_ids)) != len(location_ids)
-            or any(value not in known_ids for value in location_ids)
-        ):
-            return raw
-        merged_ids = list(dict.fromkeys([*source_ids, *location_ids]))
-        merged_locations = [dict(value) for value in raw_locations]
-        present = set(location_ids)
-        merged_locations.extend(
-            dict(locations_by_id[chunk_id])
-            for chunk_id in merged_ids
-            if chunk_id not in present
-        )
-        normalized = dict(raw)
-        normalized["source_chunk_ids"] = merged_ids
-        normalized["source_locations"] = merged_locations
-        return normalized
+    def _search_service_chunk_ids(
+        self,
+        query: str,
+        *,
+        limit: int,
+        allowed_paper_ids: set[str],
+        by_id: Mapping[str, DocumentChunk],
+        paper_id: str | None = None,
+        require_positive_score: bool = False,
+    ) -> list[str]:
+        """Query the optional search service and return valid matching chunk IDs."""
+        if self.search_service is None:
+            return []
+        try:
+            search_query = (
+                SearchQuery(text=query, mode="hybrid", limit=limit, paper_id=paper_id)
+                if paper_id is not None
+                else SearchQuery(text=query, mode="hybrid", limit=limit)
+            )
+            hits = self.search_service.search(search_query)
+            found: list[str] = []
+            for hit in hits or ():
+                data = _as_mapping(hit)
+                hit_paper_id = data.get("paper_id") if data else getattr(hit, "paper_id", None)
+                chunk_id = data.get("chunk_id") if data else getattr(hit, "chunk_id", None)
+                if require_positive_score:
+                    score = data.get("score") if data else getattr(hit, "score", None)
+                    try:
+                        if score is not None and float(score) <= 0:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                if (
+                    str(hit_paper_id) in allowed_paper_ids
+                    and chunk_id in by_id
+                    and chunk_id not in found
+                ):
+                    found.append(str(chunk_id))
+            return found
+        except Exception:
+            # Local lexical selection remains available when the optional index is unavailable.
+            return []
 
     def _select_discussion_chunks(
         self,
@@ -2623,18 +2366,14 @@ class PaperAnalysisService:
             if chunk.chunk_id not in ranked_ids:
                 ranked_ids.append(chunk.chunk_id)
 
-        if self.search_service is not None:
-            try:
-                hits = self.search_service.search(SearchQuery(text=query, mode="hybrid", limit=MAX_DISCUSSION_CHUNKS))
-                for hit in hits or ():
-                    data = _as_mapping(hit)
-                    hit_paper_id = data.get("paper_id") if data else getattr(hit, "paper_id", None)
-                    chunk_id = data.get("chunk_id") if data else getattr(hit, "chunk_id", None)
-                    if hit_paper_id in allowed_ids and chunk_id in by_id and chunk_id not in ranked_ids:
-                        ranked_ids.append(chunk_id)
-            except Exception:
-                # Local lexical selection remains available when the optional index is unavailable.
-                ranked_ids = []
+        for chunk_id in self._search_service_chunk_ids(
+            query,
+            limit=MAX_DISCUSSION_CHUNKS,
+            allowed_paper_ids=allowed_ids,
+            by_id=by_id,
+        ):
+            if chunk_id not in ranked_ids:
+                ranked_ids.append(chunk_id)
 
         terms = self._terms(query)
         lexical = sorted(
@@ -2662,36 +2401,14 @@ class PaperAnalysisService:
         if not by_id:
             return []
 
-        ranked_ids: list[str] = []
-        if self.search_service is not None:
-            try:
-                hits = self.search_service.search(
-                    SearchQuery(
-                        text=query,
-                        mode="hybrid",
-                        limit=MAX_QUESTION_CHUNKS,
-                        paper_id=paper_id,
-                    )
-                )
-                for hit in hits or ():
-                    data = _as_mapping(hit)
-                    hit_paper_id = data.get("paper_id") if data else getattr(hit, "paper_id", None)
-                    chunk_id = data.get("chunk_id") if data else getattr(hit, "chunk_id", None)
-                    score = data.get("score") if data else getattr(hit, "score", None)
-                    try:
-                        has_score = score is None or float(score) > 0
-                    except (TypeError, ValueError):
-                        has_score = True
-                    if (
-                        str(hit_paper_id) == paper_id
-                        and chunk_id in by_id
-                        and has_score
-                        and chunk_id not in ranked_ids
-                    ):
-                        ranked_ids.append(chunk_id)
-            except Exception:
-                # The local lexical ranker keeps paper Q&A usable without an index.
-                ranked_ids = []
+        ranked_ids = self._search_service_chunk_ids(
+            query,
+            limit=MAX_QUESTION_CHUNKS,
+            allowed_paper_ids={paper_id},
+            by_id=by_id,
+            paper_id=paper_id,
+            require_positive_score=True,
+        )
 
         terms = self._question_terms(query)
         lexical = sorted(
@@ -2716,24 +2433,7 @@ class PaperAnalysisService:
 
     @classmethod
     def _question_terms(cls, text: str) -> tuple[str, ...]:
-        terms = [
-            term
-            for term in cls._terms(text)
-            if len(term) > 1 and term not in QUESTION_STOPWORDS
-        ]
-        for token in re.findall(r"[\u4e00-\u9fff]{2,}", text.lower()):
-            for width in (2, 3, 4):
-                terms.extend(
-                    token[index : index + width]
-                    for index in range(max(0, len(token) - width + 1))
-                )
-        return tuple(
-            dict.fromkeys(
-                term
-                for term in terms
-                if len(term) > 1 and term not in QUESTION_STOPWORDS
-            )
-        )
+        return extract_query_terms(text, stopwords=QUESTION_STOPWORDS)
 
     @classmethod
     def _question_text_score(
@@ -2742,18 +2442,7 @@ class PaperAnalysisService:
         terms: Sequence[str],
         text: str,
     ) -> int:
-        lowered = text.lower()
-        normalized_query = " ".join(query.lower().split())
-        score = 100 if normalized_query and normalized_query in lowered else 0
-        matched = 0
-        for term in terms:
-            count = lowered.count(term)
-            if count:
-                matched += 1
-                score += 3 + min(count, 3)
-        if terms:
-            score += int(20 * matched / len(terms))
-        return score
+        return score_paragraph(query, terms, text)
 
     @staticmethod
     def _terms(text: str) -> tuple[str, ...]:
@@ -2782,40 +2471,39 @@ class PaperAnalysisService:
         tuple[str, ...],
         tuple[dict[str, Any], ...],
     ]:
-        model_name = getattr(self.llm_client, "model", None) if self.llm_client is not None else None
-        if self.llm_client is not None and model_name and callable(getattr(self.llm_client, "complete_json", None)):
-            try:
-                raw = self.llm_client.complete_json(
-                    self._system_prompt(kind, model_name),
-                    self._user_prompt(prompt_data),
-                )
-                content, source_ids, locations = self._validate_llm_output(
-                    raw,
-                    kind=kind,
-                    model_name=str(model_name),
-                    available_ids=context.source_chunk_ids,
-                    available_locations=context.source_locations,
-                )
-                content = dict(content)
-                content["source_locations"] = locations
-                content["document_coverage"] = self._coverage(context)
-                return content, str(model_name), "succeeded", source_ids, locations
-            except Exception as exc:
-                reason = f"LLM output unavailable: {str(exc)[:500]}"
-        elif self.llm_client is None:
-            reason = "LLM client not configured"
-        else:
-            reason = "LLM client has no usable model or complete_json method"
+        def run_llm(model_name: str) -> tuple[
+            dict[str, Any], str | None, str, tuple[str, ...], tuple[dict[str, Any], ...]
+        ]:
+            raw = self.llm_client.complete_json(
+                self._system_prompt(kind, model_name),
+                self._user_prompt(prompt_data),
+            )
+            content, source_ids, locations = self._validate_llm_output(
+                raw,
+                kind=kind,
+                model_name=model_name,
+                available_ids=context.source_chunk_ids,
+                available_locations=context.source_locations,
+            )
+            content = dict(content)
+            content["source_locations"] = locations
+            content["document_coverage"] = self._coverage(context)
+            return content, model_name, "succeeded", source_ids, locations
 
-        content = self._deterministic_fallback(
-            title=fallback_title,
-            query=fallback_query,
-            kind=kind,
-            text=context.text or fallback_text,
-            reason=reason,
-        )
-        content["document_coverage"] = self._coverage(context)
-        return content, None, "fallback", context.source_chunk_ids, context.source_locations
+        def build_fallback(reason: str) -> tuple[
+            dict[str, Any], str | None, str, tuple[str, ...], tuple[dict[str, Any], ...]
+        ]:
+            content = self._deterministic_fallback(
+                title=fallback_title,
+                query=fallback_query,
+                kind=kind,
+                text=context.text or fallback_text,
+                reason=reason,
+            )
+            content["document_coverage"] = self._coverage(context)
+            return content, None, "fallback", context.source_chunk_ids, context.source_locations
+
+        return self._run_llm_or_fallback(run=run_llm, fallback=build_fallback)
 
     def _generate_question(
         self,
@@ -2831,46 +2519,67 @@ class PaperAnalysisService:
         tuple[str, ...],
         tuple[dict[str, Any], ...],
     ]:
-        model_name = getattr(self.llm_client, "model", None) if self.llm_client is not None else None
-        if self.llm_client is not None and model_name and callable(getattr(self.llm_client, "complete_json", None)):
-            try:
-                raw = self._complete_daily_chat_json(
-                    self._question_system_prompt(str(model_name)),
-                    self._user_prompt(prompt_data),
-                    on_delta=on_delta,
-                )
-                content, source_ids, locations = self._validate_question_llm_output(
-                    raw,
-                    model_name=str(model_name),
-                    available_ids=context.source_chunk_ids,
-                    available_locations=context.source_locations,
-                    selected_text=selected_text,
-                )
-                return content, str(model_name), "succeeded", source_ids, locations
-            except Exception as exc:
-                reason = f"LLM output unavailable: {str(exc)[:500]}"
-        elif self.llm_client is None:
-            reason = "LLM client not configured"
-        else:
-            reason = "LLM client has no usable model or complete_json method"
+        def run_llm(model_name: str) -> tuple[
+            dict[str, Any], str | None, str, tuple[str, ...], tuple[dict[str, Any], ...]
+        ]:
+            raw = self._complete_context_json(
+                self._question_system_prompt(model_name),
+                self._user_prompt(prompt_data),
+                on_delta=on_delta,
+            )
+            content, source_ids, locations = self._validate_question_llm_output(
+                raw,
+                model_name=model_name,
+                available_ids=context.source_chunk_ids,
+                available_locations=context.source_locations,
+                selected_text=selected_text,
+            )
+            return content, model_name, "succeeded", source_ids, locations
 
-        return (
-            self._question_fallback(context, reason),
-            None,
-            "fallback",
-            context.source_chunk_ids,
-            context.source_locations,
-        )
+        def build_fallback(reason: str) -> tuple[
+            dict[str, Any], str | None, str, tuple[str, ...], tuple[dict[str, Any], ...]
+        ]:
+            return (
+                self._question_fallback(context, reason),
+                None,
+                "fallback",
+                context.source_chunk_ids,
+                context.source_locations,
+            )
+
+        return self._run_llm_or_fallback(run=run_llm, fallback=build_fallback)
 
     @staticmethod
-    def _question_system_prompt(model_name: str) -> str:
+    def _prompt_header(
+        *,
+        task: str,
+        model_name: str,
+        prompt_version: str,
+        kind: str | None = None,
+        report_date: str | None = None,
+        kind_first: bool = False,
+    ) -> str:
+        parts = [f"{COMMON_PAPER_PROTOCOL}\n{task}\n"]
+        if kind_first and kind is not None:
+            parts.append(f"请求的分析类型为 {kind!r}。")
+        parts.append(f"model 字段必须严格等于 {model_name!r}。")
+        parts.append(f"prompt_version 字段必须严格等于 {prompt_version!r}。")
+        if not kind_first and kind is not None:
+            parts.append(f"kind 字段必须严格等于 {kind!r}。")
+        if report_date is not None:
+            parts.append(f"report_date 字段必须严格等于 {report_date!r}。")
+        return "".join(parts) + "\n"
+
+    @classmethod
+    def _question_system_prompt(cls, model_name: str) -> str:
         return (
-            f"{COMMON_PAPER_PROTOCOL}\n"
-            "回答用户的论文问题。\n"
-            f"model 字段必须严格等于 {model_name!r}。"
-            f"prompt_version 字段必须严格等于 {ANALYSIS_PROMPT_VERSION!r}。"
-            f"kind 字段必须严格等于 {QUESTION_ANALYSIS_KIND!r}。\n"
-            "必需的 JSON 结构为：{model, prompt_version, kind, content, source_chunk_ids, source_locations}。"
+            cls._prompt_header(
+                task="回答用户的论文问题。",
+                model_name=model_name,
+                prompt_version=ANALYSIS_PROMPT_VERSION,
+                kind=QUESTION_ANALYSIS_KIND,
+            )
+            + "必需的 JSON 结构为：{model, prompt_version, kind, content, source_chunk_ids, source_locations}。"
             "content 必须包含非空字符串 answer，以及字符串列表 source_facts、model_inferences 和 "
             "unverified_questions。可用时保留 keywords、domains、methods、key_findings 和 insights "
             "这些结构化字符串列表；它们是标签或解释，不是引用。source_facts 只能使用 available_sources。"
@@ -2880,6 +2589,115 @@ class PaperAnalysisService:
             "一个位置，且 page_start、page_end、section_id 必须与本地元数据一致。如果来源不足以支持答案，"
             "请明确说明，并将不确定性放入 unverified_questions。"
         )
+
+    @staticmethod
+    def _validate_envelope(
+        raw: Any,
+        *,
+        label: str,
+        model_name: str,
+        prompt_version: str,
+        kind: str,
+        report_date: str | None = None,
+        allow_missing_kind: bool = False,
+        json_error_label: str | None = None,
+        kind_error_label: str | None = None,
+        prompt_version_prefix: str = "LLM",
+    ) -> Mapping[str, Any]:
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise AnalysisError(f"{json_error_label or label} was not valid JSON") from exc
+        if not isinstance(raw, Mapping):
+            raise AnalysisError(f"{label} must be a JSON object")
+        if raw.get("model") != model_name:
+            raise AnalysisError("LLM model does not match the configured model")
+        if raw.get("prompt_version") != prompt_version:
+            raise AnalysisError(
+                f"{prompt_version_prefix} prompt_version does not match the service prompt"
+            )
+        actual_kind = raw.get("kind", kind) if allow_missing_kind else raw.get("kind")
+        if actual_kind != kind:
+            raise AnalysisError(f"{kind_error_label or label} kind does not match the request")
+        if report_date is not None and raw.get("report_date") != report_date:
+            raise AnalysisError(f"{label} date does not match the request")
+        return raw
+
+    @staticmethod
+    def _validate_chunk_citations(
+        raw_source_ids: Any,
+        raw_locations: Any,
+        *,
+        available_ids: Sequence[str],
+        available_locations: Sequence[Mapping[str, Any]],
+        is_question: bool = False,
+    ) -> tuple[tuple[str, ...], tuple[dict[str, Any], ...]]:
+        llm_prefix = "LLM question" if is_question else "LLM"
+        loc_prefix = "question " if is_question else ""
+        analysis_noun = "LLM question" if is_question else "LLM analysis"
+
+        available = set(available_ids)
+        if not isinstance(raw_source_ids, list) or not all(
+            isinstance(item, str) and item for item in raw_source_ids
+        ):
+            raise AnalysisError(f"{llm_prefix} source_chunk_ids must be a string list")
+        if len(set(raw_source_ids)) != len(raw_source_ids):
+            raise AnalysisError(f"{llm_prefix} source_chunk_ids contains duplicates")
+        if any(source_id not in available for source_id in raw_source_ids):
+            raise AnalysisError(f"{llm_prefix} cited an unavailable source chunk")
+        if available and not raw_source_ids:
+            raise AnalysisError(f"{analysis_noun} with source chunks must cite at least one chunk")
+
+        locations_by_id = {
+            str(location["chunk_id"]): dict(location)
+            for location in available_locations
+            if isinstance(location, Mapping) and location.get("chunk_id") is not None
+        }
+        if not isinstance(raw_locations, list):
+            raise AnalysisError(f"{llm_prefix} source_locations must be a list")
+        locations: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        allowed_fields = {"chunk_id", "section_id", "page_start", "page_end"}
+        cited_set = set(raw_source_ids)
+        for value in raw_locations:
+            if not isinstance(value, Mapping):
+                raise AnalysisError(f"each {loc_prefix}source location must be an object")
+            if is_question and (set(value) - allowed_fields):
+                raise AnalysisError("question source location contains unknown fields")
+            chunk_id = value.get("chunk_id")
+            if not isinstance(chunk_id, str) or chunk_id not in cited_set:
+                raise AnalysisError(f"{loc_prefix}source location refers to an uncited chunk")
+            if chunk_id in seen:
+                raise AnalysisError(f"{loc_prefix}source_locations contains duplicates")
+            seen.add(chunk_id)
+            local = locations_by_id.get(chunk_id)
+            if is_question and local is None:
+                raise AnalysisError("question source location is not locally available")
+            local_meta = local or {}
+            location: dict[str, Any] = {"chunk_id": chunk_id}
+            for field in ("section_id", "page_start", "page_end"):
+                expected = local_meta.get(field)
+                if field in value and (is_question or value[field] is not None):
+                    actual = value[field]
+                    if actual is not None and field in {"page_start", "page_end"} and (
+                        isinstance(actual, bool) or not isinstance(actual, int)
+                    ):
+                        raise AnalysisError(
+                            f"{loc_prefix}source location field must be an integer: {field}"
+                        )
+                    if (is_question and actual != expected) or (
+                        not is_question and (field not in local_meta or actual != expected)
+                    ):
+                        raise AnalysisError(
+                            f"{loc_prefix}source location does not match local metadata: {field}"
+                        )
+                if expected is not None:
+                    location[field] = expected
+            locations.append(location)
+        if cited_set != seen:
+            raise AnalysisError(f"every {loc_prefix}cited chunk must have one source location")
+        return tuple(raw_source_ids), tuple(locations)
 
     @classmethod
     def _validate_question_llm_output(
@@ -2891,20 +2709,14 @@ class PaperAnalysisService:
         available_locations: Sequence[Mapping[str, Any]],
         selected_text: str = "",
     ) -> tuple[dict[str, Any], tuple[str, ...], tuple[dict[str, Any], ...]]:
-        if isinstance(raw, str):
-            try:
-                raw = json.loads(raw)
-            except json.JSONDecodeError as exc:
-                raise AnalysisError("LLM question answer was not valid JSON") from exc
-        if not isinstance(raw, Mapping):
-            raise AnalysisError("LLM question answer must be a JSON object")
-        if raw.get("model") != model_name:
-            raise AnalysisError("LLM model does not match the configured model")
-        if raw.get("prompt_version") != ANALYSIS_PROMPT_VERSION:
-            raise AnalysisError("LLM prompt_version does not match the service prompt")
-        if raw.get("kind") != QUESTION_ANALYSIS_KIND:
-            raise AnalysisError("LLM question kind does not match the request")
-
+        raw = cls._validate_envelope(
+            raw,
+            label="LLM question answer",
+            kind_error_label="LLM question",
+            model_name=model_name,
+            prompt_version=ANALYSIS_PROMPT_VERSION,
+            kind=QUESTION_ANALYSIS_KIND,
+        )
         content = raw.get("content")
         if content is None and all(field in raw for field in QUESTION_CONTENT_FIELDS):
             content = {field: raw[field] for field in QUESTION_CONTENT_FIELDS}
@@ -2926,77 +2738,37 @@ class PaperAnalysisService:
             raise AnalysisError("LLM treated selected text as a source fact")
 
         normalized = cls._normalise_question_content(normalized)
-
-        source_ids, locations = cls._validate_question_sources(
+        source_ids, locations = cls._validate_chunk_citations(
             raw.get("source_chunk_ids"),
             raw.get("source_locations"),
             available_ids=available_ids,
             available_locations=available_locations,
+            is_question=True,
         )
         return normalized, source_ids, locations
 
     @classmethod
-    def _validate_question_sources(
+    def _fallback_chunk_facts(
         cls,
-        raw_source_ids: Any,
-        raw_locations: Any,
+        chunks: Sequence[DocumentChunk],
         *,
-        available_ids: Sequence[str],
-        available_locations: Sequence[Mapping[str, Any]],
-    ) -> tuple[tuple[str, ...], tuple[dict[str, Any], ...]]:
-        available = set(available_ids)
-        if not isinstance(raw_source_ids, list) or not all(
-            isinstance(item, str) and item for item in raw_source_ids
-        ):
-            raise AnalysisError("LLM question source_chunk_ids must be a string list")
-        if len(set(raw_source_ids)) != len(raw_source_ids):
-            raise AnalysisError("LLM question source_chunk_ids contains duplicates")
-        if any(source_id not in available for source_id in raw_source_ids):
-            raise AnalysisError("LLM question cited an unavailable source chunk")
-        if available and not raw_source_ids:
-            raise AnalysisError("LLM question with source chunks must cite at least one chunk")
-
-        locations_by_id = {
-            str(location["chunk_id"]): dict(location)
-            for location in available_locations
-            if isinstance(location, Mapping) and location.get("chunk_id") is not None
-        }
-        if not isinstance(raw_locations, list):
-            raise AnalysisError("LLM question source_locations must be a list")
-        locations: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        allowed_fields = {"chunk_id", "section_id", "page_start", "page_end"}
-        for value in raw_locations:
-            if not isinstance(value, Mapping):
-                raise AnalysisError("each question source location must be an object")
-            if set(value) - allowed_fields:
-                raise AnalysisError("question source location contains unknown fields")
-            chunk_id = value.get("chunk_id")
-            if not isinstance(chunk_id, str) or chunk_id not in set(raw_source_ids):
-                raise AnalysisError("question source location refers to an uncited chunk")
-            if chunk_id in seen:
-                raise AnalysisError("question source_locations contains duplicates")
-            seen.add(chunk_id)
-            local = locations_by_id.get(chunk_id)
-            if local is None:
-                raise AnalysisError("question source location is not locally available")
-            location = {"chunk_id": chunk_id}
-            for field in ("section_id", "page_start", "page_end"):
-                expected = local.get(field)
-                if field in value:
-                    actual = value[field]
-                    if actual is not None and field in {"page_start", "page_end"} and (
-                        isinstance(actual, bool) or not isinstance(actual, int)
-                    ):
-                        raise AnalysisError(f"question source location field must be an integer: {field}")
-                    if actual != expected:
-                        raise AnalysisError(f"question source location does not match local metadata: {field}")
-                if expected is not None:
-                    location[field] = expected
-            locations.append(location)
-        if set(raw_source_ids) != seen:
-            raise AnalysisError("every question cited chunk must have one source location")
-        return tuple(raw_source_ids), tuple(locations)
+        include_paper_id: bool = False,
+        limit: int = 5,
+    ) -> list[str]:
+        facts: list[str] = []
+        for chunk in chunks:
+            if include_paper_id:
+                location = f"paper_id={chunk.paper_id}, chunk_id={chunk.chunk_id}"
+            else:
+                location = f"chunk_id={chunk.chunk_id}"
+                if chunk.page_start is not None:
+                    page_end = chunk.page_end or chunk.page_start
+                    location += f", page={chunk.page_start}-{page_end}"
+            for sentence in cls._sentences(chunk.content):
+                facts.append(f"{sentence[:1000]} ({location})")
+                if len(facts) >= limit:
+                    return facts
+        return facts
 
     @classmethod
     def _question_fallback(
@@ -3004,18 +2776,7 @@ class PaperAnalysisService:
         context: _Context,
         reason: str,
     ) -> dict[str, Any]:
-        facts: list[str] = []
-        for chunk in context.chunks:
-            location = f"chunk_id={chunk.chunk_id}"
-            if chunk.page_start is not None:
-                page_end = chunk.page_end or chunk.page_start
-                location += f", page={chunk.page_start}-{page_end}"
-            for sentence in cls._sentences(chunk.content):
-                facts.append(f"{sentence[:1000]} ({location})")
-                if len(facts) >= 5:
-                    break
-            if len(facts) >= 5:
-                break
+        facts = cls._fallback_chunk_facts(context.chunks, include_paper_id=False)
 
         if facts:
             answer = (
@@ -3060,6 +2821,33 @@ class PaperAnalysisService:
             ).encode("utf-8")
         ).hexdigest()
 
+    def _hydrate_analysis_row(
+        self,
+        row: sqlite3.Row,
+        *,
+        normalizer: Callable[[Mapping[str, Any]], dict[str, Any]],
+        corrupt_label: str,
+        raw_content: dict[str, Any] | None = None,
+    ) -> PaperAnalysis:
+        content = raw_content if raw_content is not None else _loads(row["content_json"], {})
+        source_ids = _loads(row["source_chunk_ids_json"], [])
+        locations = content.get("source_locations", []) if isinstance(content, dict) else []
+        if not isinstance(content, dict) or not isinstance(source_ids, list) or not isinstance(locations, list):
+            raise AnalysisError(f"{corrupt_label}: {row['analysis_id']}")
+        return PaperAnalysis(
+            analysis_id=row["analysis_id"],
+            paper_id=row["paper_id"],
+            kind=row["kind"],
+            content=normalizer(content),
+            model=row["model"],
+            prompt_version=row["prompt_version"],
+            source_chunk_ids=tuple(source_ids),
+            source_locations=tuple(dict(location) for location in locations if isinstance(location, dict)),
+            status=row["status"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
     def _latest_question(self, paper_id: str, cache_key: str) -> PaperAnalysis | None:
         rows = self.connection.execute(
             """
@@ -3075,34 +2863,25 @@ class PaperAnalysisService:
             content = _loads(row["content_json"], {})
             if not isinstance(content, dict) or content.get("_question_cache_key") != cache_key:
                 continue
-            content = self._normalise_question_content(content)
-            source_ids = _loads(row["source_chunk_ids_json"], [])
-            locations = content.get("source_locations", [])
-            if not isinstance(source_ids, list) or not isinstance(locations, list):
-                raise AnalysisError(f"stored question analysis is corrupt: {row['analysis_id']}")
-            return PaperAnalysis(
-                analysis_id=row["analysis_id"],
-                paper_id=row["paper_id"],
-                kind=row["kind"],
-                content=content,
-                model=row["model"],
-                prompt_version=row["prompt_version"],
-                source_chunk_ids=tuple(source_ids),
-                source_locations=tuple(dict(location) for location in locations if isinstance(location, dict)),
-                status=row["status"],
-                created_at=row["created_at"],
-                updated_at=row["updated_at"],
+            return self._hydrate_analysis_row(
+                row,
+                normalizer=self._normalise_question_content,
+                corrupt_label="stored question analysis is corrupt",
+                raw_content=content,
             )
         return None
 
-    @staticmethod
-    def _system_prompt(kind: str, model_name: str) -> str:
+    @classmethod
+    def _system_prompt(cls, kind: str, model_name: str) -> str:
         return (
-            f"{COMMON_PAPER_PROTOCOL}\n"
-            "分析当前论文。\n"
-            f"请求的分析类型为 {kind!r}。model 字段必须严格等于 {model_name!r}。"
-            f"prompt_version 字段必须严格等于 {ANALYSIS_PROMPT_VERSION!r}。\n"
-            "必需的 JSON 结构为：{model, prompt_version, kind, content, source_chunk_ids, source_locations}。"
+            cls._prompt_header(
+                task="分析当前论文。",
+                model_name=model_name,
+                prompt_version=ANALYSIS_PROMPT_VERSION,
+                kind=kind,
+                kind_first=True,
+            )
+            + "必需的 JSON 结构为：{model, prompt_version, kind, content, source_chunk_ids, source_locations}。"
             "content 必须包含字符串 core_question 和 method，以及字符串列表 contributions、evidence、"
             "limitations、follow_up_questions、research_directions、source_facts、model_inferences、"
             "unverified_questions、keywords、domains、methods、key_findings 和 insights。请将 source_facts、"
@@ -3133,16 +2912,17 @@ class PaperAnalysisService:
             "批次笔记是模型生成的工作结果，不是用户上下文。"
         )
 
-    @staticmethod
-    def _daily_system_prompt(model_name: str, report_date: str) -> str:
+    @classmethod
+    def _daily_system_prompt(cls, model_name: str, report_date: str) -> str:
         return (
-            f"{COMMON_PAPER_PROTOCOL}\n"
-            "生成每日论文阅读汇报。\n"
-            f"model 字段必须严格等于 {model_name!r}。"
-            f"prompt_version 字段必须严格等于 {DAILY_REPORT_PROMPT_VERSION!r}。"
-            f"kind 字段必须严格等于 {DAILY_REPORT_ANALYSIS_KIND!r}。"
-            f"report_date 字段必须严格等于 {report_date!r}。\n"
-            "必需的 JSON 结构为：{model, prompt_version, kind, report_date, content, source_locations}。"
+            cls._prompt_header(
+                task="生成每日论文阅读汇报。",
+                model_name=model_name,
+                prompt_version=DAILY_REPORT_PROMPT_VERSION,
+                kind=DAILY_REPORT_ANALYSIS_KIND,
+                report_date=report_date,
+            )
+            + "必需的 JSON 结构为：{model, prompt_version, kind, report_date, content, source_locations}。"
             "content 必须包含非空字符串 title、overview 和 plain_language，以及 today_key、"
             "research_opportunities、follow_up_questions、keywords、domains、methods、source_facts、"
             "model_inferences 和 unverified_questions 字符串列表，还必须包含 recommended_reading 和 "
@@ -3189,6 +2969,39 @@ class PaperAnalysisService:
                 item["selected_context"] = context
             result.append(item)
         return result
+
+    @staticmethod
+    def _extract_normalized_locations(
+        locations: Any,
+        *,
+        fields: Sequence[str],
+        paper_id: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        if isinstance(locations, Mapping):
+            locations = [locations]
+        if not isinstance(locations, (list, tuple)):
+            return []
+        normalized_locations: list[dict[str, Any]] = []
+        for location in locations:
+            if not isinstance(location, Mapping):
+                continue
+            if paper_id is not None:
+                location_paper_id = str(location.get("paper_id", paper_id) or paper_id)
+                if location_paper_id != paper_id or not location.get("chunk_id"):
+                    continue
+                normalized: dict[str, Any] = {
+                    "paper_id": paper_id,
+                    "chunk_id": str(location["chunk_id"]),
+                }
+            else:
+                normalized = {}
+            for field in fields:
+                if location.get(field) is not None and location.get(field) != "":
+                    normalized[field] = location[field]
+            if normalized.get("chunk_id"):
+                normalized_locations.append(normalized)
+        return normalized_locations[:limit]
 
     @classmethod
     def _normalise_selected_context(
@@ -3251,28 +3064,12 @@ class PaperAnalysisService:
                     }
                     for chunk_id in direct_chunk_ids
                 ]
-            if isinstance(locations, Mapping):
-                locations = [locations]
-            normalized_locations: list[dict[str, Any]] = []
-            if isinstance(locations, (list, tuple)):
-                for location in locations:
-                    if not isinstance(location, Mapping):
-                        continue
-                    normalized: dict[str, Any] = {}
-                    for field in (
-                        "source_key",
-                        "paper_id",
-                        "chunk_id",
-                        "section_id",
-                        "page_start",
-                        "page_end",
-                    ):
-                        if location.get(field) is not None and location.get(field) != "":
-                            normalized[field] = location[field]
-                    if normalized.get("chunk_id"):
-                        normalized_locations.append(normalized)
+            normalized_locations = cls._extract_normalized_locations(
+                locations,
+                fields=("source_key", "paper_id", "chunk_id", "section_id", "page_start", "page_end"),
+            )
             if normalized_locations:
-                item["source_locations"] = normalized_locations[:20]
+                item["source_locations"] = normalized_locations
             result.append(item)
             if len(result) >= MAX_SELECTED_CONTEXT_SEGMENTS:
                 break
@@ -3302,22 +3099,13 @@ class PaperAnalysisService:
             if not isinstance(raw, Mapping):
                 continue
             locations = raw.get("locations", raw.get("source_locations", []))
-            if isinstance(locations, Mapping):
-                locations = [locations]
             if not locations and raw.get("chunk_id"):
                 locations = [raw]
-            normalized_locations: list[dict[str, Any]] = []
-            for location in locations if isinstance(locations, (list, tuple)) else []:
-                if not isinstance(location, Mapping):
-                    continue
-                location_paper_id = str(location.get("paper_id", paper_id) or paper_id)
-                if location_paper_id != paper_id or not location.get("chunk_id"):
-                    continue
-                normalized = {"paper_id": paper_id, "chunk_id": str(location["chunk_id"])}
-                for field in ("section_id", "page_start", "page_end"):
-                    if location.get(field) is not None and location.get(field) != "":
-                        normalized[field] = location[field]
-                normalized_locations.append(normalized)
+            normalized_locations = cls._extract_normalized_locations(
+                locations,
+                fields=("section_id", "page_start", "page_end"),
+                paper_id=paper_id,
+            )
             if not normalized_locations:
                 continue
             result.append(
@@ -3325,7 +3113,7 @@ class PaperAnalysisService:
                     "mode": str(raw.get("mode", "keyword"))[:40],
                     "label": str(raw.get("label", "论文检索结果"))[:200],
                     "query": str(raw.get("query", ""))[:400],
-                    "locations": normalized_locations[:20],
+                    "locations": normalized_locations,
                 }
             )
         return result[:MAX_SELECTED_CONTEXT_SEGMENTS]
@@ -3357,16 +3145,17 @@ class PaperAnalysisService:
                     add(location)
         return preferred
 
-    @staticmethod
-    def _daily_chat_system_prompt(model_name: str, report_date: str) -> str:
+    @classmethod
+    def _daily_chat_system_prompt(cls, model_name: str, report_date: str) -> str:
         return (
-            f"{COMMON_PAPER_PROTOCOL}\n"
-            "讨论已归档每日汇报。\n"
-            f"model 字段必须严格等于 {model_name!r}。"
-            f"prompt_version 字段必须严格等于 {DAILY_CHAT_PROMPT_VERSION!r}。"
-            f"kind 字段必须严格等于 {DAILY_CHAT_ANALYSIS_KIND!r}。"
-            f"report_date 字段必须严格等于 {report_date!r}。\n"
-            "必需的 JSON 结构为：{model, prompt_version, kind, report_date, content, source_chunk_ids, "
+            cls._prompt_header(
+                task="讨论已归档每日汇报。",
+                model_name=model_name,
+                prompt_version=DAILY_CHAT_PROMPT_VERSION,
+                kind=DAILY_CHAT_ANALYSIS_KIND,
+                report_date=report_date,
+            )
+            + "必需的 JSON 结构为：{model, prompt_version, kind, report_date, content, source_chunk_ids, "
             "source_locations}。content 必须包含非空字符串 answer，以及 source_facts、model_inferences 和 "
             "unverified_questions 字符串列表。回答用户关于日报章节、优先级、比较或下一步的问题。"
             "把归档日报作为综合上下文，而不是论文 source fact。source_facts 只能由 available_sources 支持。"
@@ -3387,21 +3176,15 @@ class PaperAnalysisService:
         report_date: str,
         available_locations: Sequence[Mapping[str, Any]],
     ) -> tuple[dict[str, Any], tuple[str, ...], tuple[dict[str, Any], ...]]:
-        if isinstance(raw, str):
-            try:
-                raw = json.loads(raw)
-            except json.JSONDecodeError as exc:
-                raise AnalysisError("LLM daily chat was not valid JSON") from exc
-        if not isinstance(raw, Mapping):
-            raise AnalysisError("LLM daily chat must be a JSON object")
-        if raw.get("model") != model_name:
-            raise AnalysisError("LLM model does not match the configured model")
-        if raw.get("prompt_version") != DAILY_CHAT_PROMPT_VERSION:
-            raise AnalysisError("LLM daily chat prompt_version does not match the service prompt")
-        if raw.get("kind") != DAILY_CHAT_ANALYSIS_KIND:
-            raise AnalysisError("LLM daily chat kind does not match the request")
-        if raw.get("report_date") != report_date:
-            raise AnalysisError("LLM daily chat date does not match the request")
+        raw = cls._validate_envelope(
+            raw,
+            label="LLM daily chat",
+            prompt_version_prefix="LLM daily chat",
+            model_name=model_name,
+            prompt_version=DAILY_CHAT_PROMPT_VERSION,
+            kind=DAILY_CHAT_ANALYSIS_KIND,
+            report_date=report_date,
+        )
         content = raw.get("content")
         if content is None and "answer" in raw:
             content = raw
@@ -3496,16 +3279,7 @@ class PaperAnalysisService:
             for item in recommended
             if isinstance(item, Mapping)
         ] if isinstance(recommended, list) else []
-        facts: list[str] = []
-        for chunk in context.chunks:
-            for sentence in cls._sentences(chunk.content):
-                facts.append(
-                    f"{sentence[:1000]} (paper_id={chunk.paper_id}, chunk_id={chunk.chunk_id})"
-                )
-                if len(facts) >= 5:
-                    break
-            if len(facts) >= 5:
-                break
+        facts = cls._fallback_chunk_facts(context.chunks, include_paper_id=True)
         source_locations = tuple(
             {
                 "source_key": cls._daily_chat_source_key(chunk.paper_id, chunk.chunk_id),
@@ -3549,6 +3323,33 @@ class PaperAnalysisService:
             "configured_effort": configured_effort,
         }
 
+    @staticmethod
+    def _extract_plain_language(mapping: Mapping[str, Any], fallback: str = "") -> str:
+        return str(
+            mapping.get(
+                "plain_language",
+                mapping.get("plain_language_intro", mapping.get("layman_explanation", "")),
+            )
+            or fallback
+        ).strip()
+
+    @staticmethod
+    def _apply_field_aliases(
+        normalized: dict[str, Any],
+        *alias_maps: Mapping[str, Sequence[str]],
+        skip_empty: bool = False,
+    ) -> dict[str, Any]:
+        for alias_map in alias_maps:
+            for field, aliases in alias_map.items():
+                if field not in normalized or normalized[field] in (None, ""):
+                    for alias in aliases:
+                        if alias in normalized and (
+                            not skip_empty or normalized.get(alias) not in (None, "")
+                        ):
+                            normalized[field] = normalized[alias]
+                            break
+        return normalized
+
     @classmethod
     def _validate_daily_llm_output(
         cls,
@@ -3559,21 +3360,15 @@ class PaperAnalysisService:
         paper_ids: Sequence[str],
         available_locations: Sequence[Mapping[str, Any]],
     ) -> tuple[dict[str, Any], tuple[dict[str, Any], ...]]:
-        if isinstance(raw, str):
-            try:
-                raw = json.loads(raw)
-            except json.JSONDecodeError as exc:
-                raise AnalysisError("LLM daily report was not valid JSON") from exc
-        if not isinstance(raw, Mapping):
-            raise AnalysisError("LLM daily report must be a JSON object")
-        if raw.get("model") != model_name:
-            raise AnalysisError("LLM model does not match the configured model")
-        if raw.get("prompt_version") != DAILY_REPORT_PROMPT_VERSION:
-            raise AnalysisError("LLM daily report prompt_version does not match the service prompt")
-        if raw.get("kind") != DAILY_REPORT_ANALYSIS_KIND:
-            raise AnalysisError("LLM daily report kind does not match the request")
-        if raw.get("report_date") != report_date:
-            raise AnalysisError("LLM daily report date does not match the request")
+        raw = cls._validate_envelope(
+            raw,
+            label="LLM daily report",
+            prompt_version_prefix="LLM daily report",
+            model_name=model_name,
+            prompt_version=DAILY_REPORT_PROMPT_VERSION,
+            kind=DAILY_REPORT_ANALYSIS_KIND,
+            report_date=report_date,
+        )
 
         content = raw.get("content")
         if content is None and "overview" in raw:
@@ -3592,13 +3387,9 @@ class PaperAnalysisService:
         normalized["overview"] = str(normalized.get("overview", "")).strip()
         if not normalized["title"] or not normalized["overview"]:
             raise AnalysisError("LLM daily report requires non-empty title and overview")
-        normalized["plain_language"] = str(
-            normalized.get(
-                "plain_language",
-                normalized.get("plain_language_intro", normalized.get("layman_explanation", "")),
-            )
-            or normalized["overview"]
-        ).strip()
+        normalized["plain_language"] = cls._extract_plain_language(
+            normalized, normalized["overview"]
+        )
 
         aliases = {
             "today_key": ("cross_paper_findings", "findings", "key_findings"),
@@ -3608,14 +3399,9 @@ class PaperAnalysisService:
             "reading_priorities": ("priorities",),
             "follow_up_questions": ("questions", "unverified_questions"),
         }
+        cls._apply_field_aliases(normalized, aliases, skip_empty=True)
         for field in DAILY_REPORT_LIST_FIELDS:
-            value = normalized.get(field)
-            if value in (None, ""):
-                for alias in aliases.get(field, ()):
-                    if normalized.get(alias) not in (None, ""):
-                        value = normalized[alias]
-                        break
-            normalized[field] = cls._string_list(value or [], field)
+            normalized[field] = cls._string_list(normalized.get(field) or [], field)
 
         # Keep the previous names as read-compatible mirrors for existing
         # renderers and archived reports while making the chapter names
@@ -3653,13 +3439,7 @@ class PaperAnalysisService:
             item["paper_id"] = paper_id
             item["title"] = title
             item["summary"] = summary
-            item["plain_language"] = str(
-                item.get(
-                    "plain_language",
-                    item.get("plain_language_intro", item.get("layman_explanation", "")),
-                )
-                or summary
-            ).strip()
+            item["plain_language"] = cls._extract_plain_language(item, summary)
             for field in (
                 "keywords",
                 "domains",
@@ -3703,13 +3483,7 @@ class PaperAnalysisService:
                 item["paper_id"] = paper_id
                 item["title"] = title
                 item["reason"] = reason
-                plain_language = str(
-                    item.get(
-                        "plain_language",
-                        item.get("plain_language_intro", item.get("layman_explanation", "")),
-                    )
-                    or ""
-                ).strip()
+                plain_language = cls._extract_plain_language(item)
                 if not plain_language:
                     raise AnalysisError(
                         f"each daily report {field} item needs plain_language"
@@ -3887,13 +3661,7 @@ class PaperAnalysisService:
     ) -> str:
         """Build a useful per-paper introduction when report synthesis fails."""
 
-        existing = str(
-            content.get(
-                "plain_language",
-                content.get("plain_language_intro", content.get("layman_explanation", "")),
-            )
-            or ""
-        ).strip()
+        existing = cls._extract_plain_language(content)
         if len(existing) >= 160:
             return existing
 
@@ -4123,19 +3891,9 @@ class PaperAnalysisService:
         cls,
         content: Mapping[str, Any],
     ) -> dict[str, Any]:
-        normalized = dict(content)
-        for field, aliases in STRUCTURED_FIELD_ALIASES.items():
-            if field not in normalized or normalized[field] in (None, ""):
-                for alias in aliases:
-                    if alias in normalized:
-                        normalized[field] = normalized[alias]
-                        break
-        for field, aliases in SOURCE_FIELD_ALIASES.items():
-            if field not in normalized or normalized[field] in (None, ""):
-                for alias in aliases:
-                    if alias in normalized:
-                        normalized[field] = normalized[alias]
-                        break
+        normalized = cls._apply_field_aliases(
+            dict(content), STRUCTURED_FIELD_ALIASES, SOURCE_FIELD_ALIASES
+        )
 
         for field in REQUIRED_CONTENT_FIELDS:
             if field == "method":
@@ -4199,13 +3957,7 @@ class PaperAnalysisService:
         cls,
         content: Mapping[str, Any],
     ) -> dict[str, Any]:
-        normalized = dict(content)
-        for field, aliases in STRUCTURED_FIELD_ALIASES.items():
-            if field not in normalized or normalized[field] in (None, ""):
-                for alias in aliases:
-                    if alias in normalized:
-                        normalized[field] = normalized[alias]
-                        break
+        normalized = cls._apply_field_aliases(dict(content), STRUCTURED_FIELD_ALIASES)
         normalized["keywords"] = cls._string_list(
             normalized.get("keywords")
             or cls._extract_keywords(
@@ -4281,20 +4033,16 @@ class PaperAnalysisService:
         available_ids: Sequence[str],
         available_locations: Sequence[Mapping[str, Any]],
     ) -> tuple[dict[str, Any], tuple[str, ...], tuple[dict[str, Any], ...]]:
-        if isinstance(raw, str):
-            try:
-                raw = json.loads(raw)
-            except json.JSONDecodeError as exc:
-                raise AnalysisError("LLM content was not valid JSON") from exc
-        if not isinstance(raw, Mapping):
-            raise AnalysisError("LLM output must be a JSON object")
-        if raw.get("model") != model_name:
-            raise AnalysisError("LLM model does not match the configured model")
-        if raw.get("prompt_version") != ANALYSIS_PROMPT_VERSION:
-            raise AnalysisError("LLM prompt_version does not match the service prompt")
-        if raw.get("kind", kind) != kind:
-            raise AnalysisError("LLM analysis kind does not match the request")
-
+        raw = cls._validate_envelope(
+            raw,
+            label="LLM output",
+            json_error_label="LLM content",
+            kind_error_label="LLM analysis",
+            model_name=model_name,
+            prompt_version=ANALYSIS_PROMPT_VERSION,
+            kind=kind,
+            allow_missing_kind=True,
+        )
         content = raw.get("content")
         if content is None:
             flat_fields = set(REQUIRED_CONTENT_FIELDS) | set(STRUCTURED_CONTENT_FIELDS) | set(SOURCE_SEPARATION_FIELDS)
@@ -4305,54 +4053,14 @@ class PaperAnalysisService:
         if not isinstance(content, Mapping):
             raise AnalysisError("LLM output content must be an object")
         normalized = cls._normalise_analysis_content(content)
-
-        available = set(available_ids)
-        locations_by_id = {
-            str(location["chunk_id"]): location
-            for location in available_locations
-            if isinstance(location, Mapping) and location.get("chunk_id") is not None
-        }
-        source_ids = raw.get("source_chunk_ids")
-        if not isinstance(source_ids, list) or not all(isinstance(item, str) and item for item in source_ids):
-            raise AnalysisError("LLM source_chunk_ids must be a string list")
-        if len(set(source_ids)) != len(source_ids):
-            raise AnalysisError("LLM source_chunk_ids contains duplicates")
-        if any(source_id not in available for source_id in source_ids):
-            raise AnalysisError("LLM cited an unavailable source chunk")
-        if available and not source_ids:
-            raise AnalysisError("LLM analysis with source chunks must cite at least one chunk")
-
-        raw_locations = raw.get("source_locations")
-        if not isinstance(raw_locations, list):
-            raise AnalysisError("LLM source_locations must be a list")
-        locations: list[dict[str, Any]] = []
-        seen_locations: set[str] = set()
-        for value in raw_locations:
-            if not isinstance(value, Mapping):
-                raise AnalysisError("each source location must be an object")
-            chunk_id = value.get("chunk_id")
-            if not isinstance(chunk_id, str) or chunk_id not in set(source_ids):
-                raise AnalysisError("source location refers to an uncited chunk")
-            if chunk_id in seen_locations:
-                raise AnalysisError("source_locations contains duplicates")
-            seen_locations.add(chunk_id)
-            location = {"chunk_id": chunk_id}
-            local_location = locations_by_id.get(chunk_id, {})
-            for field in ("section_id", "page_start", "page_end"):
-                if field in value and value[field] is not None:
-                    if field in {"page_start", "page_end"} and (
-                        isinstance(value[field], bool) or not isinstance(value[field], int)
-                    ):
-                        raise AnalysisError(f"source location field must be an integer: {field}")
-                    if field not in local_location or value[field] != local_location[field]:
-                        raise AnalysisError(f"source location does not match local metadata: {field}")
-                    location[field] = value[field]
-                elif local_location.get(field) is not None:
-                    location[field] = local_location[field]
-            locations.append(location)
-        if set(source_ids) != seen_locations:
-            raise AnalysisError("every cited chunk must have one source location")
-        return normalized, tuple(source_ids), tuple(locations)
+        source_ids, locations = cls._validate_chunk_citations(
+            raw.get("source_chunk_ids"),
+            raw.get("source_locations"),
+            available_ids=available_ids,
+            available_locations=available_locations,
+            is_question=False,
+        )
+        return normalized, source_ids, locations
 
     @classmethod
     def _deterministic_fallback(
@@ -4560,26 +4268,10 @@ class PaperAnalysisService:
             """,
             (paper_id, kind),
         ).fetchone()
-        if row is None:
+        if row is None or row["prompt_version"] != ANALYSIS_PROMPT_VERSION:
             return None
-        if row["prompt_version"] != ANALYSIS_PROMPT_VERSION:
-            return None
-        content = _loads(row["content_json"], {})
-        source_ids = _loads(row["source_chunk_ids_json"], [])
-        locations = content.get("source_locations", []) if isinstance(content, dict) else []
-        if not isinstance(content, dict) or not isinstance(source_ids, list) or not isinstance(locations, list):
-            raise AnalysisError(f"stored analysis is corrupt: {row['analysis_id']}")
-        content = self._normalise_analysis_content(content)
-        return PaperAnalysis(
-            analysis_id=row["analysis_id"],
-            paper_id=row["paper_id"],
-            kind=row["kind"],
-            content=content,
-            model=row["model"],
-            prompt_version=row["prompt_version"],
-            source_chunk_ids=tuple(source_ids),
-            source_locations=tuple(dict(location) for location in locations if isinstance(location, dict)),
-            status=row["status"],
-            created_at=row["created_at"],
-            updated_at=row["updated_at"],
+        return self._hydrate_analysis_row(
+            row,
+            normalizer=self._normalise_analysis_content,
+            corrupt_label="stored analysis is corrupt",
         )

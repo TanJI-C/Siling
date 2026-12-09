@@ -1,12 +1,26 @@
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import sqlite3
 import uuid
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Iterable, Mapping
+
+from backend.core import (
+    json_dumps,
+    json_loads,
+    table_columns,
+    to_mapping,
+    unique_strings,
+    utc_now,
+)
+from backend.db_schema import (
+    DOCUMENT_INDEX_SCHEMA,
+    DOCUMENT_TABLES_SCHEMA,
+    ensure_schema,
+)
 
 from .models import (
     DailyReport,
@@ -18,11 +32,11 @@ from .models import (
     PaperRecord,
     Recommendation,
     StructuredPreference,
-    utc_now,
 )
 
 
-SCHEMA = """
+SCHEMA = (
+    """
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS papers (
@@ -53,69 +67,9 @@ CREATE TABLE IF NOT EXISTS feedback_events (
     created_at TEXT NOT NULL,
     FOREIGN KEY (paper_id) REFERENCES papers(paper_id)
 );
-
-CREATE TABLE IF NOT EXISTS paper_artifacts (
-    paper_id TEXT PRIMARY KEY,
-    source_url TEXT NOT NULL DEFAULT '',
-    pdf_path TEXT,
-    markdown_path TEXT,
-    text_path TEXT,
-    sha256 TEXT,
-    size_bytes INTEGER,
-    status TEXT NOT NULL,
-    parser TEXT,
-    downloaded_at TEXT,
-    processed_at TEXT,
-    retain_until TEXT,
-    error TEXT,
-    updated_at TEXT NOT NULL,
-    FOREIGN KEY (paper_id) REFERENCES papers(paper_id)
-);
-
-CREATE TABLE IF NOT EXISTS document_sections (
-    section_id TEXT PRIMARY KEY,
-    paper_id TEXT NOT NULL,
-    title TEXT NOT NULL,
-    level INTEGER NOT NULL,
-    content TEXT NOT NULL,
-    page_start INTEGER,
-    page_end INTEGER,
-    ordinal INTEGER NOT NULL,
-    FOREIGN KEY (paper_id) REFERENCES papers(paper_id)
-);
-
-CREATE TABLE IF NOT EXISTS document_chunks (
-    chunk_id TEXT PRIMARY KEY,
-    paper_id TEXT NOT NULL,
-    section_id TEXT,
-    content TEXT NOT NULL,
-    page_start INTEGER,
-    page_end INTEGER,
-    ordinal INTEGER NOT NULL,
-    metadata_json TEXT NOT NULL DEFAULT '{}',
-    FOREIGN KEY (paper_id) REFERENCES papers(paper_id),
-    FOREIGN KEY (section_id) REFERENCES document_sections(section_id)
-);
-
-CREATE TABLE IF NOT EXISTS document_resources (
-    resource_id TEXT PRIMARY KEY,
-    paper_id TEXT NOT NULL,
-    resource_type TEXT NOT NULL,
-    reference TEXT NOT NULL DEFAULT '',
-    alt_text TEXT NOT NULL DEFAULT '',
-    local_path TEXT,
-    section_id TEXT,
-    page_start INTEGER,
-    page_end INTEGER,
-    ordinal INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL DEFAULT 'missing',
-    metadata_json TEXT NOT NULL DEFAULT '{}',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    FOREIGN KEY (paper_id) REFERENCES papers(paper_id),
-    FOREIGN KEY (section_id) REFERENCES document_sections(section_id)
-);
-
+"""
+    + DOCUMENT_TABLES_SCHEMA
+    + """
 CREATE TABLE IF NOT EXISTS profiles (
     profile_id TEXT PRIMARY KEY,
     state_json TEXT NOT NULL,
@@ -335,17 +289,12 @@ CREATE TABLE IF NOT EXISTS paper_workspace_states (
 );
 
 """
+)
 
 
-INDEX_SCHEMA = """
-CREATE INDEX IF NOT EXISTS idx_paper_artifacts_status
-    ON paper_artifacts(status, retain_until);
-CREATE INDEX IF NOT EXISTS idx_document_sections_paper
-    ON document_sections(paper_id, ordinal);
-CREATE INDEX IF NOT EXISTS idx_document_chunks_paper
-    ON document_chunks(paper_id, ordinal);
-CREATE INDEX IF NOT EXISTS idx_document_resources_paper
-    ON document_resources(paper_id, resource_type, ordinal);
+INDEX_SCHEMA = (
+    DOCUMENT_INDEX_SCHEMA
+    + """
 CREATE INDEX IF NOT EXISTS idx_memory_proposals_status
     ON memory_proposals(profile_id, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_memory_items_lookup
@@ -365,26 +314,13 @@ CREATE INDEX IF NOT EXISTS idx_paper_glossary_lookup
 CREATE INDEX IF NOT EXISTS idx_paper_workspace_updated
     ON paper_workspace_states(updated_at);
 """
+)
 
 
-def _json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True)
-
-
-def _loads(value: str, default: Any) -> Any:
-    try:
-        return json.loads(value)
-    except (TypeError, json.JSONDecodeError):
-        return default
-
-
-def _mapping(value: Any) -> dict[str, Any]:
-    if isinstance(value, Mapping):
-        return dict(value)
-    if hasattr(value, "to_dict"):
-        converted = value.to_dict()
-        return dict(converted) if isinstance(converted, Mapping) else {}
-    return {}
+_json = json_dumps
+_loads = json_loads
+_mapping = to_mapping
+_strings = unique_strings
 
 
 def _items(value: Any) -> list[Any]:
@@ -396,20 +332,6 @@ def _items(value: Any) -> list[Any]:
         return list(value)
     except TypeError:
         return [value]
-
-
-def _strings(value: Any) -> list[str]:
-    result: list[str] = []
-    seen: set[str] = set()
-    for item in _items(value):
-        if item is None:
-            continue
-        text = str(item).strip()
-        normalized = text.casefold()
-        if text and normalized not in seen:
-            result.append(text)
-            seen.add(normalized)
-    return result
 
 
 def _date_string(value: str | date | datetime | None, field: str = "date") -> str | None:
@@ -438,9 +360,9 @@ class SQLiteStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(self.db_path)
         self.connection.row_factory = sqlite3.Row
-        self.connection.executescript(SCHEMA)
+        ensure_schema(self.connection, SCHEMA, commit=False)
         self._migrate_schema()
-        self.connection.executescript(INDEX_SCHEMA)
+        ensure_schema(self.connection, INDEX_SCHEMA, commit=False)
 
     def _migrate_schema(self) -> None:
         """Apply additive migrations without touching existing paper data."""
@@ -463,6 +385,7 @@ class SQLiteStore:
             "memory_proposals": {
                 "status": "TEXT NOT NULL DEFAULT 'pending'",
                 "created_at": "TEXT NOT NULL DEFAULT ''",
+                "merged_into": "TEXT",
             },
             "memory_items": {
                 "status": "TEXT NOT NULL DEFAULT 'active'",
@@ -477,7 +400,6 @@ class SQLiteStore:
                 "comment": "TEXT NOT NULL DEFAULT ''",
                 "source_updated_at": "TEXT",
             },
-            "memory_proposals": {"merged_into": "TEXT"},
             "daily_reports": {
                 "report_id": "TEXT NOT NULL DEFAULT ''",
                 "status": "TEXT NOT NULL DEFAULT 'completed'",
@@ -514,10 +436,7 @@ class SQLiteStore:
         }
         changed = False
         for table, definitions in migrations.items():
-            columns = {
-                row["name"]
-                for row in self.connection.execute(f"PRAGMA table_info({table})")
-            }
+            columns = table_columns(self.connection, table)
             for column, definition in definitions.items():
                 if column not in columns:
                     self.connection.execute(
@@ -530,10 +449,7 @@ class SQLiteStore:
 
     def _migrate_daily_reports(self) -> None:
         """Backfill the current daily-report columns in older local databases."""
-        columns = {
-            row["name"]
-            for row in self.connection.execute("PRAGMA table_info(daily_reports)")
-        }
+        columns = table_columns(self.connection, "daily_reports")
         legacy_mappings = {
             "report_date": ("date", "day"),
             "report_json": ("report", "data", "content"),
@@ -644,12 +560,8 @@ class SQLiteStore:
         )
         self.connection.commit()
 
-    def get_paper(self, paper_id: str) -> PaperRecord | None:
-        row = self.connection.execute(
-            "SELECT * FROM papers WHERE paper_id = ?", (paper_id,)
-        ).fetchone()
-        if row is None:
-            return None
+    @staticmethod
+    def _row_to_paper(row: sqlite3.Row) -> PaperRecord:
         return PaperRecord(
             paper_id=row["paper_id"],
             title=row["title"],
@@ -668,11 +580,69 @@ class SQLiteStore:
             source_updated_at=row["source_updated_at"],
         )
 
+    def _require_paper(self, paper_id: Any) -> str:
+        normalized = str(paper_id).strip()
+        if not normalized:
+            raise ValueError("paper_id is required")
+        if self.get_paper(normalized) is None:
+            raise ValueError(f"unknown paper_id: {normalized}")
+        return normalized
+
+    @staticmethod
+    def _limit_clause(
+        limit: int,
+        *,
+        page: int = 1,
+        page_size: int | None = None,
+        max_limit: int = 5000,
+    ) -> tuple[str, list[int]]:
+        if page_size is None:
+            return " LIMIT ?", [max(1, min(max_limit, int(limit)))]
+        _page, normalized_size, offset = _page_values(page, page_size)
+        return " LIMIT ? OFFSET ?", [normalized_size, offset]
+
+    @staticmethod
+    def _page_result(
+        items: list[Any],
+        page: int,
+        page_size: int,
+        total: int,
+        *,
+        include_has_more: bool = False,
+    ) -> dict[str, Any]:
+        has_next = page * page_size < total
+        result: dict[str, Any] = {
+            "items": items,
+            "page": page,
+            "page_size": page_size,
+            "total": total,
+            "total_pages": (total + page_size - 1) // page_size,
+            "has_previous": page > 1,
+            "has_next": has_next,
+        }
+        if include_has_more:
+            result["has_more"] = has_next
+        return result
+
+    def _delete_by_paper(self, table: str, paper_id: str, *, commit: bool = True) -> int:
+        cursor = self.connection.execute(
+            f"DELETE FROM {table} WHERE paper_id = ?", (str(paper_id),)
+        )
+        if commit:
+            self.connection.commit()
+        return int(cursor.rowcount)
+
+    def get_paper(self, paper_id: str) -> PaperRecord | None:
+        row = self.connection.execute(
+            "SELECT * FROM papers WHERE paper_id = ?", (paper_id,)
+        ).fetchone()
+        return self._row_to_paper(row) if row is not None else None
+
     def list_papers(self) -> list[PaperRecord]:
         rows = self.connection.execute(
-            "SELECT paper_id FROM papers ORDER BY updated_at DESC"
+            "SELECT * FROM papers ORDER BY updated_at DESC"
         ).fetchall()
-        return [paper for row in rows if (paper := self.get_paper(row["paper_id"]))]
+        return [self._row_to_paper(row) for row in rows]
 
     @staticmethod
     def _paper_date_expression(date_field: str) -> str:
@@ -746,27 +716,14 @@ class SQLiteStore:
             ).fetchone()["count"]
         )
         rows = self.connection.execute(
-            f"SELECT paper_id FROM papers WHERE {where} "
+            f"SELECT * FROM papers WHERE {where} "
             f"ORDER BY {sort_sql}, paper_id ASC LIMIT ? OFFSET ?",
             [*params, normalized_size, offset],
         ).fetchall()
-        items = [
-            paper.to_dict()
-            for row in rows
-            if (paper := self.get_paper(row["paper_id"])) is not None
-        ]
-        return {
-            "items": items,
-            "page": normalized_page,
-            "page_size": normalized_size,
-            "total": total,
-            "total_pages": (total + normalized_size - 1) // normalized_size,
-            "has_previous": normalized_page > 1,
-            "has_next": normalized_page * normalized_size < total,
-        }
+        items = [self._row_to_paper(row).to_dict() for row in rows]
+        return self._page_result(items, normalized_page, normalized_size, total)
 
-    def list_papers_page(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        return self.paginate_papers(*args, **kwargs)
+    list_papers_page = paginate_papers
 
     def paginate_papers_by_date(
         self,
@@ -848,20 +805,17 @@ class SQLiteStore:
         if page is not None:
             clauses.append("page_start <= ? AND (page_end IS NULL OR page_end >= ?)")
             params.extend([int(page), int(page)])
-        query = (
+        suffix, limit_params = self._limit_clause(
+            limit, page=page or 1, page_size=page_size, max_limit=100_000
+        )
+        rows = self.connection.execute(
             "SELECT chunk_id, paper_id, section_id, content, page_start, page_end, "
             "ordinal, metadata_json FROM document_chunks WHERE "
             + " AND ".join(clauses)
             + " ORDER BY ordinal ASC, chunk_id ASC"
-        )
-        if page_size is None:
-            params.append(max(1, min(100_000, int(limit))))
-            query += " LIMIT ?"
-        else:
-            _page, normalized_size, offset = _page_values(page or 1, page_size)
-            params.extend([normalized_size, offset])
-            query += " LIMIT ? OFFSET ?"
-        rows = self.connection.execute(query, params).fetchall()
+            + suffix,
+            [*params, *limit_params],
+        ).fetchall()
         return [
             {
                 "chunk_id": row["chunk_id"],
@@ -876,8 +830,7 @@ class SQLiteStore:
             for row in rows
         ]
 
-    def get_document_chunks(self, paper_id: str, **kwargs: Any) -> list[dict[str, Any]]:
-        return self.list_document_chunks(paper_id, **kwargs)
+    get_document_chunks = list_document_chunks
 
     def list_document_sections(
         self,
@@ -918,8 +871,7 @@ class SQLiteStore:
             for row in rows
         ]
 
-    def get_document_sections(self, paper_id: str, **kwargs: Any) -> list[dict[str, Any]]:
-        return self.list_document_sections(paper_id, **kwargs)
+    get_document_sections = list_document_sections
 
     def get_document_artifact(self, paper_id: str) -> dict[str, Any] | None:
         """Return artifact paths/status without exposing the SQLite row itself."""
@@ -957,11 +909,7 @@ class SQLiteStore:
         commit: bool = True,
     ) -> list[dict[str, Any]]:
         """Replace parser-produced render references while keeping their provenance."""
-        paper_id = str(paper_id).strip()
-        if not paper_id:
-            raise ValueError("paper_id is required")
-        if self.get_paper(paper_id) is None:
-            raise ValueError(f"unknown paper_id: {paper_id}")
+        paper_id = self._require_paper(paper_id)
 
         now = utc_now()
         normalized: list[dict[str, Any]] = []
@@ -1062,16 +1010,10 @@ class SQLiteStore:
         ).fetchall()
         return [self._document_resource_dict(row) for row in rows]
 
-    def get_document_resources(self, paper_id: str, **kwargs: Any) -> list[dict[str, Any]]:
-        return self.list_document_resources(paper_id, **kwargs)
+    get_document_resources = list_document_resources
 
     def delete_document_resources(self, paper_id: str, *, commit: bool = True) -> int:
-        cursor = self.connection.execute(
-            "DELETE FROM document_resources WHERE paper_id = ?", (str(paper_id),)
-        )
-        if commit:
-            self.connection.commit()
-        return int(cursor.rowcount)
+        return self._delete_by_paper("document_resources", paper_id, commit=commit)
 
     def _glossary_dict(self, row: sqlite3.Row) -> dict[str, Any]:
         section_id = row["section_id"] or None
@@ -1147,11 +1089,7 @@ class SQLiteStore:
             status = incoming.get("status", status)
             term_id = incoming.get("term_id", term_id)
 
-        paper_id = str(paper_id).strip()
-        if not paper_id:
-            raise ValueError("paper_id is required")
-        if self.get_paper(paper_id) is None:
-            raise ValueError(f"unknown paper_id: {paper_id}")
+        paper_id = self._require_paper(paper_id)
         if not str(term or "").strip() and str(selected_text or "").strip():
             term = str(selected_text)
         term = " ".join(str(term or "").split()).strip()
@@ -1251,8 +1189,7 @@ class SQLiteStore:
         ).fetchone()
         return self._glossary_dict(row) if row is not None else {}
 
-    def upsert_glossary_term(self, paper_id: str | Mapping[str, Any], **fields: Any) -> dict[str, Any]:
-        return self.save_glossary_term(paper_id, **fields)
+    upsert_glossary_term = save_glossary_term
 
     def get_glossary_term(
         self, term_id: str, *, paper_id: str | None = None, include_deleted: bool = False
@@ -1292,24 +1229,19 @@ class SQLiteStore:
             pattern = f"%{query_text}%"
             clauses.append("(normalized_term LIKE ? OR lower(term) LIKE ? OR lower(selected_text) LIKE ?)")
             params.extend([pattern, pattern, pattern])
-        if page_size is None:
-            params.append(max(1, min(5000, int(limit))))
-            suffix = " LIMIT ?"
-        else:
-            _page, normalized_size, offset = _page_values(page or 1, page_size)
-            params.extend([normalized_size, offset])
-            suffix = " LIMIT ? OFFSET ?"
+        suffix, limit_params = self._limit_clause(
+            limit, page=page or 1, page_size=page_size
+        )
         rows = self.connection.execute(
             "SELECT * FROM paper_glossary_terms WHERE "
             + " AND ".join(clauses)
             + " ORDER BY updated_at DESC, term_id ASC"
             + suffix,
-            params,
+            [*params, *limit_params],
         ).fetchall()
         return [self._glossary_dict(row) for row in rows]
 
-    def get_paper_glossary(self, paper_id: str, **kwargs: Any) -> list[dict[str, Any]]:
-        return self.list_glossary_terms(paper_id, **kwargs)
+    get_paper_glossary = list_glossary_terms
 
     def delete_glossary_term(
         self, term_id: str, *, paper_id: str | None = None, purge: bool = False
@@ -1332,12 +1264,7 @@ class SQLiteStore:
         return current if purge else self.get_glossary_term(term_id, include_deleted=True)
 
     def delete_paper_glossary(self, paper_id: str, *, commit: bool = True) -> int:
-        cursor = self.connection.execute(
-            "DELETE FROM paper_glossary_terms WHERE paper_id = ?", (str(paper_id),)
-        )
-        if commit:
-            self.connection.commit()
-        return int(cursor.rowcount)
+        return self._delete_by_paper("paper_glossary_terms", paper_id, commit=commit)
 
     @staticmethod
     def _workspace_state_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -1357,8 +1284,7 @@ class SQLiteStore:
         ).fetchone()
         return self._workspace_state_dict(row) if row is not None else None
 
-    def get_workspace_state(self, paper_id: str) -> dict[str, Any] | None:
-        return self.get_paper_workspace_state(paper_id)
+    get_workspace_state = get_paper_workspace_state
 
     def save_paper_workspace_state(
         self,
@@ -1372,11 +1298,7 @@ class SQLiteStore:
             paper_id = str(incoming.get("paper_id", ""))
             state = incoming.get("state", incoming.get("workspace", state))
             version = incoming.get("version", version)
-        paper_id = str(paper_id).strip()
-        if not paper_id:
-            raise ValueError("paper_id is required")
-        if self.get_paper(paper_id) is None:
-            raise ValueError(f"unknown paper_id: {paper_id}")
+        paper_id = self._require_paper(paper_id)
         if not isinstance(state, Mapping):
             raise ValueError("workspace state must be an object")
         normalized = dict(state)
@@ -1415,47 +1337,14 @@ class SQLiteStore:
             "updated_at": now,
         }
 
-    def save_workspace_state(
-        self,
-        paper_id: str | Mapping[str, Any],
-        state: Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> dict[str, Any]:
-        return self.save_paper_workspace_state(paper_id, state, **kwargs)
+    save_workspace_state = save_paper_workspace_state
 
     def delete_paper_workspace_state(self, paper_id: str, *, commit: bool = True) -> int:
-        cursor = self.connection.execute(
-            "DELETE FROM paper_workspace_states WHERE paper_id = ?", (str(paper_id),)
-        )
-        if commit:
-            self.connection.commit()
-        return int(cursor.rowcount)
+        return self._delete_by_paper("paper_workspace_states", paper_id, commit=commit)
 
     # The following methods are the application boundary for daily reading
     # state.  UI and worker code should use them instead of depending on the
     # shape of the additive tables above.
-    @staticmethod
-    def _string_list(value: Any) -> list[str]:
-        if value is None:
-            return []
-        if isinstance(value, str):
-            values = [value]
-        elif isinstance(value, (list, tuple, set, frozenset)):
-            values = list(value)
-        else:
-            values = [value]
-        result: list[str] = []
-        seen: set[str] = set()
-        for item in values:
-            text = str(item).strip()
-            if text and text.casefold() not in seen:
-                seen.add(text.casefold())
-                result.append(text)
-        return result
-
-    @staticmethod
-    def _row_json(row: sqlite3.Row, column: str, default: Any) -> Any:
-        return _loads(row[column], default)
 
     def upsert_paper_insights(
         self,
@@ -1491,18 +1380,14 @@ class SQLiteStore:
             analysis_kind = incoming.get("analysis_kind", analysis_kind)
             status = incoming.get("status", status)
             raw = incoming.get("raw", raw)
-        paper_id = str(paper_id).strip()
-        if not paper_id:
-            raise ValueError("paper_id is required")
-        if self.get_paper(paper_id) is None:
-            raise ValueError(f"unknown paper_id: {paper_id}")
+        paper_id = self._require_paper(paper_id)
         now = utc_now()
         payload = {
             "paper_id": paper_id,
-            "keywords": self._string_list(keywords),
-            "domains": self._string_list(domains),
-            "methods": self._string_list(methods),
-            "key_findings": self._string_list(key_findings),
+            "keywords": _strings(keywords),
+            "domains": _strings(domains),
+            "methods": _strings(methods),
+            "key_findings": _strings(key_findings),
             "insights": _items(insights),
             "source": str(source or "analysis"),
             "model": str(model).strip() if model else None,
@@ -1560,19 +1445,10 @@ class SQLiteStore:
         self.connection.commit()
         return self.get_paper_insights(paper_id) or payload
 
-    def upsert_paper_insight(
-        self,
-        paper_id: str | PaperInsight | Mapping[str, Any],
-        **fields: Any,
-    ) -> dict[str, Any]:
-        return self.upsert_paper_insights(paper_id, **fields)
+    upsert_paper_insight = upsert_paper_insights
 
-    def get_paper_insights(self, paper_id: str) -> dict[str, Any] | None:
-        row = self.connection.execute(
-            "SELECT * FROM paper_insights WHERE paper_id = ?", (paper_id,)
-        ).fetchone()
-        if row is None:
-            return None
+    @staticmethod
+    def _paper_insight_dict(row: sqlite3.Row) -> dict[str, Any]:
         return {
             "paper_id": row["paper_id"],
             "keywords": _loads(row["keywords_json"], []),
@@ -1592,6 +1468,12 @@ class SQLiteStore:
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
+
+    def get_paper_insights(self, paper_id: str) -> dict[str, Any] | None:
+        row = self.connection.execute(
+            "SELECT * FROM paper_insights WHERE paper_id = ?", (paper_id,)
+        ).fetchone()
+        return self._paper_insight_dict(row) if row is not None else None
 
     def list_paper_insights(
         self,
@@ -1649,9 +1531,7 @@ class SQLiteStore:
 
         result: list[dict[str, Any]] = []
         for row in rows:
-            item = self.get_paper_insights(row["paper_id"])
-            if item is None:
-                continue
+            item = self._paper_insight_dict(row)
             if not matches(item["keywords"], requested["keywords"]):
                 continue
             if not matches(item["domains"], requested["domains"]):
@@ -1676,16 +1556,7 @@ class SQLiteStore:
         all_items = self.list_paper_insights(**filters, limit=10_000)
         normalized_page, normalized_size, offset = _page_values(page, page_size)
         items = all_items[offset : offset + normalized_size]
-        total = len(all_items)
-        return {
-            "items": items,
-            "page": normalized_page,
-            "page_size": normalized_size,
-            "total": total,
-            "total_pages": (total + normalized_size - 1) // normalized_size,
-            "has_previous": normalized_page > 1,
-            "has_next": normalized_page * normalized_size < total,
-        }
+        return self._page_result(items, normalized_page, normalized_size, len(all_items))
 
     def search_paper_insights(
         self,
@@ -1711,8 +1582,7 @@ class SQLiteStore:
                 result.append(item)
         return result
 
-    def filter_paper_insights(self, **filters: Any) -> list[dict[str, Any]]:
-        return self.list_paper_insights(**filters)
+    filter_paper_insights = list_paper_insights
 
     def save_annotation(
         self,
@@ -1748,11 +1618,7 @@ class SQLiteStore:
             color = incoming.get("color", color)
             metadata = incoming.get("metadata", metadata)
         annotation_type = fields.get("type", annotation_type)
-        paper_id = str(paper_id).strip()
-        if not paper_id:
-            raise ValueError("paper_id is required")
-        if self.get_paper(paper_id) is None:
-            raise ValueError(f"unknown paper_id: {paper_id}")
+        paper_id = self._require_paper(paper_id)
         annotation_id = str(annotation_id or uuid.uuid4().hex)
         kind = str(annotation_type or "note").strip().lower()
         if kind not in {"note", "mark", "marker", "highlight", "insight"}:
@@ -1853,33 +1719,20 @@ class SQLiteStore:
             params.append(str(chunk_id))
         if not include_deleted:
             clauses.append("deleted_at IS NULL")
-        if page_size is None:
-            params.append(max(1, min(5000, int(limit))))
-            query = (
-                "SELECT * FROM paper_annotations WHERE "
-                + " AND ".join(clauses)
-                + " ORDER BY updated_at DESC, annotation_id ASC LIMIT ?"
-            )
-        else:
-            _page, _size, offset = _page_values(pagination_page, page_size)
-            params.extend([_size, offset])
-            query = (
-                "SELECT * FROM paper_annotations WHERE "
-                + " AND ".join(clauses)
-                + " ORDER BY updated_at DESC, annotation_id ASC LIMIT ? OFFSET ?"
-            )
-        rows = self.connection.execute(query, params).fetchall()
+        suffix, limit_params = self._limit_clause(
+            limit, page=pagination_page, page_size=page_size
+        )
+        rows = self.connection.execute(
+            "SELECT * FROM paper_annotations WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY updated_at DESC, annotation_id ASC"
+            + suffix,
+            [*params, *limit_params],
+        ).fetchall()
         return [self._annotation_dict(row) for row in rows]
 
-    def list_paper_annotations(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
-        return self.list_annotations(*args, **kwargs)
-
-    def save_paper_annotation(
-        self,
-        paper_id: str | PaperAnnotation | Mapping[str, Any],
-        **fields: Any,
-    ) -> dict[str, Any]:
-        return self.save_annotation(paper_id, **fields)
+    list_paper_annotations = list_annotations
+    save_paper_annotation = save_annotation
 
     def get_annotation_context(
         self,
@@ -1991,69 +1844,38 @@ class SQLiteStore:
         error_value = None
         if error is not None:
             error_value = error if isinstance(error, str) else _json(error)
-        values = (
-            report_id,
-            date_text,
-            str(status or "completed"),
-            max(1, int(window_days)),
-            _json(ids),
-            _json(report_value),
-            str(summary or ""),
-            generated_value,
-            _json(error_list),
-            error_value,
-            _json(meta),
-            run_value,
-            (existing or {}).get("created_at", now),
-            now,
-        )
+        fields = {
+            "report_id": report_id,
+            "report_date": date_text,
+            "status": str(status or "completed"),
+            "window_days": max(1, int(window_days)),
+            "paper_ids_json": _json(ids),
+            "report_json": _json(report_value),
+            "summary": str(summary or ""),
+            "generated_at": generated_value,
+            "errors_json": _json(error_list),
+            "error": error_value,
+            "metadata_json": _json(meta),
+            "run_id": run_value,
+            "created_at": (existing or {}).get("created_at", now),
+            "updated_at": now,
+        }
         if existing is None:
+            columns = ", ".join(fields)
+            placeholders = ", ".join("?" for _ in fields)
             self.connection.execute(
-                """
-                INSERT INTO daily_reports (
-                    report_id, report_date, status, window_days, paper_ids_json,
-                    report_json, summary, generated_at, errors_json, error,
-                    metadata_json, run_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                values,
+                f"INSERT INTO daily_reports ({columns}) VALUES ({placeholders})",
+                tuple(fields.values()),
             )
         else:
+            assignments = ", ".join(f"{col} = ?" for col in fields if col != "report_date")
+            update_values = [val for col, val in fields.items() if col != "report_date"]
             self.connection.execute(
-                """
-                UPDATE daily_reports SET
-                    report_id = ?, status = ?, window_days = ?, paper_ids_json = ?,
-                    report_json = ?, summary = ?, generated_at = ?, errors_json = ?,
-                    error = ?, metadata_json = ?, run_id = ?, created_at = ?, updated_at = ?
-                WHERE report_date = ?
-                """,
-                (
-                    report_id,
-                    str(status or "completed"),
-                    max(1, int(window_days)),
-                    _json(ids),
-                    _json(report_value),
-                    str(summary or ""),
-                    generated_value,
-                    _json(error_list),
-                    error_value,
-                    _json(meta),
-                    run_value,
-                    (existing or {}).get("created_at", now),
-                    now,
-                    date_text,
-                ),
+                f"UPDATE daily_reports SET {assignments} WHERE report_date = ?",
+                (*update_values, date_text),
             )
         self.connection.commit()
         return self.get_daily_report(date_text) or {}
-
-    def save_daily_run(
-        self,
-        report_date: str | date | datetime | DailyReport | Mapping[str, Any],
-        report: Any = None,
-        **fields: Any,
-    ) -> dict[str, Any]:
-        return self.save_daily_report(report_date, report, **fields)
 
     def archive_daily_report(
         self,
@@ -2063,13 +1885,8 @@ class SQLiteStore:
     ) -> dict[str, Any]:
         return self.save_daily_report(report_date, report, **fields)
 
-    def persist_daily_report(
-        self,
-        report_date: str | date | datetime | DailyReport | Mapping[str, Any],
-        report: Any = None,
-        **fields: Any,
-    ) -> dict[str, Any]:
-        return self.save_daily_report(report_date, report, **fields)
+    save_daily_run = archive_daily_report
+    persist_daily_report = archive_daily_report
 
     def get_daily_report(
         self,
@@ -2083,11 +1900,7 @@ class SQLiteStore:
         ).fetchone()
         return self._daily_report_dict(row) if row is not None else None
 
-    def get_daily_run(
-        self,
-        report_date: str | date | datetime,
-    ) -> dict[str, Any] | None:
-        return self.get_daily_report(report_date)
+    get_daily_run = get_daily_report
 
     def list_daily_reports(
         self,
@@ -2131,16 +1944,13 @@ class SQLiteStore:
             "ORDER BY report_date DESC LIMIT ? OFFSET ?",
             [*params, page_size, (page - 1) * page_size],
         ).fetchall()
-        return {
-            "items": [self._daily_report_dict(row) for row in rows],
-            "page": page,
-            "page_size": page_size,
-            "total": total,
-            "total_pages": (total + page_size - 1) // page_size,
-            "has_previous": page > 1,
-            "has_more": page * page_size < total,
-            "has_next": page * page_size < total,
-        }
+        return self._page_result(
+            [self._daily_report_dict(row) for row in rows],
+            page,
+            page_size,
+            total,
+            include_has_more=True,
+        )
 
     @staticmethod
     def _daily_report_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -2189,15 +1999,8 @@ class SQLiteStore:
             for item in items
         ]
 
-    def list_daily_report_dates(
-        self,
-        start_date: str | date | datetime | None = None,
-        end_date: str | date | datetime | None = None,
-    ) -> list[dict[str, Any]]:
-        return self.aggregate_daily_reports(start_date, end_date)
-
-    def paginate_daily_reports(self, **filters: Any) -> dict[str, Any]:
-        return self.list_daily_reports(**filters)
+    list_daily_report_dates = aggregate_daily_reports
+    paginate_daily_reports = list_daily_reports
 
     def get_daily_papers(
         self,
@@ -2328,14 +2131,7 @@ class SQLiteStore:
             metadata=metadata,
         )
 
-    def set_preference(
-        self,
-        preference: StructuredPreference | Mapping[str, Any] | str,
-        category: str | None = None,
-        value: Any = None,
-        **fields: Any,
-    ) -> dict[str, Any]:
-        return self.save_preference(preference, category, value, **fields)
+    set_preference = save_preference
 
     def get_preference(self, preference_id: str) -> dict[str, Any] | None:
         row = self.connection.execute(
@@ -2383,23 +2179,16 @@ class SQLiteStore:
         if status and status != "all":
             clauses.append("status = ?")
             params.append(status)
-        if page_size is None:
-            params.append(max(1, min(5000, int(limit))))
-            suffix = " LIMIT ?"
-        else:
-            normalized_page, normalized_size, offset = _page_values(page, page_size)
-            params.extend([normalized_size, offset])
-            suffix = " LIMIT ? OFFSET ?"
+        suffix, limit_params = self._limit_clause(limit, page=page, page_size=page_size)
         rows = self.connection.execute(
             "SELECT * FROM structured_preferences WHERE " + " AND ".join(clauses)
             + " ORDER BY scope, category, preference_key"
             + suffix,
-            params,
+            [*params, *limit_params],
         ).fetchall()
         return [self._preference_dict(row) for row in rows]
 
-    def get_preferences(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
-        return self.list_preferences(*args, **kwargs)
+    get_preferences = list_preferences
 
     def delete_preference(
         self,
@@ -2699,52 +2488,48 @@ class SQLiteStore:
         status: str | None = None,
         limit: int = 100,
     ) -> list[MemoryProposal]:
-        if status is None:
-            rows = self.connection.execute(
-                """
-                SELECT * FROM memory_proposals
-                WHERE profile_id = ?
-                ORDER BY created_at DESC
-                LIMIT ?
-                """,
-                (profile_id, max(0, limit)),
-            ).fetchall()
-        else:
-            rows = self.connection.execute(
-                """
-                SELECT * FROM memory_proposals
-                WHERE profile_id = ? AND status = ?
-                ORDER BY created_at DESC
-                LIMIT ?
-                """,
-                (profile_id, status, max(0, limit)),
-            ).fetchall()
+        clauses = ["profile_id = ?"]
+        params: list[Any] = [profile_id]
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        params.append(max(0, limit))
+        rows = self.connection.execute(
+            f"SELECT * FROM memory_proposals WHERE {' AND '.join(clauses)} "
+            "ORDER BY created_at DESC LIMIT ?",
+            params,
+        ).fetchall()
         return [self._row_to_proposal(row) for row in rows]
 
+    @staticmethod
+    def _supporting_where(proposal: MemoryProposal) -> tuple[str, tuple[Any, ...]]:
+        where = (
+            "profile_id = ? "
+            "AND operation IN ('add', 'update', 'supersede') "
+            "AND memory_type = ? "
+            "AND subject = ? "
+            "AND predicate = ? "
+            "AND scope = ? "
+            "AND value_json = ? "
+            "AND status IN ('pending', 'applied') "
+            "AND proposal_id != ?"
+        )
+        params = (
+            proposal.profile_id,
+            proposal.memory_type,
+            proposal.subject,
+            proposal.predicate,
+            proposal.scope,
+            _json(proposal.value),
+            proposal.proposal_id,
+        )
+        return where, params
+
     def count_supporting_proposals(self, proposal: MemoryProposal) -> int:
+        where, params = self._supporting_where(proposal)
         row = self.connection.execute(
-            """
-            SELECT COUNT(*) AS count
-            FROM memory_proposals
-            WHERE profile_id = ?
-              AND operation IN ('add', 'update', 'supersede')
-              AND memory_type = ?
-              AND subject = ?
-              AND predicate = ?
-              AND scope = ?
-              AND value_json = ?
-              AND status IN ('pending', 'applied')
-              AND proposal_id != ?
-            """,
-            (
-                proposal.profile_id,
-                proposal.memory_type,
-                proposal.subject,
-                proposal.predicate,
-                proposal.scope,
-                _json(proposal.value),
-                proposal.proposal_id,
-            ),
+            f"SELECT COUNT(*) AS count FROM memory_proposals WHERE {where}",
+            params,
         ).fetchone()
         return int(row["count"])
 
@@ -2754,31 +2539,10 @@ class SQLiteStore:
         limit: int = 100,
     ) -> list[MemoryProposal]:
         """Return pending/applied proposals with the same normalized claim."""
+        where, params = self._supporting_where(proposal)
         rows = self.connection.execute(
-            """
-            SELECT * FROM memory_proposals
-            WHERE profile_id = ?
-              AND operation IN ('add', 'update', 'supersede')
-              AND memory_type = ?
-              AND subject = ?
-              AND predicate = ?
-              AND scope = ?
-              AND value_json = ?
-              AND status IN ('pending', 'applied')
-              AND proposal_id != ?
-            ORDER BY created_at ASC
-            LIMIT ?
-            """,
-            (
-                proposal.profile_id,
-                proposal.memory_type,
-                proposal.subject,
-                proposal.predicate,
-                proposal.scope,
-                _json(proposal.value),
-                proposal.proposal_id,
-                max(0, limit),
-            ),
+            f"SELECT * FROM memory_proposals WHERE {where} ORDER BY created_at ASC LIMIT ?",
+            (*params, max(0, limit)),
         ).fetchall()
         return [self._row_to_proposal(row) for row in rows]
 
@@ -2811,26 +2575,17 @@ class SQLiteStore:
         status: str | None = "active",
         limit: int = 100,
     ) -> list[MemoryItem]:
-        if status is None:
-            rows = self.connection.execute(
-                """
-                SELECT * FROM memory_items
-                WHERE profile_id = ?
-                ORDER BY confidence * importance DESC, updated_at DESC
-                LIMIT ?
-                """,
-                (profile_id, max(0, limit)),
-            ).fetchall()
-        else:
-            rows = self.connection.execute(
-                """
-                SELECT * FROM memory_items
-                WHERE profile_id = ? AND status = ?
-                ORDER BY confidence * importance DESC, updated_at DESC
-                LIMIT ?
-                """,
-                (profile_id, status, max(0, limit)),
-            ).fetchall()
+        clauses = ["profile_id = ?"]
+        params: list[Any] = [profile_id]
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        params.append(max(0, limit))
+        rows = self.connection.execute(
+            f"SELECT * FROM memory_items WHERE {' AND '.join(clauses)} "
+            "ORDER BY confidence * importance DESC, updated_at DESC LIMIT ?",
+            params,
+        ).fetchall()
         return [self._row_to_memory(row) for row in rows]
 
     def search_memory_items(

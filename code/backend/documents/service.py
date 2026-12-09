@@ -3,16 +3,28 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import shutil
 import tempfile
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 from backend.contracts import DownloadResult, DocumentChunk, DocumentSection, ParsedDocument
-from backend.evolution.models import PaperRecord, utc_now
+from backend.core import (
+    atomic_write_bytes,
+    atomic_write_text,
+    event_order,
+    has_column,
+    has_table,
+    json_dumps,
+    json_loads,
+    parse_utc_timestamp,
+    to_mapping,
+    utc_now,
+)
+from backend.db_schema import DOCUMENT_SCHEMA, ensure_schema
+from backend.evolution.models import PaperRecord
 from backend.evolution.store import SQLiteStore
 
 from .downloader import Downloader, _sha256_file, safe_filename
@@ -30,75 +42,6 @@ def _configured_parser(root: Path) -> PDFParser:
 
         return MinerUParser.from_environment(root=root)
     return DefaultPDFParser()
-
-
-DOCUMENT_SCHEMA = """
-CREATE TABLE IF NOT EXISTS paper_artifacts (
-    paper_id TEXT PRIMARY KEY,
-    source_url TEXT NOT NULL DEFAULT '',
-    pdf_path TEXT,
-    markdown_path TEXT,
-    text_path TEXT,
-    sha256 TEXT,
-    size_bytes INTEGER,
-    status TEXT NOT NULL,
-    parser TEXT,
-    downloaded_at TEXT,
-    processed_at TEXT,
-    retain_until TEXT,
-    error TEXT,
-    updated_at TEXT NOT NULL,
-    FOREIGN KEY (paper_id) REFERENCES papers(paper_id)
-);
-CREATE TABLE IF NOT EXISTS document_sections (
-    section_id TEXT PRIMARY KEY,
-    paper_id TEXT NOT NULL,
-    title TEXT NOT NULL,
-    level INTEGER NOT NULL,
-    content TEXT NOT NULL,
-    page_start INTEGER,
-    page_end INTEGER,
-    ordinal INTEGER NOT NULL,
-    FOREIGN KEY (paper_id) REFERENCES papers(paper_id)
-);
-CREATE TABLE IF NOT EXISTS document_chunks (
-    chunk_id TEXT PRIMARY KEY,
-    paper_id TEXT NOT NULL,
-    section_id TEXT,
-    content TEXT NOT NULL,
-    page_start INTEGER,
-    page_end INTEGER,
-    ordinal INTEGER NOT NULL,
-    metadata_json TEXT NOT NULL DEFAULT '{}',
-    FOREIGN KEY (paper_id) REFERENCES papers(paper_id),
-    FOREIGN KEY (section_id) REFERENCES document_sections(section_id)
-);
-CREATE TABLE IF NOT EXISTS document_resources (
-    resource_id TEXT PRIMARY KEY,
-    paper_id TEXT NOT NULL,
-    resource_type TEXT NOT NULL,
-    reference TEXT NOT NULL DEFAULT '',
-    alt_text TEXT NOT NULL DEFAULT '',
-    local_path TEXT,
-    section_id TEXT,
-    page_start INTEGER,
-    page_end INTEGER,
-    ordinal INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL DEFAULT 'missing',
-    metadata_json TEXT NOT NULL DEFAULT '{}',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    FOREIGN KEY (paper_id) REFERENCES papers(paper_id)
-);
-CREATE INDEX IF NOT EXISTS idx_paper_artifacts_status
-    ON paper_artifacts(status, retain_until);
-CREATE INDEX IF NOT EXISTS idx_document_sections_paper
-    ON document_sections(paper_id, ordinal);
-CREATE INDEX IF NOT EXISTS idx_document_chunks_paper
-    ON document_chunks(paper_id, ordinal);
-CREATE INDEX IF NOT EXISTS idx_document_resources_paper
-    ON document_resources(paper_id, resource_type, ordinal);
-"""
 
 
 class DocumentProcessingError(RuntimeError):
@@ -131,8 +74,7 @@ class DocumentService:
         self.parser = parser or _configured_parser(self.root)
         self.artifact_root = self.root / "data" / "processed" / "documents"
         self.artifact_root.mkdir(parents=True, exist_ok=True)
-        self.store.connection.executescript(DOCUMENT_SCHEMA)
-        self.store.connection.commit()
+        ensure_schema(self.store.connection, DOCUMENT_SCHEMA)
 
     def process(self, paper: PaperRecord, force: bool = False) -> ParsedDocument:
         """Download and parse one paper, reusing a complete artifact when possible."""
@@ -192,8 +134,8 @@ class DocumentService:
                 paper_id=paper.paper_id,
                 title=paper.title,
             )
-            self._write_text(markdown_path, parsed.markdown)
-            self._write_text(text_path, parsed.text)
+            atomic_write_text(markdown_path, parsed.markdown)
+            atomic_write_text(text_path, parsed.text)
             self._persist_parsed(
                 paper=paper,
                 source_url=source_url,
@@ -225,8 +167,10 @@ class DocumentService:
                 },
             )
         except Exception as exc:  # noqa: BLE001 - status must survive every pipeline failure
-            self._restore_existing_text(markdown_path, previous_markdown)
-            self._restore_existing_text(text_path, previous_text)
+            if previous_markdown is not None:
+                atomic_write_bytes(markdown_path, previous_markdown)
+            if previous_text is not None:
+                atomic_write_bytes(text_path, previous_text)
             self._upsert_artifact(
                 paper_id=paper.paper_id,
                 source_url=source_url,
@@ -292,7 +236,7 @@ class DocumentService:
 
     def cleanup_expired(self, now: str | None = None) -> dict[str, Any]:
         """Remove expired arXiv files and derived rows while keeping paper metadata."""
-        cutoff = _parse_time(now or utc_now())
+        cutoff = parse_utc_timestamp(now or utc_now(), strict=True)
         rows = self.store.connection.execute(
             """
             SELECT a.*, p.source
@@ -311,7 +255,7 @@ class DocumentService:
             "paper_ids": [],
         }
         for row in rows:
-            retain_until = _parse_time(row["retain_until"])
+            retain_until = parse_utc_timestamp(row["retain_until"], strict=True)
             if retain_until > cutoff:
                 result["not_expired"] += 1
                 continue
@@ -368,7 +312,7 @@ class DocumentService:
                 self.store.connection.execute(
                     "DELETE FROM document_sections WHERE paper_id = ?", (row["paper_id"],)
                 )
-                if self._has_table("document_embeddings"):
+                if has_table(self.store.connection, "document_embeddings"):
                     self.store.connection.execute(
                         "DELETE FROM document_embeddings WHERE chunk_id NOT IN "
                         "(SELECT chunk_id FROM document_chunks)",
@@ -433,7 +377,7 @@ class DocumentService:
             delete_resources = getattr(self.store, "delete_document_resources", None)
             if callable(delete_resources):
                 delete_resources(paper.paper_id, commit=False)
-            if self._has_table("document_embeddings"):
+            if has_table(self.store.connection, "document_embeddings"):
                 self.store.connection.execute(
                     "DELETE FROM document_embeddings WHERE chunk_id IN "
                     "(SELECT chunk_id FROM document_chunks WHERE paper_id = ?)",
@@ -480,7 +424,7 @@ class DocumentService:
                         chunk.page_start,
                         chunk.page_end,
                         chunk.ordinal,
-                        json.dumps(chunk.metadata, ensure_ascii=False, sort_keys=True),
+                        json_dumps(chunk.metadata),
                     )
                     for chunk in parsed.chunks
                 ],
@@ -492,44 +436,22 @@ class DocumentService:
                     markdown_path=markdown_path,
                 )
                 replace_resources(paper.paper_id, resources, commit=False)
-            self.store.connection.execute(
-                """
-                INSERT INTO paper_artifacts (
-                    paper_id, source_url, pdf_path, markdown_path, text_path, sha256,
-                    size_bytes, status, parser, downloaded_at, processed_at,
-                    retain_until, error, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(paper_id) DO UPDATE SET
-                    source_url=excluded.source_url,
-                    pdf_path=excluded.pdf_path,
-                    markdown_path=excluded.markdown_path,
-                    text_path=excluded.text_path,
-                    sha256=excluded.sha256,
-                    size_bytes=excluded.size_bytes,
-                    status=excluded.status,
-                    parser=excluded.parser,
-                    downloaded_at=excluded.downloaded_at,
-                    processed_at=excluded.processed_at,
-                    retain_until=excluded.retain_until,
-                    error=excluded.error,
-                    updated_at=excluded.updated_at
-                """,
-                (
-                    paper.paper_id,
-                    source_url,
-                    str(pdf_path),
-                    str(markdown_path),
-                    str(text_path),
-                    pdf_sha256,
-                    pdf_size,
-                    "processed",
-                    parsed.parser,
-                    downloaded_at,
-                    now,
-                    retain_until,
-                    None,
-                    now,
-                ),
+            self._upsert_artifact(
+                paper_id=paper.paper_id,
+                source_url=source_url,
+                pdf_path=pdf_path,
+                markdown_path=markdown_path,
+                text_path=text_path,
+                sha256=pdf_sha256,
+                size_bytes=pdf_size,
+                status="processed",
+                parser=parsed.parser,
+                downloaded_at=downloaded_at,
+                processed_at=now,
+                retain_until=retain_until,
+                error=None,
+                updated_at=now,
+                commit=False,
             )
 
     def _upsert_artifact(
@@ -548,8 +470,10 @@ class DocumentService:
         processed_at: str | None,
         retain_until: str | None,
         error: str | None,
+        updated_at: str | None = None,
+        commit: bool = True,
     ) -> None:
-        now = utc_now()
+        now = updated_at or utc_now()
         self.store.connection.execute(
             """
             INSERT INTO paper_artifacts (
@@ -589,7 +513,8 @@ class DocumentService:
                 now,
             ),
         )
-        self.store.connection.commit()
+        if commit:
+            self.store.connection.commit()
 
     def _artifact(self, paper_id: str) -> Any:
         return self.store.connection.execute(
@@ -633,7 +558,7 @@ class DocumentService:
                 page_start=item["page_start"],
                 page_end=item["page_end"],
                 ordinal=int(item["ordinal"]),
-                metadata=_loads_json(item["metadata_json"], {}),
+                metadata=json_loads(item["metadata_json"], {}),
             )
             for item in self.store.connection.execute(
                 "SELECT * FROM document_chunks WHERE paper_id = ? ORDER BY ordinal",
@@ -655,6 +580,17 @@ class DocumentService:
             metadata={"reused": True, "pdf_sha256": row["sha256"]},
         )
 
+    def _delegate_store_list(
+        self, method_name: str, paper_id: str, **kwargs: Any
+    ) -> list[dict[str, Any]]:
+        provider = getattr(self.store, method_name, None)
+        if not callable(provider):
+            return []
+        try:
+            return list(provider(paper_id, **kwargs))
+        except TypeError:
+            return list(provider(paper_id))
+
     def list_document_sections(
         self,
         paper_id: str,
@@ -663,23 +599,15 @@ class DocumentService:
         page: int | None = None,
         limit: int = 10_000,
     ) -> list[dict[str, Any]]:
-        provider = getattr(self.store, "list_document_sections", None)
-        if not callable(provider):
-            return []
-        try:
-            return list(
-                provider(
-                    paper_id,
-                    section_id=section_id,
-                    page=page,
-                    limit=limit,
-                )
-            )
-        except TypeError:
-            return list(provider(paper_id))
+        return self._delegate_store_list(
+            "list_document_sections",
+            paper_id,
+            section_id=section_id,
+            page=page,
+            limit=limit,
+        )
 
-    def get_document_sections(self, paper_id: str, **kwargs: Any) -> list[dict[str, Any]]:
-        return self.list_document_sections(paper_id, **kwargs)
+    get_document_sections = list_document_sections
 
     def list_document_resources(
         self,
@@ -689,23 +617,15 @@ class DocumentService:
         include_missing: bool = True,
         limit: int = 10_000,
     ) -> list[dict[str, Any]]:
-        provider = getattr(self.store, "list_document_resources", None)
-        if not callable(provider):
-            return []
-        try:
-            return list(
-                provider(
-                    paper_id,
-                    resource_type=resource_type,
-                    include_missing=include_missing,
-                    limit=limit,
-                )
-            )
-        except TypeError:
-            return list(provider(paper_id))
+        return self._delegate_store_list(
+            "list_document_resources",
+            paper_id,
+            resource_type=resource_type,
+            include_missing=include_missing,
+            limit=limit,
+        )
 
-    def get_document_resources(self, paper_id: str, **kwargs: Any) -> list[dict[str, Any]]:
-        return self.list_document_resources(paper_id, **kwargs)
+    get_document_resources = list_document_resources
 
     def _render_resources(self, raw: Any, *, markdown_path: Path) -> list[dict[str, Any]]:
         """Resolve parser references to local files without inventing assets."""
@@ -770,12 +690,12 @@ class DocumentService:
 
         scoped = []
         for event in events:
-            data = _mapping(event)
+            data = to_mapping(event, allow_none=True)
             if data is not None and str(data.get("paper_id", "")) == paper_id:
                 scoped.append(data)
-        if not scoped and self._has_table("feedback_events"):
+        if not scoped and has_table(self.store.connection, "feedback_events"):
             scoped = [
-                _mapping(row) or {}
+                to_mapping(row)
                 for row in self.store.connection.execute(
                     """
                     SELECT event_id, event_type, payload_json
@@ -786,16 +706,7 @@ class DocumentService:
                 ).fetchall()
             ]
 
-        ordered_events = list(enumerate(scoped))
-
-        def event_order(entry: tuple[int, dict[str, Any]]) -> tuple[int, int, int]:
-            index, event = entry
-            try:
-                return (0, int(event.get("event_id")), index)
-            except (TypeError, ValueError):
-                return (1, 0, index)
-
-        ordered_events.sort(key=event_order)
+        ordered_events = sorted(enumerate(scoped), key=event_order)
         marker_state: dict[str, bool] = {}
         protected_by_payload = False
         for _index, event in ordered_events:
@@ -807,7 +718,7 @@ class DocumentService:
                     marker_state[event_type] = True
             elif event_type in cancellation_targets:
                 marker_state[cancellation_targets[event_type]] = False
-            payload = _loads_json(event.get("payload", event.get("payload_json")), {})
+            payload = json_loads(event.get("payload", event.get("payload_json")), {})
             if _contains_protection_marker(payload):
                 protected_by_payload = True
 
@@ -818,7 +729,7 @@ class DocumentService:
             return True
 
         for table in ("papers", "paper_artifacts"):
-            if not self._has_column(table, "protected"):
+            if not has_column(self.store.connection, table, "protected"):
                 continue
             row = self.store.connection.execute(
                 f"SELECT protected FROM {table} WHERE paper_id = ? LIMIT 1",
@@ -827,20 +738,6 @@ class DocumentService:
             if row is not None and _is_truthy(row["protected"] if hasattr(row, "keys") else row[0]):
                 return True
         return False
-
-    def _has_table(self, table: str) -> bool:
-        return self.store.connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-            (table,),
-        ).fetchone() is not None
-
-    def _has_column(self, table: str, column: str) -> bool:
-        if not self._has_table(table):
-            return False
-        return any(
-            row[1] == column
-            for row in self.store.connection.execute(f"PRAGMA table_info({table})").fetchall()
-        )
 
     def _remove_artifact_file(self, path: Path) -> None:
         resolved = path.resolve()
@@ -881,63 +778,11 @@ class DocumentService:
             pass
 
     @staticmethod
-    def _write_text(path: Path, content: str) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                prefix=f".{path.name}.",
-                suffix=".part",
-                dir=path.parent,
-                delete=False,
-            ) as stream:
-                temporary = Path(stream.name)
-                stream.write(content)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, path)
-            temporary = None
-        finally:
-            if temporary is not None:
-                try:
-                    temporary.unlink()
-                except FileNotFoundError:
-                    pass
-
-    @staticmethod
     def _read_file_bytes(path: Path) -> bytes | None:
         try:
             return path.read_bytes() if path.is_file() else None
         except OSError:
             return None
-
-    @staticmethod
-    def _restore_existing_text(path: Path, content: bytes | None) -> None:
-        if content is None:
-            return
-        temporary: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="wb",
-                prefix=f".{path.name}.",
-                suffix=".part",
-                dir=path.parent,
-                delete=False,
-            ) as stream:
-                temporary = Path(stream.name)
-                stream.write(content)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, path)
-            temporary = None
-        finally:
-            if temporary is not None:
-                try:
-                    temporary.unlink()
-                except FileNotFoundError:
-                    pass
 
 
 def _copy_local_pdf(source: Path, destination: Path, paper_id: str) -> DownloadResult:
@@ -981,39 +826,7 @@ def _copy_local_pdf(source: Path, destination: Path, paper_id: str) -> DownloadR
 
 
 def _plus_days(value: str, days: int | float) -> str:
-    return (_parse_time(value) + timedelta(days=days)).isoformat()
-
-
-def _parse_time(value: str) -> datetime:
-    normalized = value.strip()
-    if normalized.endswith("Z"):
-        normalized = normalized[:-1] + "+00:00"
-    parsed = datetime.fromisoformat(normalized)
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
-
-
-def _loads_json(value: str | None, default: Any) -> Any:
-    if value is None:
-        return default
-    if not isinstance(value, str):
-        return value
-    try:
-        return json.loads(value)
-    except (TypeError, json.JSONDecodeError):
-        return default
-
-
-def _mapping(value: Any) -> dict[str, Any] | None:
-    if isinstance(value, dict):
-        return value
-    if hasattr(value, "keys"):
-        try:
-            return {key: value[key] for key in value.keys()}
-        except (KeyError, TypeError):
-            return None
-    return None
+    return (parse_utc_timestamp(value, strict=True) + timedelta(days=days)).isoformat()
 
 
 def _is_truthy(value: Any) -> bool:

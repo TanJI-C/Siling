@@ -48,6 +48,13 @@ class ParseError(RuntimeError):
     pass
 
 
+def validate_chunk_config(chunk_size: int, chunk_overlap: int) -> None:
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+    if chunk_overlap < 0 or chunk_overlap >= chunk_size:
+        raise ValueError("chunk_overlap must be non-negative and smaller than chunk_size")
+
+
 @dataclass(frozen=True)
 class ParserConfig:
     chunk_size: int = 1800
@@ -56,10 +63,7 @@ class ParserConfig:
     pdftotext_command: str = "pdftotext"
 
     def __post_init__(self) -> None:
-        if self.chunk_size <= 0:
-            raise ValueError("chunk_size must be positive")
-        if self.chunk_overlap < 0 or self.chunk_overlap >= self.chunk_size:
-            raise ValueError("chunk_overlap must be non-negative and smaller than chunk_size")
+        validate_chunk_config(self.chunk_size, self.chunk_overlap)
         if self.command_timeout <= 0:
             raise ValueError("command_timeout must be positive")
 
@@ -191,14 +195,69 @@ class DefaultPDFParser:
         )
 
 
-def _normalise_text(value: str) -> str:
+def normalise_text(value: str, *, strip_lines: bool = False) -> str:
     value = value.replace("\u00a0", " ").replace("\r\n", "\n").replace("\r", "\n")
-    lines = [re.sub(r"[ \t]+", " ", line).rstrip() for line in value.split("\n")]
+    lines = [
+        re.sub(r"[ \t]+", " ", line).strip() if strip_lines else re.sub(r"[ \t]+", " ", line).rstrip()
+        for line in value.split("\n")
+    ]
     while lines and not lines[0].strip():
         lines.pop(0)
     while lines and not lines[-1].strip():
         lines.pop()
     return "\n".join(lines)
+
+
+_normalise_text = normalise_text
+
+
+def make_document_section(
+    paper_id: str,
+    *,
+    title: str,
+    level: int,
+    content: str,
+    ordinal: int,
+    page_start: int | None = None,
+    page_end: int | None = None,
+) -> DocumentSection:
+    return DocumentSection(
+        section_id=f"{paper_id}:section:{ordinal}",
+        paper_id=paper_id,
+        title=title.strip() or "Untitled",
+        level=level,
+        content=content,
+        page_start=page_start,
+        page_end=page_end,
+        ordinal=ordinal,
+    )
+
+
+def make_document_chunk(
+    paper_id: str,
+    *,
+    section_id: str,
+    section_ordinal: int,
+    content: str,
+    ordinal: int,
+    page_start: int | None = None,
+    page_end: int | None = None,
+    source: str = "pdf",
+) -> DocumentChunk:
+    return DocumentChunk(
+        chunk_id=f"{paper_id}:chunk:{ordinal}",
+        paper_id=paper_id,
+        section_id=section_id,
+        content=content,
+        page_start=page_start,
+        page_end=page_end,
+        ordinal=ordinal,
+        metadata={
+            "source": source,
+            "section_ordinal": section_ordinal,
+            "char_count": len(content),
+        },
+    )
 
 
 def _make_sections(
@@ -228,22 +287,20 @@ def _make_sections(
 
     sections: list[DocumentSection] = []
     retained_drafts: list[_SectionDraft] = []
-    for ordinal, draft in enumerate(drafts):
+    for draft in drafts:
         content = _lines_to_text(draft.lines)
         if not content:
             continue
         pages_in_section = [item.page for item in draft.lines if item.text]
-        section_id = f"{paper_id}:section:{len(sections)}"
         sections.append(
-            DocumentSection(
-                section_id=section_id,
-                paper_id=paper_id,
+            make_document_section(
+                paper_id,
                 title=draft.title,
                 level=draft.level,
                 content=content,
+                ordinal=len(sections),
                 page_start=min(pages_in_section) if pages_in_section else None,
                 page_end=max(pages_in_section) if pages_in_section else None,
-                ordinal=len(sections),
             )
         )
         retained_drafts.append(draft)
@@ -403,21 +460,15 @@ def _chunk_from_units(
     units: list[tuple[str, int, int]],
     section_ordinal: int,
 ) -> DocumentChunk:
-    content = _unit_text(units).strip()
-    ordinal = len(all_chunks)
-    return DocumentChunk(
-        chunk_id=f"{paper_id}:chunk:{ordinal}",
-        paper_id=paper_id,
+    return make_document_chunk(
+        paper_id,
         section_id=section_id,
-        content=content,
+        section_ordinal=section_ordinal,
+        content=_unit_text(units).strip(),
+        ordinal=len(all_chunks),
         page_start=min(unit[1] for unit in units),
         page_end=max(unit[2] for unit in units),
-        ordinal=ordinal,
-        metadata={
-            "source": "pdf",
-            "section_ordinal": section_ordinal,
-            "char_count": len(content),
-        },
+        source="pdf",
     )
 
 
@@ -435,6 +486,24 @@ def _make_markdown(title: str, sections: list[DocumentSection]) -> str:
     return "\n".join(output).rstrip() + "\n"
 
 
+MARKDOWN_IMAGE_PATTERN = re.compile(
+    r"!\[([^\]]*)\]\(\s*([^\s)]+)(?:\s+[^)]*)?\s*\)",
+    re.IGNORECASE,
+)
+HTML_IMAGE_PATTERN = re.compile(
+    r"<img\b[^>]*?\bsrc\s*=\s*(?:(['\"])(.*?)\1|([^\s>]+))[^>]*>",
+    re.IGNORECASE,
+)
+HTML_ALT_PATTERN = re.compile(
+    r"\balt\s*=\s*(?:(['\"])(.*?)\1|([^\s>]+))",
+    re.IGNORECASE,
+)
+HTML_TABLE_PATTERN = re.compile(
+    r"<table\b[^>]*>.*?</table>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
 def extract_render_resources(
     markdown: str,
     sections: list[DocumentSection] | tuple[DocumentSection, ...] = (),
@@ -445,48 +514,54 @@ def extract_render_resources(
     assets. A missing resource list is therefore explicit and remains useful to
     a renderer without pretending that a PDF figure was successfully extracted.
     """
+    def make_image(reference: str, alt_text: str, ordinal: int, source: str, offset: int) -> dict[str, Any]:
+        return {
+            "resource_type": "image",
+            "reference": reference,
+            "alt_text": alt_text,
+            "ordinal": ordinal,
+            "status": "external" if is_external_reference(reference) else "missing",
+            "metadata": {"source": source},
+            **_section_location(markdown, offset, sections),
+        }
+
+    def make_table(content: str, ordinal: int, source: str, offset: int) -> dict[str, Any]:
+        return {
+            "resource_type": "table",
+            "reference": f"markdown-table:{ordinal}",
+            "alt_text": "",
+            "ordinal": ordinal,
+            "status": "available",
+            "metadata": {"source": source, "content": content},
+            **_section_location(markdown, offset, sections),
+        }
+
     images: list[dict[str, Any]] = []
-    image_pattern = re.compile(
-        r"!\[([^\]]*)\]\(\s*([^\s)]+)(?:\s+[^)]*)?\s*\)", re.IGNORECASE
-    )
-    for ordinal, match in enumerate(image_pattern.finditer(markdown)):
-        reference = match.group(2).strip()
+    for ordinal, match in enumerate(MARKDOWN_IMAGE_PATTERN.finditer(markdown)):
         images.append(
-            {
-                "resource_type": "image",
-                "reference": reference,
-                "alt_text": match.group(1).strip(),
-                "ordinal": ordinal,
-                "status": "external" if _is_external_reference(reference) else "missing",
-                "metadata": {"source": "markdown_reference"},
-                **_section_location(markdown, match.start(), sections),
-            }
+            make_image(
+                match.group(2).strip(),
+                match.group(1).strip(),
+                ordinal,
+                "markdown_reference",
+                match.start(),
+            )
         )
 
-    html_image_pattern = re.compile(
-        r"<img\b[^>]*?\bsrc\s*=\s*(?:(['\"])(.*?)\1|([^\s>]+))[^>]*>",
-        re.IGNORECASE,
-    )
-    for ordinal, match in enumerate(html_image_pattern.finditer(markdown), start=len(images)):
+    for ordinal, match in enumerate(HTML_IMAGE_PATTERN.finditer(markdown), start=len(images)):
         reference = (match.group(2) or match.group(3) or "").strip()
         if not reference:
             continue
-        alt_match = re.search(
-            r"\balt\s*=\s*(?:(['\"])(.*?)\1|([^\s>]+))",
-            match.group(0),
-            re.IGNORECASE,
-        )
+        alt_match = HTML_ALT_PATTERN.search(match.group(0))
         alt_text = (alt_match.group(2) or alt_match.group(3) or "") if alt_match else ""
         images.append(
-            {
-                "resource_type": "image",
-                "reference": reference,
-                "alt_text": alt_text.strip(),
-                "ordinal": ordinal,
-                "status": "external" if _is_external_reference(reference) else "missing",
-                "metadata": {"source": "html_image_reference"},
-                **_section_location(markdown, match.start(), sections),
-            }
+            make_image(
+                reference,
+                alt_text.strip(),
+                ordinal,
+                "html_image_reference",
+                match.start(),
+            )
         )
 
     tables: list[dict[str, Any]] = []
@@ -508,36 +583,26 @@ def extract_render_resources(
         end = line_number + 2
         while end < len(lines) and "|" in lines[end].strip() and lines[end].strip():
             end += 1
-        content = "".join(lines[start:end]).strip()
         tables.append(
-            {
-                "resource_type": "table",
-                "reference": f"markdown-table:{index}",
-                "alt_text": "",
-                "ordinal": index,
-                "status": "available",
-                "metadata": {"source": "markdown_table", "content": content},
-                **_section_location(markdown, line_offsets[start], sections),
-            }
+            make_table(
+                "".join(lines[start:end]).strip(),
+                index,
+                "markdown_table",
+                line_offsets[start],
+            )
         )
         index += 1
         line_number = end
 
-    html_tables = re.compile(r"<table\b[^>]*>.*?</table>", re.IGNORECASE | re.DOTALL)
-    for table_index, match in enumerate(html_tables.finditer(markdown), start=index):
-        content = match.group(0).strip()
+    for table_index, match in enumerate(HTML_TABLE_PATTERN.finditer(markdown), start=index):
         tables.append(
-            {
-                "resource_type": "table",
-                "reference": f"markdown-table:{table_index}",
-                "alt_text": "",
-                "ordinal": table_index,
-                "status": "available",
-                "metadata": {"source": "html_table", "content": content},
-                **_section_location(markdown, match.start(), sections),
-            }
+            make_table(
+                match.group(0).strip(),
+                table_index,
+                "html_table",
+                match.start(),
+            )
         )
-        index = table_index + 1
 
     resources = [*images, *tables]
     return {
@@ -549,9 +614,12 @@ def extract_render_resources(
     }
 
 
-def _is_external_reference(reference: str) -> bool:
+def is_external_reference(reference: str) -> bool:
     lowered = reference.lower()
     return lowered.startswith(("http://", "https://", "data:", "//"))
+
+
+_is_external_reference = is_external_reference
 
 
 def _is_table_separator(line: str) -> bool:

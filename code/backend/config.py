@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import math
 import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from backend.core import env_bool, env_float, env_int
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -17,19 +18,14 @@ DEFAULT_MINERU_TIMEOUT = 120.0
 DEFAULT_MINERU_API_URL = "https://mineru.net"
 
 
-def load_local_env(path: str | Path | None = None) -> Path | None:
-    """Load simple KEY=VALUE settings from the project-local .env file.
-
-    Existing process environment values win, so deployment-specific settings
-    can still be supplied by the shell or process manager.
-    """
-    env_path = Path(path) if path is not None else ROOT / ".env"
+def _read_env_entries(env_path: Path) -> dict[str, str] | None:
     if not env_path.is_file():
         return None
     try:
         lines = env_path.read_text(encoding="utf-8").splitlines()
     except OSError:
         return None
+    values: dict[str, str] = {}
     for raw_line in lines:
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -45,6 +41,26 @@ def load_local_env(path: str | Path | None = None) -> Path | None:
             value = value[1:-1]
         elif " #" in value:
             value = value.split(" #", 1)[0].rstrip()
+        values[key] = value
+    return values
+
+
+def parse_env_file(path: str | Path) -> dict[str, str]:
+    """Parse simple KEY=VALUE entries from an env file without mutating os.environ."""
+    return _read_env_entries(Path(path)) or {}
+
+
+def load_local_env(path: str | Path | None = None) -> Path | None:
+    """Load simple KEY=VALUE settings from the project-local .env file.
+
+    Existing process environment values win, so deployment-specific settings
+    can still be supplied by the shell or process manager.
+    """
+    env_path = Path(path) if path is not None else ROOT / ".env"
+    entries = _read_env_entries(env_path)
+    if entries is None:
+        return None
+    for key, value in entries.items():
         os.environ.setdefault(key, value)
     return env_path
 
@@ -52,18 +68,11 @@ def load_local_env(path: str | Path | None = None) -> Path | None:
 load_local_env()
 
 
-def _bool(name: str, default: bool) -> bool:
-    value = os.getenv(name)
-    if value is None:
-        return default
-    return value.strip().lower() not in {"0", "false", "no", "off"}
+_bool = env_bool
 
 
 def _int(name: str, default: int, minimum: int = 0, maximum: int = 1_000_000) -> int:
-    try:
-        return max(minimum, min(maximum, int(os.getenv(name, str(default)))))
-    except ValueError:
-        return default
+    return env_int(name, default, minimum, maximum)
 
 
 def _float(
@@ -72,13 +81,7 @@ def _float(
     minimum: float = 0.0,
     maximum: float = 1_000_000.0,
 ) -> float:
-    try:
-        value = float(os.getenv(name, str(default)))
-    except (TypeError, ValueError):
-        return default
-    if not math.isfinite(value):
-        return default
-    return max(minimum, min(maximum, value))
+    return env_float(name, default, minimum, maximum)
 
 
 def _optional_text(name: str) -> str | None:

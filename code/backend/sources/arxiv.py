@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable
 
+from backend.core import env_bool, env_float, env_int
 from backend.evolution.models import PaperRecord
 
 from .base import PaperSource, SourceCursor
@@ -29,22 +30,6 @@ def canonical_arxiv_id(value: str) -> str:
     """Normalize an arXiv URL or versioned ID to one stable paper identity."""
     value = value.strip().rstrip("/").rsplit("/", 1)[-1]
     return re.sub(r"v\d+$", "", value)
-
-
-def _env_float(name: str, default: float, lower: float, upper: float) -> float:
-    try:
-        value = float(os.getenv(name, str(default)))
-    except ValueError:
-        return default
-    return max(lower, min(upper, value))
-
-
-def _env_int(name: str, default: int, lower: int, upper: int) -> int:
-    try:
-        value = int(os.getenv(name, str(default)))
-    except ValueError:
-        return default
-    return max(lower, min(upper, value))
 
 
 def _clean_text(value: str | None) -> str:
@@ -175,11 +160,11 @@ class ArxivConfig:
             categories=categories,
             endpoint=os.getenv("SILING_ARXIV_API_URL", cls.endpoint),
             lookback_days=lookback_days,
-            page_size=_env_int("SILING_ARXIV_PAGE_SIZE", 100, 1, 2000),
-            max_pages=_env_int("SILING_ARXIV_MAX_PAGES", 20, 1, 1000),
-            timeout_seconds=_env_float("SILING_ARXIV_TIMEOUT", 30.0, 1.0, 600.0),
-            max_retries=_env_int("SILING_ARXIV_MAX_RETRIES", 3, 0, 10),
-            request_delay_seconds=_env_float("SILING_ARXIV_REQUEST_DELAY", 3.0, 0.0, 60.0),
+            page_size=env_int("SILING_ARXIV_PAGE_SIZE", 100, 1, 2000),
+            max_pages=env_int("SILING_ARXIV_MAX_PAGES", 20, 1, 1000),
+            timeout_seconds=env_float("SILING_ARXIV_TIMEOUT", 30.0, 1.0, 600.0),
+            max_retries=env_int("SILING_ARXIV_MAX_RETRIES", 3, 0, 10),
+            request_delay_seconds=env_float("SILING_ARXIV_REQUEST_DELAY", 3.0, 0.0, 60.0),
             user_agent=os.getenv(
                 "SILING_ARXIV_USER_AGENT",
                 "siling/1.0 (arXiv source)",
@@ -293,8 +278,7 @@ class ArxivSource:
 
 def configured_sources() -> tuple[PaperSource, ...]:
     """Return the default source set for the background worker."""
-    enabled = os.getenv("SILING_ARXIV_ENABLED", "true").lower()
-    if enabled in {"0", "false", "no", "off"}:
+    if not env_bool("SILING_ARXIV_ENABLED", True):
         return ()
     return (ArxivSource.from_environment(),)
 

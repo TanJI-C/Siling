@@ -3,26 +3,23 @@ from __future__ import annotations
 
 import json
 import hashlib
-import os
-import tempfile
 import uuid
 from datetime import date, timedelta
 from pathlib import Path
 
 from backend.config import LibraryConfig
-from backend.evolution.models import utc_now
+from backend.core import atomic_write_json, utc_now
 from backend.evolution.store import SQLiteStore
 
 
 def _write_json(path: Path, value: dict) -> Path:
-    path = path.expanduser().resolve()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as stream:
-        temporary = Path(stream.name)
-        json.dump(value, stream, ensure_ascii=False, indent=2, default=str)
-        stream.write("\n")
-    os.replace(temporary, path)
-    return path
+    return atomic_write_json(
+        path.expanduser().resolve(),
+        value,
+        indent=2,
+        sort_keys=False,
+        default=str,
+    )
 
 
 def save_preparation(data_dir: Path, preparation: dict) -> Path:

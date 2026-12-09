@@ -15,22 +15,22 @@ import plistlib
 import shutil
 import stat
 import subprocess
+import sys
 import time
 import uuid
+
+CODE_DIR = Path(__file__).resolve().parents[1]
+if str(CODE_DIR) not in sys.path:
+    sys.path.insert(0, str(CODE_DIR))
+
+from backend.core import atomic_write_json
 
 ROOT = Path(__file__).resolve().parents[2]
 SCOPES = ("data/tmp", "data/output/codex")
 
 
 def save_json(path: Path, value: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".writing")
-    with temporary.open("w", encoding="utf-8") as handle:
-        json.dump(value, handle, ensure_ascii=False, indent=2)
-        handle.write("\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    temporary.replace(path)
+    atomic_write_json(path, value, indent=2, sort_keys=False, suffix=".writing")
 
 
 def digest(path: Path) -> str:

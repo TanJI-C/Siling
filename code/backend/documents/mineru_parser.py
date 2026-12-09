@@ -32,13 +32,61 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
+from backend.config import parse_env_file
 from backend.contracts import DocumentChunk, DocumentSection
+from backend.core import unique_strings
 
-from .parser import ParseError, ParsedContent, extract_render_resources
+from .parser import (
+    HTML_ALT_PATTERN,
+    HTML_IMAGE_PATTERN,
+    HTML_TABLE_PATTERN,
+    ParseError,
+    ParsedContent,
+    extract_render_resources,
+    is_external_reference,
+    make_document_chunk,
+    make_document_section,
+    normalise_text,
+    validate_chunk_config,
+)
 
 
 JsonLike = Mapping[str, Any] | Sequence[Any]
 Opener = Callable[..., Any]
+
+_STRING_ENV_FIELDS: dict[str, tuple[str, ...]] = {
+    "base_url": ("SILING_MINERU_BASE_URL", "MINERU_BASE_URL", "MINERU_API_URL"),
+    "api_variant": ("SILING_MINERU_API_VARIANT", "MINERU_API_VARIANT"),
+    "token": ("SILING_MINERU_TOKEN", "MINERU_TOKEN", "MINERU_API_TOKEN"),
+    "api_key": ("SILING_MINERU_API_KEY", "MINERU_API_KEY"),
+    "mode": ("SILING_MINERU_MODE", "MINERU_MODE"),
+    "sync_endpoint": ("SILING_MINERU_SYNC_ENDPOINT", "MINERU_SYNC_ENDPOINT"),
+    "task_endpoint": ("SILING_MINERU_TASK_ENDPOINT", "MINERU_TASK_ENDPOINT"),
+    "status_endpoint": ("SILING_MINERU_STATUS_ENDPOINT", "MINERU_STATUS_ENDPOINT"),
+    "result_endpoint": ("SILING_MINERU_RESULT_ENDPOINT", "MINERU_RESULT_ENDPOINT"),
+    "file_field": ("SILING_MINERU_FILE_FIELD", "MINERU_FILE_FIELD"),
+    "cloud_batch_endpoint": ("SILING_MINERU_CLOUD_BATCH_ENDPOINT", "MINERU_CLOUD_BATCH_ENDPOINT"),
+    "cloud_result_endpoint": ("SILING_MINERU_CLOUD_RESULT_ENDPOINT", "MINERU_CLOUD_RESULT_ENDPOINT"),
+    "cloud_model_version": ("SILING_MINERU_CLOUD_MODEL_VERSION", "MINERU_CLOUD_MODEL_VERSION"),
+    "backend": ("SILING_MINERU_BACKEND", "MINERU_BACKEND"),
+    "parse_method": ("SILING_MINERU_PARSE_METHOD", "MINERU_PARSE_METHOD"),
+    "language": ("SILING_MINERU_LANGUAGE", "MINERU_LANGUAGE"),
+}
+_NUMERIC_ENV_FIELDS: dict[str, tuple[type[float] | type[int], tuple[str, ...]]] = {
+    "timeout": (float, ("SILING_MINERU_TIMEOUT", "MINERU_TIMEOUT")),
+    "poll_interval": (float, ("SILING_MINERU_POLL_INTERVAL", "MINERU_POLL_INTERVAL")),
+    "max_wait": (float, ("SILING_MINERU_MAX_WAIT", "MINERU_MAX_WAIT")),
+    "chunk_size": (int, ("SILING_MINERU_CHUNK_SIZE", "MINERU_CHUNK_SIZE")),
+    "chunk_overlap": (int, ("SILING_MINERU_CHUNK_OVERLAP", "MINERU_CHUNK_OVERLAP")),
+}
+_BOOL_ENV_FIELDS: dict[str, tuple[str, ...]] = {
+    "formula_enable": ("SILING_MINERU_FORMULA_ENABLE", "MINERU_FORMULA_ENABLE"),
+    "table_enable": ("SILING_MINERU_TABLE_ENABLE", "MINERU_TABLE_ENABLE"),
+    "cloud_is_ocr": ("SILING_MINERU_CLOUD_IS_OCR", "MINERU_CLOUD_IS_OCR"),
+}
+_IMAGE_EXTENSIONS = {
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp", ".tif", ".tiff",
+}
 
 
 @dataclass(frozen=True)
@@ -100,10 +148,7 @@ class MinerUConfig:
             raise ValueError("poll_interval must be non-negative")
         if self.max_wait <= 0:
             raise ValueError("max_wait must be positive")
-        if self.chunk_size <= 0:
-            raise ValueError("chunk_size must be positive")
-        if self.chunk_overlap < 0 or self.chunk_overlap >= self.chunk_size:
-            raise ValueError("chunk_overlap must be non-negative and smaller than chunk_size")
+        validate_chunk_config(self.chunk_size, self.chunk_overlap)
         if not self.file_field.strip():
             raise ValueError("file_field must not be empty")
 
@@ -119,93 +164,32 @@ class MinerUConfig:
         env_values = dict(environ if environ is not None else os.environ)
         env_file = _environment_file(root)
         if env_file is not None:
-            for key, value in _read_env_file(env_file).items():
+            for key, value in parse_env_file(env_file).items():
                 env_values.setdefault(key, value)
         env: Mapping[str, str] = env_values
         values: dict[str, Any] = {}
-        values["base_url"] = _first_env(
-            env,
-            "SILING_MINERU_BASE_URL",
-            "MINERU_BASE_URL",
-            "MINERU_API_URL",
-        )
-        values["api_variant"] = _first_env(
-            env, "SILING_MINERU_API_VARIANT", "MINERU_API_VARIANT"
-        )
-        values["token"] = _first_env(
-            env,
-            "SILING_MINERU_TOKEN",
-            "MINERU_TOKEN",
-            "MINERU_API_TOKEN",
-        )
-        values["api_key"] = _first_env(
-            env,
-            "SILING_MINERU_API_KEY",
-            "MINERU_API_KEY",
-        )
-        if values.get("token") is None and values.get("api_key"):
+        for name, env_names in _STRING_ENV_FIELDS.items():
+            raw = _first_env(env, *env_names)
+            if raw is not None:
+                values[name] = raw
+
+        if "token" not in values and values.get("api_key"):
             # The project historically documented API_KEY as the secret alias;
             # treat it as a bearer token for the hosted MinerU API as well.
-            values["token"] = values["api_key"]
-            values["api_key"] = None
-        values["mode"] = _first_env(env, "SILING_MINERU_MODE", "MINERU_MODE")
-        values["sync_endpoint"] = _first_env(
-            env, "SILING_MINERU_SYNC_ENDPOINT", "MINERU_SYNC_ENDPOINT"
-        )
-        values["task_endpoint"] = _first_env(
-            env, "SILING_MINERU_TASK_ENDPOINT", "MINERU_TASK_ENDPOINT"
-        )
-        values["status_endpoint"] = _first_env(
-            env, "SILING_MINERU_STATUS_ENDPOINT", "MINERU_STATUS_ENDPOINT"
-        )
-        values["result_endpoint"] = _first_env(
-            env, "SILING_MINERU_RESULT_ENDPOINT", "MINERU_RESULT_ENDPOINT"
-        )
-        values["file_field"] = _first_env(env, "SILING_MINERU_FILE_FIELD", "MINERU_FILE_FIELD")
-        values["cloud_batch_endpoint"] = _first_env(
-            env, "SILING_MINERU_CLOUD_BATCH_ENDPOINT", "MINERU_CLOUD_BATCH_ENDPOINT"
-        )
-        values["cloud_result_endpoint"] = _first_env(
-            env, "SILING_MINERU_CLOUD_RESULT_ENDPOINT", "MINERU_CLOUD_RESULT_ENDPOINT"
-        )
-        values["cloud_model_version"] = _first_env(
-            env, "SILING_MINERU_CLOUD_MODEL_VERSION", "MINERU_CLOUD_MODEL_VERSION"
-        )
-        values["backend"] = _first_env(env, "SILING_MINERU_BACKEND", "MINERU_BACKEND")
-        values["parse_method"] = _first_env(
-            env, "SILING_MINERU_PARSE_METHOD", "MINERU_PARSE_METHOD"
-        )
-        values["language"] = _first_env(env, "SILING_MINERU_LANGUAGE", "MINERU_LANGUAGE")
-
-        if values.get("base_url") is None and values.get("token"):
+            values["token"] = values.pop("api_key")
+        if "base_url" not in values and values.get("token"):
             values["base_url"] = "https://mineru.net"
-        for name in ("base_url", "api_variant", "token", "api_key", "mode", "sync_endpoint",
-                     "task_endpoint", "status_endpoint", "result_endpoint", "file_field",
-                     "cloud_batch_endpoint", "cloud_result_endpoint", "cloud_model_version",
-                     "backend", "parse_method", "language"):
-            if values[name] is None:
-                values.pop(name)
 
-        for name, env_names in {
-            "timeout": ("SILING_MINERU_TIMEOUT", "MINERU_TIMEOUT"),
-            "poll_interval": ("SILING_MINERU_POLL_INTERVAL", "MINERU_POLL_INTERVAL"),
-            "max_wait": ("SILING_MINERU_MAX_WAIT", "MINERU_MAX_WAIT"),
-            "chunk_size": ("SILING_MINERU_CHUNK_SIZE", "MINERU_CHUNK_SIZE"),
-            "chunk_overlap": ("SILING_MINERU_CHUNK_OVERLAP", "MINERU_CHUNK_OVERLAP"),
-        }.items():
+        for name, (caster, env_names) in _NUMERIC_ENV_FIELDS.items():
             raw = _first_env(env, *env_names)
             if raw is None:
                 continue
             try:
-                values[name] = float(raw) if name in {"timeout", "poll_interval", "max_wait"} else int(raw)
+                values[name] = caster(raw)
             except ValueError as exc:
                 raise ValueError(f"invalid {name} environment value") from exc
 
-        for name, env_names in {
-            "formula_enable": ("SILING_MINERU_FORMULA_ENABLE", "MINERU_FORMULA_ENABLE"),
-            "table_enable": ("SILING_MINERU_TABLE_ENABLE", "MINERU_TABLE_ENABLE"),
-            "cloud_is_ocr": ("SILING_MINERU_CLOUD_IS_OCR", "MINERU_CLOUD_IS_OCR"),
-        }.items():
+        for name, env_names in _BOOL_ENV_FIELDS.items():
             raw = _first_env(env, *env_names)
             if raw is not None:
                 values[name] = _parse_bool(raw)
@@ -350,13 +334,11 @@ class MinerUParser:
         document = _select_document_payload(response.payload, path.name)
         task_id = _extract_task_id(response.payload)
         if _has_document_content(document):
-            return convert_mineru_result(
+            return self._convert(
                 document,
                 pdf_path=path,
                 paper_id=paper_id,
                 title=title,
-                config=self.config,
-                result_name=path.name,
                 execution_mode=submit_mode,
                 task_id=task_id,
             )
@@ -364,16 +346,52 @@ class MinerUParser:
             raise MinerUError("MinerU response contained neither a document nor a task ID")
 
         result_payload = self._wait_for_task(task_id, path.name)
-        return convert_mineru_result(
+        return self._convert(
             result_payload,
             pdf_path=path,
             paper_id=paper_id,
             title=title,
-            config=self.config,
-            result_name=path.name,
             execution_mode="async",
             task_id=task_id,
         )
+
+    def _convert(
+        self,
+        payload: JsonLike,
+        *,
+        pdf_path: Path,
+        paper_id: str,
+        title: str,
+        execution_mode: str,
+        task_id: str | None,
+    ) -> ParsedContent:
+        return convert_mineru_result(
+            payload,
+            pdf_path=pdf_path,
+            paper_id=paper_id,
+            title=title,
+            config=self.config,
+            result_name=pdf_path.name,
+            execution_mode=execution_mode,
+            task_id=task_id,
+        )
+
+    def _poll_until(
+        self,
+        label: str,
+        step: Callable[[], tuple[bool, Any]],
+    ) -> Any:
+        deadline = self._clock() + self.config.max_wait
+        while True:
+            done, result = step()
+            if done:
+                return result
+            if self._clock() >= deadline:
+                raise MinerUError(
+                    f"{label} did not complete within {self.config.max_wait:g}s"
+                )
+            if self.config.poll_interval:
+                self._sleep(self.config.poll_interval)
 
     def _uses_cloud_v4(self) -> bool:
         if self.config.api_variant == "cloud_v4":
@@ -417,21 +435,20 @@ class MinerUParser:
             include_auth=False,
         )
         result_payload = self._wait_for_cloud_result(batch_id, pdf_path.name)
-        return convert_mineru_result(
+        return self._convert(
             result_payload,
             pdf_path=pdf_path,
             paper_id=paper_id,
             title=title,
-            config=self.config,
-            result_name=pdf_path.name,
             execution_mode="cloud-v4",
             task_id=batch_id,
         )
 
     def _wait_for_cloud_result(self, batch_id: str, filename: str) -> Any:
-        deadline = self._clock() + self.config.max_wait
-        while True:
-            endpoint = _format_batch_endpoint(self.config.cloud_result_endpoint, batch_id)
+        label = f"MinerU v4 task {batch_id}"
+
+        def step() -> tuple[bool, Any]:
+            endpoint = _format_endpoint(self.config.cloud_result_endpoint, "batch_id", quote(batch_id, safe=""))
             response = self._request("GET", endpoint)
             _raise_for_api_code(response.payload, secrets=self._secrets())
             entry = _cloud_file_result(response.payload, filename)
@@ -440,23 +457,20 @@ class MinerUParser:
             state = _status_value(entry or response.payload)
             if state in _FAILED_STATES:
                 raise MinerUError(
-                    f"MinerU v4 task {batch_id} failed: "
+                    f"{label} failed: "
                     f"{_redact_sensitive_text(_error_text(entry), secrets=self._secrets())}"
                 )
             if state in _SUCCESS_STATES:
                 document = _select_document_payload(entry or response.payload, filename)
                 if _has_document_content(document):
-                    return document
+                    return True, document
                 result_url = _cloud_result_url(entry or response.payload)
                 if result_url:
-                    return self._request("GET", result_url, include_auth=False).payload
-                raise MinerUError(f"MinerU v4 task {batch_id} completed without a result URL")
-            if self._clock() >= deadline:
-                raise MinerUError(
-                    f"MinerU v4 task {batch_id} did not complete within {self.config.max_wait:g}s"
-                )
-            if self.config.poll_interval:
-                self._sleep(self.config.poll_interval)
+                    return True, self._request("GET", result_url, include_auth=False).payload
+                raise MinerUError(f"{label} completed without a result URL")
+            return False, None
+
+        return self._poll_until(label, step)
 
     def _submit(self, pdf_path: Path, endpoint: str) -> _HTTPPayload:
         body, content_type = _multipart_body(
@@ -547,33 +561,29 @@ class MinerUParser:
         )
 
     def _wait_for_task(self, task_id: str, filename: str) -> Any:
-        deadline = self._clock() + self.config.max_wait
-        last_payload: Any = None
-        while True:
-            status_response = self._task_request(task_id, "status")
-            last_payload = status_response.payload
+        label = f"MinerU task {task_id}"
+
+        def step() -> tuple[bool, Any]:
+            last_payload = self._task_request(task_id, "status").payload
             document = _select_document_payload(last_payload, filename)
             if _has_document_content(document):
-                return document
+                return True, document
 
             status = _status_value(last_payload)
             if status in _FAILED_STATES:
                 raise MinerUError(
-                    f"MinerU task {task_id} failed: "
+                    f"{label} failed: "
                     f"{_redact_sensitive_text(_error_text(last_payload), secrets=self._secrets())}"
                 )
             if status in _SUCCESS_STATES:
                 result_response = self._task_request(task_id, "result")
                 result = _select_document_payload(result_response.payload, filename)
                 if _has_document_content(result):
-                    return result
-                raise MinerUError(f"MinerU task {task_id} completed without a document result")
-            if self._clock() >= deadline:
-                raise MinerUError(
-                    f"MinerU task {task_id} did not complete within {self.config.max_wait:g}s"
-                )
-            if self.config.poll_interval:
-                self._sleep(self.config.poll_interval)
+                    return True, result
+                raise MinerUError(f"{label} completed without a document result")
+            return False, None
+
+        return self._poll_until(label, step)
 
     def _task_request(self, task_id: str, kind: str) -> _HTTPPayload:
         encoded = quote(str(task_id), safe="")
@@ -591,10 +601,7 @@ class MinerUParser:
                 f"/tasks/{encoded}/result",
                 f"/task/{encoded}/result",
             )
-        endpoints = _unique(
-            _format_task_endpoint(configured, encoded),
-            *fallbacks,
-        )
+        endpoints = tuple(unique_strings((_format_endpoint(configured, "task_id", encoded), *fallbacks)))
         last_error: MinerURequestError | None = None
         for endpoint in endpoints:
             try:
@@ -729,24 +736,6 @@ def _environment_file(root: str | Path | None) -> Path | None:
     return candidate if candidate.is_file() else None
 
 
-def _read_env_file(path: Path) -> dict[str, str]:
-    values: dict[str, str] = {}
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("export "):
-            line = line[7:].lstrip()
-        key, separator, value = line.partition("=")
-        if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key.strip()):
-            continue
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
-            value = value[1:-1]
-        values[key.strip()] = value
-    return values
-
-
 def _parse_bool(value: str) -> bool:
     normalized = value.strip().lower()
     if normalized in {"1", "true", "yes", "on"}:
@@ -770,24 +759,8 @@ def _endpoint_url(base_url: str, endpoint: str) -> str:
     return f"{base}/{relative}"
 
 
-def _format_task_endpoint(endpoint: str, task_id: str) -> str:
-    return endpoint.replace("{task_id}", task_id).replace("{id}", task_id)
-
-
-def _format_batch_endpoint(endpoint: str, batch_id: str) -> str:
-    return endpoint.replace("{batch_id}", quote(batch_id, safe="")).replace(
-        "{id}", quote(batch_id, safe="")
-    )
-
-
-def _unique(*values: str) -> tuple[str, ...]:
-    seen: set[str] = set()
-    output: list[str] = []
-    for value in values:
-        if value not in seen:
-            seen.add(value)
-            output.append(value)
-    return tuple(output)
+def _format_endpoint(endpoint: str, placeholder: str, encoded_value: str) -> str:
+    return endpoint.replace(f"{{{placeholder}}}", encoded_value).replace("{id}", encoded_value)
 
 
 def _multipart_body(
@@ -1099,25 +1072,63 @@ def _has_document_content(value: Any) -> bool:
     return False
 
 
-def _find_named_value(value: Any, names: set[str], depth: int = 0) -> Any:
+def _find_first_matching(
+    value: Any,
+    keys: Iterable[str],
+    *,
+    normalize_keys: bool = False,
+    transform: Callable[[Any], Any] | None = None,
+    depth: int = 0,
+) -> Any:
     if depth > 8 or not isinstance(value, (Mapping, list)):
         return None
     if isinstance(value, Mapping):
-        for key, nested in value.items():
-            if str(key).lower().replace("-", "_") in names:
-                return nested
-        for key, nested in value.items():
-            normalized = str(key).lower().replace("-", "_")
-            if normalized in _WRAPPER_KEYS or isinstance(nested, (Mapping, list)):
-                found = _find_named_value(nested, names, depth + 1)
+        if normalize_keys:
+            key_set = set(keys)
+            for key, nested in value.items():
+                if str(key).lower().replace("-", "_") in key_set:
+                    if transform is None:
+                        return nested
+                    candidate = transform(nested)
+                    if candidate is not None:
+                        return candidate
+        else:
+            for key in keys:
+                if key in value:
+                    nested = value[key]
+                    if transform is None:
+                        return nested
+                    candidate = transform(nested)
+                    if candidate is not None:
+                        return candidate
+        for nested in value.values():
+            if isinstance(nested, (Mapping, list)):
+                found = _find_first_matching(
+                    nested,
+                    keys,
+                    normalize_keys=normalize_keys,
+                    transform=transform,
+                    depth=depth + 1,
+                )
                 if found is not None:
                     return found
     else:
         for nested in value:
-            found = _find_named_value(nested, names, depth + 1)
-            if found is not None:
-                return found
+            if isinstance(nested, (Mapping, list)):
+                found = _find_first_matching(
+                    nested,
+                    keys,
+                    normalize_keys=normalize_keys,
+                    transform=transform,
+                    depth=depth + 1,
+                )
+                if found is not None:
+                    return found
     return None
+
+
+def _find_named_value(value: Any, names: set[str], depth: int = 0) -> Any:
+    return _find_first_matching(value, names, normalize_keys=True, depth=depth)
 
 
 def _find_named_values(value: Any, names: set[str], depth: int = 0) -> list[Any]:
@@ -1242,6 +1253,24 @@ def _content_blocks(items: Sequence[Any]) -> list[_MinerUBlock]:
     return blocks
 
 
+def _normalize_middle_items(
+    items: Sequence[Any],
+    *,
+    default_page_idx: int | None = None,
+) -> list[_MinerUBlock]:
+    normalized_items: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        normalized = dict(item)
+        if default_page_idx is not None:
+            normalized.setdefault("page_idx", default_page_idx)
+        if not normalized.get("text") and normalized.get("lines"):
+            normalized["text"] = _line_text(normalized.get("lines"))
+        normalized_items.append(normalized)
+    return _content_blocks(normalized_items)
+
+
 def _middle_blocks(value: Any) -> list[_MinerUBlock]:
     if not isinstance(value, Mapping):
         return []
@@ -1258,18 +1287,8 @@ def _middle_blocks(value: Any) -> list[_MinerUBlock]:
                 or page_value.get("content")
                 or []
             )
-            if not isinstance(page_items, list):
-                continue
-            normalized_items: list[dict[str, Any]] = []
-            for item in page_items:
-                if not isinstance(item, Mapping):
-                    continue
-                normalized = dict(item)
-                normalized.setdefault("page_idx", index)
-                if not normalized.get("text") and normalized.get("lines"):
-                    normalized["text"] = _line_text(normalized.get("lines"))
-                normalized_items.append(normalized)
-            blocks.extend(_content_blocks(normalized_items))
+            if isinstance(page_items, list):
+                blocks.extend(_normalize_middle_items(page_items, default_page_idx=index))
         if blocks:
             return blocks
     return _middle_blocks_recursive(value)
@@ -1282,14 +1301,7 @@ def _middle_blocks_recursive(value: Any, depth: int = 0) -> list[_MinerUBlock]:
         for key in ("preproc_blocks", "para_blocks", "blocks"):
             items = value.get(key)
             if isinstance(items, list):
-                normalized = []
-                for item in items:
-                    if isinstance(item, Mapping):
-                        item_copy = dict(item)
-                        if not item_copy.get("text") and item_copy.get("lines"):
-                            item_copy["text"] = _line_text(item_copy["lines"])
-                        normalized.append(item_copy)
-                blocks = _content_blocks(normalized)
+                blocks = _normalize_middle_items(items)
                 if blocks:
                     return blocks
         for nested in value.values():
@@ -1338,13 +1350,7 @@ def _coerce_text(value: Any) -> str:
 
 
 def _normalise_text(value: str) -> str:
-    value = value.replace("\r\n", "\n").replace("\r", "\n").replace("\u00a0", " ")
-    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in value.split("\n")]
-    while lines and not lines[0]:
-        lines.pop(0)
-    while lines and not lines[-1]:
-        lines.pop()
-    return "\n".join(lines)
+    return normalise_text(value, strip_lines=True)
 
 
 def _item_reference(item: Mapping[str, Any]) -> str:
@@ -1495,46 +1501,46 @@ def _materialize_embedded_assets(
 ) -> dict[str, str]:
     replacements: dict[str, str] = {}
     counter = 0
-    for block in blocks:
-        if block.asset_value is None:
-            continue
-        old_reference = block.reference
-        new_reference = _write_asset(
-            block.asset_value,
-            block.asset_mime,
-            old_reference,
-            pdf_path,
-            kind=block.kind,
-            ordinal=counter,
-        )
-        counter += 1
-        if new_reference:
-            block.reference = new_reference
-            if old_reference:
-                replacements[old_reference] = new_reference
-            if isinstance(block.asset_value, str) and block.asset_value.startswith("data:"):
-                replacements[block.asset_value] = new_reference
-    for item in resources:
-        value = _asset_value(item)
+
+    def materialize(
+        value: str | bytes | None,
+        mime: str | None,
+        old_reference: str,
+        kind: str,
+    ) -> str | None:
+        nonlocal counter
         if value is None:
-            continue
-        old_reference = _item_reference(item)
-        kind = _resource_kind(item)
+            return None
         new_reference = _write_asset(
             value,
-            _asset_mime(item),
+            mime,
             old_reference,
             pdf_path,
             kind=kind,
             ordinal=counter,
         )
         counter += 1
+        if not new_reference:
+            return None
+        if old_reference:
+            replacements[old_reference] = new_reference
+        if isinstance(value, str) and value.startswith("data:"):
+            replacements[value] = new_reference
+        return new_reference
+
+    for block in blocks:
+        new_reference = materialize(block.asset_value, block.asset_mime, block.reference, block.kind)
+        if new_reference:
+            block.reference = new_reference
+    for item in resources:
+        new_reference = materialize(
+            _asset_value(item),
+            _asset_mime(item),
+            _item_reference(item),
+            _resource_kind(item),
+        )
         if new_reference:
             item["_mineru_reference"] = new_reference
-            if old_reference:
-                replacements[old_reference] = new_reference
-            if isinstance(value, str) and value.startswith("data:"):
-                replacements[value] = new_reference
     return replacements
 
 
@@ -1579,7 +1585,7 @@ def _decode_asset(value: str | bytes) -> tuple[bytes, str | None] | None:
 
 def _asset_extension(reference: str, mime: str | None, kind: str) -> str:
     suffix = Path(reference.split("?", 1)[0]).suffix.lower()
-    if suffix in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp", ".tif", ".tiff"}:
+    if suffix in _IMAGE_EXTENSIONS:
         return suffix
     guessed = mimetypes.guess_extension(mime or "") if mime else None
     if guessed:
@@ -1601,9 +1607,7 @@ def _safe_relative_parts(value: str) -> tuple[str, ...] | None:
 
 
 def _is_render_asset(value: str) -> bool:
-    return Path(value).suffix.lower() in {
-        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp", ".tif", ".tiff",
-    }
+    return Path(value).suffix.lower() in _IMAGE_EXTENSIONS
 
 
 def _rewrite_references(markdown: str, replacements: Mapping[str, str]) -> str:
@@ -1707,30 +1711,20 @@ def _append_missing_render_blocks(markdown: str, blocks: Sequence[_MinerUBlock])
 
 def _normalise_html_assets(value: str) -> str:
     """Convert MinerU's occasional raw image tags to renderer-safe Markdown."""
-    pattern = re.compile(
-        r"<img\b[^>]*?\bsrc\s*=\s*(?:(['\"])(.*?)\1|([^\s>]+))[^>]*>",
-        re.IGNORECASE,
-    )
 
     def replace(match: re.Match[str]) -> str:
         reference = (match.group(2) or match.group(3) or "").strip()
         if not reference:
             return ""
-        attributes = match.group(0)
-        alt_match = re.search(
-            r"\balt\s*=\s*(?:(['\"])(.*?)\1|([^\s>]+))",
-            attributes,
-            re.IGNORECASE,
-        )
+        alt_match = HTML_ALT_PATTERN.search(match.group(0))
         alt = (alt_match.group(2) or alt_match.group(3) or "图") if alt_match else "图"
         return f"![{unescape(alt).strip()}]({reference})"
 
-    return pattern.sub(replace, value)
+    return HTML_IMAGE_PATTERN.sub(replace, value)
 
 
 def _normalise_html_tables(value: str) -> str:
     """Flatten simple HTML tables into Markdown so the static renderer can display them."""
-    pattern = re.compile(r"<table\b[^>]*>.*?</table>", re.IGNORECASE | re.DOTALL)
 
     def replace(match: re.Match[str]) -> str:
         rows: list[list[str]] = []
@@ -1754,7 +1748,7 @@ def _normalise_html_tables(value: str) -> str:
         output.extend("| " + " | ".join(row) + " |" for row in rows[1:])
         return "\n" + "\n".join(output) + "\n"
 
-    return pattern.sub(replace, value)
+    return HTML_TABLE_PATTERN.sub(replace, value)
 
 
 def _clean_title(title: str) -> str:
@@ -1905,15 +1899,14 @@ def _section(
     ordinal: int,
     pages: tuple[int | None, int | None],
 ) -> DocumentSection:
-    return DocumentSection(
-        section_id=f"{paper_id}:section:{ordinal}",
-        paper_id=paper_id,
-        title=title.strip() or "Untitled",
+    return make_document_section(
+        paper_id,
+        title=title,
         level=level,
         content=content,
+        ordinal=ordinal,
         page_start=pages[0],
         page_end=pages[1],
-        ordinal=ordinal,
     )
 
 
@@ -1972,20 +1965,15 @@ def _chunk(
     section: DocumentSection,
     content: str,
 ) -> DocumentChunk:
-    ordinal = len(existing)
-    return DocumentChunk(
-        chunk_id=f"{paper_id}:chunk:{ordinal}",
-        paper_id=paper_id,
+    return make_document_chunk(
+        paper_id,
         section_id=section.section_id,
+        section_ordinal=section.ordinal,
         content=content,
+        ordinal=len(existing),
         page_start=section.page_start,
         page_end=section.page_end,
-        ordinal=ordinal,
-        metadata={
-            "source": "mineru",
-            "section_ordinal": section.ordinal,
-            "char_count": len(content),
-        },
+        source="mineru",
     )
 
 
@@ -2048,53 +2036,28 @@ def _render_resources(
         seen.add(key)
         (images if kind == "image" else tables).append(item)
 
-    for index, block in enumerate(blocks):
-        if block.kind not in {"image", "table"}:
-            continue
-        kind = block.kind
-        reference = block.reference
-        content = block.table_content
-        metadata = {
-            key: value
-            for key, value in block.metadata.items()
-            if key not in {"asset_value", "asset_data"}
-        }
-        metadata["source"] = "mineru_content_list"
+    def add_entry(
+        *,
+        kind: str,
+        reference: str,
+        alt_text: str,
+        ordinal: int,
+        content: str,
+        metadata: dict[str, Any],
+        source: str,
+        page: int | None,
+    ) -> None:
+        metadata["source"] = source
         if content:
             metadata["content"] = content
-        entry = {
+        entry: dict[str, Any] = {
             "resource_type": kind,
             "reference": reference,
-            "alt_text": block.alt_text,
-            "ordinal": index,
+            "alt_text": alt_text,
+            "ordinal": ordinal,
             "status": _resource_status(reference, pdf_path, kind, content),
             "metadata": metadata,
         }
-        if block.page:
-            entry["page_start"] = block.page
-            entry["page_end"] = block.page
-            section = _section_for_page(sections, block.page)
-            if section:
-                entry["section_id"] = section.section_id
-        add(kind, entry)
-
-    for index, raw in enumerate(extra_resources):
-        kind = _resource_kind(raw)
-        reference = _resource_reference(raw)
-        content = _table_body(raw) if kind == "table" else ""
-        metadata = _small_metadata(raw)
-        metadata["source"] = "mineru_resource"
-        if content:
-            metadata["content"] = content
-        entry = {
-            "resource_type": kind,
-            "reference": reference,
-            "alt_text": _caption_text(raw) or ("Table" if kind == "table" else "Figure"),
-            "ordinal": len(blocks) + index,
-            "status": _resource_status(reference, pdf_path, kind, content),
-            "metadata": metadata,
-        }
-        page = _page_number(raw)
         if page:
             entry["page_start"] = page
             entry["page_end"] = page
@@ -2102,6 +2065,37 @@ def _render_resources(
             if section:
                 entry["section_id"] = section.section_id
         add(kind, entry)
+
+    for index, block in enumerate(blocks):
+        if block.kind not in {"image", "table"}:
+            continue
+        add_entry(
+            kind=block.kind,
+            reference=block.reference,
+            alt_text=block.alt_text,
+            ordinal=index,
+            content=block.table_content,
+            metadata={
+                key: value
+                for key, value in block.metadata.items()
+                if key not in {"asset_value", "asset_data"}
+            },
+            source="mineru_content_list",
+            page=block.page,
+        )
+
+    for index, raw in enumerate(extra_resources):
+        kind = _resource_kind(raw)
+        add_entry(
+            kind=kind,
+            reference=_resource_reference(raw),
+            alt_text=_caption_text(raw) or ("Table" if kind == "table" else "Figure"),
+            ordinal=len(blocks) + index,
+            content=_table_body(raw) if kind == "table" else "",
+            metadata=_small_metadata(raw),
+            source="mineru_resource",
+            page=_page_number(raw),
+        )
 
     generic = extract_render_resources(markdown, sections)
     for kind, values in (("image", generic.get("images", [])), ("table", generic.get("tables", []))):
@@ -2130,8 +2124,7 @@ def _resource_status(reference: str, pdf_path: Path, kind: str, content: str) ->
         return "available"
     if not reference:
         return "missing"
-    lowered = reference.lower()
-    if lowered.startswith(("http://", "https://", "data:", "//")):
+    if is_external_reference(reference):
         return "external"
     candidate = (pdf_path.parent / reference).resolve()
     try:
@@ -2153,23 +2146,12 @@ def _section_for_page(
 
 
 def _extract_task_id(value: Any, depth: int = 0) -> str | None:
-    if depth > 8:
-        return None
-    if isinstance(value, Mapping):
-        for key in ("task_id", "taskId", "job_id", "jobId"):
-            found = value.get(key)
-            if found is not None and str(found).strip():
-                return str(found).strip()
-        for nested in value.values():
-            task_id = _extract_task_id(nested, depth + 1)
-            if task_id:
-                return task_id
-    elif isinstance(value, list):
-        for nested in value:
-            task_id = _extract_task_id(nested, depth + 1)
-            if task_id:
-                return task_id
-    return None
+    return _find_first_matching(
+        value,
+        ("task_id", "taskId", "job_id", "jobId"),
+        transform=lambda found: str(found).strip() if found is not None and str(found).strip() else None,
+        depth=depth,
+    )
 
 
 _SUCCESS_STATES = {
@@ -2179,43 +2161,27 @@ _FAILED_STATES = {"failed", "failure", "error", "cancelled", "canceled", "aborte
 
 
 def _status_value(value: Any, depth: int = 0) -> str:
-    if depth > 8:
-        return ""
-    if isinstance(value, Mapping):
-        for key in ("status", "state", "stage"):
-            found = value.get(key)
-            if isinstance(found, str) and found.strip():
-                return found.strip().lower()
-        for nested in value.values():
-            status = _status_value(nested, depth + 1)
-            if status:
-                return status
-    elif isinstance(value, list):
-        for nested in value:
-            status = _status_value(nested, depth + 1)
-            if status:
-                return status
-    return ""
+    return (
+        _find_first_matching(
+            value,
+            ("status", "state", "stage"),
+            transform=lambda found: found.strip().lower() if isinstance(found, str) and found.strip() else None,
+            depth=depth,
+        )
+        or ""
+    )
 
 
 def _error_text(value: Any, depth: int = 0) -> str:
-    if depth > 8:
-        return "unknown error"
-    if isinstance(value, Mapping):
-        for key in ("error", "error_message", "error_msg", "message", "msg", "detail", "reason"):
-            found = value.get(key)
-            if isinstance(found, str) and found.strip():
-                return found.strip()
-        for nested in value.values():
-            message = _error_text(nested, depth + 1)
-            if message != "unknown error":
-                return message
-    elif isinstance(value, list):
-        for nested in value:
-            message = _error_text(nested, depth + 1)
-            if message != "unknown error":
-                return message
-    return "unknown error"
+    return (
+        _find_first_matching(
+            value,
+            ("error", "error_message", "error_msg", "message", "msg", "detail", "reason"),
+            transform=lambda found: found.strip() if isinstance(found, str) and found.strip() else None,
+            depth=depth,
+        )
+        or "unknown error"
+    )
 
 
 __all__ = [

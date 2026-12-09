@@ -10,12 +10,12 @@ from __future__ import annotations
 
 import threading
 import uuid
-from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 from backend.config import LibraryConfig
+from backend.core import to_jsonable
 from backend.sources.arxiv import configured_sources
 from backend.worker import next_scheduled_run, run_once
 
@@ -23,22 +23,7 @@ from backend.worker import next_scheduled_run, run_once
 DEFAULT_MANUAL_LIMIT = 20
 MAX_MANUAL_LIMIT = 200
 
-
-def _jsonable(value: Any) -> Any:
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    if isinstance(value, Path):
-        return str(value)
-    if is_dataclass(value):
-        return _jsonable(asdict(value))
-    if isinstance(value, Mapping):
-        return {str(key): _jsonable(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple, set, frozenset)):
-        return [_jsonable(item) for item in value]
-    converter = getattr(value, "to_dict", None)
-    if callable(converter):
-        return _jsonable(converter())
-    return str(value)
+_jsonable = to_jsonable
 
 
 def _timestamp(value: datetime | None = None) -> str:

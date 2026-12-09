@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Protocol
 
+from backend.core import env_bool
+
 from .models import MemoryItem
 
 
@@ -66,7 +68,7 @@ class Mem0Adapter:
 
     @classmethod
     def from_environment(cls) -> "Mem0Adapter | None":
-        if os.getenv("SILING_MEM0_ENABLED", "").lower() not in {"1", "true", "yes"}:
+        if not env_bool("SILING_MEM0_ENABLED", False):
             return None
         try:
             from mem0 import Memory
@@ -109,7 +111,7 @@ class GraphitiAdapter:
 
     @classmethod
     def from_environment(cls) -> "GraphitiAdapter | None":
-        if os.getenv("SILING_GRAPHITI_ENABLED", "").lower() not in {"1", "true", "yes"}:
+        if not env_bool("SILING_GRAPHITI_ENABLED", False):
             return None
         try:
             from graphiti_core import Graphiti
