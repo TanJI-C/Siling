@@ -44,6 +44,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var petEnabledMenuItem: NSMenuItem!
     private var petFollowCursorMenuItem: NSMenuItem!
     private var petRoamMenuItem: NSMenuItem!
+    private var petEdgeSnapMenuItem: NSMenuItem!
+    private var petIdleActionsMenuItem: NSMenuItem!
     private var recordMenuItem: NSMenuItem!
     private var mailMenuItem: NSMenuItem!
     private var mailNotifyMenuItem: NSMenuItem!
@@ -507,6 +509,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 "petSize": config.petSize,
                 "petFollowCursor": config.petFollowCursor,
                 "petRoamEnabled": config.petRoamEnabled,
+                "petEdgeSnapEnabled": config.petEdgeSnapEnabled,
+                "petIdleActionsEnabled": config.petIdleActionsEnabled,
+                "petDockedEdge": dockController.currentDockedEdge.rawValue,
                 "availablePets": dockController.availablePets.map { $0.toSummaryDict() },
                 "activePet": dockController.activePet?.toSummaryDict() ?? [:],
                 "agentState": dockController.currentAgentActivity.state,
@@ -536,7 +541,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             petId: config.petId,
             size: PetSizePreset.parse(config.petSize),
             followCursor: config.petFollowCursor,
-            roamEnabled: config.petRoamEnabled
+            roamEnabled: config.petRoamEnabled,
+            edgeSnapEnabled: config.petEdgeSnapEnabled,
+            idleActionsEnabled: config.petIdleActionsEnabled
         )
     }
 
@@ -546,7 +553,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         config.petSize = pref.size.rawValue
         config.petFollowCursor = pref.followCursor
         config.petRoamEnabled = pref.roamEnabled
+        config.petEdgeSnapEnabled = pref.edgeSnapEnabled
+        config.petIdleActionsEnabled = pref.idleActionsEnabled
         persistConfig()
+        settingsWindowController?.syncFromConfig()
+        refreshMenuStates()
     }
 
     private func openCustomPetsFolder() {
@@ -680,6 +691,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 config.petRoamEnabled = roam
                 petChanged = true
             }
+            if let edgeSnap = patch["petEdgeSnapEnabled"] as? Bool {
+                config.petEdgeSnapEnabled = edgeSnap
+                petChanged = true
+            }
+            if let idleActions = patch["petIdleActionsEnabled"] as? Bool {
+                config.petIdleActionsEnabled = idleActions
+                petChanged = true
+            }
             if petChanged {
                 let catalog = discoverPetCatalog()
                 dockController.updatePetPreference(currentPetPreferenceFromConfig(), catalog: catalog)
@@ -744,8 +763,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return assistantStatusDictOnMain()
             case "petReaction":
                 let raw = (payload["reaction"] as? String ?? "waving").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !dockController.isVisible {
+                    dockController.show()
+                }
+                if raw == "dock-left" {
+                    dockController.setDockedEdge(.left)
+                    return assistantStatusDictOnMain()
+                }
+                if raw == "dock-right" {
+                    dockController.setDockedEdge(.right)
+                    return assistantStatusDictOnMain()
+                }
+                if raw == "undock" {
+                    dockController.setDockedEdge(.none)
+                    return assistantStatusDictOnMain()
+                }
+                if raw == "stop" {
+                    dockController.stopActivePetAction()
+                    return assistantStatusDictOnMain()
+                }
+                let customCycles = payload["cycles"] as? Int
+                if dockController.triggerExtraAction(id: raw, cycles: customCycles) {
+                    return assistantStatusDictOnMain()
+                }
                 let state = PetAnimationState(rawValue: raw) ?? .waving
-                let cycles = (state == .running || state == .waiting || state == .review) ? 3 : 2
+                let cycles = customCycles ?? ((state == .running || state == .waiting || state == .review) ? 3 : 2)
                 let statusText: String
                 let statusTone: PetStatusTone
                 switch state {
@@ -755,10 +797,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 case .failed: statusText = "预览：出错提示"; statusTone = .failed
                 default: statusText = ""; statusTone = .neutral
                 }
-                if !dockController.isVisible {
-                    dockController.show()
-                }
-                dockController.triggerPetReaction(state, cycles: cycles, statusText: statusText, statusTone: statusTone)
+                dockController.triggerPetReaction(state, cycles: cycles, statusText: statusText, statusTone: statusTone, allowWhileDocked: true)
                 return assistantStatusDictOnMain()
             case "refreshPets":
                 let catalog = discoverPetCatalog()
@@ -1412,6 +1451,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         petRoamMenuItem.target = self
         petSubmenu.addItem(petRoamMenuItem)
 
+        petEdgeSnapMenuItem = NSMenuItem(title: "拖到屏幕边缘自动吸附", action: #selector(togglePetEdgeSnapFromMenu), keyEquivalent: "")
+        petEdgeSnapMenuItem.target = self
+        petSubmenu.addItem(petEdgeSnapMenuItem)
+
+        petIdleActionsMenuItem = NSMenuItem(title: "空闲偶发趣味动作", action: #selector(togglePetIdleActionsFromMenu), keyEquivalent: "")
+        petIdleActionsMenuItem.target = self
+        petSubmenu.addItem(petIdleActionsMenuItem)
+
+        petSubmenu.addItem(.separator())
+        for (title, actionId) in [
+            ("唱跳", "sing-dance"),
+            ("弹吉他（释天）", "play-guitar"),
+            ("写歌", "write-song"),
+            ("给粉丝写信", "write-letter"),
+        ] {
+            let item = NSMenuItem(title: title, action: #selector(triggerPetExtraActionFromMenu(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = actionId
+            petSubmenu.addItem(item)
+        }
+        petSubmenu.addItem(.separator())
+        let dockLeftItem = NSMenuItem(title: "吸附到左边缘", action: #selector(dockPetLeftFromMenu), keyEquivalent: "")
+        dockLeftItem.target = self
+        petSubmenu.addItem(dockLeftItem)
+        let dockRightItem = NSMenuItem(title: "吸附到右边缘", action: #selector(dockPetRightFromMenu), keyEquivalent: "")
+        dockRightItem.target = self
+        petSubmenu.addItem(dockRightItem)
+        let undockItem = NSMenuItem(title: "离开边缘回到桌面", action: #selector(undockPetFromMenu), keyEquivalent: "")
+        undockItem.target = self
+        petSubmenu.addItem(undockItem)
+
         petSubmenu.addItem(.separator())
         let waveItem = NSMenuItem(title: "挥手打招呼", action: #selector(triggerPetWaveFromMenu), keyEquivalent: "")
         waveItem.target = self
@@ -1571,6 +1641,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         petEnabledMenuItem?.state = config.petEnabled ? .on : .off
         petFollowCursorMenuItem?.state = config.petFollowCursor ? .on : .off
         petRoamMenuItem?.state = config.petRoamEnabled ? .on : .off
+        petEdgeSnapMenuItem?.state = config.petEdgeSnapEnabled ? .on : .off
+        petIdleActionsMenuItem?.state = config.petIdleActionsEnabled ? .on : .off
         recordMenuItem.title = isRec ? "■ 停止当前会议录音" : "● 开始会议双轨录音"
         mailMenuItem?.title = mailUnreadCount > 0 ? "打开工作台 · 邮件（\(mailUnreadCount) 封未读）" : "打开工作台 · 邮件"
         openNativeModeItem?.state = config.openMode == "native" ? .on : .off
@@ -2088,6 +2160,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         config.petRoamEnabled.toggle()
         dockController.updatePetPreference(currentPetPreferenceFromConfig())
         persistConfig()
+    }
+
+    @objc private func togglePetEdgeSnapFromMenu() {
+        config.petEdgeSnapEnabled.toggle()
+        dockController.updatePetPreference(currentPetPreferenceFromConfig())
+        persistConfig()
+    }
+
+    @objc private func togglePetIdleActionsFromMenu() {
+        config.petIdleActionsEnabled.toggle()
+        dockController.updatePetPreference(currentPetPreferenceFromConfig())
+        persistConfig()
+    }
+
+    @objc private func triggerPetExtraActionFromMenu(_ sender: NSMenuItem) {
+        guard let actionId = sender.representedObject as? String, !actionId.isEmpty else { return }
+        if !dockController.isVisible {
+            dockController.show()
+        }
+        _ = dockController.triggerExtraAction(id: actionId)
+    }
+
+    @objc private func dockPetLeftFromMenu() {
+        if !dockController.isVisible { dockController.show() }
+        dockController.setDockedEdge(.left)
+    }
+
+    @objc private func dockPetRightFromMenu() {
+        if !dockController.isVisible { dockController.show() }
+        dockController.setDockedEdge(.right)
+    }
+
+    @objc private func undockPetFromMenu() {
+        dockController.setDockedEdge(.none)
     }
 
     @objc private func triggerPetWaveFromMenu() {

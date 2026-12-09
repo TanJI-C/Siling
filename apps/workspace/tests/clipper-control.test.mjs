@@ -491,6 +491,8 @@ test('sanitizeClipperPatch and DesktopAssistantController support Codex V2 pet s
     petSize: 'large',
     petFollowCursor: false,
     petRoamEnabled: true,
+    petEdgeSnapEnabled: false,
+    petIdleActionsEnabled: false,
     evil: 123,
   })
   assert.deepEqual(clean, {
@@ -499,6 +501,8 @@ test('sanitizeClipperPatch and DesktopAssistantController support Codex V2 pet s
     petSize: 'large',
     petFollowCursor: false,
     petRoamEnabled: true,
+    petEdgeSnapEnabled: false,
+    petIdleActionsEnabled: false,
   })
   assert.deepEqual(sanitizeClipperPatch({ petSize: 'giant' }), {})
 
@@ -530,10 +534,16 @@ test('sanitizeClipperPatch and DesktopAssistantController support Codex V2 pet s
         displayName: '乐正绫',
         spriteVersionNumber: 2,
         spritesheetPath: 'spritesheet.webp',
+        extraSpritesheetPath: 'extra-actions.webp',
+        extraActions: [
+          { id: 'play-guitar', label: '弹吉他', row: 1, frameDurations: [0.14, 0.14] },
+          { id: 'edge-cling-right', label: '吸附右边缘', row: 2, frameDurations: [0.3, 0.3], dockEdge: 'right' },
+        ],
       }),
       'utf8',
     )
     await writeFile(join(bundledPetDir, 'spritesheet.webp'), Buffer.from('RIFF....WEBP2'))
+    await writeFile(join(bundledPetDir, 'extra-actions.webp'), Buffer.from('RIFF....EXTRA'))
 
     const fpBefore = await computeMacClipperSourceFingerprint(join(dir, 'code/mac-clipper'))
     await writeFile(join(bundledPetDir, 'spritesheet.webp'), Buffer.from('RIFF....WEBP3'))
@@ -551,8 +561,14 @@ test('sanitizeClipperPatch and DesktopAssistantController support Codex V2 pet s
     assert.equal(st.config.petEnabled, true)
     assert.equal(st.config.petId, 'yuezheng-ling')
     assert.equal(st.config.petSize, 'medium')
+    assert.equal(st.config.petEdgeSnapEnabled, true)
+    assert.equal(st.config.petIdleActionsEnabled, true)
     assert.ok(st.availablePets.some((p) => p.id === 'demo-fox' && p.source === 'codex'))
-    assert.ok(st.availablePets.some((p) => p.id === 'yuezheng-ling' && p.source === 'bundled'))
+    const bundledLing = st.availablePets.find((p) => p.id === 'yuezheng-ling' && p.source === 'bundled')
+    assert.ok(bundledLing)
+    assert.equal(bundledLing.supportsEdgeDock, true)
+    assert.equal(bundledLing.extraActions.length, 2)
+    assert.equal(bundledLing.extraActions[0].id, 'play-guitar')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

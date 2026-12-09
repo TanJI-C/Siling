@@ -47,6 +47,8 @@ final class AppSettingsWindowController: NSObject, NSWindowDelegate {
     private let petEnabledSwitch = NSSwitch()
     private let petFollowCursorSwitch = NSSwitch()
     private let petRoamSwitch = NSSwitch()
+    private let petEdgeSnapSwitch = NSSwitch()
+    private let petIdleActionsSwitch = NSSwitch()
     private let hotkeysSwitch = NSSwitch()
     private let mailNotifySwitch = NSSwitch()
     private let alwaysOnTopSwitch = NSSwitch()
@@ -66,7 +68,7 @@ final class AppSettingsWindowController: NSObject, NSWindowDelegate {
 
     init(callbacks: Callbacks) {
         self.callbacks = callbacks
-        let rect = NSRect(x: 0, y: 0, width: 580, height: 500)
+        let rect = NSRect(x: 0, y: 0, width: 580, height: 560)
         self.window = NSWindow(
             contentRect: rect,
             styleMask: [.titled, .closable, .miniaturizable],
@@ -120,6 +122,10 @@ final class AppSettingsWindowController: NSObject, NSWindowDelegate {
         petFollowCursorSwitch.isEnabled = cfg.petEnabled
         petRoamSwitch.state = cfg.petRoamEnabled ? .on : .off
         petRoamSwitch.isEnabled = cfg.petEnabled
+        petEdgeSnapSwitch.state = cfg.petEdgeSnapEnabled ? .on : .off
+        petEdgeSnapSwitch.isEnabled = cfg.petEnabled
+        petIdleActionsSwitch.state = cfg.petIdleActionsEnabled ? .on : .off
+        petIdleActionsSwitch.isEnabled = cfg.petEnabled
         hotkeysSwitch.state = cfg.hotkeysEnabled ? .on : .off
         mailNotifySwitch.state = cfg.mailNotificationsEnabled ? .on : .off
         alwaysOnTopSwitch.state = cfg.alwaysOnTop ? .on : .off
@@ -374,6 +380,18 @@ final class AppSettingsWindowController: NSObject, NSWindowDelegate {
             toggle: petRoamSwitch
         ), to: stack)
 
+        addFullWidth(makeSwitchRow(
+            title: "拖到屏幕边缘自动吸附",
+            subtitle: "将乐正绫拖至屏幕左/右边缘时自动吸附贴边腾出桌面空间，向外拖出即可解除吸附。",
+            toggle: petEdgeSnapSwitch
+        ), to: stack)
+
+        addFullWidth(makeSwitchRow(
+            title: "空闲偶发趣味动作",
+            subtitle: "空闲待机时偶尔自发表演唱跳、弹释天电吉他、写歌或给粉丝写信。",
+            toggle: petIdleActionsSwitch
+        ), to: stack)
+
         addFullWidth(makeSeparator(), to: stack)
 
         addFullWidth(makeSwitchRow(
@@ -507,6 +525,10 @@ final class AppSettingsWindowController: NSObject, NSWindowDelegate {
         petFollowCursorSwitch.action = #selector(switchChanged(_:))
         petRoamSwitch.target = self
         petRoamSwitch.action = #selector(switchChanged(_:))
+        petEdgeSnapSwitch.target = self
+        petEdgeSnapSwitch.action = #selector(switchChanged(_:))
+        petIdleActionsSwitch.target = self
+        petIdleActionsSwitch.action = #selector(switchChanged(_:))
         hotkeysSwitch.target = self
         hotkeysSwitch.action = #selector(switchChanged(_:))
         mailNotifySwitch.target = self
@@ -545,6 +567,10 @@ final class AppSettingsWindowController: NSObject, NSWindowDelegate {
             patch["petFollowCursor"] = on
         case petRoamSwitch:
             patch["petRoamEnabled"] = on
+        case petEdgeSnapSwitch:
+            patch["petEdgeSnapEnabled"] = on
+        case petIdleActionsSwitch:
+            patch["petIdleActionsEnabled"] = on
         case hotkeysSwitch:
             patch["hotkeysEnabled"] = on
         case mailNotifySwitch:

@@ -29,6 +29,8 @@ export const DEFAULT_CLIPPER_CONFIG = Object.freeze({
   petSize: 'medium',
   petFollowCursor: true,
   petRoamEnabled: false,
+  petEdgeSnapEnabled: true,
+  petIdleActionsEnabled: true,
 })
 
 const ALLOWED_ACTIONS = new Set([
@@ -132,6 +134,36 @@ async function discoverLocalPets(roots = []) {
       const sheetAbs = resolve(petDir, sheetRel)
       if (!sheetAbs.startsWith(resolve(petDir) + '/')) continue
       if (!(await pathExists(sheetAbs))) continue
+
+      let hasExtraSheet = false
+      const extraRel = String(manifest.extraSpritesheetPath || '').trim()
+      if (extraRel) {
+        const extraAbs = resolve(petDir, extraRel)
+        if (!extraAbs.startsWith(resolve(petDir) + '/')) continue
+        hasExtraSheet = await pathExists(extraAbs)
+      }
+      const rawExtraActions = hasExtraSheet && Array.isArray(manifest.extraActions) ? manifest.extraActions : []
+      const extraActions = rawExtraActions
+        .filter((a) => a && typeof a === 'object' && String(a.id || '').trim())
+        .map((a) => {
+          const aid = String(a.id).trim()
+          const dockEdge = ['left', 'right'].includes(String(a.dockEdge || '').trim().toLowerCase())
+            ? String(a.dockEdge).trim().toLowerCase()
+            : 'none'
+          return {
+            id: aid,
+            label: String(a.label || aid).trim() || aid,
+            statusText: String(a.statusText || '').trim(),
+            row: Math.max(0, Number(a.row) || 0),
+            frameCount: Array.isArray(a.frameDurations) && a.frameDurations.length > 0 ? a.frameDurations.length : 1,
+            defaultCycles: Math.max(1, Number(a.defaultCycles) || 4),
+            dockEdge,
+            hideShadow: typeof a.hideShadow === 'boolean' ? a.hideShadow : dockEdge !== 'none',
+            idleEligible: typeof a.idleEligible === 'boolean' ? a.idleEligible : dockEdge === 'none',
+          }
+        })
+      const supportsEdgeDock = extraActions.some((a) => a.dockEdge === 'left' || a.dockEdge === 'right')
+
       seen.add(id)
       const version = Number(manifest.spriteVersionNumber) || 1
       out.push({
@@ -140,6 +172,8 @@ async function discoverLocalPets(roots = []) {
         description: String(manifest.description || '').trim(),
         spriteVersionNumber: version,
         supportsLookDirections: version >= 2,
+        supportsEdgeDock,
+        extraActions,
         source,
       })
     }
@@ -248,6 +282,12 @@ export function sanitizeClipperPatch(raw = {}) {
   }
   if (typeof src.petRoamEnabled === 'boolean') {
     out.petRoamEnabled = src.petRoamEnabled
+  }
+  if (typeof src.petEdgeSnapEnabled === 'boolean') {
+    out.petEdgeSnapEnabled = src.petEdgeSnapEnabled
+  }
+  if (typeof src.petIdleActionsEnabled === 'boolean') {
+    out.petIdleActionsEnabled = src.petIdleActionsEnabled
   }
   return out
 }
@@ -386,6 +426,8 @@ export class DesktopAssistantController {
       petSize: ALLOWED_PET_SIZES.has(raw.petSize) ? raw.petSize : 'medium',
       petFollowCursor: typeof raw.petFollowCursor === 'boolean' ? raw.petFollowCursor : true,
       petRoamEnabled: typeof raw.petRoamEnabled === 'boolean' ? raw.petRoamEnabled : false,
+      petEdgeSnapEnabled: typeof raw.petEdgeSnapEnabled === 'boolean' ? raw.petEdgeSnapEnabled : true,
+      petIdleActionsEnabled: typeof raw.petIdleActionsEnabled === 'boolean' ? raw.petIdleActionsEnabled : true,
     }
   }
 
@@ -569,6 +611,14 @@ export class DesktopAssistantController {
         bridge.supportsLiveControl && typeof live?.petRoamEnabled === 'boolean'
           ? live.petRoamEnabled
           : saved.petRoamEnabled,
+      petEdgeSnapEnabled:
+        bridge.supportsLiveControl && typeof live?.petEdgeSnapEnabled === 'boolean'
+          ? live.petEdgeSnapEnabled
+          : saved.petEdgeSnapEnabled,
+      petIdleActionsEnabled:
+        bridge.supportsLiveControl && typeof live?.petIdleActionsEnabled === 'boolean'
+          ? live.petIdleActionsEnabled
+          : saved.petIdleActionsEnabled,
     }
 
     const availablePets =

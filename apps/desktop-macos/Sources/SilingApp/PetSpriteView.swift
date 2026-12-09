@@ -2,14 +2,15 @@ import AppKit
 import ImageIO
 import SilingCore
 
-/// High-craft native macOS Retina sprite renderer for Codex V1/V2 transparent pet atlases.
+/// High-craft native macOS Retina sprite renderer for Codex V1/V2 transparent pet atlases
+/// plus optional Siling companion extra-action sprite sheets (`extra-actions.webp`).
 ///
 /// Features:
 /// - Zero-copy CGImage cell caching from PNG/WebP sprite sheets via Apple ImageIO
-/// - Soft elliptical ground contact shadow that responds dynamically to jumping & dragging
+/// - Soft elliptical ground contact shadow that responds dynamically to jumping, dragging & edge-clinging
 /// - Subtle drop-target welcome halo when dragging files/links onto the pet
-/// - Imperceptible alpha-safe hit capsule over the character's core silhouette so clicks/drags
-///   never slip through tiny gaps between boots or hair while surrounding space stays click-through
+/// - Imperceptible alpha-safe hit capsule over the character's core silhouette (shifting flush to the
+///   clinging side when docked to a screen edge so the unused half stays click-through)
 final class PetSpriteView: NSView {
     private var package: PetPackage?
     private var atlasImage: CGImage?
@@ -17,6 +18,12 @@ final class PetSpriteView: NSView {
     private var atlasHeight: Int = 0
     private var totalRows: Int = PetSpriteGrid.v2Rows
     private var cellCache: [Int: CGImage] = [:]
+
+    private var extraAtlasImage: CGImage?
+    private var extraAtlasWidth: Int = 0
+    private var extraAtlasHeight: Int = 0
+    private var extraTotalRows: Int = 0
+    private var extraCellCache: [Int: CGImage] = [:]
 
     private var currentFrame: PetRenderFrame = PetRenderFrame(row: 0, column: 0, state: .idle)
     var isDraggingVisual: Bool = false {
@@ -47,6 +54,9 @@ final class PetSpriteView: NSView {
     var supportsLookDirections: Bool {
         (package?.supportsLookDirections ?? false) && totalRows >= PetSpriteGrid.v2Rows
     }
+    var hasExtraAtlas: Bool {
+        extraAtlasImage != nil && extraTotalRows > 0
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -60,7 +70,9 @@ final class PetSpriteView: NSView {
 
     @discardableResult
     func load(package next: PetPackage) -> Bool {
-        if package?.spritesheetURL == next.spritesheetURL && atlasImage != nil {
+        if package?.spritesheetURL == next.spritesheetURL
+            && package?.extraSpritesheetURL == next.extraSpritesheetURL
+            && atlasImage != nil {
             package = next
             return true
         }
@@ -78,13 +90,36 @@ final class PetSpriteView: NSView {
             imageWidth: cgImage.width
         )
         cellCache.removeAll(keepingCapacity: true)
+
+        extraAtlasImage = nil
+        extraAtlasWidth = 0
+        extraAtlasHeight = 0
+        extraTotalRows = 0
+        extraCellCache.removeAll(keepingCapacity: true)
+
+        if let extraURL = next.extraSpritesheetURL,
+           let extraSrc = CGImageSourceCreateWithURL(extraURL as CFURL, nil),
+           let extraCG = CGImageSourceCreateImageAtIndex(extraSrc, 0, nil) {
+            extraAtlasImage = extraCG
+            extraAtlasWidth = extraCG.width
+            extraAtlasHeight = extraCG.height
+            extraTotalRows = PetSpriteGrid.extraRowCount(
+                imageHeight: extraCG.height,
+                imageWidth: extraCG.width,
+                declaredActions: next.extraActions
+            )
+        }
+
         needsDisplay = true
         return true
     }
 
     func update(frame next: PetRenderFrame) {
-        if next.row != currentFrame.row
+        if next.atlasSlot != currentFrame.atlasSlot
+            || next.row != currentFrame.row
             || next.column != currentFrame.column
+            || next.hideShadow != currentFrame.hideShadow
+            || next.dockedEdge != currentFrame.dockedEdge
             || abs(next.jumpLiftProgress - currentFrame.jumpLiftProgress) > 0.01 {
             currentFrame = next
             needsDisplay = true
@@ -93,9 +128,27 @@ final class PetSpriteView: NSView {
         }
     }
 
-    /// Tight interactive hit rectangle inside the sprite cell (avoids dead transparent corners).
+    /// Tight interactive hit rectangle inside the sprite cell (avoids dead transparent corners,
+    /// and shrinks to the peeking half when docked flush against a screen edge).
     var interactiveHitRect: NSRect {
-        bounds.insetBy(dx: bounds.width * 0.14, dy: bounds.height * 0.04)
+        switch currentFrame.dockedEdge {
+        case .right:
+            return NSRect(
+                x: bounds.minX + bounds.width * 0.42,
+                y: bounds.minY + bounds.height * 0.03,
+                width: bounds.width * 0.58,
+                height: bounds.height * 0.94
+            )
+        case .left:
+            return NSRect(
+                x: bounds.minX,
+                y: bounds.minY + bounds.height * 0.03,
+                width: bounds.width * 0.58,
+                height: bounds.height * 0.94
+            )
+        case .none:
+            return bounds.insetBy(dx: bounds.width * 0.14, dy: bounds.height * 0.04)
+        }
     }
 
     /// Head/eye center in view coordinates for accurate 16-direction cursor gaze.
@@ -117,7 +170,26 @@ final class PetSpriteView: NSView {
         super.rightMouseDown(with: event)
     }
 
-    private func cachedCell(row: Int, column: Int) -> CGImage? {
+    private func cachedCell(atlasSlot: PetAtlasSlot, row: Int, column: Int) -> CGImage? {
+        if atlasSlot == .extra, let extraAtlas = extraAtlasImage, extraTotalRows > 0 {
+            let clampedRow = max(0, min(extraTotalRows - 1, row))
+            let clampedCol = max(0, min(PetSpriteGrid.columns - 1, column))
+            let key = clampedRow * 16 + clampedCol
+            if let existing = extraCellCache[key] {
+                return existing
+            }
+            let rect = PetSpriteGrid.cropRect(
+                row: clampedRow,
+                column: clampedCol,
+                imageWidth: extraAtlasWidth,
+                imageHeight: extraAtlasHeight,
+                totalRows: extraTotalRows
+            )
+            guard let cropped = extraAtlas.cropping(to: rect) else { return nil }
+            extraCellCache[key] = cropped
+            return cropped
+        }
+
         guard let atlas = atlasImage else { return nil }
         let clampedRow = max(0, min(totalRows - 1, row))
         let clampedCol = max(0, min(PetSpriteGrid.columns - 1, column))
@@ -144,10 +216,11 @@ final class PetSpriteView: NSView {
 
         // 1. Imperceptible hit-testing capsule over the character's body bounds so macOS WindowServer
         //    routes clicks/drags reliably even across tiny transparent gaps between boots or hair.
+        let hitRect = interactiveHitRect
         let hitPath = CGPath(
-            roundedRect: interactiveHitRect,
-            cornerWidth: interactiveHitRect.width * 0.34,
-            cornerHeight: interactiveHitRect.width * 0.34,
+            roundedRect: hitRect,
+            cornerWidth: min(hitRect.width * 0.34, hitRect.height * 0.34),
+            cornerHeight: min(hitRect.width * 0.34, hitRect.height * 0.34),
             transform: nil
         )
         ctx.setFillColor(NSColor.white.withAlphaComponent(0.004).cgColor)
@@ -155,13 +228,20 @@ final class PetSpriteView: NSView {
         ctx.fillPath()
 
         // 2. Soft grounded contact shadow / drop-target welcome glow beneath her boots
+        //    (suppressed when clinging vertically to a screen edge, unless drop-targeted).
         let lift = max(0, min(1, currentFrame.jumpLiftProgress))
         let dragBoost: CGFloat = isDraggingVisual ? 0.35 : 0.0
         let shadowScale = max(0.55, 1.0 - lift * 0.34 - dragBoost * 0.12)
         let shadowW = bounds.width * 0.48 * shadowScale
         let shadowH = max(5.0, bounds.height * 0.075 * shadowScale)
+        let shadowCenterX: CGFloat
+        switch currentFrame.dockedEdge {
+        case .right: shadowCenterX = bounds.minX + bounds.width * 0.72
+        case .left: shadowCenterX = bounds.minX + bounds.width * 0.28
+        case .none: shadowCenterX = bounds.midX
+        }
         let shadowRect = CGRect(
-            x: bounds.midX - shadowW * 0.5,
+            x: shadowCenterX - shadowW * 0.5,
             y: 2.0,
             width: shadowW,
             height: shadowH
@@ -174,15 +254,19 @@ final class PetSpriteView: NSView {
             ctx.setStrokeColor(NSColor.systemTeal.withAlphaComponent(0.85).cgColor)
             ctx.setLineWidth(1.5)
             ctx.strokeEllipse(in: haloRect)
-        } else {
+        } else if !currentFrame.hideShadow {
             let baseAlpha: CGFloat = isDraggingVisual ? 0.12 : (isHoveredVisual ? 0.21 : 0.16)
             let shadowAlpha = baseAlpha * (1.0 - lift * 0.45)
             ctx.setFillColor(NSColor.black.withAlphaComponent(shadowAlpha).cgColor)
             ctx.fillEllipse(in: shadowRect)
         }
 
-        // 3. Draw crisp Retina sprite cell
-        guard let cell = cachedCell(row: currentFrame.row, column: currentFrame.column) else {
+        // 3. Draw crisp Retina sprite cell (from base or extra-actions atlas)
+        guard let cell = cachedCell(
+            atlasSlot: currentFrame.atlasSlot,
+            row: currentFrame.row,
+            column: currentFrame.column
+        ) else {
             // Minimal graceful fallback badge if no spritesheet is available
             let fallbackRect = bounds.insetBy(dx: bounds.width * 0.22, dy: bounds.height * 0.22)
             ctx.setFillColor(NSColor.systemPink.withAlphaComponent(0.22).cgColor)
@@ -190,12 +274,14 @@ final class PetSpriteView: NSView {
             return
         }
 
+        let isEdgeClinging = currentFrame.dockedEdge != .none
         let drawOffsetY: CGFloat = isDraggingVisual ? 3.0 : 0.0
+        let bottomPad: CGFloat = isEdgeClinging ? 0.0 : 3.0
         let spriteRect = CGRect(
             x: bounds.minX,
-            y: bounds.minY + 3.0 + drawOffsetY,
+            y: bounds.minY + bottomPad + drawOffsetY,
             width: bounds.width,
-            height: max(1, bounds.height - 3.0)
+            height: max(1, bounds.height - bottomPad)
         )
         ctx.interpolationQuality = .high
         ctx.setShouldAntialias(true)

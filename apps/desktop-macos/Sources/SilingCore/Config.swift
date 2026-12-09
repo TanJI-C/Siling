@@ -22,6 +22,8 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
     public var petSize: String // "small" | "medium" | "large"
     public var petFollowCursor: Bool
     public var petRoamEnabled: Bool
+    public var petEdgeSnapEnabled: Bool
+    public var petIdleActionsEnabled: Bool
 
     public init(
         workspaceCheckout: String,
@@ -44,7 +46,9 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         petId: String = "yuezheng-ling",
         petSize: String = "medium",
         petFollowCursor: Bool = true,
-        petRoamEnabled: Bool = false
+        petRoamEnabled: Bool = false,
+        petEdgeSnapEnabled: Bool = true,
+        petIdleActionsEnabled: Bool = true
     ) {
         self.workspaceCheckout = workspaceCheckout
         self.libraryRoot = libraryRoot
@@ -67,6 +71,8 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         self.petSize = petSize
         self.petFollowCursor = petFollowCursor
         self.petRoamEnabled = petRoamEnabled
+        self.petEdgeSnapEnabled = petEdgeSnapEnabled
+        self.petIdleActionsEnabled = petIdleActionsEnabled
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -74,7 +80,8 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
              alwaysOnTop, showFloatingDock, followDshLifecycle, autoStartWorkspace,
              autoLaunchOnWorkspaceStart, launchAtLogin, launchAtLoginSilently,
              stopBackendOnQuit, hibernateOnWindowClose, mailNotificationsEnabled, doubleTapThresholdMs,
-             petEnabled, petId, petSize, petFollowCursor, petRoamEnabled
+             petEnabled, petId, petSize, petFollowCursor, petRoamEnabled,
+             petEdgeSnapEnabled, petIdleActionsEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -108,6 +115,8 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         self.petSize = ["small", "medium", "large"].contains(rawSize) ? rawSize : "medium"
         self.petFollowCursor = try c.decodeIfPresent(Bool.self, forKey: .petFollowCursor) ?? true
         self.petRoamEnabled = try c.decodeIfPresent(Bool.self, forKey: .petRoamEnabled) ?? false
+        self.petEdgeSnapEnabled = try c.decodeIfPresent(Bool.self, forKey: .petEdgeSnapEnabled) ?? true
+        self.petIdleActionsEnabled = try c.decodeIfPresent(Bool.self, forKey: .petIdleActionsEnabled) ?? true
     }
 
     public static var configFileURL: URL {

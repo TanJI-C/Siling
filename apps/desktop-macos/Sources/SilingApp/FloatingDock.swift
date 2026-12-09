@@ -85,20 +85,33 @@ private final class DropContainerView: NSView {
     }
 }
 
-/// Refined Apple-native frosted glass surface with inner top specular rim,
-/// adaptive border, and soft hardware-accelerated drop shadow.
+/// Refined Apple-native frosted glass surface with optional character speech-bubble tail,
+/// continuous-corner mask, inner specular rim, adaptive border, and soft CALayer shadow.
 private final class GlassSurfaceView: NSView {
     let effectView = NSVisualEffectView()
+    let contentContainer = NSView()
+    private let maskLayer = CAShapeLayer()
     private let borderLayer = CAShapeLayer()
     private let highlightLayer = CAShapeLayer()
 
-    var cornerRadius: CGFloat = 17 {
+    private var contentLeadingConstraint: NSLayoutConstraint!
+    private var contentTrailingConstraint: NSLayoutConstraint!
+    private var contentTopConstraint: NSLayoutConstraint!
+    private var contentBottomConstraint: NSLayoutConstraint!
+
+    let tailHeight: CGFloat = 8.0
+    let tailWidth: CGFloat = 14.0
+
+    var cornerRadius: CGFloat = 16 {
         didSet {
             if abs(oldValue - cornerRadius) > 0.5 {
                 updateSurfaceGeometry()
             }
         }
     }
+    private(set) var tailEdge: PetBubblePlacement? = nil
+    private(set) var tailOffset: CGFloat = 0
+
     var isDragging: Bool = false { didSet { if oldValue != isDragging { updateBorderColors() } } }
     var isAlerting: Bool = false { didSet { if oldValue != isAlerting { updateBorderColors() } } }
     var isDropTargeted: Bool = false { didSet { if oldValue != isDropTargeted { updateBorderColors() } } }
@@ -108,7 +121,7 @@ private final class GlassSurfaceView: NSView {
         wantsLayer = true
         layer?.masksToBounds = false
         layer?.shadowColor = NSColor.black.cgColor
-        layer?.shadowOpacity = 0.22
+        layer?.shadowOpacity = 0.24
         layer?.shadowRadius = 11
         layer?.shadowOffset = CGSize(width: 0, height: -4)
 
@@ -120,17 +133,33 @@ private final class GlassSurfaceView: NSView {
         effectView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(effectView)
 
+        contentContainer.wantsLayer = true
+        contentContainer.layer?.backgroundColor = NSColor.clear.cgColor
+        contentContainer.translatesAutoresizingMaskIntoConstraints = false
+        effectView.addSubview(contentContainer)
+
+        contentLeadingConstraint = contentContainer.leadingAnchor.constraint(equalTo: effectView.leadingAnchor)
+        contentTrailingConstraint = contentContainer.trailingAnchor.constraint(equalTo: effectView.trailingAnchor)
+        contentTopConstraint = contentContainer.topAnchor.constraint(equalTo: effectView.topAnchor)
+        contentBottomConstraint = contentContainer.bottomAnchor.constraint(equalTo: effectView.bottomAnchor)
+
         NSLayoutConstraint.activate([
             effectView.leadingAnchor.constraint(equalTo: leadingAnchor),
             effectView.trailingAnchor.constraint(equalTo: trailingAnchor),
             effectView.topAnchor.constraint(equalTo: topAnchor),
             effectView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            contentLeadingConstraint,
+            contentTrailingConstraint,
+            contentTopConstraint,
+            contentBottomConstraint,
         ])
 
         borderLayer.fillColor = nil
         borderLayer.lineWidth = 1.0
+        borderLayer.lineJoin = .round
         highlightLayer.fillColor = nil
         highlightLayer.lineWidth = 0.75
+        highlightLayer.lineJoin = .round
 
         effectView.layer?.addSublayer(highlightLayer)
         effectView.layer?.addSublayer(borderLayer)
@@ -138,6 +167,22 @@ private final class GlassSurfaceView: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not implemented") }
+
+    func setSpeechTail(edge: PetBubblePlacement?, offset: CGFloat) {
+        let edgeChanged = (tailEdge != edge)
+        let offsetChanged = abs(tailOffset - offset) > 0.5
+        guard edgeChanged || offsetChanged else { return }
+        tailEdge = edge
+        tailOffset = offset
+        if edgeChanged {
+            contentLeadingConstraint.constant = (edge == .left) ? tailHeight : 0
+            contentTrailingConstraint.constant = (edge == .right) ? -tailHeight : 0
+            contentTopConstraint.constant = (edge == .top) ? tailHeight : 0
+            contentBottomConstraint.constant = (edge == .bottom) ? -tailHeight : 0
+            needsLayout = true
+        }
+        updateSurfaceGeometry()
+    }
 
     override func layout() {
         super.layout()
@@ -149,36 +194,152 @@ private final class GlassSurfaceView: NSView {
         updateBorderColors()
     }
 
-    private func updateSurfaceGeometry() {
-        let r = min(cornerRadius, min(bounds.width, bounds.height) * 0.5)
-        effectView.layer?.cornerRadius = r
-        effectView.layer?.cornerCurve = .continuous
-
-        if bounds.width > 2 && bounds.height > 2 {
-            layer?.shadowPath = CGPath(
-                roundedRect: bounds,
-                cornerWidth: r,
-                cornerHeight: r,
-                transform: nil
-            )
-            let insetBorder = bounds.insetBy(dx: 0.75, dy: 0.75)
-            borderLayer.frame = bounds
-            borderLayer.path = CGPath(
-                roundedRect: insetBorder,
-                cornerWidth: max(0, r - 0.75),
-                cornerHeight: max(0, r - 0.75),
-                transform: nil
-            )
-
-            let insetHighlight = bounds.insetBy(dx: 1.5, dy: 1.5)
-            highlightLayer.frame = bounds
-            highlightLayer.path = CGPath(
-                roundedRect: insetHighlight,
-                cornerWidth: max(0, r - 1.5),
-                cornerHeight: max(0, r - 1.5),
-                transform: nil
-            )
+    /// Builds a continuous closed CGPath for either a plain capsule (`tailEdge == nil`)
+    /// or a character dialogue speech bubble with a smooth curved directional tail.
+    private func makeBubblePath(in rect: CGRect, inset: CGFloat) -> CGPath {
+        guard let edge = tailEdge else {
+            let rRect = rect.insetBy(dx: inset, dy: inset)
+            let rad = max(0, min(cornerRadius - inset, min(rRect.width, rRect.height) * 0.5))
+            return CGPath(roundedRect: rRect, cornerWidth: rad, cornerHeight: rad, transform: nil)
         }
+
+        let th = tailHeight
+        let bodyRaw: CGRect
+        switch edge {
+        case .bottom:
+            bodyRaw = CGRect(x: rect.minX, y: rect.minY + th, width: rect.width, height: max(2, rect.height - th))
+        case .top:
+            bodyRaw = CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: max(2, rect.height - th))
+        case .right:
+            bodyRaw = CGRect(x: rect.minX, y: rect.minY, width: max(2, rect.width - th), height: rect.height)
+        case .left:
+            bodyRaw = CGRect(x: rect.minX + th, y: rect.minY, width: max(2, rect.width - th), height: rect.height)
+        }
+
+        let b = bodyRaw.insetBy(dx: inset, dy: inset)
+        guard b.width > 4 && b.height > 4 else {
+            return CGPath(rect: rect, transform: nil)
+        }
+
+        let r = max(2, min(cornerRadius - inset, min(b.width, b.height) * 0.48))
+        let halfW = min(tailWidth * 0.5, max(3.5, (edge == .top || edge == .bottom ? b.width : b.height) * 0.25))
+        let tipRound: CGFloat = 1.35
+
+        let path = CGMutablePath()
+
+        switch edge {
+        case .bottom:
+            let minTx = b.minX + r + halfW
+            let maxTx = b.maxX - r - halfW
+            let tx = min(max(minTx, rect.minX + tailOffset), max(minTx, maxTx))
+            let tipY = rect.minY + inset
+            path.move(to: CGPoint(x: b.minX + r, y: b.minY))
+            if maxTx >= minTx {
+                path.addLine(to: CGPoint(x: tx - halfW, y: b.minY))
+                path.addQuadCurve(to: CGPoint(x: tx - tipRound, y: tipY + tipRound), control: CGPoint(x: tx - halfW * 0.45, y: b.minY))
+                path.addQuadCurve(to: CGPoint(x: tx + tipRound, y: tipY + tipRound), control: CGPoint(x: tx, y: tipY))
+                path.addQuadCurve(to: CGPoint(x: tx + halfW, y: b.minY), control: CGPoint(x: tx + halfW * 0.45, y: b.minY))
+            }
+            path.addLine(to: CGPoint(x: b.maxX - r, y: b.minY))
+            path.addArc(tangent1End: CGPoint(x: b.maxX, y: b.minY), tangent2End: CGPoint(x: b.maxX, y: b.minY + r), radius: r)
+            path.addLine(to: CGPoint(x: b.maxX, y: b.maxY - r))
+            path.addArc(tangent1End: CGPoint(x: b.maxX, y: b.maxY), tangent2End: CGPoint(x: b.maxX - r, y: b.maxY), radius: r)
+            path.addLine(to: CGPoint(x: b.minX + r, y: b.maxY))
+            path.addArc(tangent1End: CGPoint(x: b.minX, y: b.maxY), tangent2End: CGPoint(x: b.minX, y: b.maxY - r), radius: r)
+            path.addLine(to: CGPoint(x: b.minX, y: b.minY + r))
+            path.addArc(tangent1End: CGPoint(x: b.minX, y: b.minY), tangent2End: CGPoint(x: b.minX + r, y: b.minY), radius: r)
+
+        case .top:
+            let minTx = b.minX + r + halfW
+            let maxTx = b.maxX - r - halfW
+            let tx = min(max(minTx, rect.minX + tailOffset), max(minTx, maxTx))
+            let tipY = rect.maxY - inset
+            path.move(to: CGPoint(x: b.minX + r, y: b.minY))
+            path.addLine(to: CGPoint(x: b.maxX - r, y: b.minY))
+            path.addArc(tangent1End: CGPoint(x: b.maxX, y: b.minY), tangent2End: CGPoint(x: b.maxX, y: b.minY + r), radius: r)
+            path.addLine(to: CGPoint(x: b.maxX, y: b.maxY - r))
+            path.addArc(tangent1End: CGPoint(x: b.maxX, y: b.maxY), tangent2End: CGPoint(x: b.maxX - r, y: b.maxY), radius: r)
+            if maxTx >= minTx {
+                path.addLine(to: CGPoint(x: tx + halfW, y: b.maxY))
+                path.addQuadCurve(to: CGPoint(x: tx + tipRound, y: tipY - tipRound), control: CGPoint(x: tx + halfW * 0.45, y: b.maxY))
+                path.addQuadCurve(to: CGPoint(x: tx - tipRound, y: tipY - tipRound), control: CGPoint(x: tx, y: tipY))
+                path.addQuadCurve(to: CGPoint(x: tx - halfW, y: b.maxY), control: CGPoint(x: tx - halfW * 0.45, y: b.maxY))
+            }
+            path.addLine(to: CGPoint(x: b.minX + r, y: b.maxY))
+            path.addArc(tangent1End: CGPoint(x: b.minX, y: b.maxY), tangent2End: CGPoint(x: b.minX, y: b.maxY - r), radius: r)
+            path.addLine(to: CGPoint(x: b.minX, y: b.minY + r))
+            path.addArc(tangent1End: CGPoint(x: b.minX, y: b.minY), tangent2End: CGPoint(x: b.minX + r, y: b.minY), radius: r)
+
+        case .right:
+            let minTy = b.minY + r + halfW
+            let maxTy = b.maxY - r - halfW
+            let ty = min(max(minTy, rect.minY + tailOffset), max(minTy, maxTy))
+            let tipX = rect.maxX - inset
+            path.move(to: CGPoint(x: b.minX + r, y: b.minY))
+            path.addLine(to: CGPoint(x: b.maxX - r, y: b.minY))
+            path.addArc(tangent1End: CGPoint(x: b.maxX, y: b.minY), tangent2End: CGPoint(x: b.maxX, y: b.minY + r), radius: r)
+            if maxTy >= minTy {
+                path.addLine(to: CGPoint(x: b.maxX, y: ty - halfW))
+                path.addQuadCurve(to: CGPoint(x: tipX - tipRound, y: ty - tipRound), control: CGPoint(x: b.maxX, y: ty - halfW * 0.45))
+                path.addQuadCurve(to: CGPoint(x: tipX - tipRound, y: ty + tipRound), control: CGPoint(x: tipX, y: ty))
+                path.addQuadCurve(to: CGPoint(x: b.maxX, y: ty + halfW), control: CGPoint(x: b.maxX, y: ty + halfW * 0.45))
+            }
+            path.addLine(to: CGPoint(x: b.maxX, y: b.maxY - r))
+            path.addArc(tangent1End: CGPoint(x: b.maxX, y: b.maxY), tangent2End: CGPoint(x: b.maxX - r, y: b.maxY), radius: r)
+            path.addLine(to: CGPoint(x: b.minX + r, y: b.maxY))
+            path.addArc(tangent1End: CGPoint(x: b.minX, y: b.maxY), tangent2End: CGPoint(x: b.minX, y: b.maxY - r), radius: r)
+            path.addLine(to: CGPoint(x: b.minX, y: b.minY + r))
+            path.addArc(tangent1End: CGPoint(x: b.minX, y: b.minY), tangent2End: CGPoint(x: b.minX + r, y: b.minY), radius: r)
+
+        case .left:
+            let minTy = b.minY + r + halfW
+            let maxTy = b.maxY - r - halfW
+            let ty = min(max(minTy, rect.minY + tailOffset), max(minTy, maxTy))
+            let tipX = rect.minX + inset
+            path.move(to: CGPoint(x: b.minX + r, y: b.minY))
+            path.addLine(to: CGPoint(x: b.maxX - r, y: b.minY))
+            path.addArc(tangent1End: CGPoint(x: b.maxX, y: b.minY), tangent2End: CGPoint(x: b.maxX, y: b.minY + r), radius: r)
+            path.addLine(to: CGPoint(x: b.maxX, y: b.maxY - r))
+            path.addArc(tangent1End: CGPoint(x: b.maxX, y: b.maxY), tangent2End: CGPoint(x: b.maxX - r, y: b.maxY), radius: r)
+            path.addLine(to: CGPoint(x: b.minX + r, y: b.maxY))
+            path.addArc(tangent1End: CGPoint(x: b.minX, y: b.maxY), tangent2End: CGPoint(x: b.minX, y: b.maxY - r), radius: r)
+            if maxTy >= minTy {
+                path.addLine(to: CGPoint(x: b.minX, y: ty + halfW))
+                path.addQuadCurve(to: CGPoint(x: tipX + tipRound, y: ty + tipRound), control: CGPoint(x: b.minX, y: ty + halfW * 0.45))
+                path.addQuadCurve(to: CGPoint(x: tipX + tipRound, y: ty - tipRound), control: CGPoint(x: tipX, y: ty))
+                path.addQuadCurve(to: CGPoint(x: b.minX, y: ty - halfW), control: CGPoint(x: b.minX, y: ty - halfW * 0.45))
+            }
+            path.addLine(to: CGPoint(x: b.minX, y: b.minY + r))
+            path.addArc(tangent1End: CGPoint(x: b.minX, y: b.minY), tangent2End: CGPoint(x: b.minX + r, y: b.minY), radius: r)
+        }
+
+        path.closeSubpath()
+        return path
+    }
+
+    private func updateSurfaceGeometry() {
+        guard bounds.width > 4 && bounds.height > 4 else { return }
+        let outerPath = makeBubblePath(in: bounds, inset: 0)
+        if tailEdge == nil {
+            let r = min(cornerRadius, min(bounds.width, bounds.height) * 0.5)
+            effectView.layer?.mask = nil
+            effectView.layer?.cornerRadius = r
+            effectView.layer?.cornerCurve = .continuous
+        } else {
+            effectView.layer?.cornerRadius = 0
+            maskLayer.frame = bounds
+            maskLayer.path = outerPath
+            effectView.layer?.mask = maskLayer
+        }
+
+        layer?.shadowPath = outerPath
+
+        borderLayer.frame = bounds
+        borderLayer.path = makeBubblePath(in: bounds, inset: 0.75)
+
+        highlightLayer.frame = bounds
+        highlightLayer.path = makeBubblePath(in: bounds, inset: 1.5)
+
         updateBorderColors()
     }
 
@@ -200,11 +361,11 @@ private final class GlassSurfaceView: NSView {
                 borderLayer.lineDashPattern = nil
                 borderLayer.strokeColor = NSColor.silingCrimson.withAlphaComponent(0.78).cgColor
             } else {
-                borderLayer.lineWidth = 0.85
+                borderLayer.lineWidth = 0.9
                 borderLayer.lineDashPattern = nil
                 borderLayer.strokeColor = (isDark
-                    ? NSColor.white.withAlphaComponent(0.16)
-                    : NSColor.black.withAlphaComponent(0.11)
+                    ? NSColor.white.withAlphaComponent(0.18)
+                    : NSColor.black.withAlphaComponent(0.12)
                 ).cgColor
             }
 
@@ -243,8 +404,17 @@ private final class DockPillButton: NSButton {
         }
     }
 
+    private var isNativeHighlighted: Bool = false
     private var isHovered: Bool = false
     private var trackingArea: NSTrackingArea?
+
+    override func highlight(_ flag: Bool) {
+        super.highlight(flag)
+        if isNativeHighlighted != flag {
+            isNativeHighlighted = flag
+            refreshVisualState()
+        }
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -340,7 +510,7 @@ private final class DockPillButton: NSButton {
     func refreshVisualState() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            let pressed = isExternallyPressed
+            let pressed = isExternallyPressed || isNativeHighlighted
 
             switch visualStyle {
             case .ghost:
@@ -385,7 +555,7 @@ private final class DockPillButton: NSButton {
                 }
             }
         }
-        alphaValue = isExternallyPressed ? 0.88 : 1.0
+        alphaValue = (isExternallyPressed || isNativeHighlighted) ? 0.88 : 1.0
     }
 }
 
@@ -481,6 +651,8 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         var size: PetSizePreset
         var followCursor: Bool
         var roamEnabled: Bool
+        var edgeSnapEnabled: Bool
+        var idleActionsEnabled: Bool
     }
 
     struct Callbacks {
@@ -506,15 +678,26 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     private static let originDefaultsKey = "Siling.dockOrigin"
     private static let anchorDefaultsKey = "Siling.petAnchor"
     private static let collapsedDefaultsKey = "Siling.dockCollapsed"
+    private static let dockedEdgeDefaultsKey = "Siling.petDockedEdge"
 
     private let panel: DockPanel
     private let containerView: DropContainerView
     private let outerStack = NSStackView()
 
-    // Pet companion stage (frameless above the glass dock)
-    private let statusBubbleSurface = GlassSurfaceView()
+    // Decoupled character dialogue speech-bubble window (Pet Mode) so expanding/hovering controls
+    // NEVER resizes the character panel or pushes the pet away from screen edges.
+    private let bubblePanel: DockPanel
+    private let bubbleContainerView: DropContainerView
+    private let bubbleShadowPad: CGFloat = 12.0
+    private var isDockHostedInBubblePanel: Bool? = nil
+    private var bubbleVisibilityToken: Int = 0
+    private var isBubbleDesiredVisible: Bool = false
+
+    // Status row displayed inside the character's dialogue bubble
+    private let statusBubbleRow = NSStackView()
     private let statusBubbleDot = NSView()
     private let statusBubbleBtn = DockPillButton()
+    private let statusBubbleDivider = NSView()
 
     private let petStageContainer = PassthroughContainerView()
     private let petSpriteView = PetSpriteView()
@@ -522,7 +705,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     private var petWidthConstraint: NSLayoutConstraint?
     private var petHeightConstraint: NSLayoutConstraint?
 
-    // Sleek frosted glass dock surface
+    // Sleek frosted glass dock / dialogue speech-bubble surface
     private let dockGlassSurface = GlassSurfaceView()
     private let dockRootStack = NSStackView()
 
@@ -545,6 +728,12 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     // Optional autonomous roam state
     private var roamNextChangeUptime: TimeInterval = 0
     private var roamTargetCenterX: CGFloat? = nil
+
+    // Desktop edge docking & spontaneous idle performances
+    private var dockedEdge: PetDockedEdge = .none
+    private var lastDragEdgeCandidate: PetDockedEdge = .none
+    private var nextIdleActionUptime: TimeInterval = 0
+    private var lastIdleActionId: String = ""
 
     // Screen anchor for keeping the pet's feet completely stationary when dock/bubbles expand or collapse
     private var savedAnchorPoint: NSPoint?
@@ -639,6 +828,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     var availablePets: [PetPackage] { petCatalog }
     var activePet: PetPackage? { petSpriteView.loadedPackage }
     var currentAgentActivity: PetAgentActivity { petStateController.agentActivity }
+    var currentDockedEdge: PetDockedEdge { dockedEdge }
 
     init(
         initialSnapshot: RecordingSnapshot,
@@ -657,7 +847,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             self.collapsed = UserDefaults.standard.bool(forKey: Self.collapsedDefaultsKey)
         }
 
-        let initRect = NSRect(x: 120, y: 120, width: 160, height: 150)
+        let initRect = NSRect(x: 120, y: 120, width: 128, height: 124)
         self.panel = DockPanel(
             contentRect: initRect,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -665,6 +855,15 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             defer: false
         )
         self.containerView = DropContainerView(frame: initRect)
+
+        let initBubbleRect = NSRect(x: 120, y: 260, width: 220, height: 64)
+        self.bubblePanel = DockPanel(
+            contentRect: initBubbleRect,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        self.bubbleContainerView = DropContainerView(frame: initBubbleRect)
 
         super.init()
 
@@ -684,14 +883,23 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             self?.handleLeftMouseDown(event) ?? false
         }
 
+        bubblePanel.isFloatingPanel = true
+        bubblePanel.level = .floating
+        bubblePanel.hidesOnDeactivate = false
+        bubblePanel.isReleasedWhenClosed = false
+        bubblePanel.isOpaque = false
+        bubblePanel.backgroundColor = .clear
+        bubblePanel.hasShadow = false
+        bubblePanel.isMovableByWindowBackground = false
+        bubblePanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+
         containerView.wantsLayer = true
         containerView.layer?.backgroundColor = NSColor.clear.cgColor
         containerView.interactiveRegions = { [weak self] in
             guard let self else { return [] }
             var regions: [NSView] = []
-            if !self.statusBubbleSurface.isHidden { regions.append(self.statusBubbleSurface) }
             if !self.petStageContainer.isHidden { regions.append(self.petStageContainer) }
-            if !self.dockGlassSurface.isHidden { regions.append(self.dockGlassSurface) }
+            if !self.petPref.enabled && !self.dockGlassSurface.isHidden { regions.append(self.dockGlassSurface) }
             return regions
         }
         containerView.onDragEntered = { [weak self] info in self?.handleDragEntered(info) ?? [] }
@@ -699,9 +907,25 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         containerView.onDragExited = { [weak self] in self?.clearDropHoverState() }
         containerView.onPerformDrop = { [weak self] info in self?.handlePerformDrop(info) ?? false }
 
+        bubbleContainerView.wantsLayer = true
+        bubbleContainerView.layer?.backgroundColor = NSColor.clear.cgColor
+        bubbleContainerView.interactiveRegions = { [weak self] in
+            guard let self, self.petPref.enabled, !self.dockGlassSurface.isHidden else { return [] }
+            return [self.dockGlassSurface]
+        }
+        bubbleContainerView.onDragEntered = { [weak self] info in self?.handleDragEntered(info) ?? [] }
+        bubbleContainerView.onDragUpdated = { [weak self] info in self?.handleDragUpdated(info) ?? [] }
+        bubbleContainerView.onDragExited = { [weak self] in self?.clearDropHoverState() }
+        bubbleContainerView.onPerformDrop = { [weak self] info in self?.handlePerformDrop(info) ?? false }
+
         panel.contentView = containerView
+        bubblePanel.contentView = bubbleContainerView
 
         setupControls()
+        syncSurfaceHost(petMode: petPreference.enabled)
+        if petPreference.enabled && petPreference.edgeSnapEnabled {
+            dockedEdge = PetDockedEdge.parse(UserDefaults.standard.string(forKey: Self.dockedEdgeDefaultsKey) ?? "")
+        }
         loadSelectedPet()
         restorePositionOrDefault()
         refreshLayout(forceResize: true)
@@ -742,22 +966,12 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             outerStack.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
         ])
 
-        // 1. Codex-style floating status speech bubble above pet's head
-        statusBubbleSurface.cornerRadius = 12
-        statusBubbleSurface.translatesAutoresizingMaskIntoConstraints = false
-        let bubbleRow = NSStackView()
-        bubbleRow.orientation = .horizontal
-        bubbleRow.alignment = .centerY
-        bubbleRow.spacing = 5
-        bubbleRow.edgeInsets = NSEdgeInsets(top: 3, left: 8, bottom: 3, right: 8)
-        bubbleRow.translatesAutoresizingMaskIntoConstraints = false
-        statusBubbleSurface.effectView.addSubview(bubbleRow)
-        NSLayoutConstraint.activate([
-            bubbleRow.leadingAnchor.constraint(equalTo: statusBubbleSurface.effectView.leadingAnchor),
-            bubbleRow.trailingAnchor.constraint(equalTo: statusBubbleSurface.effectView.trailingAnchor),
-            bubbleRow.topAnchor.constraint(equalTo: statusBubbleSurface.effectView.topAnchor),
-            bubbleRow.bottomAnchor.constraint(equalTo: statusBubbleSurface.effectView.bottomAnchor),
-        ])
+        // 1. Live status line displayed cleanly inside the character's dialogue speech bubble
+        statusBubbleRow.orientation = .horizontal
+        statusBubbleRow.alignment = .centerY
+        statusBubbleRow.spacing = 6
+        statusBubbleRow.edgeInsets = NSEdgeInsets(top: 1, left: 2, bottom: 1, right: 2)
+        statusBubbleRow.translatesAutoresizingMaskIntoConstraints = false
 
         statusBubbleDot.wantsLayer = true
         statusBubbleDot.layer?.cornerRadius = 3.5
@@ -768,15 +982,21 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             statusBubbleDot.heightAnchor.constraint(equalToConstant: 7),
         ])
 
-        statusBubbleBtn.configure(title: "", tooltip: "点击在 Agent 工作台查看详情", style: .flatText, height: 18, horizontalPadding: 2)
-        statusBubbleBtn.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        statusBubbleBtn.configure(title: "", tooltip: "点击在 Agent 工作台查看详情", style: .flatText, height: 19, horizontalPadding: 2)
+        statusBubbleBtn.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
         statusBubbleBtn.contentTintColor = .labelColor
         statusBubbleBtn.target = self
         statusBubbleBtn.action = #selector(statusBubbleClickedAction)
 
-        bubbleRow.addArrangedSubview(statusBubbleDot)
-        bubbleRow.addArrangedSubview(statusBubbleBtn)
-        statusBubbleSurface.isHidden = true
+        statusBubbleRow.addArrangedSubview(statusBubbleDot)
+        statusBubbleRow.addArrangedSubview(statusBubbleBtn)
+        statusBubbleRow.isHidden = true
+
+        statusBubbleDivider.wantsLayer = true
+        statusBubbleDivider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.28).cgColor
+        statusBubbleDivider.translatesAutoresizingMaskIntoConstraints = false
+        statusBubbleDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
+        statusBubbleDivider.isHidden = true
 
         // 2. Frameless pet sprite stage + optional floating unread mail badge on shoulder
         petStageContainer.wantsLayer = true
@@ -784,7 +1004,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         petStageContainer.translatesAutoresizingMaskIntoConstraints = false
 
         petSpriteView.translatesAutoresizingMaskIntoConstraints = false
-        petSpriteView.toolTip = "短按展开/收起快捷栏 · 长按/拖动移动（移动时奔跑）· 拖入文件即可剪藏 · 右键打开宠物菜单"
+        petSpriteView.toolTip = "悬停呼出角色功能对话框（离开 2 秒自动收起）· 拖到屏幕左右边缘自动吸附 · 拖入文件即可剪藏 · 右键打开动作菜单"
         petSpriteView.onRightClick = { [weak self] event in
             self?.presentPetContextMenu(event: event)
         }
@@ -824,21 +1044,21 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             petFloatingMailBadge.trailingAnchor.constraint(equalTo: petStageContainer.trailingAnchor, constant: 2),
         ])
 
-        // 3. Redesigned frosted glass floating dock surface
-        dockGlassSurface.cornerRadius = 17
+        // 3. Frosted glass character dialogue bubble / classic dock surface
+        dockGlassSurface.cornerRadius = 16
         dockGlassSurface.translatesAutoresizingMaskIntoConstraints = false
 
         dockRootStack.orientation = .vertical
         dockRootStack.alignment = .leading
         dockRootStack.spacing = 6
-        dockRootStack.edgeInsets = NSEdgeInsets(top: 5, left: 7, bottom: 5, right: 7)
+        dockRootStack.edgeInsets = NSEdgeInsets(top: 6, left: 8, bottom: 6, right: 8)
         dockRootStack.translatesAutoresizingMaskIntoConstraints = false
-        dockGlassSurface.effectView.addSubview(dockRootStack)
+        dockGlassSurface.contentContainer.addSubview(dockRootStack)
         NSLayoutConstraint.activate([
-            dockRootStack.leadingAnchor.constraint(equalTo: dockGlassSurface.effectView.leadingAnchor),
-            dockRootStack.trailingAnchor.constraint(equalTo: dockGlassSurface.effectView.trailingAnchor),
-            dockRootStack.topAnchor.constraint(equalTo: dockGlassSurface.effectView.topAnchor),
-            dockRootStack.bottomAnchor.constraint(equalTo: dockGlassSurface.effectView.bottomAnchor),
+            dockRootStack.leadingAnchor.constraint(equalTo: dockGlassSurface.contentContainer.leadingAnchor),
+            dockRootStack.trailingAnchor.constraint(equalTo: dockGlassSurface.contentContainer.trailingAnchor),
+            dockRootStack.topAnchor.constraint(equalTo: dockGlassSurface.contentContainer.topAnchor),
+            dockRootStack.bottomAnchor.constraint(equalTo: dockGlassSurface.contentContainer.bottomAnchor),
         ])
 
         mainStack.orientation = .horizontal
@@ -1328,17 +1548,47 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         dropHintRow.addArrangedSubview(dropHintLabel)
         dropHintRow.isHidden = true
 
+        dockRootStack.addArrangedSubview(statusBubbleRow)
+        dockRootStack.addArrangedSubview(statusBubbleDivider)
         dockRootStack.addArrangedSubview(mainStack)
         dockRootStack.addArrangedSubview(dropHintRow)
         dockRootStack.addArrangedSubview(mailAlertRow)
         dockRootStack.addArrangedSubview(markerRow)
+        statusBubbleDivider.widthAnchor.constraint(equalTo: dockRootStack.widthAnchor, constant: -16).isActive = true
 
-        outerStack.addArrangedSubview(statusBubbleSurface)
         outerStack.addArrangedSubview(petStageContainer)
-        outerStack.addArrangedSubview(dockGlassSurface)
-        // Nestle her boots gently right onto the top edge of the sleek glass dock
-        outerStack.setCustomSpacing(4, after: statusBubbleSurface)
-        outerStack.setCustomSpacing(-2, after: petStageContainer)
+    }
+
+    private var speechBubbleHostPanel: DockPanel {
+        petPref.enabled ? bubblePanel : panel
+    }
+
+    /// Hosts `dockGlassSurface` in the decoupled `bubblePanel` during Pet Mode (so the pet window
+    /// stays fixed-size and is NEVER pushed away from screen edges), or directly in `panel` in Classic Mode.
+    private func syncSurfaceHost(petMode: Bool) {
+        guard isDockHostedInBubblePanel != petMode else { return }
+        isDockHostedInBubblePanel = petMode
+
+        if dockGlassSurface.superview === outerStack {
+            outerStack.removeArrangedSubview(dockGlassSurface)
+        }
+        dockGlassSurface.removeFromSuperview()
+
+        if petMode {
+            outerStack.edgeInsets = NSEdgeInsets(top: 6, left: 8, bottom: 6, right: 8)
+            bubbleContainerView.addSubview(dockGlassSurface)
+            NSLayoutConstraint.activate([
+                dockGlassSurface.leadingAnchor.constraint(equalTo: bubbleContainerView.leadingAnchor, constant: bubbleShadowPad),
+                dockGlassSurface.trailingAnchor.constraint(equalTo: bubbleContainerView.trailingAnchor, constant: -bubbleShadowPad),
+                dockGlassSurface.topAnchor.constraint(equalTo: bubbleContainerView.topAnchor, constant: bubbleShadowPad),
+                dockGlassSurface.bottomAnchor.constraint(equalTo: bubbleContainerView.bottomAnchor, constant: -bubbleShadowPad),
+            ])
+        } else {
+            hideBubblePanel(animated: false)
+            dockGlassSurface.setSpeechTail(edge: nil, offset: 0)
+            outerStack.edgeInsets = NSEdgeInsets(top: 10, left: 16, bottom: 14, right: 16)
+            outerStack.addArrangedSubview(dockGlassSurface)
+        }
     }
 
     // MARK: - Pet Loading & Animation Loop
@@ -1347,6 +1597,15 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         if let pkg = PetCatalog.resolvePet(id: petPref.petId, in: petCatalog) {
             petPref.petId = pkg.id
             _ = petSpriteView.load(package: pkg)
+            petStateController.availableExtraActions = pkg.extraActions
+            if dockedEdge != .none && (!petPref.enabled || !petPref.edgeSnapEnabled || pkg.dockAction(for: dockedEdge) == nil) {
+                dockedEdge = .none
+                UserDefaults.standard.set(PetDockedEdge.none.rawValue, forKey: Self.dockedEdgeDefaultsKey)
+            }
+            petStateController.dockedEdge = dockedEdge
+        } else {
+            petStateController.availableExtraActions = []
+            petStateController.dockedEdge = .none
         }
         let ptSize = petPref.size.pointSize
         petWidthConstraint?.constant = ptSize.width
@@ -1363,8 +1622,14 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             petStateController.roamDirection = 0
             roamTargetCenterX = nil
         }
+        if !petPref.edgeSnapEnabled && dockedEdge != .none {
+            setDockedEdge(.none)
+        }
+        if !petPref.idleActionsEnabled {
+            nextIdleActionUptime = 0
+        }
         loadSelectedPet()
-        if !wasEnabled && petPref.enabled {
+        if !wasEnabled && petPref.enabled && dockedEdge == .none {
             triggerPetReaction(.waving)
         }
         refreshLayout()
@@ -1380,9 +1645,13 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         cycles: Int = 1,
         holdSeconds: TimeInterval = 0,
         statusText: String = "",
-        statusTone: PetStatusTone = .neutral
+        statusTone: PetStatusTone = .neutral,
+        allowWhileDocked: Bool = false
     ) {
         guard petPref.enabled else { return }
+        if dockedEdge != .none && !allowWhileDocked {
+            return
+        }
         let now = ProcessInfo.processInfo.systemUptime
         petStateController.triggerReaction(
             state,
@@ -1395,6 +1664,92 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         let frame = petStateController.renderFrame(now: now, supportsLookDirections: petSpriteView.supportsLookDirections)
         petSpriteView.update(frame: frame)
         syncStatusBubble(from: frame)
+    }
+
+    @discardableResult
+    func triggerExtraAction(
+        id actionId: String,
+        cycles: Int? = nil,
+        statusText: String? = nil,
+        statusTone: PetStatusTone = .neutral
+    ) -> Bool {
+        guard petPref.enabled, let action = activePet?.extraAction(id: actionId) else { return false }
+        if action.dockEdge != .none {
+            setDockedEdge(action.dockEdge)
+            return true
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        petStateController.triggerExtraAction(
+            action,
+            cycles: cycles,
+            statusText: statusText,
+            statusTone: statusTone,
+            now: now
+        )
+        let frame = petStateController.renderFrame(now: now, supportsLookDirections: petSpriteView.supportsLookDirections)
+        petSpriteView.update(frame: frame)
+        syncStatusBubble(from: frame)
+        return true
+    }
+
+    func stopActivePetAction() {
+        petStateController.clearOneShot()
+        let now = ProcessInfo.processInfo.systemUptime
+        let frame = petStateController.renderFrame(now: now, supportsLookDirections: petSpriteView.supportsLookDirections)
+        petSpriteView.update(frame: frame)
+        syncStatusBubble(from: frame)
+    }
+
+    func setDockedEdge(_ edge: PetDockedEdge, nudgeInwardOnUndock: Bool = true) {
+        let target: PetDockedEdge
+        if edge != .none && petPref.enabled && activePet?.dockAction(for: edge) != nil {
+            target = edge
+        } else {
+            target = .none
+        }
+
+        let previous = dockedEdge
+        dockedEdge = target
+        petStateController.dockedEdge = target
+        UserDefaults.standard.set(target.rawValue, forKey: Self.dockedEdgeDefaultsKey)
+
+        if target != .none {
+            roamTargetCenterX = nil
+            petStateController.roamDirection = 0
+            petStateController.clearOneShot()
+            isPointerHoveringCompanion = false
+            hoverExitWork?.cancel()
+            hoverExitWork = nil
+            collapsed = true
+            UserDefaults.standard.set(true, forKey: Self.collapsedDefaultsKey)
+            if markerInputOpen {
+                closeMarkerInput(restoreFocus: false)
+            }
+            if previous != target {
+                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+            }
+        } else if previous != .none {
+            if nudgeInwardOnUndock, let screen = bestScreen(for: panel.frame) {
+                let vis = screen.visibleFrame
+                var origin = panel.frame.origin
+                if previous == .right {
+                    origin.x = max(vis.minX + 16, vis.maxX - panel.frame.width - 52)
+                } else if previous == .left {
+                    origin.x = min(vis.maxX - panel.frame.width - 16, vis.minX + 52)
+                }
+                panel.setFrameOrigin(origin)
+            }
+            // Always sync savedAnchorPoint to the pet's current (post-drag or nudged) screen position
+            // before refreshLayout(forceResize: true) so resizeToFit never snaps her back to the old edge.
+            savedAnchorPoint = currentPetAnchorOnScreen()
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let frame = petStateController.renderFrame(now: now, supportsLookDirections: petSpriteView.supportsLookDirections)
+        petSpriteView.update(frame: frame)
+        syncStatusBubble(from: frame)
+        refreshLayout(forceResize: true)
+        saveAnchorAndOrigin()
     }
 
     func updateAgentActivity(_ activity: PetAgentActivity) {
@@ -1437,8 +1792,8 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         // 1. Track hover state cleanly for collapsed pet hover micro-bar (never gets stuck)
         updateHoverState(mouseLocation: mouse)
 
-        // 2. Update Codex V2 16-direction cursor gaze when idle & pointer active
-        if petPref.followCursor && petSpriteView.supportsLookDirections && !isTrackingInteraction && (now - lastMouseMoveUptime) < 3.6 {
+        // 2. Update Codex V2 16-direction cursor gaze when idle & pointer active (paused when edge-docked)
+        if petPref.followCursor && dockedEdge == .none && petSpriteView.supportsLookDirections && !isTrackingInteraction && (now - lastMouseMoveUptime) < 3.6 {
             let headInWindow = petSpriteView.convert(petSpriteView.headCenterInView, to: nil)
             let headOnScreen = panel.convertPoint(toScreen: headInWindow)
             petStateController.lookDirectionIndex = PetLookCalculator.directionIndex(
@@ -1454,6 +1809,9 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         // 3. Optional gentle autonomous roam when explicitly enabled
         stepAutonomousRoam(dt: dt, now: now)
 
+        // 3.5. Optional spontaneous idle performances (唱跳 / 弹吉他 / 写歌 / 给粉丝写信)
+        stepIdlePerformances(now: now)
+
         // 4. Advance sprite frame state machine
         petStateController.recordingState = snapshot.state
         petStateController.hasActiveMailAlert = (activeMailAlert != nil)
@@ -1468,6 +1826,8 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     }
 
     private func updateHoverState(mouseLocation: NSPoint) {
+        guard !isTrackingInteraction else { return }
+
         let overPet: Bool
         if !petStageContainer.isHidden {
             let petWinRect = petSpriteView.convert(petSpriteView.interactiveHitRect.insetBy(dx: -8, dy: -8), to: nil)
@@ -1477,45 +1837,47 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             overPet = false
         }
 
-        let overDock: Bool
-        if !dockGlassSurface.isHidden {
-            let dockWinRect = dockGlassSurface.convert(dockGlassSurface.bounds.insetBy(dx: -6, dy: -6), to: nil)
-            let dockScreenRect = panel.convertToScreen(dockWinRect)
-            overDock = dockScreenRect.contains(mouseLocation)
+        let overBubble: Bool
+        if petPref.enabled && bubblePanel.isVisible && bubblePanel.alphaValue > 0.05 && !dockGlassSurface.isHidden {
+            let bubbleWinRect = dockGlassSurface.convert(dockGlassSurface.bounds.insetBy(dx: -8, dy: -8), to: nil)
+            let bubbleScreenRect = bubblePanel.convertToScreen(bubbleWinRect)
+            overBubble = bubbleScreenRect.contains(mouseLocation)
         } else {
-            overDock = false
+            overBubble = false
         }
+
+        let bubbleHasKeyboardFocus = markerInputOpen && speechBubbleHostPanel.isKeyWindow
 
         petSpriteView.isHoveredVisual = overPet
 
-        let shouldHover = overPet || (isPointerHoveringCompanion && overDock)
+        let shouldHover = overPet || (isPointerHoveringCompanion && overBubble) || bubbleHasKeyboardFocus
         if shouldHover {
             hoverExitWork?.cancel()
             hoverExitWork = nil
             if !isPointerHoveringCompanion {
                 isPointerHoveringCompanion = true
-                if collapsed && !isTrackingInteraction {
-                    refreshLayout()
-                }
+                refreshLayout()
             }
-        } else if isPointerHoveringCompanion && hoverExitWork == nil && !isTrackingInteraction {
+        } else if isPointerHoveringCompanion && hoverExitWork == nil {
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.hoverExitWork = nil
                 if self.isPointerHoveringCompanion {
                     self.isPointerHoveringCompanion = false
-                    if self.collapsed {
-                        self.refreshLayout()
-                    }
+                    self.refreshLayout()
                 }
             }
             hoverExitWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.34, execute: work)
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + PetBubbleLayoutCalculator.defaultHoverLingerSeconds,
+                execute: work
+            )
         }
     }
 
     private func stepAutonomousRoam(dt: TimeInterval, now: TimeInterval) {
         let canRoam = petPref.roamEnabled
+            && dockedEdge == .none
             && collapsed
             && !isTrackingInteraction
             && !isPointerHoveringCompanion
@@ -1523,6 +1885,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             && activeDropHint == nil
             && snapshot.state == .idle
             && !petStateController.agentActivity.isActive
+            && !petStateController.hasActiveOneShot
 
         guard canRoam else {
             if petStateController.roamDirection != 0 {
@@ -1550,6 +1913,9 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             panel.setFrameOrigin(origin)
             ensureOnScreen()
             savedAnchorPoint = currentPetAnchorOnScreen()
+            if bubblePanel.isVisible {
+                positionAndShowBubblePanel(animated: false)
+            }
         } else if now >= roamNextChangeUptime {
             if roamNextChangeUptime == 0 {
                 roamNextChangeUptime = now + Double.random(in: 8.0...15.0)
@@ -1572,11 +1938,46 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         }
     }
 
+    private func stepIdlePerformances(now: TimeInterval) {
+        let eligible = activePet?.idleEligibleExtraActions ?? []
+        let canPerform = petPref.enabled
+            && petPref.idleActionsEnabled
+            && !eligible.isEmpty
+            && dockedEdge == .none
+            && collapsed
+            && !isTrackingInteraction
+            && !isPointerHoveringCompanion
+            && activeMailAlert == nil
+            && activeDropHint == nil
+            && snapshot.state == .idle
+            && !petStateController.agentActivity.isActive
+            && petStateController.roamDirection == 0
+            && !petStateController.hasActiveOneShot
+
+        guard canPerform else { return }
+
+        if nextIdleActionUptime == 0 {
+            nextIdleActionUptime = now + Double.random(in: 38.0...65.0)
+            return
+        }
+        guard now >= nextIdleActionUptime else { return }
+
+        let pool = eligible.count > 1
+            ? eligible.filter { $0.id != lastIdleActionId }
+            : eligible
+        if let picked = pool.randomElement() {
+            lastIdleActionId = picked.id
+            let idleCycles = max(2, picked.defaultCycles / 2)
+            petStateController.triggerExtraAction(picked, cycles: idleCycles, now: now)
+        }
+        nextIdleActionUptime = now + Double.random(in: 55.0...95.0)
+    }
+
     private func syncStatusBubble(from frame: PetRenderFrame) {
         let shouldShow = petPref.enabled && !frame.statusText.isEmpty && activeDropHint == nil
         let nextText = shouldShow ? frame.statusText : ""
         let nextTone = frame.statusTone
-        if nextText == activeStatusBubbleText && nextTone == activeStatusBubbleTone && statusBubbleSurface.isHidden == !shouldShow {
+        if nextText == activeStatusBubbleText && nextTone == activeStatusBubbleTone && statusBubbleRow.isHidden == !shouldShow {
             return
         }
         activeStatusBubbleText = nextText
@@ -1595,11 +1996,11 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             statusBubbleDot.layer?.backgroundColor = dotColor.cgColor
             statusBubbleBtn.title = nextText
             statusBubbleBtn.invalidateIntrinsicContentSize()
-            statusBubbleSurface.isHidden = false
+            statusBubbleRow.isHidden = false
         } else {
-            statusBubbleSurface.isHidden = true
+            statusBubbleRow.isHidden = true
         }
-        resizeToFit()
+        refreshLayout()
     }
 
     // MARK: - Public Lifecycle & Updates
@@ -1610,7 +2011,10 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         panel.orderFrontRegardless()
         if petPref.enabled {
             startAnimationLoop()
-            triggerPetReaction(.waving)
+            if dockedEdge == .none {
+                triggerPetReaction(.waving)
+            }
+            refreshLayout()
         }
     }
 
@@ -1622,6 +2026,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         dismissMailAlert()
         closeMarkerInput(restoreFocus: false)
         saveAnchorAndOrigin()
+        hideBubblePanel(animated: false)
         panel.orderOut(nil)
     }
 
@@ -1646,7 +2051,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         if increased {
             triggerPetReaction(.jumping)
         }
-        resizeToFit()
+        refreshLayout()
     }
 
     private static func truncate(_ text: String, maxChars: Int) -> String {
@@ -1686,7 +2091,9 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         mailAlertDismissWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.activeMailAlert != nil else { return }
-            if self.isMarkingMailRead || self.panel.frame.contains(NSEvent.mouseLocation) {
+            if self.isMarkingMailRead
+                || self.panel.frame.contains(NSEvent.mouseLocation)
+                || (self.bubblePanel.isVisible && self.bubblePanel.frame.contains(NSEvent.mouseLocation)) {
                 self.scheduleMailAlertDismiss(after: 4.0)
                 return
             }
@@ -1879,37 +2286,41 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         let isPaused = snapshot.state == .paused
         let petMode = petPref.enabled
 
-        petStageContainer.isHidden = !petMode
-        if !petMode {
-            statusBubbleSurface.isHidden = true
-        }
+        syncSurfaceHost(petMode: petMode)
 
-        // Determine what glass dock content should be shown
+        petStageContainer.isHidden = !petMode
+
+        let showStatusRow = petMode && !activeStatusBubbleText.isEmpty && activeDropHint == nil
+        statusBubbleRow.isHidden = !showStatusRow
+
+        // Determine what dialogue bubble / glass dock content should be shown
         let showPetHoverMicroBar = petMode && collapsed && !isRecording && isPointerHoveringCompanion
         let showPetCollapsedRecordingPill = petMode && collapsed && isRecording
         let hasInlineDrawer = (activeDropHint != nil) || (activeMailAlert != nil) || (!collapsed && isRecording && markerInputOpen)
-        let showGlassDock = !petMode || !collapsed || showPetHoverMicroBar || showPetCollapsedRecordingPill || hasInlineDrawer
-        dockGlassSurface.isHidden = !showGlassDock
-
-        // Floating shoulder badge on pet only when collapsed & glass dock isn't already showing mail button
-        petFloatingMailBadge.isHidden = !(petMode && collapsed && mailUnreadCount > 0 && !showPetHoverMicroBar && activeMailAlert == nil)
-
-        // Show mainStack only when not solely showing an inline drop/mail drawer in collapsed pet mode
         let showMainRow = !collapsed || !petMode || showPetHoverMicroBar || showPetCollapsedRecordingPill
         mainStack.isHidden = !showMainRow
+
+        let hasContentBelowStatus = showMainRow || hasInlineDrawer
+        statusBubbleDivider.isHidden = !(showStatusRow && hasContentBelowStatus)
+
+        let showGlassDock = !petMode || !collapsed || showPetHoverMicroBar || showPetCollapsedRecordingPill || hasInlineDrawer || showStatusRow
+        dockGlassSurface.isHidden = !showGlassDock
+
+        // Floating shoulder badge on pet only when collapsed & dialogue bubble isn't already showing mail controls
+        petFloatingMailBadge.isHidden = !(petMode && collapsed && mailUnreadCount > 0 && !showPetHoverMicroBar && activeMailAlert == nil)
 
         let showClassicCollapsed = !petMode && collapsed
         let showExpanded = !collapsed
 
         // Collapse chevron icon
         let collapseSymbol = petMode
-            ? "chevron.up"
+            ? "chevron.down"
             : (collapsed ? "chevron.right" : "chevron.left")
         collapseBtn.configure(
             title: "",
             symbol: collapseSymbol,
             symbolSize: 10.5,
-            tooltip: collapsed ? "展开悬浮工具栏" : (petMode ? "收起工具栏（仅保留桌面宠物）" : "收起为迷你胶囊"),
+            tooltip: collapsed ? "展开悬浮工具栏" : (petMode ? "收起对话框（悬停角色时再显示）" : "收起为迷你胶囊"),
             style: .ghost,
             height: 26,
             horizontalPadding: 6
@@ -1926,7 +2337,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         collapsedQuickChatBtn.isHidden = !showClassicCollapsed
         collapsedMailBtn.isHidden = !(showClassicCollapsed && (mailUnreadCount > 0 || activeMailAlert != nil))
 
-        // Pet hover micro-bar cluster (ultra-compact quick actions right beneath her boots)
+        // Pet hover dialogue quick-controls (auto-positioned around her without ever pushing her off edges)
         petQuickChatBtn.isHidden = !showPetHoverMicroBar
         petQuickClipSelBtn.isHidden = !showPetHoverMicroBar
         petQuickClipBoardBtn.isHidden = !showPetHoverMicroBar
@@ -1984,8 +2395,104 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         mailAlertDivider.isHidden = !showMainRow
         markerRow.isHidden = !(showExpanded && isRecording && markerInputOpen)
 
-        dockGlassSurface.cornerRadius = hasInlineDrawer ? 15 : 18
+        dockGlassSurface.cornerRadius = (hasInlineDrawer || showStatusRow) ? 15 : 16
         resizeToFit(force: forceResize)
+        syncDecoupledBubblePanel(shouldShow: petMode && showGlassDock)
+    }
+
+    private func syncDecoupledBubblePanel(shouldShow: Bool) {
+        guard petPref.enabled else {
+            hideBubblePanel(animated: false)
+            return
+        }
+        if !shouldShow || !panel.isVisible || isTrackingInteraction {
+            let allowFade = panel.isVisible && !isTrackingInteraction
+            hideBubblePanel(animated: allowFade)
+            return
+        }
+        positionAndShowBubblePanel(animated: true)
+    }
+
+    private func positionAndShowBubblePanel(animated: Bool) {
+        guard petPref.enabled, panel.isVisible, !dockGlassSurface.isHidden else { return }
+        guard let screen = bestScreen(for: panel.frame) else { return }
+
+        dockRootStack.layoutSubtreeIfNeeded()
+        let rawBodySize = dockRootStack.fittingSize
+        let bodySize = CGSize(
+            width: max(68, ceil(rawBodySize.width)),
+            height: max(28, ceil(rawBodySize.height))
+        )
+
+        containerView.layoutSubtreeIfNeeded()
+        let petRectInWin = petSpriteView.convert(petSpriteView.bounds, to: nil)
+        let petRectOnScreen = panel.convertToScreen(petRectInWin)
+
+        let layout = PetBubbleLayoutCalculator.computeLayout(
+            petRect: petRectOnScreen,
+            bubbleBodySize: bodySize,
+            visibleFrame: screen.visibleFrame,
+            dockedEdge: dockedEdge,
+            tailHeight: dockGlassSurface.tailHeight,
+            tailWidth: dockGlassSurface.tailWidth,
+            cornerRadius: dockGlassSurface.cornerRadius
+        )
+
+        dockGlassSurface.setSpeechTail(edge: layout.tailEdge, offset: layout.tailOffsetFromLeading)
+
+        let panelFrame = layout.frame.insetBy(dx: -bubbleShadowPad, dy: -bubbleShadowPad)
+        if !bubblePanel.frame.equalTo(panelFrame) {
+            bubblePanel.setFrame(panelFrame, display: true, animate: false)
+        }
+        bubbleContainerView.layoutSubtreeIfNeeded()
+        dockGlassSurface.layoutSubtreeIfNeeded()
+
+        bubbleVisibilityToken += 1
+        let wasVisible = bubblePanel.isVisible && bubblePanel.alphaValue > 0.9 && isBubbleDesiredVisible
+        isBubbleDesiredVisible = true
+
+        if !wasVisible {
+            if !bubblePanel.isVisible {
+                bubblePanel.alphaValue = animated ? 0.0 : 1.0
+            }
+            bubblePanel.order(.above, relativeTo: panel.windowNumber)
+            if animated {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.14
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    bubblePanel.animator().alphaValue = 1.0
+                }
+            } else {
+                bubblePanel.alphaValue = 1.0
+            }
+        } else {
+            bubblePanel.order(.above, relativeTo: panel.windowNumber)
+        }
+    }
+
+    private func hideBubblePanel(animated: Bool) {
+        bubbleVisibilityToken += 1
+        let token = bubbleVisibilityToken
+        isBubbleDesiredVisible = false
+        guard bubblePanel.isVisible else {
+            bubblePanel.alphaValue = 0.0
+            return
+        }
+        if !animated {
+            bubblePanel.alphaValue = 0.0
+            bubblePanel.orderOut(nil)
+            return
+        }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.18
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            bubblePanel.animator().alphaValue = 0.0
+        }, completionHandler: { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.bubbleVisibilityToken == token, !self.isBubbleDesiredVisible else { return }
+                self.bubblePanel.orderOut(nil)
+            }
+        })
     }
 
     private func currentPetAnchorOnScreen() -> NSPoint {
@@ -2094,16 +2601,18 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         collapsed = false
         markerInputOpen = true
         refreshLayout()
-        panel.allowsKeyFocus = true
-        panel.makeKeyAndOrderFront(nil)
+        let host = speechBubbleHostPanel
+        host.allowsKeyFocus = true
+        host.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        panel.makeFirstResponder(markerField)
+        host.makeFirstResponder(markerField)
     }
 
     private func closeMarkerInput(restoreFocus: Bool) {
         markerInputOpen = false
         markerField.stringValue = ""
         panel.allowsKeyFocus = false
+        bubblePanel.allowsKeyFocus = false
         refreshLayout()
         if restoreFocus, let prev = previousApp, !prev.isTerminated {
             prev.activate(options: [])
@@ -2115,7 +2624,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     @objc private func toggleCollapseAction() {
         collapsed.toggle()
         UserDefaults.standard.set(collapsed, forKey: Self.collapsedDefaultsKey)
-        if !collapsed && petPref.enabled {
+        if !collapsed && petPref.enabled && dockedEdge == .none {
             triggerPetReaction(.waving)
         }
         if collapsed && markerInputOpen {
@@ -2222,13 +2731,43 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         NSMenu.popUpContextMenu(petContextMenu, with: event, for: petSpriteView)
     }
 
-    @objc private func petReactionWaveAction() { triggerPetReaction(.waving, cycles: 2) }
-    @objc private func petReactionJumpAction() { triggerPetReaction(.jumping, cycles: 2) }
+    @objc private func petReactionWaveAction() { triggerPetReaction(.waving, cycles: 2, allowWhileDocked: true) }
+    @objc private func petReactionJumpAction() { triggerPetReaction(.jumping, cycles: 2, allowWhileDocked: true) }
     @objc private func petReactionWorkAction() {
-        triggerPetReaction(.running, cycles: 3, statusText: "认真工作中…", statusTone: .running)
+        triggerPetReaction(.running, cycles: 3, statusText: "认真工作中…", statusTone: .running, allowWhileDocked: true)
     }
     @objc private func petReactionReviewAction() {
-        triggerPetReaction(.review, cycles: 3, statusText: "检查成果中", statusTone: .review)
+        triggerPetReaction(.review, cycles: 3, statusText: "检查成果中", statusTone: .review, allowWhileDocked: true)
+    }
+    @objc private func petExtraActionMenuAction(_ sender: NSMenuItem) {
+        guard let actionId = sender.representedObject as? String, !actionId.isEmpty else { return }
+        _ = triggerExtraAction(id: actionId)
+    }
+    @objc private func petStopActionMenuAction() {
+        stopActivePetAction()
+    }
+    @objc private func dockPetLeftMenuAction() { setDockedEdge(.left) }
+    @objc private func dockPetRightMenuAction() { setDockedEdge(.right) }
+    @objc private func undockPetMenuAction() { setDockedEdge(.none) }
+
+    @objc private func togglePetEdgeSnapMenuAction() {
+        var next = petPref
+        next.edgeSnapEnabled.toggle()
+        petPref = next
+        if !next.edgeSnapEnabled && dockedEdge != .none {
+            setDockedEdge(.none)
+        }
+        callbacks.onPetPreferenceChanged(next)
+    }
+
+    @objc private func togglePetIdleActionsMenuAction() {
+        var next = petPref
+        next.idleActionsEnabled.toggle()
+        petPref = next
+        if !next.idleActionsEnabled {
+            nextIdleActionUptime = 0
+        }
+        callbacks.onPetPreferenceChanged(next)
     }
 
     @objc private func selectPetMenuAction(_ sender: NSMenuItem) {
@@ -2375,6 +2914,35 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
 
         // Interactive reactions submenu
         let reactMenu = NSMenu(title: "互动动作")
+        let customActions = activePet?.interactiveExtraActions ?? []
+        if !customActions.isEmpty {
+            for act in customActions {
+                let it = NSMenuItem(title: act.label, action: #selector(petExtraActionMenuAction(_:)), keyEquivalent: "")
+                it.target = self
+                it.representedObject = act.id
+                it.state = (petStateController.activeExtraActionId == act.id) ? .on : .off
+                reactMenu.addItem(it)
+            }
+            reactMenu.addItem(.separator())
+        }
+        if activePet?.supportsEdgeDock == true {
+            let leftItem = NSMenuItem(title: "吸附到左边缘", action: #selector(dockPetLeftMenuAction), keyEquivalent: "")
+            leftItem.target = self
+            leftItem.state = (dockedEdge == .left) ? .on : .off
+            reactMenu.addItem(leftItem)
+
+            let rightItem = NSMenuItem(title: "吸附到右边缘", action: #selector(dockPetRightMenuAction), keyEquivalent: "")
+            rightItem.target = self
+            rightItem.state = (dockedEdge == .right) ? .on : .off
+            reactMenu.addItem(rightItem)
+
+            if dockedEdge != .none {
+                let undockItem = NSMenuItem(title: "离开边缘回到桌面", action: #selector(undockPetMenuAction), keyEquivalent: "")
+                undockItem.target = self
+                reactMenu.addItem(undockItem)
+            }
+            reactMenu.addItem(.separator())
+        }
         for (title, sel) in [
             ("挥手打招呼", #selector(petReactionWaveAction)),
             ("开心跳一下", #selector(petReactionJumpAction)),
@@ -2384,6 +2952,12 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             let it = NSMenuItem(title: title, action: sel, keyEquivalent: "")
             it.target = self
             reactMenu.addItem(it)
+        }
+        if petStateController.hasActiveOneShot {
+            reactMenu.addItem(.separator())
+            let stopItem = NSMenuItem(title: "停止当前动作", action: #selector(petStopActionMenuAction), keyEquivalent: "")
+            stopItem.target = self
+            reactMenu.addItem(stopItem)
         }
         let reactRoot = NSMenuItem(title: "互动动作", action: nil, keyEquivalent: "")
         reactRoot.submenu = reactMenu
@@ -2430,6 +3004,16 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         roamItem.state = petPref.roamEnabled ? .on : .off
         menu.addItem(roamItem)
 
+        let edgeSnapItem = NSMenuItem(title: "拖到屏幕边缘自动吸附", action: #selector(togglePetEdgeSnapMenuAction), keyEquivalent: "")
+        edgeSnapItem.target = self
+        edgeSnapItem.state = petPref.edgeSnapEnabled ? .on : .off
+        menu.addItem(edgeSnapItem)
+
+        let idleActionsItem = NSMenuItem(title: "空闲偶发趣味动作", action: #selector(togglePetIdleActionsMenuAction), keyEquivalent: "")
+        idleActionsItem.target = self
+        idleActionsItem.state = petPref.idleActionsEnabled ? .on : .off
+        menu.addItem(idleActionsItem)
+
         let classicItem = NSMenuItem(title: "关闭宠物形象（切回极简胶囊）", action: #selector(togglePetEnabledMenuAction), keyEquivalent: "")
         classicItem.target = self
         menu.addItem(classicItem)
@@ -2467,6 +3051,12 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         }
         dockGlassSurface.alphaValue = active ? 0.90 : 1.0
         if active {
+            if petPref.enabled {
+                hoverExitWork?.cancel()
+                hoverExitWork = nil
+                isPointerHoveringCompanion = false
+                hideBubblePanel(animated: false)
+            }
             if !cursorPushed {
                 NSCursor.closedHand.push()
                 cursorPushed = true
@@ -2499,7 +3089,41 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
                 supportsLookDirections: false
             )
             petSpriteView.update(frame: frame)
+
+            // Tactile haptic feedback when crossing into an outer screen edge magnetic snap zone
+            if petPref.edgeSnapEnabled && activePet?.supportsEdgeDock == true {
+                let candidate = detectCurrentDragEdgeSnap()
+                if candidate != lastDragEdgeCandidate {
+                    if candidate != .none {
+                        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+                    }
+                    lastDragEdgeCandidate = candidate
+                }
+            }
         }
+    }
+
+    private func detectCurrentDragEdgeSnap() -> PetDockedEdge {
+        guard petPref.enabled,
+              petPref.edgeSnapEnabled,
+              activePet?.supportsEdgeDock == true,
+              let screen = bestScreen(for: panel.frame) else {
+            return .none
+        }
+        let allFrames = NSScreen.screens.map(\.frame)
+        let allowLeft = (activePet?.dockAction(for: .left) != nil)
+            && !PetEdgeSnapCalculator.hasAdjacentScreen(to: .left, of: screen.frame, allScreenFrames: allFrames)
+        let allowRight = (activePet?.dockAction(for: .right) != nil)
+            && !PetEdgeSnapCalculator.hasAdjacentScreen(to: .right, of: screen.frame, allScreenFrames: allFrames)
+        let petRectInWin = petSpriteView.convert(petSpriteView.bounds, to: nil)
+        let petRectOnScreen = panel.convertToScreen(petRectInWin)
+        return PetEdgeSnapCalculator.detectEdgeSnap(
+            petRect: petRectOnScreen,
+            visibleFrame: screen.visibleFrame,
+            currentEdge: dockedEdge,
+            allowLeft: allowLeft,
+            allowRight: allowRight
+        )
     }
 
     private func isDescendant(_ view: NSView, of ancestor: NSView) -> Bool {
@@ -2569,7 +3193,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         var dragVisualActive = false
         var didPushDragCursor = false
 
-        func cleanupTrackingVisuals() {
+        func cleanupTrackingVisuals(runPendingRefresh: Bool) {
             if let btn = activePressedButton {
                 btn.isExternallyPressed = false
                 activePressedButton = nil
@@ -2584,14 +3208,14 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             if isTrackingInteraction {
                 isTrackingInteraction = false
             }
-            if pendingResizeAfterTracking {
+            if runPendingRefresh && pendingResizeAfterTracking {
                 pendingResizeAfterTracking = false
-                resizeToFit()
+                refreshLayout()
             }
         }
 
         defer {
-            cleanupTrackingVisuals()
+            cleanupTrackingVisuals(runPendingRefresh: true)
         }
 
         var tracker = DockDragGestureTracker(policy: dragPolicy)
@@ -2602,6 +3226,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         lastDragSamplePoint = startCursor
         lastDragSampleTime = startTime
         smoothedDragVx = 0
+        lastDragEdgeCandidate = dockedEdge
 
         let hasActionTarget = (targetButton != nil) || isPetClickToggle
         let initialUpdate = tracker.beginPress(
@@ -2716,13 +3341,28 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             }
         }
 
-        cleanupTrackingVisuals()
+        cleanupTrackingVisuals(runPendingRefresh: false)
+        pendingResizeAfterTracking = false
 
         switch outcome {
         case .finishedDrag(let finalOrigin):
             panel.setFrameOrigin(finalOrigin)
-            ensureOnScreen()
-            saveAnchorAndOrigin()
+            // Update anchor immediately to the released drop coordinates before any layout pass.
+            savedAnchorPoint = currentPetAnchorOnScreen()
+            if petPref.enabled && petPref.edgeSnapEnabled && activePet?.supportsEdgeDock == true {
+                let targetEdge = detectCurrentDragEdgeSnap()
+                if targetEdge != dockedEdge {
+                    setDockedEdge(targetEdge, nudgeInwardOnUndock: false)
+                } else {
+                    ensureOnScreen()
+                    saveAnchorAndOrigin()
+                    refreshLayout()
+                }
+            } else {
+                ensureOnScreen()
+                saveAnchorAndOrigin()
+                refreshLayout()
+            }
         case .triggerShortPressAction:
             if isPetClickToggle {
                 toggleCollapseAction()
@@ -2730,7 +3370,9 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
                 NSApp.sendAction(action, to: btn.target, from: btn)
             }
         case .none:
-            break
+            if petPref.enabled {
+                refreshLayout()
+            }
         }
 
         return true
@@ -2741,6 +3383,9 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     func windowDidMove(_ notification: Notification) {
         if !isTrackingInteraction && petStateController.roamDirection == 0 {
             saveAnchorAndOrigin()
+            if petPref.enabled && bubblePanel.isVisible {
+                positionAndShowBubblePanel(animated: false)
+            }
         }
     }
 
@@ -2799,6 +3444,34 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             return
         }
         let vis = screen.visibleFrame
+        if petPref.enabled && !petStageContainer.isHidden {
+            containerView.layoutSubtreeIfNeeded()
+            let petRectInWin = petSpriteView.convert(petSpriteView.bounds, to: nil)
+            if dockedEdge != .none {
+                // Dialogue bubble lives in its own panel, so the docked pet stays 100% flush on the edge.
+                let targetOrigin = PetEdgeSnapCalculator.dockedPanelOrigin(
+                    panelFrame: panel.frame,
+                    petRectInWindow: petRectInWin,
+                    visibleFrame: vis,
+                    edge: dockedEdge,
+                    hasInteractiveOverlay: false
+                )
+                panel.setFrameOrigin(targetOrigin)
+                return
+            }
+            // Clamp by the character's visual sprite rect (never pushed inward by any bubble/dock).
+            var origin = panel.frame.origin
+            let petMaxX = origin.x + petRectInWin.maxX
+            let petMinX = origin.x + petRectInWin.minX
+            let petMaxY = origin.y + petRectInWin.maxY
+            let petMinY = origin.y + petRectInWin.minY
+            if petMaxX > vis.maxX { origin.x -= (petMaxX - vis.maxX) }
+            if petMinX < vis.minX { origin.x += (vis.minX - petMinX) }
+            if petMaxY > vis.maxY { origin.y -= (petMaxY - vis.maxY) }
+            if petMinY < vis.minY { origin.y += (vis.minY - petMinY) }
+            panel.setFrameOrigin(origin)
+            return
+        }
         var origin = panel.frame.origin
         if origin.x + panel.frame.width > vis.maxX { origin.x = vis.maxX - panel.frame.width - 4 }
         if origin.x < vis.minX { origin.x = vis.minX + 4 }
