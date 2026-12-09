@@ -609,6 +609,22 @@ export function DesktopAssistantPanel({
             dataAttr="data-clipper-pet-roam-toggle"
             onChange={(next) => onUpdateConfig?.({ petRoamEnabled: next })}
           />
+          <SwitchControl
+            label="拖到屏幕边缘自动吸附"
+            desc="将桌宠拖至屏幕左/右边缘时自动贴边吸附腾出桌面空间，向外拖出即可回到桌面。"
+            checked={cfg.petEdgeSnapEnabled !== false}
+            disabled={busy || cfg.petEnabled === false}
+            dataAttr="data-clipper-pet-edge-snap-toggle"
+            onChange={(next) => onUpdateConfig?.({ petEdgeSnapEnabled: next })}
+          />
+          <SwitchControl
+            label="空闲偶发趣味动作"
+            desc="收起且空闲待机时偶尔自发表演唱跳、弹释天电吉他、写歌或给粉丝写信。"
+            checked={cfg.petIdleActionsEnabled !== false}
+            disabled={busy || cfg.petEnabled === false}
+            dataAttr="data-clipper-pet-idle-actions-toggle"
+            onChange={(next) => onUpdateConfig?.({ petIdleActionsEnabled: next })}
+          />
         </div>
 
         <div className="uaw-settings-inline-field">
@@ -669,29 +685,85 @@ export function DesktopAssistantPanel({
           </div>
         )}
 
-        {st.running && st.supportsLiveControl && cfg.petEnabled !== false && (
-          <div className="uaw-clipper-action-bar" style={{ marginTop: 10 }}>
-            {[
-              { id: 'waving', label: '打招呼' },
-              { id: 'jumping', label: '跳一下' },
-              { id: 'running', label: '预览：工作中' },
-              { id: 'waiting', label: '预览：待确认' },
-              { id: 'review', label: '预览：待查看' },
-              { id: 'failed', label: '预览：出错' },
-            ].map((act) => (
-              <button
-                key={act.id}
-                type="button"
-                className="uaw-mini-btn"
-                disabled={busy}
-                data-clipper-pet-reaction={act.id}
-                onClick={() => onAction?.('petReaction', { reaction: act.id })}
-              >
-                {act.label}
-              </button>
-            ))}
-          </div>
-        )}
+        {st.running && st.supportsLiveControl && cfg.petEnabled !== false && (() => {
+          const activePetObj = st.activePet || (Array.isArray(st.availablePets) ? st.availablePets.find((p) => p.id === (cfg.petId || 'yuezheng-ling')) : null)
+          const extraInteractive = Array.isArray(activePetObj?.extraActions)
+            ? activePetObj.extraActions.filter((a) => !a.dockEdge || a.dockEdge === 'none')
+            : []
+          const canDock = Boolean(activePetObj?.supportsEdgeDock)
+          return (
+            <>
+              {(extraInteractive.length > 0 || canDock) && (
+                <div className="uaw-clipper-action-bar" style={{ marginTop: 10 }}>
+                  {extraInteractive.map((act) => (
+                    <button
+                      key={act.id}
+                      type="button"
+                      className="uaw-mini-btn"
+                      disabled={busy}
+                      data-clipper-pet-reaction={act.id}
+                      onClick={() => onAction?.('petReaction', { reaction: act.id })}
+                    >
+                      {act.label || act.id}
+                    </button>
+                  ))}
+                  {canDock && (
+                    <>
+                      <button
+                        type="button"
+                        className="uaw-mini-btn"
+                        disabled={busy}
+                        data-clipper-pet-reaction="dock-left"
+                        onClick={() => onAction?.('petReaction', { reaction: 'dock-left' })}
+                      >
+                        吸附左边缘
+                      </button>
+                      <button
+                        type="button"
+                        className="uaw-mini-btn"
+                        disabled={busy}
+                        data-clipper-pet-reaction="dock-right"
+                        onClick={() => onAction?.('petReaction', { reaction: 'dock-right' })}
+                      >
+                        吸附右边缘
+                      </button>
+                      <button
+                        type="button"
+                        className="uaw-mini-btn"
+                        disabled={busy}
+                        data-clipper-pet-reaction="undock"
+                        onClick={() => onAction?.('petReaction', { reaction: 'undock' })}
+                      >
+                        回到桌面
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+              <div className="uaw-clipper-action-bar" style={{ marginTop: 8 }}>
+                {[
+                  { id: 'waving', label: '打招呼' },
+                  { id: 'jumping', label: '跳一下' },
+                  { id: 'running', label: '预览：工作中' },
+                  { id: 'waiting', label: '预览：待确认' },
+                  { id: 'review', label: '预览：待查看' },
+                  { id: 'failed', label: '预览：出错' },
+                ].map((act) => (
+                  <button
+                    key={act.id}
+                    type="button"
+                    className="uaw-mini-btn"
+                    disabled={busy}
+                    data-clipper-pet-reaction={act.id}
+                    onClick={() => onAction?.('petReaction', { reaction: act.id })}
+                  >
+                    {act.label}
+                  </button>
+                ))}
+              </div>
+            </>
+          )
+        })()}
       </section>
 
       {/* Primary Switches */}

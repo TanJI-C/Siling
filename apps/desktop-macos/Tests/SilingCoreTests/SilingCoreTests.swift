@@ -1098,18 +1098,209 @@ runTest("PetCatalog discovers bundled 乐正绫 Codex V2 pet, decodes 1536x2288 
         check(lookCell == CGRect(x: 7 * 192, y: 10 * 208, width: 192, height: 208), "unexpected look cell crop rect: \(lookCell)")
     }
 
-    // Path traversal inside pet.json must be rejected
+    // Extra actions companion atlas (sing-dance, play-guitar, edge-cling-right, edge-cling-left, write-song, write-letter)
+    check(ling?.supportsEdgeDock == true, "expected bundled 乐正绫 to support edge docking")
+    check(ling?.extraActions.count == 6, "expected 6 extra actions, got \(ling?.extraActions.count ?? 0)")
+    check(ling?.interactiveExtraActions.map(\.id) == ["sing-dance", "play-guitar", "write-song", "write-letter"], "unexpected interactive extra actions")
+    check(ling?.dockAction(for: .right)?.id == "edge-cling-right", "missing edge-cling-right dock action")
+    check(ling?.dockAction(for: .left)?.id == "edge-cling-left", "missing edge-cling-left dock action")
+    if let extraURL = ling?.extraSpritesheetURL {
+        let extraSrc = CGImageSourceCreateWithURL(extraURL as CFURL, nil)
+        let extraCG = extraSrc.flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+        check(extraCG != nil, "ImageIO failed to decode bundled extra-actions.webp")
+        check(extraCG?.width == 1536 && extraCG?.height == 1248, "expected 1536x1248 extra atlas, got \(extraCG?.width ?? 0)x\(extraCG?.height ?? 0)")
+        let extraRows = PetSpriteGrid.extraRowCount(imageHeight: extraCG?.height ?? 0, imageWidth: extraCG?.width ?? 0, declaredActions: ling?.extraActions ?? [])
+        check(extraRows == 6, "expected 6 rows for extra atlas, got \(extraRows)")
+    } else {
+        check(false, "expected bundled extraSpritesheetURL")
+    }
+
+    // Path traversal inside pet.json (main or extra spritesheet) must be rejected
     let tempDir = FileManager.default.temporaryDirectory
         .appendingPathComponent("quickclip-pet-traversal-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: tempDir.appendingPathComponent("evil-pet"), withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: tempDir.appendingPathComponent("evil-extra-pet"), withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: tempDir) }
     try "outside".write(to: tempDir.appendingPathComponent("secret.png"), atomically: true, encoding: .utf8)
     let evilManifest = """
     {"id":"evil","displayName":"Evil","spriteVersionNumber":2,"spritesheetPath":"../secret.png"}
     """
     try evilManifest.write(to: tempDir.appendingPathComponent("evil-pet/pet.json"), atomically: true, encoding: .utf8)
+    try "ok".write(to: tempDir.appendingPathComponent("evil-extra-pet/spritesheet.webp"), atomically: true, encoding: .utf8)
+    let evilExtraManifest = """
+    {"id":"evil-extra","displayName":"Evil Extra","spriteVersionNumber":2,"spritesheetPath":"spritesheet.webp","extraSpritesheetPath":"../secret.png"}
+    """
+    try evilExtraManifest.write(to: tempDir.appendingPathComponent("evil-extra-pet/pet.json"), atomically: true, encoding: .utf8)
     let evilCatalog = PetCatalog.discoverPets(searchRoots: [(tempDir, .userLibrary)])
-    check(evilCatalog.isEmpty, "path traversal spritesheet must be rejected")
+    check(evilCatalog.isEmpty, "path traversal spritesheet or extraSpritesheet must be rejected")
+}
+
+runTest("PetEdgeSnapCalculator handles left/right snap hysteresis, multi-monitor boundaries, and flush docked origin") {
+    let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+    // Standing 96pt sprite has ~17.3pt transparent margin on each side.
+    // 25pt away from visible right edge -> should NOT snap (tight intentional radius).
+    let petCasualNearRight = CGRect(x: 1336, y: 300, width: 96, height: 104) // visibleMaxX = 1414.7, dist = 25.3
+    check(
+        PetEdgeSnapCalculator.detectEdgeSnap(petRect: petCasualNearRight, visibleFrame: screen, currentEdge: .none) == .none,
+        "casually parking near right edge must NOT prematurely snap"
+    )
+    // Pushed right up to the screen edge (visibleMaxX = 1435, dist = 5 <= 10) -> snaps right
+    let petAtRightEdge = CGRect(x: 1356, y: 300, width: 96, height: 104)
+    check(
+        PetEdgeSnapCalculator.detectEdgeSnap(petRect: petAtRightEdge, visibleFrame: screen, currentEdge: .none) == .right,
+        "pushing visible silhouette onto right edge should snap right"
+    )
+    // Pushed right up to left screen edge (visibleMinX = 5, dist = 5 <= 10) -> snaps left
+    let petAtLeftEdge = CGRect(x: -12, y: 300, width: 96, height: 104)
+    check(
+        PetEdgeSnapCalculator.detectEdgeSnap(petRect: petAtLeftEdge, visibleFrame: screen, currentEdge: .none) == .left,
+        "pushing visible silhouette onto left edge should snap left"
+    )
+    // Tight hysteresis keeps docked right at distRight = 10 (<= 14), unsnaps cleanly at 20 (> 14)
+    let petHoldRight = CGRect(x: 1334, y: 300, width: 96, height: 104) // docked maxX = 1430, distRight = 10
+    check(
+        PetEdgeSnapCalculator.detectEdgeSnap(petRect: petHoldRight, visibleFrame: screen, currentEdge: .right) == .right,
+        "small vertical-slide jitter should keep right dock at 10pt"
+    )
+    let petUnsnapRight = CGRect(x: 1324, y: 300, width: 96, height: 104) // docked maxX = 1420, distRight = 20 > 14
+    check(
+        PetEdgeSnapCalculator.detectEdgeSnap(petRect: petUnsnapRight, visibleFrame: screen, currentEdge: .right) == .none,
+        "pulling 20pt away from edge should cleanly undock"
+    )
+
+    // Multi-monitor shared boundary check
+    let secondScreenRight = CGRect(x: 1440, y: 0, width: 1440, height: 900)
+    check(
+        PetEdgeSnapCalculator.hasAdjacentScreen(to: .right, of: screen, allScreenFrames: [screen, secondScreenRight]) == true,
+        "shared right border with second display should be detected"
+    )
+    check(
+        PetEdgeSnapCalculator.hasAdjacentScreen(to: .left, of: screen, allScreenFrames: [screen, secondScreenRight]) == false,
+        "outer left edge has no adjacent screen"
+    )
+
+    // Flush docked panel origin places sprite cell right edge at visibleFrame.maxX when no overlay is open
+    let panelFrame = CGRect(x: 1200, y: 300, width: 136, height: 128)
+    let petInWin = CGRect(x: 20, y: 14, width: 96, height: 104) // maxX = 116
+    let flushRight = PetEdgeSnapCalculator.dockedPanelOrigin(
+        panelFrame: panelFrame,
+        petRectInWindow: petInWin,
+        visibleFrame: screen,
+        edge: .right,
+        hasInteractiveOverlay: false
+    )
+    check(abs((flushRight.x + petInWin.maxX) - screen.maxX) < 0.01, "flush right dock must align pet sprite right edge to screen maxX")
+
+    let overlayRight = PetEdgeSnapCalculator.dockedPanelOrigin(
+        panelFrame: panelFrame,
+        petRectInWindow: petInWin,
+        visibleFrame: screen,
+        edge: .right,
+        hasInteractiveOverlay: true
+    )
+    check(overlayRight.x + panelFrame.width <= screen.maxX - 3.5, "interactive overlay while docked must remain on-screen")
+}
+
+runTest("PetBubbleLayoutCalculator auto-places speech bubble around pet without pushing off edges and points tail at character") {
+    check(PetBubbleLayoutCalculator.defaultHoverLingerSeconds == 2.0, "hover linger duration must be 2.0 seconds")
+
+    let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+    let bubbleBody = CGSize(width: 240, height: 38)
+
+    // 1. Open desktop center -> prefers .top speech bubble with downward .bottom tail centered on pet
+    let petCenter = CGRect(x: 680, y: 300, width: 96, height: 104)
+    let topLayout = PetBubbleLayoutCalculator.computeLayout(
+        petRect: petCenter,
+        bubbleBodySize: bubbleBody,
+        visibleFrame: screen,
+        dockedEdge: .none
+    )
+    check(topLayout.placement == .top && topLayout.tailEdge == .bottom, "center desktop pet should place bubble on .top, got \(topLayout.placement)")
+    check(topLayout.frame.minY > petCenter.maxY, "top bubble must sit cleanly above pet")
+    check(abs((topLayout.frame.minX + topLayout.tailOffsetFromLeading) - petCenter.midX) <= 1.5, "tail must point at pet midX")
+
+    // 2. Near top edge of screen -> flips to .bottom with upward .top tail
+    let petTop = CGRect(x: 680, y: 780, width: 96, height: 104)
+    let bottomLayout = PetBubbleLayoutCalculator.computeLayout(
+        petRect: petTop,
+        bubbleBodySize: bubbleBody,
+        visibleFrame: screen,
+        dockedEdge: .none
+    )
+    check(bottomLayout.placement == .bottom && bottomLayout.tailEdge == .top, "pet near top edge should flip bubble to .bottom, got \(bottomLayout.placement)")
+    check(bottomLayout.frame.maxY < petTop.minY, "bottom bubble must sit cleanly below pet")
+
+    // 3. Docked flush to right screen edge -> floats to .left with .right tail pointing at peeking head
+    let petRightDocked = CGRect(x: 1344, y: 400, width: 96, height: 104)
+    let leftLayout = PetBubbleLayoutCalculator.computeLayout(
+        petRect: petRightDocked,
+        bubbleBodySize: bubbleBody,
+        visibleFrame: screen,
+        dockedEdge: .right
+    )
+    check(leftLayout.placement == .left && leftLayout.tailEdge == .right, "right-docked pet must place bubble to .left, got \(leftLayout.placement)")
+    check(leftLayout.frame.maxX <= petRightDocked.minX + petRightDocked.width * 0.44, "left bubble must not cover right-docked peeking sprite")
+    check(leftLayout.frame.minX >= screen.minX + 8.0, "left bubble must stay on screen")
+
+    // 4. Docked flush to left screen edge -> floats to .right with .left tail pointing at peeking head
+    let petLeftDocked = CGRect(x: 0, y: 400, width: 96, height: 104)
+    let rightLayout = PetBubbleLayoutCalculator.computeLayout(
+        petRect: petLeftDocked,
+        bubbleBodySize: bubbleBody,
+        visibleFrame: screen,
+        dockedEdge: .left
+    )
+    check(rightLayout.placement == .right && rightLayout.tailEdge == .left, "left-docked pet must place bubble to .right, got \(rightLayout.placement)")
+    check(rightLayout.frame.minX >= petLeftDocked.minX + petLeftDocked.width * 0.56, "right bubble must not cover left-docked peeking sprite")
+    check(rightLayout.frame.maxX <= screen.maxX - 8.0, "right bubble must stay on screen")
+
+    // 5. Standing near right edge (not docked, wide bubble) -> stays on screen without clipping
+    let petNearCorner = CGRect(x: 1300, y: 120, width: 96, height: 104)
+    let cornerLayout = PetBubbleLayoutCalculator.computeLayout(
+        petRect: petNearCorner,
+        bubbleBodySize: CGSize(width: 420, height: 42),
+        visibleFrame: screen,
+        dockedEdge: .none
+    )
+    check(cornerLayout.frame.maxX <= screen.maxX - 8.0 && cornerLayout.frame.minX >= screen.minX + 8.0, "wide bubble near corner must stay strictly inside screen bounds")
+}
+
+runTest("PetStateController runs extra actions and edge-cling loops with proper priority and gaze suppression") {
+    let guitar = PetExtraAction(id: "play-guitar", label: "弹吉他", statusText: "🎸 释天电吉他 Solo！", row: 1, frameDurations: [0.15, 0.15], defaultCycles: 2)
+    let clingRight = PetExtraAction(id: "edge-cling-right", label: "吸附右边缘", row: 2, frameDurations: [0.3, 0.2], dockEdge: .right, hideShadow: true, idleEligible: false)
+
+    var ctrl = PetStateController()
+    ctrl.availableExtraActions = [guitar, clingRight]
+    var t: TimeInterval = 200.0
+
+    // 1. Docked to right edge plays edge-cling-right from .extra atlas, hides shadow, suppresses cursor gaze
+    ctrl.dockedEdge = .right
+    ctrl.lookDirectionIndex = 4
+    let fDock = ctrl.step(dt: 0.05, now: t, supportsLookDirections: true)
+    check(fDock.atlasSlot == .extra && fDock.row == 2 && fDock.column == 0, "expected edge-cling-right row 2 col 0")
+    check(fDock.hideShadow && fDock.dockedEdge == .right && !fDock.isLooking, "edge cling must hide shadow and suppress cursor gaze")
+
+    // 2. Triggering play-guitar overrides edge cling temporarily with .extra row 1 and status text, then returns to edge cling
+    ctrl.triggerExtraAction(guitar, cycles: 1, now: t)
+    let fGuitar = ctrl.step(dt: 0.05, now: t, supportsLookDirections: true)
+    check(fGuitar.atlasSlot == .extra && fGuitar.row == 1 && fGuitar.extraActionId == "play-guitar", "expected play-guitar frame")
+    check(fGuitar.statusText == "🎸 释天电吉他 Solo！" && !fGuitar.hideShadow, "play-guitar status/shadow mismatch")
+    t += 0.40
+    let fBackToDock = ctrl.step(dt: 0.40, now: t, supportsLookDirections: true)
+    check(fBackToDock.atlasSlot == .extra && fBackToDock.extraActionId == "edge-cling-right", "should settle back to edge cling after one-shot finishes")
+
+    // 3. Running/reviewing agent while docked preserves edge-cling pose AND surfaces live status text/tone
+    ctrl.updateAgentActivity(PetAgentActivity(state: "running", runningCount: 1, label: "工作中…"), now: t)
+    let fAgent = ctrl.step(dt: 0.05, now: t, supportsLookDirections: true)
+    check(fAgent.atlasSlot == .extra && fAgent.dockedEdge == .right && fAgent.hideShadow, "edge cling must remain active even while agent is running")
+    check(fAgent.statusText == "工作中…" && fAgent.statusTone == .running, "live agent status bubble must still surface while edge-docked")
+    ctrl.updateAgentActivity(PetAgentActivity(state: "review", label: "已完成 · 待查看", updatedAtMs: 2), now: t)
+    let fReviewDocked = ctrl.step(dt: 0.05, now: t, supportsLookDirections: true)
+    check(fReviewDocked.atlasSlot == .extra && fReviewDocked.dockedEdge == .right, "agent review transition while docked must not un-cling with jump")
+    check(fReviewDocked.statusText == "已完成 · 待查看" && fReviewDocked.statusTone == .review, "review status bubble should still appear while docked")
+    ctrl.updateAgentActivity(.idle, now: t)
+    let fRestored = ctrl.step(dt: 0.05, now: t, supportsLookDirections: true)
+    check(fRestored.atlasSlot == .extra && fRestored.dockedEdge == .right && fRestored.statusText.isEmpty, "clearing agent keeps edge cling with clean bubble")
 }
 
 runTest("PetLookCalculator computes exact Codex V2 16-direction clockwise sectors with deadzone and hysteresis") {
@@ -1215,6 +1406,8 @@ runTest("ClipperConfig persists pet preferences and RecorderBridgeServer routes 
     check(decodedLegacy?.petSize == "medium", "legacy config should default petSize=medium")
     check(decodedLegacy?.petFollowCursor == true, "legacy config should default petFollowCursor=true")
     check(decodedLegacy?.petRoamEnabled == false, "legacy config should default petRoamEnabled=false")
+    check(decodedLegacy?.petEdgeSnapEnabled == true, "legacy config should default petEdgeSnapEnabled=true")
+    check(decodedLegacy?.petIdleActionsEnabled == true, "legacy config should default petIdleActionsEnabled=true")
 
     var receivedState = ""
     var receivedLabel = ""

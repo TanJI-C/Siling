@@ -1,7 +1,68 @@
 {
   "id": "yuezheng-ling",
   "displayName": "乐正绫",
-  "description": "乐正集团大小姐、16 岁高中生兼吉他手，元气满满的桌面研究伙伴。",
+  "description": "乐正集团大小姐、16 岁高中生兼左撇子吉他手，支持唱跳、释天电吉他、写歌、给粉丝写信与桌面边缘吸附。",
   "spriteVersionNumber": 2,
-  "spritesheetPath": "spritesheet.webp"
+  "spritesheetPath": "spritesheet.webp",
+  "extraSpritesheetPath": "extra-actions.webp",
+  "extraActions": [
+    {
+      "id": "sing-dance",
+      "label": "唱跳",
+      "statusText": "♪ 唱跳演出中！",
+      "row": 0,
+      "frameDurations": [0.15, 0.14, 0.14, 0.15, 0.16, 0.14, 0.14, 0.18],
+      "defaultCycles": 6,
+      "idleEligible": true
+    },
+    {
+      "id": "play-guitar",
+      "label": "弹吉他",
+      "statusText": "🎸 释天电吉他 Solo！",
+      "row": 1,
+      "frameDurations": [0.14, 0.13, 0.13, 0.15, 0.14, 0.15, 0.13, 0.17],
+      "defaultCycles": 6,
+      "idleEligible": true
+    },
+    {
+      "id": "edge-cling-right",
+      "label": "吸附右边缘",
+      "statusText": "",
+      "row": 2,
+      "frameDurations": [0.42, 0.14, 0.24, 0.32, 0.38, 0.36],
+      "defaultCycles": 4,
+      "dockEdge": "right",
+      "hideShadow": true,
+      "idleEligible": false
+    },
+    {
+      "id": "edge-cling-left",
+      "label": "吸附左边缘",
+      "statusText": "",
+      "row": 3,
+      "frameDurations": [0.42, 0.14, 0.24, 0.32, 0.38, 0.36],
+      "defaultCycles": 4,
+      "dockEdge": "left",
+      "hideShadow": true,
+      "idleEligible": false
+    },
+    {
+      "id": "write-song",
+      "label": "写歌",
+      "statusText": "🎼 灵感来了，写歌中…",
+      "row": 4,
+      "frameDurations": [0.34, 0.34, 0.42, 0.26, 0.28, 0.40],
+      "defaultCycles": 4,
+      "idleEligible": true
+    },
+    {
+      "id": "write-letter",
+      "label": "给粉丝写信",
+      "statusText": "💌 给粉丝写信中…",
+      "row": 5,
+      "frameDurations": [0.34, 0.32, 0.34, 0.38, 0.50, 0.38],
+      "defaultCycles": 4,
+      "idleEligible": true
+    }
+  ]
 }
