@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Out-of-session physical migration script:
-#   /Users/tanji/Documents/Document/Work/Research/Library -> /Users/tanji/Documents/Document/Work/Research/Siling
+# Out-of-session Plan B physical migration script:
+#   1. Moves repo:   /Users/tanji/Documents/Document/Work/Research/Library -> .../Siling
+#   2. Moves data:   papers/, 具身学习日志/, 普通笔记/, data/ -> Siling/Data/{papers,具身学习日志,普通笔记,data}
+#      (APFS case-insensitive safe 2-step rename for data/ -> Data/data/)
+#   3. Updates parent symlink ../deepseek-harness -> Siling/vendor/deepseek-harness
+#   4. Repairs Git linked worktrees and updates ~/.siling.json (workspaceCheckout=Siling, libraryRoot=Siling/Data)
+#   5. Optionally moves loose root PDFs/HTML into Data/papers/inbox/ (--tidy-root)
+#   6. Optionally migrates PSSD offload dir & symlinks (--migrate-pssd, reads `destination` key)
+#   7. Optionally updates Git remote origin to TanJI-C/Siling.git (--update-remote)
+#   8. Rebuilds & reinstalls /Applications/Siling.app from apps/desktop-macos/build_app.sh
 #
 # Default mode is DRY-RUN (prints every planned action without mutating anything).
 # Run from OUTSIDE the repository directory (e.g., `cd ~`) with `--apply`:
-#   bash /Users/tanji/Documents/Document/Work/Research/Library/code/scripts/migrate_to_siling.sh --apply
+#   cd ~ && bash /Users/tanji/Documents/Document/Work/Research/Library/scripts/migrate_to_siling.sh --stop-running --apply
 
 OLD_DIR="/Users/tanji/Documents/Document/Work/Research/Library"
 NEW_DIR="/Users/tanji/Documents/Document/Work/Research/Siling"
@@ -16,6 +24,7 @@ APPLY=0
 UPDATE_REMOTE=0
 MIGRATE_PSSD=0
 STOP_RUNNING=0
+TIDY_ROOT=0
 
 usage() {
   cat <<'EOF'
@@ -24,8 +33,9 @@ Usage: migrate_to_siling.sh [options]
 Options:
   --apply          Actually perform the migration (default: dry-run preview)
   --stop-running   Gracefully stop running Siling.app / DSH / Siling API processes before moving
+  --tidy-root      Move loose root PDFs/HTML into Data/papers/inbox/ and remove stray {{pkgetc}}/
   --update-remote  Also run `git remote set-url origin https://github.com/TanJI-C/Siling.git`
-  --migrate-pssd   Also rename `/Volumes/PSSD/.../Library` -> `.../Siling` and update offload symlinks (if mounted)
+  --migrate-pssd   Also rename PSSD offload `.../Library` -> `.../Siling` and relink symlinks (if mounted)
   --old-dir PATH   Override source repo path (default: /Users/tanji/Documents/Document/Work/Research/Library)
   --new-dir PATH   Override target repo path (default: /Users/tanji/Documents/Document/Work/Research/Siling)
   -h, --help       Show this help
@@ -36,6 +46,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --apply) APPLY=1 ;;
     --stop-running) STOP_RUNNING=1 ;;
+    --tidy-root) TIDY_ROOT=1 ;;
     --update-remote) UPDATE_REMOTE=1 ;;
     --migrate-pssd) MIGRATE_PSSD=1 ;;
     --old-dir) OLD_DIR="$2"; shift ;;
@@ -55,10 +66,22 @@ run() {
   fi
 }
 
-echo "=== Siling Physical Directory & Runtime Migration ==="
-echo "Mode:    $( [[ "$APPLY" == "1" ]] && echo "APPLY" || echo "DRY-RUN (pass --apply to execute)" )"
-echo "Old dir: $OLD_DIR"
-echo "New dir: $NEW_DIR"
+has_exact_entry() {
+  python3 - "$1" "$2" <<'PY'
+import os, sys
+parent, name = sys.argv[1], sys.argv[2]
+try:
+    sys.exit(0 if name in os.listdir(parent) else 1)
+except OSError:
+    sys.exit(1)
+PY
+}
+
+echo "=== Siling Plan B Physical Directory & Data/ Migration ==="
+echo "Mode:       $( [[ "$APPLY" == "1" ]] && echo "APPLY" || echo "DRY-RUN (pass --apply to execute)" )"
+echo "Old dir:    $OLD_DIR"
+echo "New dir:    $NEW_DIR"
+echo "SILING_HOME: $NEW_DIR/Data"
 echo
 
 # 1. Safety guard: refuse to mv directory we are currently standing inside
@@ -70,9 +93,18 @@ if [[ "$APPLY" == "1" && ( "$CUR_PWD" == "$OLD_DIR" || "$CUR_PWD" == "$OLD_DIR/"
 fi
 
 # 2. Check for active meeting recording before touching processes
-BRIDGE_FILE="$OLD_DIR/data/runtime/meetings/recorder-bridge.json"
-[[ -f "$BRIDGE_FILE" ]] || BRIDGE_FILE="$NEW_DIR/data/runtime/meetings/recorder-bridge.json"
-if [[ -f "$BRIDGE_FILE" ]]; then
+BRIDGE_FILE=""
+for candidate in \
+  "$OLD_DIR/Data/data/runtime/meetings/recorder-bridge.json" \
+  "$OLD_DIR/data/runtime/meetings/recorder-bridge.json" \
+  "$NEW_DIR/Data/data/runtime/meetings/recorder-bridge.json" \
+  "$NEW_DIR/data/runtime/meetings/recorder-bridge.json"; do
+  if [[ -f "$candidate" ]]; then
+    BRIDGE_FILE="$candidate"
+    break
+  fi
+done
+if [[ -n "$BRIDGE_FILE" ]]; then
   REC_STATE="$(python3 - "$BRIDGE_FILE" <<'PY' || true
 import json, sys, urllib.request
 try:
@@ -96,11 +128,11 @@ PY
 fi
 
 # 3. Stop running services if requested (or warn if still running in apply mode)
-if pgrep -f "/Applications/Siling.app/Contents/MacOS/Siling|$OLD_DIR/code/dsh-workspace|$OLD_DIR/code/backend" >/dev/null 2>&1; then
+if pgrep -f "/Applications/Siling.app/Contents/MacOS/Siling|$OLD_DIR/apps/workspace|$OLD_DIR/code/dsh-workspace|$OLD_DIR/services/library-api|$OLD_DIR/code/backend|backend\.cli web" >/dev/null 2>&1; then
   if [[ "$STOP_RUNNING" == "1" ]]; then
     run osascript -e 'tell application "Siling" to quit' || true
     run sleep 1
-    run pkill -TERM -f "$OLD_DIR/code/dsh-workspace" || true
+    run pkill -TERM -f "$OLD_DIR/apps/workspace|$OLD_DIR/code/dsh-workspace|deepseek-harness/apps/cli" || true
     run pkill -TERM -f "backend.cli web" || true
     run sleep 1
   elif [[ "$APPLY" == "1" ]]; then
@@ -112,26 +144,7 @@ if pgrep -f "/Applications/Siling.app/Contents/MacOS/Siling|$OLD_DIR/code/dsh-wo
   fi
 fi
 
-# 4. Migrate runtime DB & DSH state inside the repo if not already migrated
-ACTIVE_REPO="$OLD_DIR"
-if [[ ! -d "$OLD_DIR" && -d "$NEW_DIR" ]]; then
-  ACTIVE_REPO="$NEW_DIR"
-fi
-
-if [[ -f "$ACTIVE_REPO/data/runtime/library.db" && ! -f "$ACTIVE_REPO/data/runtime/siling.db" ]]; then
-  run mv "$ACTIVE_REPO/data/runtime/library.db" "$ACTIVE_REPO/data/runtime/siling.db"
-  for suffix in -wal -shm; do
-    if [[ -f "$ACTIVE_REPO/data/runtime/library.db${suffix}" ]]; then
-      run mv "$ACTIVE_REPO/data/runtime/library.db${suffix}" "$ACTIVE_REPO/data/runtime/siling.db${suffix}"
-    fi
-  done
-fi
-
-if [[ -d "$ACTIVE_REPO/data/runtime/dsh-library" && ! -d "$ACTIVE_REPO/data/runtime/dsh-siling" ]]; then
-  run mv "$ACTIVE_REPO/data/runtime/dsh-library" "$ACTIVE_REPO/data/runtime/dsh-siling"
-fi
-
-# 5. Move physical repo directory
+# 4. Move physical repo directory (Library -> Siling)
 if [[ -d "$OLD_DIR" ]]; then
   if [[ -e "$NEW_DIR" ]]; then
     echo "ERROR: Target path already exists: $NEW_DIR" >&2
@@ -145,8 +158,75 @@ else
   exit 1
 fi
 
-# 6. Repair Git linked worktrees after directory rename
-if [[ -d "$NEW_DIR/.worktrees" || "$APPLY" == "0" ]]; then
+INSPECT_DIR="$NEW_DIR"
+[[ "$APPLY" == "0" && -d "$OLD_DIR" ]] && INSPECT_DIR="$OLD_DIR"
+TARGET_HOME="$NEW_DIR/Data"
+
+# 5. Consolidate personal data & runtime state into <NEW_DIR>/Data/ (APFS case-insensitive safe)
+if has_exact_entry "$INSPECT_DIR" "data" && [[ ! -d "$INSPECT_DIR/Data/data" ]]; then
+  # Migrate legacy db/dsh-library filenames if still present before wrapping into Data/data
+  if [[ -f "$INSPECT_DIR/data/runtime/library.db" && ! -f "$INSPECT_DIR/data/runtime/siling.db" ]]; then
+    run mv "$NEW_DIR/data/runtime/library.db" "$NEW_DIR/data/runtime/siling.db"
+    for suffix in -wal -shm; do
+      if [[ -f "$INSPECT_DIR/data/runtime/library.db${suffix}" ]]; then
+        run mv "$NEW_DIR/data/runtime/library.db${suffix}" "$NEW_DIR/data/runtime/siling.db${suffix}"
+      fi
+    done
+  fi
+  if [[ -d "$INSPECT_DIR/data/runtime/dsh-library" && ! -d "$INSPECT_DIR/data/runtime/dsh-siling" ]]; then
+    run mv "$NEW_DIR/data/runtime/dsh-library" "$NEW_DIR/data/runtime/dsh-siling"
+  fi
+  TMP_DATA="$NEW_DIR/_siling_data_migrating"
+  run mv "$NEW_DIR/data" "$TMP_DATA"
+  run mkdir -p "$TARGET_HOME"
+  run mv "$TMP_DATA" "$TARGET_HOME/data"
+else
+  run mkdir -p "$TARGET_HOME"
+fi
+
+for item in "papers" "具身学习日志" "普通笔记"; do
+  if has_exact_entry "$INSPECT_DIR" "$item"; then
+    if [[ -e "$INSPECT_DIR/Data/$item" && -d "$INSPECT_DIR/Data/data" ]]; then
+      echo "Note: $TARGET_HOME/$item already exists; skipping root $item."
+    else
+      run mv "$NEW_DIR/$item" "$TARGET_HOME/$item"
+    fi
+  fi
+done
+
+# 6. Optional root cleanup (--tidy-root): move loose root PDFs/HTML into Data/papers/inbox/
+if [[ "$TIDY_ROOT" == "1" ]]; then
+  INBOX_DIR="$TARGET_HOME/papers/inbox"
+  run mkdir -p "$INBOX_DIR"
+  shopt -s nullglob
+  for loose in "$INSPECT_DIR"/*.pdf "$INSPECT_DIR"/*.html; do
+    base="$(basename "$loose")"
+    dest="$INBOX_DIR/$base"
+    if [[ ! -e "$dest" ]]; then
+      run mv "$NEW_DIR/$base" "$dest"
+    else
+      echo "Note: $dest already exists; leaving $base in place."
+    fi
+  done
+  shopt -u nullglob
+  if has_exact_entry "$INSPECT_DIR" "{{pkgetc}}"; then
+    run rm -rf "$NEW_DIR/{{pkgetc}}"
+  fi
+fi
+
+# 7. Update parent sibling symlink ../deepseek-harness if present
+PARENT_DIR="$(dirname "$NEW_DIR")"
+DSH_SYMLINK="$PARENT_DIR/deepseek-harness"
+if [[ -L "$DSH_SYMLINK" ]]; then
+  CUR_LINK="$(readlink "$DSH_SYMLINK")"
+  NEW_LINK="$(basename "$NEW_DIR")/vendor/deepseek-harness"
+  if [[ "$CUR_LINK" != "$NEW_LINK" ]]; then
+    run ln -sfn "$NEW_LINK" "$DSH_SYMLINK"
+  fi
+fi
+
+# 8. Repair Git linked worktrees & sync submodule metadata
+if [[ -d "$INSPECT_DIR/.worktrees" || "$APPLY" == "0" ]]; then
   if [[ "$APPLY" == "1" ]]; then
     WORKTREE_PATHS=()
     for wt in "$NEW_DIR"/.worktrees/*; do
@@ -157,13 +237,15 @@ if [[ -d "$NEW_DIR/.worktrees" || "$APPLY" == "0" ]]; then
     else
       run git -C "$NEW_DIR" worktree repair
     fi
+    run git -C "$NEW_DIR" submodule sync --recursive
     run git -C "$NEW_DIR" worktree list
   else
     echo "[dry-run] git -C \"$NEW_DIR\" worktree repair \"$NEW_DIR\"/.worktrees/*"
+    echo "[dry-run] git -C \"$NEW_DIR\" submodule sync --recursive"
   fi
 fi
 
-# 7. Migrate ~/.siling.json & ~/.siling-pets and rewrite repo paths inside ~/.siling.json
+# 9. Update ~/.siling.json (workspaceCheckout=Siling, libraryRoot=Siling/Data) & ~/.siling-pets
 OLD_CFG="$HOME/.library-quick-clip.json"
 NEW_CFG="$HOME/.siling.json"
 if [[ -f "$OLD_CFG" && ! -f "$NEW_CFG" ]]; then
@@ -172,32 +254,27 @@ fi
 
 if [[ "$APPLY" == "1" ]]; then
   if [[ -f "$NEW_CFG" ]]; then
-    python3 - "$NEW_CFG" "$OLD_DIR" "$NEW_DIR" <<'PY'
+    python3 - "$NEW_CFG" "$NEW_DIR" "$TARGET_HOME" <<'PY'
 import json, sys
 from pathlib import Path
 
-cfg_path, old_dir, new_dir = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+cfg_path, new_dir, target_home = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 data = json.loads(cfg_path.read_text(encoding="utf-8"))
-changed = False
-for key in ("workspaceCheckout", "libraryRoot"):
-    val = data.get(key)
-    if isinstance(val, str) and (val == old_dir or val.startswith(old_dir + "/")):
-        data[key] = new_dir + val[len(old_dir):]
-        changed = True
-if changed:
-    cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"Updated repo paths in {cfg_path}")
+data["workspaceCheckout"] = new_dir
+data["libraryRoot"] = target_home
+cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+print(f"Updated {cfg_path}: workspaceCheckout={new_dir}, libraryRoot={target_home}")
 PY
   fi
 else
-  echo "[dry-run] Update workspaceCheckout/libraryRoot in $NEW_CFG: $OLD_DIR -> $NEW_DIR"
+  echo "[dry-run] Update $NEW_CFG: workspaceCheckout=$NEW_DIR, libraryRoot=$TARGET_HOME"
 fi
 
 if [[ -d "$HOME/.library-pets" && ! -d "$HOME/.siling-pets" ]]; then
   run mv "$HOME/.library-pets" "$HOME/.siling-pets"
 fi
 
-# 8. Optional Git remote update (run after renaming repo on GitHub)
+# 10. Optional Git remote update (run after renaming repo on GitHub)
 if [[ "$UPDATE_REMOTE" == "1" ]]; then
   run git -C "$NEW_DIR" remote set-url origin "$NEW_REMOTE"
 else
@@ -205,20 +282,22 @@ else
   echo "  git -C \"$NEW_DIR\" remote set-url origin \"$NEW_REMOTE\""
 fi
 
-# 9. Optional PSSD offload folder & symlink migration
+# 11. Optional PSSD offload folder & symlink migration (supports `destination` & legacy `target_root`)
 if [[ "$MIGRATE_PSSD" == "1" ]]; then
-  OFFLOAD_CFG="$NEW_DIR/data/runtime/storage-offload.json"
+  OFFLOAD_CFG="$TARGET_HOME/data/runtime/storage-offload.json"
+  [[ -f "$OFFLOAD_CFG" ]] || OFFLOAD_CFG="$INSPECT_DIR/data/runtime/storage-offload.json"
   if [[ -f "$OFFLOAD_CFG" ]]; then
     if [[ "$APPLY" == "1" ]]; then
-      python3 - "$OFFLOAD_CFG" "$NEW_DIR" <<'PY'
+      python3 - "$TARGET_HOME/data/runtime/storage-offload.json" "$TARGET_HOME" <<'PY'
 import json, os, shutil, sys
 from pathlib import Path
 
-cfg_path, new_repo = Path(sys.argv[1]), Path(sys.argv[2])
+cfg_path, siling_home = Path(sys.argv[1]), Path(sys.argv[2])
 cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-old_target = Path(cfg.get("target_root", ""))
-if not old_target or old_target.name != "Library":
-    print(f"Skipping PSSD target rename (target_root={old_target})")
+key = "destination" if "destination" in cfg else "target_root"
+old_target = Path(str(cfg.get(key, "")).strip())
+if not str(old_target) or old_target.name != "Library":
+    print(f"Skipping PSSD target rename ({key}={old_target})")
     sys.exit(0)
 new_target = old_target.parent / "Siling"
 if not old_target.parent.exists():
@@ -227,13 +306,13 @@ if not old_target.parent.exists():
 if old_target.exists() and not new_target.exists():
     shutil.move(str(old_target), str(new_target))
     print(f"Moved PSSD offload dir: {old_target} -> {new_target}")
-cfg["target_root"] = str(new_target)
+cfg[key] = str(new_target)
 cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 relinked = 0
 old_prefix = str(old_target)
 new_prefix = str(new_target)
 for sub in ("data/output", "data/tmp"):
-    base = new_repo / sub
+    base = siling_home / sub
     if not base.exists():
         continue
     for p in base.rglob("*"):
@@ -244,18 +323,19 @@ for sub in ("data/output", "data/tmp"):
                 p.unlink()
                 p.symlink_to(updated)
                 relinked += 1
-print(f"Updated {cfg_path} and relinked {relinked} PSSD symlinks.")
+print(f"Updated {cfg_path} ({key}={new_target}) and relinked {relinked} PSSD symlinks.")
 PY
     else
-      echo "[dry-run] Rename PSSD offload target .../Library -> .../Siling, update $OFFLOAD_CFG, and relink symlinks under data/output & data/tmp"
+      echo "[dry-run] Rename PSSD offload target .../Library -> .../Siling (key=destination), update $TARGET_HOME/data/runtime/storage-offload.json, and relink symlinks under Data/data/output & Data/data/tmp"
     fi
   fi
 fi
 
-# 10. Rebuild & reinstall /Applications/Siling.app against NEW_DIR
-run bash "$NEW_DIR/code/mac-clipper/build_app.sh"
+# 12. Rebuild & reinstall /Applications/Siling.app against NEW_DIR
+BUILD_APP="$NEW_DIR/apps/desktop-macos/build_app.sh"
+run bash "$BUILD_APP"
 
-# 11. Remove stale LaunchAgent plist if present
+# 13. Remove stale LaunchAgent plist if present
 OLD_PLIST="$HOME/Library/LaunchAgents/com.library.quickclip.plist"
 if [[ -f "$OLD_PLIST" ]]; then
   run launchctl bootout "gui/$(id -u)" "$OLD_PLIST" || true
@@ -266,6 +346,6 @@ echo
 echo "=== Done ==="
 echo "Post-migration reminders:"
 echo "  1. Launch Siling from /Applications/Siling.app (or Spotlight)."
-echo "  2. Mail Keychain service is now 'siling-mail-workspace' (legacy 'library-mail-workspace' entries automatically fall back and migrate on read)."
+echo "  2. Personal corpus & runtime data now live under: $TARGET_HOME (gitignored as /Data/)."
 echo "  3. If you enabled Launch at Login before moving, toggle it off/on once in Siling 设置 so LaunchAgent stays synced."
-echo "  4. Update any external Codex automations or IDE bookmarks that still point to $OLD_DIR."
+echo "  4. Update any external Codex automations, Obsidian vault bookmarks, or IDE workspaces that still point to $OLD_DIR."

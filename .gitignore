@@ -23,20 +23,8 @@ papers/
 !apps/desktop-macos/Resources/**/*.webp
 !apps/desktop-macos/Resources/**/*.png
 !assets/brand/**/*.png
-# Keep local research material out of Git while allowing the directory markers below.
-/data/*
-!/data/runtime/
-!/data/processed/
-!/data/user/
-!/data/catalog/
-data/runtime/*
-!data/runtime/.gitkeep
-data/processed/*
-!data/processed/.gitkeep
-data/user/*
-!data/user/.gitkeep
-data/catalog/*
-!data/catalog/.gitkeep
+# Legacy in-place data directory (replaced by /Data/ after physical cutover).
+/data/
 
 .DS_Store
 
