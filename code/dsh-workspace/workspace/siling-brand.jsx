@@ -56,7 +56,7 @@ export function installSilingFavicon() {
     const href = 'data:image/svg+xml,' + encodeURIComponent(SILING_FAVICON_SVG)
     let link = document.head.querySelector('link[data-siling-favicon]')
     if (!link) {
-      for (const existing of document.head.querySelectorAll('link[rel~="icon"]')) {
+      for (const existing of document.head.querySelectorAll('link[rel~="icon"], link[rel="shortcut icon"], link[rel="apple-touch-icon"]')) {
         existing.remove()
       }
       link = document.createElement('link')

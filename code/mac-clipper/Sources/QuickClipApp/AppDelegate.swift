@@ -60,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         terminateDuplicateInstances()
+        refreshDockIconFromBundle()
 
         let discovered = ClipperConfig.discover()
         let parsed = ClipperConfig.parseCLIArgs(CommandLine.arguments, base: discovered)
@@ -323,11 +324,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    private func refreshDockIconFromBundle() {
+        guard let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+              let iconImage = NSImage(contentsOf: iconURL) else {
+            return
+        }
+        NSApp.applicationIconImage = iconImage
+        NSApp.dockTile.display()
+    }
+
     private func syncActivationPolicy() {
         let shouldBeRegular = (workspaceWindowController?.isVisible == true) || (config?.isNativeWindowMode == true)
         let target: NSApplication.ActivationPolicy = shouldBeRegular ? .regular : .accessory
         if NSApp.activationPolicy() != target {
             NSApp.setActivationPolicy(target)
+        }
+        if shouldBeRegular {
+            refreshDockIconFromBundle()
         }
         if shouldBeRegular && workspaceWindowController?.isVisible == true {
             NSApp.activate(ignoringOtherApps: true)

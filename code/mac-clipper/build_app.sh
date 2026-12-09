@@ -115,7 +115,7 @@ compute_source_fingerprint() {
 }
 
 echo "==> Preparing Swift compiler flags..."
-rm -rf "$OBJ_DIR"
+rm -rf "$OBJ_DIR" "$BUNDLE_DIR"
 mkdir -p "$OBJ_DIR" "$MACOS_DIR"
 
 SDK_PATH="$(xcrun --show-sdk-path)"
@@ -295,7 +295,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 PLIST
 
 SOURCE_FINGERPRINT="$(compute_source_fingerprint "$SCRIPT_DIR")"
+BUILD_VERSION="$(date +%Y%m%d%H%M)"
 if command -v plutil >/dev/null 2>&1; then
+  plutil -replace CFBundleVersion -string "$BUILD_VERSION" "$CONTENTS_DIR/Info.plist"
   plutil -replace SilingDefaultCheckout -string "$CHECKOUT_ROOT" "$CONTENTS_DIR/Info.plist"
   plutil -replace SilingDefaultRoot -string "$SILING_ROOT" "$CONTENTS_DIR/Info.plist"
   plutil -replace SilingPythonExecutable -string "$PYTHON_BIN" "$CONTENTS_DIR/Info.plist"
@@ -331,6 +333,10 @@ if [[ "$INSTALL_CANONICAL" == "1" ]]; then
   mkdir -p "$INSTALL_DIR"
   rm -rf "$INSTALL_APP"
   ditto "$BUNDLE_DIR" "$INSTALL_APP"
+  touch "$INSTALL_APP" "$INSTALL_APP/Contents" "$INSTALL_APP/Contents/Info.plist"
+  if [[ -f "$INSTALL_APP/Contents/Resources/AppIcon.icns" ]]; then
+    touch "$INSTALL_APP/Contents/Resources/AppIcon.icns"
+  fi
   if command -v codesign >/dev/null 2>&1; then
     codesign --verify --deep --strict "$INSTALL_APP"
   fi
