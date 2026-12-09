@@ -1,4 +1,5 @@
 import { join } from 'node:path'
+import { registerWorkspaceUpdate } from './shell/workspace-update-host.mjs'
 
 export const name = 'siling-workspace'
 export const inject = [
@@ -17,6 +18,7 @@ const string = { type: 'string' }
 export function apply(ctx) {
   const papers = ctx.libraryPapers
   const viewsDir = join(process.env.DSH_HOME || join(papers.root, 'data/runtime/dsh-siling'), 'library-views')
+  ctx.inject?.(['clientModules'], (webCtx) => registerWorkspaceUpdate(webCtx))
 
   const belongs = (session) => session && ctx.workingDirectory.get(session) === papers.root
   const scope = (id) => {

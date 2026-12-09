@@ -246,6 +246,59 @@ export async function apply(ctx, config = {}) {
     async fetch(request) {
       try {
         const url = new URL(request.url)
+        const source = url.searchParams.get('source') || ''
+        if (source === 'dsh') {
+          const attachmentsSvc = ctx.get?.('attachments') || ctx.attachments
+          if (!attachmentsSvc || typeof attachmentsSvc.readImage !== 'function') {
+            return Response.json({ error: 'DSH 附件服务不可用' }, { status: 404 })
+          }
+          const attachmentId = String(url.searchParams.get('attachmentId') || '').trim()
+          const mediaType = String(url.searchParams.get('mediaType') || '').trim()
+          const bytes = Number(url.searchParams.get('bytes'))
+          const width = Number(url.searchParams.get('width'))
+          const height = Number(url.searchParams.get('height'))
+          const name = url.searchParams.get('name') || undefined
+          if (
+            !/^sha256:[a-f0-9]{64}$/.test(attachmentId) ||
+            !/^image\/(png|jpeg|webp|gif)$/.test(mediaType) ||
+            !Number.isInteger(bytes) ||
+            bytes <= 0 ||
+            !Number.isInteger(width) ||
+            width <= 0 ||
+            !Number.isInteger(height) ||
+            height <= 0
+          ) {
+            return Response.json({ error: '无效的 DSH 附件引用' }, { status: 400 })
+          }
+          const stored = await attachmentsSvc.readImage({
+            attachmentId,
+            mediaType,
+            bytes,
+            width,
+            height,
+            ...(name ? { name } : {}),
+          })
+          return new Response(Buffer.from(stored.data), {
+            status: 200,
+            headers: {
+              'Content-Type': stored.ref?.mediaType || mediaType,
+              'Cache-Control': 'private, max-age=86400, immutable',
+            },
+          })
+        }
+
+        const localToken = url.searchParams.get('local') || ''
+        if (localToken) {
+          const { buffer, mimeType } = await hub.readLocalImageAsset(localToken)
+          return new Response(buffer, {
+            status: 200,
+            headers: {
+              'Content-Type': mimeType,
+              'Cache-Control': 'private, max-age=3600',
+            },
+          })
+        }
+
         const id = url.searchParams.get('id') || ''
         const fileName = url.searchParams.get('name') || ''
         const { buffer, mimeType } = await readUploadedAsset(hub.uploadDir, id, fileName)
@@ -259,6 +312,78 @@ export async function apply(ctx, config = {}) {
       } catch (err) {
         return Response.json({ error: err?.message || 'Not found' }, { status: 404 })
       }
+    },
+  })
+
+  // 5. Real-time Interactive PTY Terminal SSE Stream (`/api/uaw.terminal.stream`)
+  ctx.connection.fetch.register({
+    path: '/api/uaw.terminal.stream',
+    methods: ['GET'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      const url = new URL(request.url)
+      const ptyId = url.searchParams.get('ptyId') || ''
+      const afterSeq = Number(url.searchParams.get('afterSeq') || '0') || 0
+      const info = hub.getTerminalPty(ptyId)
+      if (!info) {
+        return Response.json({ error: `终端会话不存在: ${ptyId}` }, { status: 404 })
+      }
+
+      const encoder = new TextEncoder()
+      let unsubscribe = null
+      let heartbeat = null
+
+      const stream = new ReadableStream({
+        start(controller) {
+          const write = (chunk) => {
+            try {
+              controller.enqueue(encoder.encode(chunk))
+            } catch {
+              // Stream already closed
+            }
+          }
+          const sendEvent = (ev) => {
+            write(`event: term\ndata: ${JSON.stringify(ev)}\n\n`)
+          }
+
+          write(`retry: 1500\n: connected pty=${ptyId}\n\n`)
+          sendEvent({ type: 'ready', session: info })
+          try {
+            unsubscribe = hub.subscribeTerminalPty(ptyId, sendEvent, { afterSeq })
+          } catch (err) {
+            sendEvent({ type: 'error', error: err?.message || String(err) })
+          }
+
+          heartbeat = setInterval(() => {
+            write(`: ping ${Date.now()}\n\n`)
+          }, 15_000)
+          heartbeat.unref?.()
+
+          request.signal?.addEventListener(
+            'abort',
+            () => {
+              if (heartbeat) clearInterval(heartbeat)
+              unsubscribe?.()
+              try { controller.close() } catch {}
+            },
+            { once: true },
+          )
+        },
+        cancel() {
+          if (heartbeat) clearInterval(heartbeat)
+          unsubscribe?.()
+        },
+      })
+
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
+        },
+      })
     },
   })
 }
@@ -563,6 +688,42 @@ async function dispatchRpc(hub, op, body = {}) {
         cwd: body.cwd || '',
         timeoutMs: body.timeoutMs,
         targetId: body.targetId || 'local',
+      })
+    case 'terminal.pty.open':
+      return hub.openTerminalPty({
+        targetId: body.targetId || 'local',
+        cwd: body.cwd || '',
+        cols: body.cols,
+        rows: body.rows,
+        reuseKey: body.reuseKey || '',
+        forceNew: Boolean(body.forceNew),
+      })
+    case 'terminal.pty.list':
+      return {
+        sessions: hub.listTerminalPtys({
+          targetId: body.targetId || '',
+          cwd: body.cwd || '',
+        }),
+      }
+    case 'terminal.pty.write':
+      return hub.writeTerminalPty({
+        ptyId: body.ptyId || '',
+        data: body.data ?? '',
+      })
+    case 'terminal.pty.resize':
+      return hub.resizeTerminalPty({
+        ptyId: body.ptyId || '',
+        cols: body.cols,
+        rows: body.rows,
+      })
+    case 'terminal.pty.close':
+      return hub.closeTerminalPty({
+        ptyId: body.ptyId || '',
+      })
+    case 'terminal.pty.snapshot':
+      return hub.snapshotTerminalPty({
+        ptyId: body.ptyId || '',
+        maxLines: body.maxLines,
       })
     case 'targets.list':
       return { targets: await hub.listTargets() }

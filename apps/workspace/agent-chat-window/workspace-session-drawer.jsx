@@ -7,7 +7,8 @@
  * one-click jump to open any session inside `Agent 工作台`.
  */
 
-import React, { useMemo, useState } from 'react'
+import React, { useMemo, useRef, useState } from 'react'
+import { createImeCompositionTracker } from '../workspace/shell/ime-guard.mjs'
 import {
   ArchiveIcon,
   CloseIcon,
@@ -74,6 +75,9 @@ export function WorkspaceSessionDrawer({
   const [query, setQuery] = useState('')
   const [renamingKey, setRenamingKey] = useState('')
   const [renameDraft, setRenameDraft] = useState('')
+  const renameImeRef = useRef(null)
+  if (!renameImeRef.current) renameImeRef.current = createImeCompositionTracker()
+  const renameIme = renameImeRef.current
 
   const providerMap = useMemo(() => {
     const m = new Map()
@@ -261,8 +265,15 @@ export function WorkspaceSessionDrawer({
                         value={renameDraft}
                         onClick={(e) => e.stopPropagation()}
                         onChange={(e) => setRenameDraft(e.target.value)}
-                        onBlur={() => void commitRename(s.sessionKey)}
+                        onCompositionStart={renameIme.onCompositionStart}
+                        onCompositionUpdate={renameIme.onCompositionUpdate}
+                        onCompositionEnd={renameIme.onCompositionEnd}
+                        onBlur={() => {
+                          renameIme.reset()
+                          void commitRename(s.sessionKey)
+                        }}
                         onKeyDown={(e) => {
+                          if (renameIme.shouldIgnoreKeyDown(e)) return
                           if (e.key === 'Enter') {
                             e.preventDefault()
                             void commitRename(s.sessionKey)

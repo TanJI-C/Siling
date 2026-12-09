@@ -205,6 +205,122 @@ function extractAcpContentText(content) {
   return ''
 }
 
+export function extractAcpContentAttachments(content) {
+  const out = []
+  const visit = (node) => {
+    if (!node || typeof node !== 'object') return
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item)
+      return
+    }
+    if (node.type === 'content' && node.content) {
+      visit(node.content)
+      return
+    }
+    if (node.type === 'image') {
+      const mimeType = String(node.mimeType || node.mediaType || 'image/png').trim() || 'image/png'
+      const rawData = typeof node.data === 'string' ? node.data.trim() : ''
+      const dataUrl = rawData
+        ? rawData.startsWith('data:')
+          ? rawData
+          : `data:${mimeType};base64,${rawData}`
+        : ''
+      const rawUri = typeof node.uri === 'string' ? node.uri.trim() : ''
+      let localPath = ''
+      let url = ''
+      if (/^file:\/\//i.test(rawUri)) {
+        try {
+          localPath = decodeURIComponent(rawUri.replace(/^file:\/\//i, ''))
+        } catch {
+          localPath = rawUri.replace(/^file:\/\//i, '')
+        }
+      } else if (/^(?:https?:\/\/|data:image\/|\/?api\/uaw\.asset\?)/i.test(rawUri)) {
+        url = rawUri
+      }
+      if (dataUrl || url || localPath) {
+        const fallbackName = localPath ? localPath.split(/[\\/]/).pop() || 'image' : 'image'
+        out.push({
+          kind: 'image',
+          isImage: true,
+          name: String(node.name || fallbackName),
+          mimeType,
+          ...(dataUrl ? { dataUrl } : {}),
+          ...(url ? { url } : {}),
+          ...(localPath ? { path: localPath } : {}),
+        })
+      }
+      return
+    }
+    if (node.type === 'resource_link') {
+      const rawUri = String(node.uri || '').trim()
+      const mimeType = String(node.mimeType || '').trim()
+      let localPath = ''
+      let url = ''
+      if (/^file:\/\//i.test(rawUri)) {
+        try {
+          localPath = decodeURIComponent(rawUri.replace(/^file:\/\//i, ''))
+        } catch {
+          localPath = rawUri.replace(/^file:\/\//i, '')
+        }
+      } else if (/^(?:https?:\/\/|data:image\/)/i.test(rawUri)) {
+        url = rawUri
+      }
+      const isImage =
+        /^image\//i.test(mimeType) || /\.(?:png|jpe?g|gif|webp|bmp|avif)(?:$|[?#])/i.test(rawUri)
+      if (localPath || url) {
+        const fallbackName = localPath ? localPath.split(/[\\/]/).pop() || 'attachment' : 'attachment'
+        out.push({
+          kind: isImage ? 'image' : 'file',
+          isImage,
+          name: String(node.name || fallbackName),
+          ...(mimeType ? { mimeType } : {}),
+          ...(localPath ? { path: localPath } : {}),
+          ...(url ? { url } : {}),
+        })
+      }
+      return
+    }
+    if (node.type === 'resource' && node.resource && typeof node.resource === 'object') {
+      const res = node.resource
+      const mimeType = String(res.mimeType || '').trim()
+      const rawUri = String(res.uri || '').trim()
+      let localPath = ''
+      if (/^file:\/\//i.test(rawUri)) {
+        try {
+          localPath = decodeURIComponent(rawUri.replace(/^file:\/\//i, ''))
+        } catch {
+          localPath = rawUri.replace(/^file:\/\//i, '')
+        }
+      }
+      if (typeof res.blob === 'string' && res.blob.trim() && /^image\//i.test(mimeType)) {
+        const blob = res.blob.trim()
+        const dataUrl = blob.startsWith('data:') ? blob : `data:${mimeType};base64,${blob}`
+        const fallbackName = localPath ? localPath.split(/[\\/]/).pop() || 'image' : 'image'
+        out.push({
+          kind: 'image',
+          isImage: true,
+          name: String(res.name || fallbackName),
+          mimeType,
+          dataUrl,
+          ...(localPath ? { path: localPath } : {}),
+        })
+      } else if (localPath) {
+        const isImage =
+          /^image\//i.test(mimeType) || /\.(?:png|jpe?g|gif|webp|bmp|avif)$/i.test(localPath)
+        out.push({
+          kind: isImage ? 'image' : 'file',
+          isImage,
+          name: String(res.name || localPath.split(/[\\/]/).pop() || 'attachment'),
+          ...(mimeType ? { mimeType } : {}),
+          path: localPath,
+        })
+      }
+    }
+  }
+  visit(content)
+  return out
+}
+
 function extractAcpToolDiffs(content) {
   const list = Array.isArray(content) ? content : content ? [content] : []
   const changes = []
@@ -228,6 +344,179 @@ function extractAcpToolDiffs(content) {
     }
   }
   return changes
+}
+
+/**
+ * Extract structured questions from an Antigravity ACP `ask_question` tool_call
+ * notification or normalized timeline item.
+ */
+export function extractAskQuestionPayload(source) {
+  if (!source || typeof source !== 'object') return null
+  const name = String(source.name || source.toolName || '').trim().toLowerCase()
+  const title = String(source.title || '').trim()
+  const isAsk = name === 'ask_question' || /(?:^|\b)ask_question(?:\b|$)/i.test(title)
+  if (!isAsk) return null
+
+  const rawInput =
+    source.rawInput && typeof source.rawInput === 'object'
+      ? source.rawInput
+      : source.args && typeof source.args === 'object'
+        ? source.args
+        : source.arguments && typeof source.arguments === 'object'
+          ? source.arguments
+          : null
+  const rawQuestions = Array.isArray(rawInput?.questions) ? rawInput.questions : []
+  if (!rawQuestions.length) return null
+
+  const questions = rawQuestions
+    .map((q, idx) => {
+      if (!q || typeof q !== 'object') return null
+      const questionText = String(q.question || q.prompt || '').trim()
+      if (!questionText) return null
+      const rawOpts = Array.isArray(q.options) ? q.options : []
+      const options = rawOpts
+        .map((opt, optIdx) => {
+          if (opt && typeof opt === 'object') {
+            const rawLabel = String(opt.label ?? opt.text ?? opt.value ?? '').trim()
+            if (!rawLabel) return null
+            const recommended = Boolean(opt.recommended) || /^\(Recommended\)\s*/i.test(rawLabel)
+            const label = rawLabel.replace(/^\(Recommended\)\s*/i, '').trim() || rawLabel
+            return {
+              id: String(opt.id ?? optIdx + 1),
+              index: optIdx + 1,
+              label,
+              rawLabel,
+              description: String(opt.description || ''),
+              recommended,
+            }
+          }
+          const rawLabel = String(opt ?? '').trim()
+          if (!rawLabel) return null
+          const recommended = /^\(Recommended\)\s*/i.test(rawLabel)
+          const label = rawLabel.replace(/^\(Recommended\)\s*/i, '').trim() || rawLabel
+          return {
+            id: String(optIdx + 1),
+            index: optIdx + 1,
+            label,
+            rawLabel,
+            description: '',
+            recommended,
+          }
+        })
+        .filter(Boolean)
+
+      return {
+        id: String(q.id || `q${idx + 1}`),
+        header: String(q.header || (rawQuestions.length > 1 ? `问题 ${idx + 1}` : '')),
+        question: questionText,
+        multiSelect: Boolean(q.is_multi_select ?? q.isMultiSelect ?? q.multiSelect ?? false),
+        isOther: true,
+        isSecret: Boolean(q.isSecret ?? q.is_secret ?? false),
+        options,
+      }
+    })
+    .filter(Boolean)
+
+  if (!questions.length) return null
+  return {
+    toolCallId: String(source.toolCallId || source.id || `ask-${Date.now()}`),
+    questions,
+  }
+}
+
+/**
+ * Inspect replayed turns from `session/load` to detect whether the session
+ * currently ends with an unanswered `ask_question` tool call.
+ */
+export function findUnansweredAskQuestion(turns = []) {
+  if (!Array.isArray(turns) || turns.length === 0) return null
+  const lastTurn = turns[turns.length - 1]
+  const items = Array.isArray(lastTurn?.items) ? lastTurn.items : []
+  if (!items.length) return null
+
+  let askIdx = -1
+  let askPayload = null
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i]
+    if (it?.type === 'tool_call') {
+      const extracted = extractAskQuestionPayload(it)
+      if (extracted) {
+        askIdx = i
+        askPayload = extracted
+        break
+      }
+    }
+  }
+  if (askIdx < 0 || !askPayload) return null
+  if (items[askIdx]?.status === 'interrupted') return null
+
+  const firstQuestion = askPayload.questions[0]?.question || ''
+  for (let i = askIdx + 1; i < items.length; i++) {
+    const after = items[i]
+    if (!after) continue
+    if (
+      after.type === 'user_message' ||
+      after.type === 'tool_call' ||
+      after.type === 'command_execution' ||
+      after.type === 'file_change' ||
+      after.type === 'plan'
+    ) {
+      return null
+    }
+    if (after.type === 'assistant_message') {
+      const txt = String(after.text || '').trim()
+      const looksLikeFallback =
+        !txt ||
+        /(?:^|\n)\s*[-*]\s*\[1\]\s+/.test(txt) ||
+        (firstQuestion && txt.includes(firstQuestion.slice(0, 24)))
+      if (!looksLikeFallback) return null
+    }
+  }
+  return askPayload
+}
+
+/**
+ * Format structured user answers to an Antigravity `ask_question` into a clean
+ * next-turn prompt string for `agy acp`.
+ */
+export function formatAntigravityQuestionReply(questions = [], answers = {}) {
+  const qs = Array.isArray(questions) ? questions : []
+  const entries = []
+  for (let i = 0; i < qs.length; i++) {
+    const q = qs[i]
+    const raw = answers?.[q.id]
+    let parts = []
+    if (Array.isArray(raw)) {
+      parts = raw.map((v) => String(v ?? '').trim()).filter(Boolean)
+    } else if (raw && typeof raw === 'object') {
+      const fromSelected = Array.isArray(raw.selected) ? raw.selected : Array.isArray(raw.answers) ? raw.answers : []
+      parts = fromSelected.map((v) => String(v ?? '').trim()).filter(Boolean)
+      const custom = String(raw.custom ?? raw.other ?? '').trim()
+      if (custom && !parts.includes(custom)) parts.push(custom)
+    } else if (raw != null && String(raw).trim()) {
+      parts = [String(raw).trim()]
+    }
+    if (!parts.length) continue
+
+    const opts = Array.isArray(q.options) ? q.options : []
+    const formattedParts = parts.map((val) => {
+      const matched = opts.find((o) => o.label === val || o.rawLabel === val)
+      if (matched && matched.index) {
+        return `[${matched.index}] ${matched.label}`
+      }
+      return val
+    })
+    entries.push({
+      index: i + 1,
+      question: q.question || `问题 ${i + 1}`,
+      answer: formattedParts.join('；'),
+    })
+  }
+  if (!entries.length) return ''
+  if (qs.length <= 1 && entries.length === 1) {
+    return `${entries[0].question}\n回答：${entries[0].answer}`
+  }
+  return entries.map((e) => `${e.index}. ${e.question}\n回答：${e.answer}`).join('\n\n')
 }
 
 function parseAcpConfigOptions(configOptions = [], modelsPayload = null, modesPayload = null, fallbackModels = []) {
@@ -321,7 +610,7 @@ export class AntigravityProvider {
       interrupt: true,
       steerWhileRunning: false,
       interactiveApproval: true,
-      userInputRequests: false,
+      userInputRequests: true,
       reasoningStream: true,
       toolCallStream: true,
       diffView: true,
@@ -351,6 +640,8 @@ export class AntigravityProvider {
 
     this.connections = new Map()
     this.pendingPermissions = new Map()
+    /** @type {Map<string, { targetId: string, sessionId: string, toolCallId: string, questions: Array<object> }>} */
+    this.pendingQuestions = new Map()
     /** @type {Map<string, object>} `${targetId}:${sessionId}` -> session state */
     this.sessions = new Map()
     /** @type {Map<string, { title: string, cwd: string, updatedAt: string | null }>} */
@@ -666,6 +957,7 @@ export class AntigravityProvider {
       req.reject(new Error('Antigravity plugin disposed'))
     }
     this.pendingPermissions.clear()
+    this.pendingQuestions.clear()
     for (const conn of this.connections.values()) {
       conn.rpc?.close()
       conn.proc?.kill?.()
@@ -909,15 +1201,26 @@ export class AntigravityProvider {
           const item = {
             id: callId,
             type: 'tool_call',
-            name: update.kind || prev.name || 'tool',
+            name: update.name || update.kind || prev.name || 'tool',
             title: update.title || prev.title || 'Tool Call',
             status: normalizeAcpStatus(update.status || prev.status || 'in_progress'),
-            arguments: update.rawInput ?? prev.arguments ?? null,
+            arguments: update.rawInput ?? update.args ?? prev.arguments ?? null,
             output: textOut || (update.rawOutput ? JSON.stringify(update.rawOutput, null, 2) : prev.output || ''),
             locations: Array.isArray(update.locations) ? update.locations : prev.locations || [],
           }
           if (!state.toolCalls) state.toolCalls = new Map()
           state.toolCalls.set(callId, item)
+          const askPayload = extractAskQuestionPayload(update) || extractAskQuestionPayload(item)
+          if (askPayload) {
+            const rawStatus = String(update.status || '').toLowerCase()
+            if (rawStatus === 'completed' || rawStatus === 'cancelled' || rawStatus === 'canceled') {
+              if (state.pendingAskQuestion?.toolCallId === askPayload.toolCallId) {
+                state.pendingAskQuestion = null
+              }
+            } else {
+              state.pendingAskQuestion = askPayload
+            }
+          }
           this.hostApi?.emitSessionEvent(targetId, sessionId, {
             type: 'item.upsert',
             turnId,
@@ -992,16 +1295,27 @@ export class AntigravityProvider {
     const kind = update.sessionUpdate
     if (kind === 'user_message_chunk') {
       const text = extractAcpContentText(update.content)
+      const attachments = extractAcpContentAttachments(update.content)
       if (!collector.currentTurn || collector.lastKind !== 'user') {
         collector.currentTurn = {
           id: `replay-turn-${collector.turns.length + 1}`,
           status: 'completed',
-          items: [{ id: `replay-u-${collector.turns.length + 1}`, type: 'user_message', text }],
+          items: [
+            {
+              id: `replay-u-${collector.turns.length + 1}`,
+              type: 'user_message',
+              text,
+              ...(attachments.length ? { attachments } : {}),
+            },
+          ],
         }
         collector.turns.push(collector.currentTurn)
       } else {
         const uItem = collector.currentTurn.items[0]
-        uItem.text += text
+        if (text) uItem.text += text
+        if (attachments.length) {
+          uItem.attachments = [...(Array.isArray(uItem.attachments) ? uItem.attachments : []), ...attachments]
+        }
       }
       collector.lastKind = 'user'
       collector.lastMsg = null
@@ -1058,10 +1372,10 @@ export class AntigravityProvider {
         : {
             id: callId,
             type: 'tool_call',
-            name: update.kind || existing?.name || 'tool',
+            name: update.name || update.kind || existing?.name || 'tool',
             title: update.title || existing?.title || 'Tool Call',
             status: normalizeAcpStatus(update.status || existing?.status || 'completed'),
-            arguments: update.rawInput ?? existing?.arguments ?? null,
+            arguments: update.rawInput ?? update.args ?? existing?.arguments ?? null,
             output: textOut || existing?.output || '',
             locations: Array.isArray(update.locations) ? update.locations : existing?.locations || [],
           }
@@ -1090,9 +1404,11 @@ export class AntigravityProvider {
       }
 
       // In unified `full-access` mode, auto-select the ACP allow option for this session
+      // (never auto-approve interactive ask_question prompts)
+      const isAskQuestionPerm = Boolean(extractAskQuestionPayload(toolCall))
       const sessionState = this.sessions.get(this._sKey(targetId, sessionId))
       const activeProfile = sessionState?.permissionProfile || this.defaultConfig?.permissionProfile || ''
-      if (activeProfile === 'full-access') {
+      if (activeProfile === 'full-access' && !isAskQuestionPerm) {
         const allowOpt =
           options.find((o) => /allow_always/i.test(o.kind || o.id)) ||
           options.find((o) => /allow/i.test(o.kind || o.id))
@@ -1142,6 +1458,90 @@ export class AntigravityProvider {
         : { outcome: { outcome: 'selected', optionId } }
     this.hostApi?.resolvePendingRequest(requestId, { optionId })
     pending.resolve(result)
+  }
+
+  _clearPendingQuestionsForSession(targetId, sessionId, { reason = 'superseded', rememberDismissed = false } = {}) {
+    const sKey = this._sKey(targetId, sessionId)
+    const state = this.sessions.get(sKey)
+    for (const [reqId, pending] of [...this.pendingQuestions.entries()]) {
+      if (pending.targetId === targetId && pending.sessionId === sessionId) {
+        this.pendingQuestions.delete(reqId)
+        if (rememberDismissed && pending.toolCallId && state) {
+          if (!state.dismissedQuestionCallIds) state.dismissedQuestionCallIds = new Set()
+          state.dismissedQuestionCallIds.add(pending.toolCallId)
+        }
+        this.hostApi?.resolvePendingRequest(reqId, { reason })
+      }
+    }
+  }
+
+  _registerPendingAskQuestion(targetId, sessionId, askPayload) {
+    if (!askPayload?.questions?.length) return null
+    const toolCallId = String(askPayload.toolCallId || `ask-${Date.now()}`)
+    const sKey = this._sKey(targetId, sessionId)
+    const state = this.sessions.get(sKey)
+    if (state?.dismissedQuestionCallIds?.has(toolCallId)) return null
+
+    // Avoid duplicate registration for the same ask_question call
+    for (const [existingId, pending] of this.pendingQuestions.entries()) {
+      if (pending.targetId === targetId && pending.sessionId === sessionId && pending.toolCallId === toolCallId) {
+        return existingId
+      }
+    }
+    this._clearPendingQuestionsForSession(targetId, sessionId, { reason: 'replaced' })
+
+    const requestId = `agy-q-${targetId}-${toolCallId}`
+    this.pendingQuestions.set(requestId, {
+      targetId,
+      sessionId,
+      toolCallId,
+      questions: askPayload.questions,
+    })
+    this.hostApi?.registerPendingRequest({
+      requestId,
+      kind: 'user_input',
+      nextTurnReply: true,
+      targetId,
+      nativeSessionId: sessionId,
+      title: 'Antigravity 需要你的选择',
+      questions: askPayload.questions,
+    })
+    return requestId
+  }
+
+  async respondUserInput(requestId, answers = {}) {
+    const pending = this.pendingQuestions.get(requestId)
+    if (!pending) throw new Error(`Antigravity 问答请求不存在或已处理: ${requestId}`)
+
+    if (answers && answers.__dismissed === true) {
+      this.pendingQuestions.delete(requestId)
+      const state = this.sessions.get(this._sKey(pending.targetId, pending.sessionId))
+      if (state) {
+        if (!state.dismissedQuestionCallIds) state.dismissedQuestionCallIds = new Set()
+        state.dismissedQuestionCallIds.add(pending.toolCallId)
+      }
+      this.hostApi?.resolvePendingRequest(requestId, { dismissed: true })
+      return
+    }
+
+    const replyText = formatAntigravityQuestionReply(pending.questions, answers)
+    if (!replyText) {
+      throw new Error('请至少选择或填写一项回答')
+    }
+
+    this.pendingQuestions.delete(requestId)
+    const state = this.sessions.get(this._sKey(pending.targetId, pending.sessionId))
+    if (state) {
+      if (!state.dismissedQuestionCallIds) state.dismissedQuestionCallIds = new Set()
+      state.dismissedQuestionCallIds.add(pending.toolCallId)
+    }
+    this.hostApi?.resolvePendingRequest(requestId, { answers })
+
+    if (typeof this.hostApi?.sendSessionPrompt === 'function') {
+      await this.hostApi.sendSessionPrompt(pending.targetId, pending.sessionId, { text: replyText })
+    } else {
+      await this.sendPrompt(pending.sessionId, { text: replyText }, { targetId: pending.targetId })
+    }
   }
 
   async _runAgyCli(args, targetId = 'local', timeoutMs = 15_000) {
@@ -1579,6 +1979,15 @@ export class AntigravityProvider {
       prev.turns = collector.turns.map(normalizeTurn)
     }
 
+    if (!prev.activeTurnId) {
+      const unanswered = findUnansweredAskQuestion(prev.turns || [])
+      if (unanswered) {
+        this._registerPendingAskQuestion(targetId, nativeSessionId, unanswered)
+      } else {
+        this._clearPendingQuestionsForSession(targetId, nativeSessionId, { reason: 'answered_externally' })
+      }
+    }
+
     const config = prev.config || (await this.getConfig(targetId, nativeSessionId))
     return {
       nativeSessionId,
@@ -1667,9 +2076,14 @@ export class AntigravityProvider {
     }
 
     const turnId = `agy-turn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    this._clearPendingQuestionsForSession(targetId, nativeSessionId, {
+      reason: 'superseded_by_prompt',
+      rememberDismissed: true,
+    })
     state.activeTurnId = turnId
     state.activeMsgItemId = null
     state.activeThoughtItemId = null
+    state.pendingAskQuestion = null
 
     const promptBlocks = await this._buildAcpPrompt(input)
     const startedAt = Date.now()
@@ -1703,6 +2117,8 @@ export class AntigravityProvider {
         const stopReason = res?.stopReason || 'end_turn'
         const status = stopReason === 'cancelled' ? 'interrupted' : 'completed'
         const u = res?.usage || null
+        const pendingAsk = state.pendingAskQuestion
+        state.pendingAskQuestion = null
         this.hostApi?.emitSessionEvent(targetId, nativeSessionId, {
           type: 'turn.completed',
           turnId,
@@ -1718,12 +2134,16 @@ export class AntigravityProvider {
               }
             : null,
         })
+        if (status === 'completed' && pendingAsk?.questions?.length) {
+          this._registerPendingAskQuestion(targetId, nativeSessionId, pendingAsk)
+        }
       })
       .catch((err) => {
         this._touchConnection(targetId)
         state.activeTurnId = null
         state.activeMsgItemId = null
         state.activeThoughtItemId = null
+        state.pendingAskQuestion = null
         this.hostApi?.emitSessionEvent(targetId, nativeSessionId, {
           type: 'turn.completed',
           turnId,
@@ -1758,6 +2178,7 @@ export class AntigravityProvider {
       tier: this.cachedTier,
       connections: conns,
       pendingPermissions: this.pendingPermissions.size,
+      pendingQuestions: this.pendingQuestions.size,
     }
   }
 }

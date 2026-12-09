@@ -1029,6 +1029,51 @@ export async function readFilePreview({ filePath, cwd = '', line = null, endLine
   }
 }
 
+const ASSET_EXT_MIME = Object.freeze({
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.bmp': 'image/bmp',
+  '.avif': 'image/avif',
+  '.pdf': 'application/pdf',
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+})
+
+const MIME_DEFAULT_EXT = Object.freeze({
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/gif': '.gif',
+  'image/webp': '.webp',
+  'image/svg+xml': '.svg',
+  'image/bmp': '.bmp',
+  'image/avif': '.avif',
+  'application/pdf': '.pdf',
+  'text/plain': '.txt',
+  'text/markdown': '.md',
+  'application/json': '.json',
+})
+
+export function inferMimeTypeFromExt(fileName = '') {
+  const ext = extname(String(fileName || '')).toLowerCase()
+  return ASSET_EXT_MIME[ext] || 'application/octet-stream'
+}
+
+function normalizeUploadMimeType(rawMime = '', fileName = '') {
+  let mime = String(rawMime || '').split(';')[0].trim().toLowerCase()
+  if (mime === 'image/jpg') mime = 'image/jpeg'
+  if (!mime || mime === 'application/octet-stream') {
+    const inferred = inferMimeTypeFromExt(fileName).split(';')[0].trim().toLowerCase()
+    if (inferred && inferred !== 'application/octet-stream') mime = inferred
+  }
+  return mime || 'application/octet-stream'
+}
+
 /**
  * Save a browser-uploaded file/image into `$DSH_HOME/uaw/uploads/`.
  */
@@ -1041,19 +1086,56 @@ export async function saveUploadedAttachment(uploadRoot, { name, mimeType, dataB
   if (buffer.length > MAX_UPLOAD_BYTES) {
     throw new Error(`附件超过最大限制 (${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024)} MB)`)
   }
-  const safeBase = basename(String(name || 'attachment.bin')).replace(/[^A-Za-z0-9._\u4e00-\u9fa5-]/g, '_')
+  let safeBase = basename(String(name || 'attachment')).replace(/[^A-Za-z0-9._\u4e00-\u9fa5-]/g, '_')
+  if (!safeBase || safeBase === '.' || safeBase === '..') safeBase = 'attachment'
+  const normMime = normalizeUploadMimeType(mimeType, safeBase)
+  if (!extname(safeBase)) {
+    const inferredExt = MIME_DEFAULT_EXT[normMime] || ''
+    if (inferredExt) safeBase = `${safeBase}${inferredExt}`
+  }
   const id = randomUUID()
   const dir = join(uploadRoot, id)
   await mkdir(dir, { recursive: true })
   const fullPath = join(dir, safeBase)
   await writeFile(fullPath, buffer)
+  const isImage = /^image\//i.test(normMime)
   return {
     id,
+    kind: isImage ? 'image' : 'file',
     name: safeBase,
-    mimeType: String(mimeType || 'application/octet-stream'),
+    mimeType: normMime,
     size: buffer.length,
     path: fullPath,
-    isImage: /^image\//i.test(String(mimeType || '')),
+    isImage,
+    assetUrl: `api/uaw.asset?id=${encodeURIComponent(id)}&name=${encodeURIComponent(safeBase)}`,
+  }
+}
+
+/**
+ * Derive a durable `/api/uaw.asset` descriptor when `filePath` already lives
+ * inside `uploadRoot/<uuid>/<name>`. Returns `null` for any outside path.
+ */
+export function resolveUploadedAssetMeta(uploadRoot, filePath) {
+  if (!uploadRoot || !filePath || typeof filePath !== 'string') return null
+  const rootAbs = resolve(String(uploadRoot))
+  const fileAbs = resolve(String(filePath))
+  const rel = relative(rootAbs, fileAbs)
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return null
+  const parts = rel.split(/[\\/]+/).filter(Boolean)
+  if (parts.length !== 2) return null
+  const [id, fileName] = parts
+  if (!/^[a-f0-9-]{36}$/.test(id)) return null
+  const safeBase = basename(fileName)
+  if (!safeBase || safeBase !== fileName) return null
+  const mimeType = inferMimeTypeFromExt(safeBase).split(';')[0].trim().toLowerCase()
+  const isImage = /^image\//i.test(mimeType)
+  return {
+    id,
+    kind: isImage ? 'image' : 'file',
+    name: safeBase,
+    mimeType,
+    path: fileAbs,
+    isImage,
     assetUrl: `api/uaw.asset?id=${encodeURIComponent(id)}&name=${encodeURIComponent(safeBase)}`,
   }
 }
@@ -1069,20 +1151,7 @@ export async function readUploadedAsset(uploadRoot, id, name) {
   if (!safeBase || safeBase !== name) throw new Error('无效的附件名称')
   const fullPath = join(uploadRoot, id, safeBase)
   const buf = await readFile(fullPath)
-  const ext = extname(safeBase).toLowerCase()
-  const mime =
-    {
-      '.png': 'image/png',
-      '.jpg': 'image/jpeg',
-      '.jpeg': 'image/jpeg',
-      '.gif': 'image/gif',
-      '.webp': 'image/webp',
-      '.svg': 'image/svg+xml',
-      '.pdf': 'application/pdf',
-      '.txt': 'text/plain; charset=utf-8',
-      '.md': 'text/markdown; charset=utf-8',
-      '.json': 'application/json; charset=utf-8',
-    }[ext] || 'application/octet-stream'
+  const mime = inferMimeTypeFromExt(safeBase)
   return { buffer: buf, mimeType: mime, path: fullPath }
 }
 

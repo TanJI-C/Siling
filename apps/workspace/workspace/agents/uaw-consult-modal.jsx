@@ -8,6 +8,7 @@
  */
 
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { isImeComposingEvent } from '../shell/ime-guard.mjs'
 import { uawRpc } from './uaw-api.mjs'
 import { ModelEffortPicker, WebModelEffortPicker } from './uaw-model-effort.jsx'
 import {
@@ -547,6 +548,7 @@ export function UawConsultModal({
                 }
                 onChange={(e) => setPromptInput(e.target.value)}
                 onKeyDown={(e) => {
+                  if (isImeComposingEvent(e)) return
                   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                     e.preventDefault()
                     void runConsult()

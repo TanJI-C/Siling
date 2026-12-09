@@ -741,12 +741,12 @@ body[data-ds-dark-theme] .uaw-bots-empty-cta:hover {
 }
 
 .uaw-bot-row-children {
-  padding-left: 8px;
+  padding-left: 0;
   margin-top: 2px;
   margin-bottom: 4px;
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
 }
 
 /* Native Worktree Collapsible Drawer & Sub-rows in Sidebar Tree */
@@ -887,40 +887,82 @@ body[data-ds-dark-theme] .uaw-wt-section-pill {
 }
 
 .uaw-wt-tree-children {
-  margin-left: 12px;
-  padding-left: 6px;
-  border-left: 1px solid var(--dsw-alias-border-l1, rgba(0, 0, 0, 0.07));
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 2px;
 }
-body[data-ds-dark-theme] .uaw-wt-tree-children {
-  border-left-color: rgba(255, 255, 255, 0.08);
+.uaw-wt-tree-children::before {
+  content: '';
+  position: absolute;
+  top: 4px;
+  bottom: 6px;
+  left: calc(21px + var(--uaw-indent, 0px));
+  width: 1px;
+  background: var(--dsw-alias-border-l1, rgba(0, 0, 0, 0.08));
+  pointer-events: none;
+}
+body[data-ds-dark-theme] .uaw-wt-tree-children::before {
+  background: rgba(255, 255, 255, 0.09);
+}
+.uaw-wt-tree-children > .uaw-project-empty-new {
+  width: calc(100% - 26px - var(--uaw-indent, 0px));
+  margin-left: calc(26px + var(--uaw-indent, 0px));
 }
 
 /* Sub-topic Nesting in Sidebar */
 .uaw-subtopic-toggle {
-  width: 16px;
+  position: absolute;
+  left: calc(10px + var(--uaw-indent, 0px));
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2;
+  width: 14px;
   height: 24px;
-  margin-left: 2px;
   padding: 0;
   border: none;
+  border-radius: 4px;
   background: transparent;
   color: var(--dsw-alias-label-tertiary, #81858c);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  flex: none;
 }
 .uaw-subtopic-toggle:hover {
   color: var(--dsw-alias-label-primary, #0f1115);
+  background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.08));
+}
+.uaw-session-row:not(.is-in-project) .uaw-subtopic-toggle {
+  left: calc(6px + var(--uaw-indent, 0px));
+}
+.uaw-session-row:not(.is-in-project).has-subtopics .uaw-session-main {
+  padding-left: calc(22px + var(--uaw-indent, 0px));
 }
 
 .uaw-subtopic-children {
-  margin-left: 16px;
-  padding-left: 6px;
-  border-left: 1px solid var(--dsw-alias-border-l1, rgba(0, 0, 0, 0.08));
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 2px;
 }
-body[data-ds-dark-theme] .uaw-subtopic-children {
-  border-left-color: rgba(255, 255, 255, 0.09);
+.uaw-subtopic-children::before {
+  content: '';
+  position: absolute;
+  top: 4px;
+  bottom: 6px;
+  left: calc(33px + var(--uaw-indent, 0px));
+  width: 1px;
+  background: var(--dsw-alias-border-l1, rgba(0, 0, 0, 0.08));
+  pointer-events: none;
+}
+.uaw-subtopic-children:not(.is-in-project)::before {
+  left: calc(29px + var(--uaw-indent, 0px));
+}
+body[data-ds-dark-theme] .uaw-subtopic-children::before {
+  background: rgba(255, 255, 255, 0.09);
 }
 
 .uaw-session-row.is-subtopic-child .uaw-session-title {

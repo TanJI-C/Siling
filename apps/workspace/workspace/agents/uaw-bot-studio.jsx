@@ -9,8 +9,9 @@
  *   4. 定时计划 (Cron / preset schedules + manual Run Now trigger)
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { createImeCompositionTracker } from '../shell/ime-guard.mjs'
 import { formatRelativeTime, shortCwd, uawRpc } from './uaw-api.mjs'
 import {
   AlertCircleIcon,
@@ -448,6 +449,9 @@ export function BotStudioView({
   const [newItemAsk, setNewItemAsk] = useState('')
   const [newItemStatus, setNewItemStatus] = useState('working')
   const [answerDrafts, setAnswerDrafts] = useState({})
+  const answerImeRef = useRef(null)
+  if (!answerImeRef.current) answerImeRef.current = createImeCompositionTracker()
+  const answerIme = answerImeRef.current
 
   // Schedules state
   const [newSchOpen, setNewSchOpen] = useState(false)
@@ -1030,7 +1034,12 @@ export function BotStudioView({
                               onChange={(e) =>
                                 setAnswerDrafts((prev) => ({ ...prev, [it.id]: e.target.value }))
                               }
+                              onCompositionStart={answerIme.onCompositionStart}
+                              onCompositionUpdate={answerIme.onCompositionUpdate}
+                              onCompositionEnd={answerIme.onCompositionEnd}
+                              onBlur={answerIme.reset}
                               onKeyDown={(e) => {
+                                if (answerIme.shouldIgnoreKeyDown(e)) return
                                 if (e.key === 'Enter' && (answerDrafts[it.id] || '').trim()) {
                                   e.preventDefault()
                                   void handleAnswerItem(it)

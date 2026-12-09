@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { diffLines } from 'diff'
 import { AgentConversation, PrimaryConversation } from '../shell/agent-workspace.jsx'
+import { createImeCompositionTracker, isImeComposingEvent } from '../shell/ime-guard.mjs'
 import { Markdown } from '../shell/markdown.jsx'
 import { PromptPin } from '../library/prompt-inspector.jsx'
 import { subscribeWorkspaceUpdates } from '../agents/uaw-api.mjs'
@@ -177,6 +178,9 @@ function ClipCard({
   const [copiedPath, setCopiedPath] = useState(false)
   const cardRef = useRef(null)
   const bodyRef = useRef(null)
+  const noteImeRef = useRef(null)
+  if (!noteImeRef.current) noteImeRef.current = createImeCompositionTracker()
+  const noteIme = noteImeRef.current
 
   useEffect(() => {
     setDraftMd(item.markdown)
@@ -494,8 +498,15 @@ function ClipCard({
             placeholder="补充你对这段的判断、疑问或待核对点…"
             value={draftNote}
             onChange={(e) => setDraftNote(e.target.value)}
-            onBlur={saveNoteOnly}
+            onCompositionStart={noteIme.onCompositionStart}
+            onCompositionUpdate={noteIme.onCompositionUpdate}
+            onCompositionEnd={noteIme.onCompositionEnd}
+            onBlur={() => {
+              noteIme.reset()
+              saveNoteOnly()
+            }}
             onKeyDown={(e) => {
+              if (noteIme.shouldIgnoreKeyDown(e)) return
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault()
                 saveNoteOnly()
@@ -548,6 +559,7 @@ function ProposalPanel({ proposal, busy, onSave, onDismiss }) {
       className="qc-proposal"
       aria-label="Agent 笔记草稿审阅"
       onKeyDown={(e) => {
+        if (isImeComposingEvent(e)) return
         if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !busy && body.trim()) {
           e.preventDefault()
           submit()

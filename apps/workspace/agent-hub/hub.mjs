@@ -14,7 +14,7 @@ import { createServer as createHttpServer } from 'node:http'
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
-import { dirname, join, relative } from 'node:path'
+import { basename, dirname, extname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { resolveCodeRoot } from '../siling-paths.mjs'
 
@@ -45,10 +45,12 @@ let _wfsMod = null
 let _wtMod = null
 let _botsMod = null
 let _botTplMod = null
+let _ptyMod = null
 const _wfs = () => (_wfsMod ??= _require('./workspace-fs.mjs'))
 const _wt = () => (_wtMod ??= _require('./worktrees.mjs'))
 const _bots = () => (_botsMod ??= _require('./bots.mjs'))
 const _botTpl = () => (_botTplMod ??= _require('./bot-templates.mjs'))
+const _pty = () => (_ptyMod ??= _require('./terminal-pty.mjs'))
 
 const execWorkspaceCommand = (...a) => _wfs().execWorkspaceCommand(...a)
 const getGitCommitDetail = (...a) => _wfs().getGitCommitDetail(...a)
@@ -60,15 +62,22 @@ const gitStageFiles = (...a) => _wfs().gitStageFiles(...a)
 const gitUnstageFiles = (...a) => _wfs().gitUnstageFiles(...a)
 const grepWorkspaceFiles = (...a) => _wfs().grepWorkspaceFiles(...a)
 const inspectGitWorkspace = (...a) => _wfs().inspectGitWorkspace(...a)
+const inferMimeTypeFromExt = (...a) => _wfs().inferMimeTypeFromExt(...a)
 const listSshConfigHosts = (...a) => _wfs().listSshConfigHosts(...a)
 const listWorkspaceDirs = (...a) => _wfs().listWorkspaceDirs(...a)
 const listWorkspaceEntries = (...a) => _wfs().listWorkspaceEntries(...a)
 const probeRemoteTarget = (...a) => _wfs().probeRemoteTarget(...a)
 const readFilePreview = (...a) => _wfs().readFilePreview(...a)
 const resolveRemoteWorkspaceDir = (...a) => _wfs().resolveRemoteWorkspaceDir(...a)
+const resolveUploadedAssetMeta = (...a) => _wfs().resolveUploadedAssetMeta(...a)
 const revealInFileManager = (...a) => _wfs().revealInFileManager(...a)
 const saveUploadedAttachment = (...a) => _wfs().saveUploadedAttachment(...a)
 const searchWorkspaceFiles = (...a) => _wfs().searchWorkspaceFiles(...a)
+
+const MAX_LOCAL_IMAGE_ASSETS = 500
+const MAX_STORED_TURN_ATTACHMENTS = 200
+const ALLOWED_LOCAL_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.avif'])
+const WORKSPACE_CONTEXT_ENVELOPE_RE = /^\s*<workspace_context\b[^>]*>[\s\S]*?<\/workspace_context>\s*/i
 
 const WORKTREE_STATUSES = Object.freeze(['todo', 'in-progress', 'in-review', 'completed'])
 const createGitWorktree = (...a) => _wt().createGitWorktree(...a)
@@ -284,6 +293,12 @@ export class AgentHub {
     this._pendingDisposals = new Set()
     this._activeConsultSessionKeys = new Set()
     this._consultListeners = new Map()
+    /** @type {Map<string, { path: string, mimeType: string }>} Server-minted scoped tokens for provider localImage paths */
+    this._localImageAssets = new Map()
+    /** @type {Map<string, string>} Reverse lookup from resolved local image path -> token */
+    this._localImageTokenByPath = new Map()
+    /** @type {Map<string, object[]>} In-flight sent attachment records awaiting provider send confirmation */
+    this._pendingSentAttachments = new Map()
     this.companionServer = null
     this._bridgeStateUnsub = null
 
@@ -528,6 +543,10 @@ export class AgentHub {
       try { this._bridgeStateUnsub() } catch {}
       this._bridgeStateUnsub = null
     }
+    if (this._terminalPtyManager) {
+      try { this._terminalPtyManager.dispose() } catch {}
+      this._terminalPtyManager = null
+    }
     const disposals = [...this._pendingDisposals]
     for (const { provider } of this.providers.values()) {
       if (typeof provider.dispose === 'function') {
@@ -641,6 +660,10 @@ export class AgentHub {
         const sessionKey = makeSessionKey(providerId, targetId || 'local', nativeSessionId)
         this._handleProviderSessionEvent(providerId, targetId || 'local', sessionKey, event)
       },
+      sendSessionPrompt: (targetId, nativeSessionId, input = {}) => {
+        const sessionKey = makeSessionKey(providerId, targetId || 'local', nativeSessionId)
+        return this.sendPrompt(sessionKey, input)
+      },
       emitRuntimeStatus: (targetId, status) => {
         const cacheKey = `${providerId}:${targetId || 'local'}`
         this.statusCache.set(cacheKey, { ...status, updatedAt: new Date().toISOString() })
@@ -661,12 +684,19 @@ export class AgentHub {
           createdAt: new Date().toISOString(),
         }
         this.pendingRequests.set(record.requestId, record)
-        const run = this.activeRuns.get(sessionKey) || { sessionKey, providerId, targetId: record.targetId }
-        this.activeRuns.set(sessionKey, {
-          ...run,
-          status: record.kind === 'user_input' ? 'waiting_input' : 'waiting_approval',
-          updatedAt: record.createdAt,
-        })
+        const nextStatus = record.kind === 'user_input' ? 'waiting_input' : 'waiting_approval'
+        if (!record.nextTurnReply) {
+          const run = this.activeRuns.get(sessionKey) || { sessionKey, providerId, targetId: record.targetId }
+          this.activeRuns.set(sessionKey, {
+            ...run,
+            status: nextStatus,
+            updatedAt: record.createdAt,
+          })
+        }
+        const live = this.liveSessions.get(sessionKey)
+        if (live) {
+          live.status = nextStatus
+        }
         this.emitEvent('interaction.requested', { request: record })
       },
       resolvePendingRequest: (requestId, resolution = {}) => {
@@ -683,12 +713,18 @@ export class AgentHub {
             status: 'running',
             updatedAt: new Date().toISOString(),
           })
+        } else if (!run && !stillWaiting) {
+          const live = this.liveSessions.get(existing.sessionKey)
+          if (live && (live.status === 'waiting_approval' || live.status === 'waiting_input')) {
+            live.status = 'idle'
+          }
         }
         this.emitEvent('interaction.resolved', {
           requestId,
           sessionKey: existing.sessionKey,
           providerId,
           resolution,
+          nextStatus: stillWaiting ? undefined : run ? 'running' : 'idle',
         })
       },
       logDiagnostic: (level, message, details = null) => {
@@ -763,7 +799,7 @@ export class AgentHub {
     if (event.type === 'turn.started') {
       const cleanInitial = Array.isArray(event.initialItems)
         ? event.initialItems.map((it) =>
-            it?.type === 'user_message' ? { ...it, text: stripBranchContextEnvelope(it.text) } : it,
+            it?.type === 'user_message' ? this._decorateUserMessageItem(sessionKey, it) : it,
           )
         : []
       if (Array.isArray(event.initialItems)) {
@@ -793,10 +829,10 @@ export class AgentHub {
         }
       }
     } else if (event.type === 'item.upsert') {
-      if (event.item?.type === 'user_message' && typeof event.item.text === 'string') {
+      if (event.item?.type === 'user_message') {
         event = {
           ...event,
-          item: { ...event.item, text: stripBranchContextEnvelope(event.item.text) },
+          item: this._decorateUserMessageItem(sessionKey, event.item),
         }
       }
       if (live) {
@@ -2354,13 +2390,29 @@ export class AgentHub {
     const pendingRequests = [...this.pendingRequests.values()].filter(
       (r) => r.sessionKey === detail.sessionKey,
     )
-    const cleanTurns = Array.isArray(detail.turns)
+    const rawCleanTurns = Array.isArray(detail.turns)
       ? detail.turns.map((turn) => ({
           ...turn,
           items: Array.isArray(turn.items)
             ? turn.items.map((it) =>
-                it?.type === 'user_message' && typeof it.text === 'string'
-                  ? { ...it, text: stripBranchContextEnvelope(it.text) }
+                it?.type === 'user_message'
+                  ? {
+                      ...it,
+                      ...(typeof it.text === 'string' ? { text: stripBranchContextEnvelope(it.text) } : {}),
+                    }
+                  : it,
+              )
+            : [],
+        }))
+      : []
+    const cleanTurns = this._hydrateTurnAttachments(detail.sessionKey, rawCleanTurns, { includePending: true })
+    const inheritedTurns = Array.isArray(meta.inheritedTurns)
+      ? meta.inheritedTurns.map((turn) => ({
+          ...turn,
+          items: Array.isArray(turn?.items)
+            ? turn.items.map((it) =>
+                it?.type === 'user_message' && Array.isArray(it.attachments) && it.attachments.length > 0
+                  ? { ...it, attachments: it.attachments.map((att) => this._enrichAttachment(att)).filter(Boolean) }
                   : it,
               )
             : [],
@@ -2391,10 +2443,381 @@ export class AgentHub {
       sandbox: effectiveSandbox,
       permissionProfile: unifiedConfig?.permissionProfile || meta.permissionProfile || undefined,
       turns: cleanTurns,
-      inheritedTurns: Array.isArray(meta.inheritedTurns) ? meta.inheritedTurns : [],
+      inheritedTurns,
       pendingBranchContext: Boolean(meta.pendingBranchContext && !meta.branchContextInjected),
       pendingRequests,
     }
+  }
+
+  _registerLocalImageAsset(filePath) {
+    if (!filePath || typeof filePath !== 'string') return ''
+    const resolvedPath = resolve(filePath)
+    const ext = extname(resolvedPath).toLowerCase()
+    if (!ALLOWED_LOCAL_IMAGE_EXTS.has(ext)) return ''
+    const existingToken = this._localImageTokenByPath.get(resolvedPath)
+    if (existingToken && this._localImageAssets.has(existingToken)) {
+      return `api/uaw.asset?local=${encodeURIComponent(existingToken)}`
+    }
+    const token = randomBytes(16).toString('hex')
+    const mimeType = inferMimeTypeFromExt(resolvedPath)
+    this._localImageAssets.set(token, { path: resolvedPath, mimeType })
+    this._localImageTokenByPath.set(resolvedPath, token)
+    if (this._localImageAssets.size > MAX_LOCAL_IMAGE_ASSETS) {
+      const oldestKey = this._localImageAssets.keys().next().value
+      if (oldestKey) {
+        const entry = this._localImageAssets.get(oldestKey)
+        this._localImageAssets.delete(oldestKey)
+        if (entry?.path && this._localImageTokenByPath.get(entry.path) === oldestKey) {
+          this._localImageTokenByPath.delete(entry.path)
+        }
+      }
+    }
+    return `api/uaw.asset?local=${encodeURIComponent(token)}`
+  }
+
+  async readLocalImageAsset(token) {
+    const clean = String(token || '').trim()
+    if (!/^[a-f0-9]{32}$/.test(clean)) {
+      throw new Error('无效的本地图片令牌')
+    }
+    const entry = this._localImageAssets.get(clean)
+    if (!entry?.path) {
+      throw new Error('本地图片令牌不存在或已过期')
+    }
+    const buffer = await readFile(entry.path)
+    return { buffer, mimeType: entry.mimeType || inferMimeTypeFromExt(entry.path), path: entry.path }
+  }
+
+  _enrichAttachment(rawAtt) {
+    if (!rawAtt || typeof rawAtt !== 'object') return null
+    const att = { ...rawAtt }
+    const pathStr = typeof att.path === 'string' ? att.path : ''
+    const uploadedMeta = pathStr ? resolveUploadedAssetMeta(this.uploadDir, pathStr) : null
+    if (uploadedMeta) {
+      if (!att.id) att.id = uploadedMeta.id
+      if (!att.name || att.name === 'image' || att.name === 'attachment') att.name = uploadedMeta.name
+      if (!att.mimeType) att.mimeType = uploadedMeta.mimeType
+      if (!att.assetUrl) att.assetUrl = uploadedMeta.assetUrl
+      if (uploadedMeta.isImage) att.isImage = true
+    }
+    const isImage = Boolean(
+      att.isImage ||
+        att.kind === 'image' ||
+        /^image\//i.test(String(att.mimeType || '')) ||
+        /^data:image\//i.test(String(att.dataUrl || att.url || '')),
+    )
+    att.isImage = isImage
+    att.kind = isImage ? 'image' : att.kind || 'file'
+    if (!att.name && pathStr) {
+      att.name = basename(pathStr)
+    }
+    if (isImage && !att.assetUrl && !att.dataUrl && !att.url && pathStr) {
+      const localUrl = this._registerLocalImageAsset(pathStr)
+      if (localUrl) att.assetUrl = localUrl
+    }
+    return att
+  }
+
+  _normalizeAttachmentsForStore(attachments = []) {
+    if (!Array.isArray(attachments) || attachments.length === 0) return []
+    const out = []
+    for (const raw of attachments.slice(0, 24)) {
+      const att = this._enrichAttachment(raw)
+      if (!att) continue
+      const safeUrl =
+        typeof att.url === 'string' && !att.url.startsWith('data:') ? att.url : ''
+      const clean = {
+        ...(att.id ? { id: String(att.id) } : {}),
+        kind: att.kind || (att.isImage ? 'image' : 'file'),
+        isImage: Boolean(att.isImage),
+        name: String(att.name || (att.isImage ? 'image' : 'attachment')),
+        ...(att.mimeType ? { mimeType: String(att.mimeType) } : {}),
+        ...(typeof att.size === 'number' ? { size: att.size } : {}),
+        ...(att.path ? { path: String(att.path) } : {}),
+        ...(att.assetUrl ? { assetUrl: String(att.assetUrl) } : {}),
+        ...(safeUrl ? { url: safeUrl } : {}),
+      }
+      out.push(clean)
+    }
+    return out
+  }
+
+  _mergeAttachmentLists(existingRaw = [], savedRaw = []) {
+    const existing = (Array.isArray(existingRaw) ? existingRaw : [])
+      .map((a) => this._enrichAttachment(a))
+      .filter(Boolean)
+    const saved = (Array.isArray(savedRaw) ? savedRaw : [])
+      .map((a) => this._enrichAttachment(a))
+      .filter(Boolean)
+    if (!saved.length) return existing
+    if (!existing.length) return saved
+
+    const out = existing.map((a) => ({ ...a }))
+    const usedExisting = new Set()
+
+    const findMatchIndex = (savedAtt) => {
+      // 1. Exact id, path, or assetUrl match
+      for (let i = 0; i < out.length; i++) {
+        if (usedExisting.has(i)) continue
+        const cur = out[i]
+        if (
+          (savedAtt.id && cur.id && cur.id === savedAtt.id) ||
+          (savedAtt.path && cur.path && cur.path === savedAtt.path) ||
+          (savedAtt.assetUrl && cur.assetUrl && cur.assetUrl === savedAtt.assetUrl)
+        ) {
+          return i
+        }
+      }
+      // 2. Same kind + exact name match
+      for (let i = 0; i < out.length; i++) {
+        if (usedExisting.has(i)) continue
+        const cur = out[i]
+        if (Boolean(cur.isImage) === Boolean(savedAtt.isImage) && savedAtt.name && cur.name === savedAtt.name) {
+          return i
+        }
+      }
+      // 3. Positional fallback for degraded/generic/inline-dataUrl image placeholders
+      if (savedAtt.isImage) {
+        for (let i = 0; i < out.length; i++) {
+          if (usedExisting.has(i)) continue
+          const cur = out[i]
+          if (cur.isImage && (!cur.assetUrl || cur.dataUrl || cur.name === 'image' || !cur.path)) {
+            return i
+          }
+        }
+      }
+      return -1
+    }
+
+    for (const savedAtt of saved) {
+      const idx = findMatchIndex(savedAtt)
+      if (idx >= 0) {
+        usedExisting.add(idx)
+        const cur = out[idx]
+        const isImage = Boolean(cur.isImage || savedAtt.isImage || cur.kind === 'image' || savedAtt.kind === 'image')
+        const nextAssetUrl = cur.assetUrl || savedAtt.assetUrl || ''
+        const merged = {
+          ...savedAtt,
+          ...cur,
+          id: cur.id || savedAtt.id || '',
+          kind: isImage ? 'image' : cur.kind || savedAtt.kind || 'file',
+          isImage,
+          name: cur.name && cur.name !== 'image' ? cur.name : savedAtt.name || cur.name || '',
+          mimeType: cur.mimeType || savedAtt.mimeType || '',
+          ...(typeof cur.size === 'number'
+            ? { size: cur.size }
+            : typeof savedAtt.size === 'number'
+              ? { size: savedAtt.size }
+              : {}),
+          ...(cur.path || savedAtt.path ? { path: cur.path || savedAtt.path } : {}),
+          ...(nextAssetUrl ? { assetUrl: nextAssetUrl } : {}),
+        }
+        // Prefer durable lightweight assetUrl over heavy inline base64 data URLs
+        if (merged.assetUrl && merged.dataUrl) delete merged.dataUrl
+        if (merged.assetUrl && typeof merged.url === 'string' && merged.url.startsWith('data:')) {
+          delete merged.url
+        }
+        out[idx] = merged
+      } else {
+        out.push(savedAtt)
+      }
+    }
+    return out
+  }
+
+  _normalizeTextForAttachmentMatch(rawText = '') {
+    return stripBranchContextEnvelope(String(rawText ?? ''))
+      .replace(WORKSPACE_CONTEXT_ENVELOPE_RE, '')
+      .trim()
+  }
+
+  _isCompatibleAttachmentText(itemText = '', recText = '') {
+    const a = this._normalizeTextForAttachmentMatch(itemText)
+    const b = this._normalizeTextForAttachmentMatch(recText)
+    if (!b) return !a
+    if (a === b) return true
+    if (a && a.endsWith(b)) return true
+    if (a && b.endsWith(a)) return true
+    return false
+  }
+
+  _countUserMessages(turns = []) {
+    let count = 0
+    for (const turn of Array.isArray(turns) ? turns : []) {
+      for (const it of Array.isArray(turn?.items) ? turn.items : []) {
+        if (it?.type === 'user_message') count++
+      }
+    }
+    return count
+  }
+
+  _decorateUserMessageItem(sessionKey, item) {
+    if (!item || item.type !== 'user_message') return item
+    const next = {
+      ...item,
+      ...(typeof item.text === 'string' ? { text: stripBranchContextEnvelope(item.text) } : {}),
+    }
+    let atts = Array.isArray(next.attachments)
+      ? next.attachments.map((att) => this._enrichAttachment(att)).filter(Boolean)
+      : []
+    const pendingList = this._pendingSentAttachments.get(sessionKey)
+    if (Array.isArray(pendingList) && pendingList.length > 0) {
+      const pending = pendingList.find(
+        (rec) =>
+          Array.isArray(rec.attachments) &&
+          rec.attachments.length > 0 &&
+          this._isCompatibleAttachmentText(next.text || '', rec.text || ''),
+      )
+      if (pending) {
+        atts = this._mergeAttachmentLists(atts, pending.attachments)
+      }
+    }
+    if (atts.length > 0 || Array.isArray(next.attachments)) {
+      next.attachments = atts
+    }
+    return next
+  }
+
+  _hydrateTurnAttachments(sessionKey, turns = [], { includePending = false } = {}) {
+    if (!Array.isArray(turns) || turns.length === 0) return []
+    const clonedTurns = turns.map((turn) => ({
+      ...turn,
+      items: Array.isArray(turn?.items)
+        ? turn.items.map((it) =>
+            it?.type === 'user_message'
+              ? {
+                  ...it,
+                  ...(Array.isArray(it.attachments)
+                    ? { attachments: it.attachments.map((att) => this._enrichAttachment(att)).filter(Boolean) }
+                    : {}),
+                }
+              : it,
+          )
+        : [],
+    }))
+
+    const meta = this.store.getSessionMeta(sessionKey) || {}
+    const storedRecords = Array.isArray(meta.turnAttachments) ? meta.turnAttachments : []
+    const pendingRecords =
+      includePending && Array.isArray(this._pendingSentAttachments.get(sessionKey))
+        ? this._pendingSentAttachments.get(sessionKey)
+        : []
+    const records = [...storedRecords, ...pendingRecords].filter(
+      (r) => r && typeof r === 'object' && Array.isArray(r.attachments) && r.attachments.length > 0,
+    )
+    if (records.length === 0) return clonedTurns
+
+    const userEntries = []
+    for (let turnIdx = 0; turnIdx < clonedTurns.length; turnIdx++) {
+      const turn = clonedTurns[turnIdx]
+      for (let itemIdx = 0; itemIdx < turn.items.length; itemIdx++) {
+        const item = turn.items[itemIdx]
+        if (item?.type === 'user_message') {
+          userEntries.push({
+            key: `${turnIdx}:${itemIdx}`,
+            turnIdx,
+            itemIdx,
+            userMsgIndex: userEntries.length,
+            turn,
+            item,
+          })
+        }
+      }
+    }
+
+    const matchedUserKeys = new Set()
+    const matchedRecIndices = new Set()
+
+    const applyRecordToEntry = (recIdx, entry) => {
+      const rec = records[recIdx]
+      matchedRecIndices.add(recIdx)
+      matchedUserKeys.add(entry.key)
+      entry.item.attachments = this._mergeAttachmentLists(entry.item.attachments, rec.attachments)
+    }
+
+    // Pass 1: Exact turnId match
+    for (let ri = 0; ri < records.length; ri++) {
+      const rec = records[ri]
+      if (!rec.turnId) continue
+      const entry = userEntries.find((e) => !matchedUserKeys.has(e.key) && e.turn.id === rec.turnId)
+      if (entry) applyRecordToEntry(ri, entry)
+    }
+
+    // Pass 2: Exact userMsgIndex + compatible text
+    for (let ri = 0; ri < records.length; ri++) {
+      if (matchedRecIndices.has(ri)) continue
+      const rec = records[ri]
+      if (typeof rec.userMsgIndex !== 'number') continue
+      const entry = userEntries[rec.userMsgIndex]
+      if (
+        entry &&
+        !matchedUserKeys.has(entry.key) &&
+        this._isCompatibleAttachmentText(entry.item.text || '', rec.text || '')
+      ) {
+        applyRecordToEntry(ri, entry)
+      }
+    }
+
+    // Pass 3: Nearest unmatched user_message with compatible non-empty text
+    for (let ri = 0; ri < records.length; ri++) {
+      if (matchedRecIndices.has(ri)) continue
+      const rec = records[ri]
+      if (!this._normalizeTextForAttachmentMatch(rec.text || '')) continue
+      const targetIdx = typeof rec.userMsgIndex === 'number' ? rec.userMsgIndex : ri
+      let best = null
+      let bestDist = Infinity
+      for (const entry of userEntries) {
+        if (matchedUserKeys.has(entry.key)) continue
+        if (!this._isCompatibleAttachmentText(entry.item.text || '', rec.text || '')) continue
+        const dist = Math.abs(entry.userMsgIndex - targetIdx)
+        if (dist < bestDist) {
+          best = entry
+          bestDist = dist
+        }
+      }
+      if (best) applyRecordToEntry(ri, best)
+    }
+
+    // Pass 4: Image-only messages (empty text) — match empty user_message or prepend to a user-less turn
+    for (let ri = 0; ri < records.length; ri++) {
+      if (matchedRecIndices.has(ri)) continue
+      const rec = records[ri]
+      if (this._normalizeTextForAttachmentMatch(rec.text || '')) continue
+      const targetUserIdx = typeof rec.userMsgIndex === 'number' ? rec.userMsgIndex : ri
+      const emptyEntry = userEntries.find(
+        (e) =>
+          !matchedUserKeys.has(e.key) &&
+          !this._normalizeTextForAttachmentMatch(e.item.text || '') &&
+          Math.abs(e.userMsgIndex - targetUserIdx) <= 1,
+      )
+      if (emptyEntry) {
+        applyRecordToEntry(ri, emptyEntry)
+        continue
+      }
+      const turnIdx = typeof rec.turnIndex === 'number' ? rec.turnIndex : targetUserIdx
+      const turn = clonedTurns[turnIdx]
+      if (turn && !turn.items.some((it) => it?.type === 'user_message')) {
+        matchedRecIndices.add(ri)
+        turn.items.unshift({
+          id: rec.itemId || `hydrated-u-${turnIdx}-${ri}`,
+          type: 'user_message',
+          text: '',
+          attachments: this._mergeAttachmentLists([], rec.attachments),
+          createdAt: rec.createdAt || turn.startedAt || null,
+        })
+      }
+    }
+
+    return clonedTurns
+  }
+
+  async _recordTurnAttachments(sessionKey, record) {
+    if (!record || !Array.isArray(record.attachments) || record.attachments.length === 0) return
+    await this.store.load()
+    const meta = this.store.getSessionMeta(sessionKey) || {}
+    const existing = Array.isArray(meta.turnAttachments) ? meta.turnAttachments : []
+    const next = [...existing, record].slice(-MAX_STORED_TURN_ATTACHMENTS)
+    await this.store.patchSessionMeta(sessionKey, { turnAttachments: next })
   }
 
   async sendPrompt(
@@ -2500,11 +2923,49 @@ export class AgentHub {
       sendMode = native.mode
       sendSandbox = native.sandbox ?? sandbox
     }
-    const res = await provider.sendPrompt(
-      nativeSessionId,
-      { text: effectiveText, displayText: visibleText, attachments, references },
-      { targetId, model, effort, mode: sendMode, sandbox: sendSandbox, permissionProfile: sendPermissionProfile },
-    )
+    const liveBeforeSend = this.liveSessions.get(sessionKey)
+    const expectedTurnIndex = Array.isArray(liveBeforeSend?.turns) ? liveBeforeSend.turns.length : 0
+    const expectedUserMsgIndex = this._countUserMessages(liveBeforeSend?.turns)
+    const persistedAtts = this._normalizeAttachmentsForStore(attachments)
+    const pendingAttRecord =
+      persistedAtts.length > 0
+        ? {
+            id: randomUUID(),
+            turnId: null,
+            turnIndex: expectedTurnIndex,
+            userMsgIndex: expectedUserMsgIndex,
+            text: String(visibleText || '').trim(),
+            attachments: persistedAtts,
+            createdAt: new Date().toISOString(),
+          }
+        : null
+    if (pendingAttRecord) {
+      const list = this._pendingSentAttachments.get(sessionKey) || []
+      list.push(pendingAttRecord)
+      this._pendingSentAttachments.set(sessionKey, list)
+    }
+
+    let res
+    try {
+      res = await provider.sendPrompt(
+        nativeSessionId,
+        { text: effectiveText, displayText: visibleText, attachments, references },
+        { targetId, model, effort, mode: sendMode, sandbox: sendSandbox, permissionProfile: sendPermissionProfile },
+      )
+      if (pendingAttRecord) {
+        if (res?.turnId) pendingAttRecord.turnId = String(res.turnId)
+        await this._recordTurnAttachments(sessionKey, pendingAttRecord).catch(() => {})
+      }
+    } finally {
+      if (pendingAttRecord) {
+        const list = this._pendingSentAttachments.get(sessionKey)
+        if (Array.isArray(list)) {
+          const filtered = list.filter((x) => x.id !== pendingAttRecord.id)
+          if (filtered.length > 0) this._pendingSentAttachments.set(sessionKey, filtered)
+          else this._pendingSentAttachments.delete(sessionKey)
+        }
+      }
+    }
     return { sessionKey, ...res }
   }
 
@@ -2524,7 +2985,45 @@ export class AgentHub {
     if (!meta.capabilities.steerWhileRunning || typeof provider.steer !== 'function') {
       throw new Error(`Provider "${providerId}" 不支持运行中引导 (steer)`)
     }
-    await provider.steer(nativeSessionId, { text, attachments, references }, { targetId })
+    const liveBeforeSteer = this.liveSessions.get(sessionKey)
+    const expectedTurnIndex = Math.max(
+      0,
+      Array.isArray(liveBeforeSteer?.turns) && liveBeforeSteer.turns.length > 0 ? liveBeforeSteer.turns.length - 1 : 0,
+    )
+    const expectedUserMsgIndex = this._countUserMessages(liveBeforeSteer?.turns)
+    const persistedAtts = this._normalizeAttachmentsForStore(attachments)
+    const pendingAttRecord =
+      persistedAtts.length > 0
+        ? {
+            id: randomUUID(),
+            turnId: null,
+            turnIndex: expectedTurnIndex,
+            userMsgIndex: expectedUserMsgIndex,
+            text: stripBranchContextEnvelope(String(text || '')).trim(),
+            attachments: persistedAtts,
+            createdAt: new Date().toISOString(),
+          }
+        : null
+    if (pendingAttRecord) {
+      const list = this._pendingSentAttachments.get(sessionKey) || []
+      list.push(pendingAttRecord)
+      this._pendingSentAttachments.set(sessionKey, list)
+    }
+    try {
+      await provider.steer(nativeSessionId, { text, attachments, references }, { targetId })
+      if (pendingAttRecord) {
+        await this._recordTurnAttachments(sessionKey, pendingAttRecord).catch(() => {})
+      }
+    } finally {
+      if (pendingAttRecord) {
+        const list = this._pendingSentAttachments.get(sessionKey)
+        if (Array.isArray(list)) {
+          const filtered = list.filter((x) => x.id !== pendingAttRecord.id)
+          if (filtered.length > 0) this._pendingSentAttachments.set(sessionKey, filtered)
+          else this._pendingSentAttachments.delete(sessionKey)
+        }
+      }
+    }
     return { ok: true, sessionKey }
   }
 
@@ -2541,7 +3040,11 @@ export class AgentHub {
       normalizeWorkspaceOrigin(sourceMeta.workspaceOrigin) ||
       normalizeWorkspaceOrigin(source?.workspaceOrigin) ||
       inferWorkspaceOrigin(nativeSessionId)
-    const sourceTurns = Array.isArray(source.turns) ? source.turns : []
+    const sourceTurns = this._hydrateTurnAttachments(
+      sessionKey,
+      Array.isArray(source.turns) ? source.turns : [],
+      { includePending: true },
+    )
     const sourceInherited = Array.isArray(sourceMeta.inheritedTurns) ? sourceMeta.inheritedTurns : []
 
     let resolvedIdx = null
@@ -2670,6 +3173,19 @@ export class AgentHub {
       createdAt: new Date().toISOString(),
     }
 
+    const inheritedTurnAttachments =
+      branchMode !== 'context_prefix' && Array.isArray(sourceMeta.turnAttachments) && sourceMeta.turnAttachments.length > 0
+        ? sourceMeta.turnAttachments
+            .filter((rec) => {
+              if (resolvedIdx === null) return true
+              const keptUserMsgs = this._countUserMessages(sourceTurns.slice(0, resolvedIdx + 1))
+              if (typeof rec.userMsgIndex === 'number') return rec.userMsgIndex < keptUserMsgs
+              if (typeof rec.turnIndex === 'number') return rec.turnIndex <= resolvedIdx
+              return true
+            })
+            .map((rec) => ({ ...rec }))
+        : []
+
     const metaPatch = {
       parentSessionKey: sessionKey,
       topicKind: 'branch',
@@ -2682,6 +3198,7 @@ export class AgentHub {
             worktreeBindSource: sourceMeta.worktreeBindSource || 'manual',
           }
         : {}),
+      ...(inheritedTurnAttachments.length > 0 ? { turnAttachments: inheritedTurnAttachments } : {}),
       ...(inheritedTurns.length > 0 ? { inheritedTurns } : {}),
       ...(pendingBranchContext ? { pendingBranchContext, branchContextInjected: false } : {}),
     }
@@ -2724,13 +3241,13 @@ export class AgentHub {
   }
 
   /**
-   * Edit a previously sent user message and resend from that turn.
+   * Edit a previously sent user message and resend in the current session.
    *
    * Strategy cascade by provider capability:
    * 1. Native in-place revert (`turnRevert` + `revertTurn()`): rewinds thread history
    *    to before the edited turn and sends the edited prompt in the same session.
-   * 2. Native mid-turn fork before the turn (`sessionForkAtTurn`) + send in forked session.
-   * 3. Universal non-destructive branch + structured prior-turn context prefix + send.
+   * 2. Normal in-session resend: sends the edited prompt directly in the current
+   *    session without opening a new branch.
    */
   async editAndResendTurn(
     sessionKey,
@@ -2758,9 +3275,11 @@ export class AgentHub {
       throw new Error('当前会话正在执行中，请先停止后再编辑重发')
     }
 
-    const sourceMeta = this.store.getSessionMeta(sessionKey) || {}
-    const sourceTurns = Array.isArray(source.turns) ? source.turns : []
-    const sourceInherited = Array.isArray(sourceMeta.inheritedTurns) ? sourceMeta.inheritedTurns : []
+    const sourceTurns = this._hydrateTurnAttachments(
+      sessionKey,
+      Array.isArray(source.turns) ? source.turns : [],
+      { includePending: true },
+    )
 
     let targetIdx = -1
     if (turnId) {
@@ -2783,6 +3302,20 @@ export class AgentHub {
           providerId,
           targetId,
           turns: Array.isArray(reverted.turns) ? reverted.turns.map(normalizeTurn) : [],
+        }
+        const existingMeta = this.store.getSessionMeta(sessionKey) || {}
+        if (Array.isArray(existingMeta.turnAttachments) && existingMeta.turnAttachments.length > 0) {
+          const keptUserMsgs = this._countUserMessages(fullReverted.turns)
+          const keptTurnIds = new Set(fullReverted.turns.map((t) => t.id))
+          const pruned = existingMeta.turnAttachments.filter((rec) => {
+            if (rec.turnId && keptTurnIds.has(rec.turnId)) return true
+            if (typeof rec.userMsgIndex === 'number') return rec.userMsgIndex < keptUserMsgs
+            if (typeof rec.turnIndex === 'number') return rec.turnIndex < fullReverted.turns.length
+            return false
+          })
+          if (pruned.length !== existingMeta.turnAttachments.length) {
+            await this.store.patchSessionMeta(sessionKey, { turnAttachments: pruned })
+          }
         }
         this._setLiveSession(sessionKey, fullReverted)
         const reloadedDetail = this._decorateDetail(fullReverted)
@@ -2809,122 +3342,14 @@ export class AgentHub {
         this.recordDiagnostic(
           providerId,
           'warn',
-          `Native revertTurn failed for ${nativeSessionId}, falling back to branch-and-resend: ${err?.message || err}`,
+          `Native revertTurn failed for ${nativeSessionId}, falling back to normal resend in current session: ${err?.message || err}`,
         )
       }
     }
 
-    const baseTitle =
-      String(source.title || '新会话')
-        .replace(/^\[分支(?:\s*#\d+)?\]\s*/, '')
-        .trim() || '会话'
-    const branchTitle = `[分支 #${targetIdx + 1}] ${baseTitle}`.slice(0, 120)
-
-    // Strategy 2: Native mid-turn fork before targetTurn + send (when targetIdx > 0)
-    if (targetIdx > 0 && meta.capabilities.sessionForkAtTurn && typeof provider.forkSession === 'function') {
-      try {
-        const prevTurn = sourceTurns[targetIdx - 1]
-        const forked = await this.forkSession(sessionKey, {
-          turnId: prevTurn.id,
-          title: branchTitle,
-        })
-        const existingBranched = this.store.getSessionMeta(forked.sessionKey)?.branchedFrom || {}
-        await this.store.patchSessionMeta(forked.sessionKey, {
-          branchedFrom: { ...existingBranched, reason: 'edit_resend', editedTurnIndex: targetIdx },
-        })
-        const sendRes = await this.sendPrompt(forked.sessionKey, {
-          text: cleanText,
-          displayText: cleanText,
-          attachments: safeAttachments,
-          references: safeReferences,
-          model,
-          effort,
-          mode,
-          sandbox,
-        })
-        const decorated = this._decorateDetail(this.liveSessions.get(forked.sessionKey) || forked)
-        return {
-          mode: 'fork_and_send',
-          sessionKey: forked.sessionKey,
-          session: decorated,
-          turnId: sendRes.turnId || null,
-        }
-      } catch (err) {
-        this.recordDiagnostic(
-          providerId,
-          'warn',
-          `Fork-before-turn fallback failed for ${nativeSessionId}: ${err?.message || err}`,
-        )
-      }
-    }
-
-    // Strategy 3: Universal non-destructive branch + structured context prefix + send
-    const priorTurns = [...sourceInherited, ...sourceTurns.slice(0, targetIdx)]
-    const created = await this.createSession({
-      providerId,
-      targetId,
-      cwd: source.cwd || this.defaultCwd,
-      model: model || source.model || undefined,
-      effort: effort || source.effort || undefined,
-      mode: mode || source.mode || undefined,
-      sandbox: sandbox || source.sandbox || undefined,
-      title: branchTitle,
-    })
-
-    const inheritedTurns = priorTurns.length > 0 ? sanitizeTurnsForOverlay(priorTurns) : []
-    const contextPrefix =
-      priorTurns.length > 0
-        ? buildBranchContextPrompt({
-            source,
-            sourceProviderName: meta.name,
-            turns: priorTurns,
-            reason: 'edit_resend',
-          })
-        : ''
-    const branchedFrom = {
-      sessionKey,
-      providerId,
-      title: source.title || '',
-      turnId: targetTurn.id,
-      turnIndex: targetIdx,
-      totalTurns: sourceTurns.length,
-      inheritedTurnCount: inheritedTurns.length,
-      mode: priorTurns.length > 0 ? 'context_prefix' : 'fresh_branch',
-      reason: 'edit_resend',
-      createdAt: new Date().toISOString(),
-    }
-
-    await this.store.patchSessionMeta(created.sessionKey, {
-      parentSessionKey: sessionKey,
-      topicKind: 'branch',
-      branchedFrom,
-      alias: branchTitle,
-      ...(sourceMeta.botId ? { botId: sourceMeta.botId } : {}),
-      ...(sourceMeta.worktreePath
-        ? {
-            worktreePath: sourceMeta.worktreePath,
-            worktreeBranch: sourceMeta.worktreeBranch || '',
-            worktreeBindSource: sourceMeta.worktreeBindSource || 'manual',
-          }
-        : {}),
-      ...(inheritedTurns.length > 0 ? { inheritedTurns } : {}),
-      branchContextInjected: true,
-      pendingBranchContext: '',
-    })
-
-    this.emitEvent('session.updated', {
-      sessionKey: created.sessionKey,
-      patch: {
-        title: branchTitle,
-        parentSessionKey: sessionKey,
-        topicKind: 'branch',
-        branchedFrom,
-      },
-    })
-
-    const promptToSend = contextPrefix ? `${contextPrefix}\n\n${cleanText}` : cleanText
-    const sendRes = await this.sendPrompt(created.sessionKey, {
-      text: promptToSend,
+    // Strategy 2: Normal resend directly in the current session (never open a new branch)
+    const sendRes = await this.sendPrompt(sessionKey, {
+      text: cleanText,
       displayText: cleanText,
       attachments: safeAttachments,
       references: safeReferences,
@@ -2933,11 +3358,11 @@ export class AgentHub {
       mode,
       sandbox,
     })
-    const decorated = this._decorateDetail(this.liveSessions.get(created.sessionKey) || created)
+    const afterSend = this._decorateDetail(this.liveSessions.get(sessionKey) || source)
     return {
-      mode: 'branch_and_send',
-      sessionKey: created.sessionKey,
-      session: decorated,
+      mode: 'resend_in_place',
+      sessionKey,
+      session: afterSend,
       turnId: sendRes.turnId || null,
     }
   }
@@ -4660,6 +5085,67 @@ export class AgentHub {
     })
   }
 
+  _getTerminalPtyManager() {
+    if (!this._terminalPtyManager) {
+      const { WorkspaceTerminalManager } = _pty()
+      this._terminalPtyManager = new WorkspaceTerminalManager()
+    }
+    return this._terminalPtyManager
+  }
+
+  async openTerminalPty({
+    targetId = 'local',
+    cwd = '',
+    cols = 96,
+    rows = 28,
+    reuseKey = '',
+    forceNew = false,
+  } = {}) {
+    await this.store.load()
+    const target = this.store.getTarget(targetId)
+    const effectiveCwd = cwd || (target && target.kind === 'ssh' ? '' : this.defaultCwd)
+    return this._getTerminalPtyManager().open({
+      targetId,
+      cwd: effectiveCwd,
+      target,
+      cols,
+      rows,
+      reuseKey,
+      forceNew: Boolean(forceNew),
+    })
+  }
+
+  listTerminalPtys({ targetId = '', cwd = '' } = {}) {
+    if (!this._terminalPtyManager) return []
+    return this._terminalPtyManager.list({ targetId, cwd })
+  }
+
+  getTerminalPty(ptyId) {
+    if (!this._terminalPtyManager) return null
+    return this._terminalPtyManager.get(ptyId)
+  }
+
+  writeTerminalPty({ ptyId = '', data = '' } = {}) {
+    return this._getTerminalPtyManager().write(ptyId, data)
+  }
+
+  resizeTerminalPty({ ptyId = '', cols, rows } = {}) {
+    return this._getTerminalPtyManager().resize(ptyId, cols, rows)
+  }
+
+  closeTerminalPty({ ptyId = '' } = {}) {
+    if (!this._terminalPtyManager) return { ok: true, closed: false }
+    return this._terminalPtyManager.close(ptyId)
+  }
+
+  snapshotTerminalPty({ ptyId = '', maxLines = 120 } = {}) {
+    return this._getTerminalPtyManager().snapshot(ptyId, { maxLines })
+  }
+
+  subscribeTerminalPty(ptyId, listener, opts = {}) {
+    return this._getTerminalPtyManager().subscribe(ptyId, listener, opts)
+  }
+
   async saveUpload(payload) {
     return saveUploadedAttachment(this.uploadDir, payload)
   }
@@ -4718,6 +5204,10 @@ export class AgentHub {
     if (this._bridgeStateUnsub) {
       try { this._bridgeStateUnsub() } catch {}
       this._bridgeStateUnsub = null
+    }
+    if (this._terminalPtyManager) {
+      try { this._terminalPtyManager.dispose() } catch {}
+      this._terminalPtyManager = null
     }
     this.companionServer = server || null
     if (this.companionServer && typeof this.companionServer.subscribeBridgeState === 'function') {

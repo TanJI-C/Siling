@@ -11,8 +11,9 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { WorkspaceSwitcher, WorkspaceSettingsButton, openWorkspaceSettings } from '../shell/workbench.jsx'
+import { WorkspaceSwitcher, WorkspaceToolbarActions, openWorkspaceSettings } from '../shell/workbench.jsx'
 import { SilingMark } from '../shell/siling-brand.jsx'
+import { createImeCompositionTracker } from '../shell/ime-guard.mjs'
 import {
   applyLiveEventToSession,
   formatTokens,
@@ -202,6 +203,9 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   const [launchTargetId, setLaunchTargetId] = useState('local')
   const [launchCwd, setLaunchCwd] = useState(() => initialBoot?.defaultCwd || '')
   const launchCwdClearedRef = useRef(false)
+  const launchCwdImeRef = useRef(null)
+  if (!launchCwdImeRef.current) launchCwdImeRef.current = createImeCompositionTracker()
+  const launchCwdIme = launchCwdImeRef.current
   const [webDraftConfig, setWebDraftConfig] = useState(null)
   const [launchConfig, setLaunchConfig] = useState(null)
   const [launchModel, setLaunchModel] = useState('')
@@ -514,6 +518,12 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     setSessionError('')
     try {
       const detail = await uawRpc('sessions.load', { sessionKey })
+      if (Array.isArray(detail?.pendingRequests)) {
+        setPendingRequests((prev) => [
+          ...prev.filter((r) => r.sessionKey !== sessionKey),
+          ...detail.pendingRequests,
+        ])
+      }
       if (activeSessionKeyRef.current === sessionKey) {
         setActiveSession(detail)
       }
@@ -712,6 +722,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               setActiveSession((prev) => (prev ? { ...prev, ...payload.patch } : prev))
             }
           } else if (type === 'interaction.requested' && payload.request) {
+            const nextStatus = payload.request.kind === 'user_input' ? 'waiting_input' : 'waiting_approval'
             setPendingRequests((prev) => [
               ...prev.filter((r) => r.requestId !== payload.request.requestId),
               payload.request,
@@ -719,12 +730,23 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
             setSessions((prev) =>
               prev.map((s) =>
                 s.sessionKey === payload.request.sessionKey
-                  ? { ...s, status: payload.request.kind === 'user_input' ? 'waiting_input' : 'waiting_approval' }
+                  ? { ...s, status: nextStatus }
                   : s,
               ),
             )
+            if (activeSessionKeyRef.current === payload.request.sessionKey) {
+              setActiveSession((prev) => (prev ? { ...prev, status: nextStatus } : prev))
+            }
           } else if (type === 'interaction.resolved') {
             setPendingRequests((prev) => prev.filter((r) => r.requestId !== payload.requestId))
+            if (payload.sessionKey && payload.nextStatus) {
+              setSessions((prev) =>
+                prev.map((s) => (s.sessionKey === payload.sessionKey ? { ...s, status: payload.nextStatus } : s)),
+              )
+              if (activeSessionKeyRef.current === payload.sessionKey) {
+                setActiveSession((prev) => (prev ? { ...prev, status: payload.nextStatus } : prev))
+              }
+            }
           } else if (type === 'session.event') {
             const { sessionKey, event } = payload
             if (
@@ -1246,13 +1268,17 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
       if (res?.session) {
         setActiveBotStudioId('')
         setAutomationsOpen(false)
-        setActiveSessionKey(res.session.sessionKey)
-        setActiveSession(res.session)
+        if (res.session.sessionKey !== current.sessionKey) {
+          setActiveSessionKey(res.session.sessionKey)
+          setActiveSession(res.session)
+          try { sessionStorage.setItem('uaw.activeSession', res.session.sessionKey) } catch {}
+        } else if (res.mode !== 'resend_in_place') {
+          setActiveSession(res.session)
+        }
         setSessions((prev) => [
           res.session,
           ...prev.filter((s) => s.sessionKey !== res.session.sessionKey),
         ])
-        try { sessionStorage.setItem('uaw.activeSession', res.session.sessionKey) } catch {}
       }
       return res
     } catch (err) {
@@ -1641,7 +1667,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
             <PanelRightIcon size={16} />
           </button>
 
-          <WorkspaceSettingsButton workspace="agents" className="uaw-ghost-icon" />
+          <WorkspaceToolbarActions workspace="agents" className="uaw-ghost-icon" />
         </div>
       </header>
 
@@ -2056,9 +2082,13 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                         <MessageSquareIcon size={14} />
                       )}
                       <span className="uaw-trigger-trunc">
-                        {launchTargetId !== 'local' ? `${heroTarget?.name || launchTargetId} · ` : ''}
                         {launchCwd ? baseFolderName(launchCwd) : '无工作区'}
                       </span>
+                      {launchTargetId !== 'local' && (
+                        <span className="uaw-project-host-pill">
+                          {heroTarget?.name || launchTargetId}
+                        </span>
+                      )}
                       <ChevronDownIcon size={13} className="uaw-chev" />
                     </button>
 
@@ -2111,7 +2141,12 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                               launchCwdClearedRef.current = !next.trim()
                               setLaunchCwd(next)
                             }}
+                            onCompositionStart={launchCwdIme.onCompositionStart}
+                            onCompositionUpdate={launchCwdIme.onCompositionUpdate}
+                            onCompositionEnd={launchCwdIme.onCompositionEnd}
+                            onBlur={launchCwdIme.reset}
                             onKeyDown={(e) => {
+                              if (launchCwdIme.shouldIgnoreKeyDown(e)) return
                               if (e.key === 'Enter') setHeroPicker('')
                             }}
                           />
@@ -2391,6 +2426,10 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                       setDrafts((prev) => ({ ...prev, [activeSessionKey]: val }))
                     }
                     disabled={!activeSession || sessionLoading}
+                    allowReplyWhileWaiting={
+                      sessionPendingRequests.length > 0 &&
+                      sessionPendingRequests.every((r) => r.nextTurnReply)
+                    }
                     onSend={async (payload) => {
                       setSessionError('')
                       try {

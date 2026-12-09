@@ -273,6 +273,7 @@ def main():
     parser.add_argument("--dsh", type=Path, help="Built deepseek-harness checkout")
     parser.add_argument("--port", type=int)
     parser.add_argument("--restart", action="store_true", help="Stop the existing DSH web process on this port before launching")
+    parser.add_argument("--apply-update", nargs=2, metavar=("VERSION", "HOST_PID"), help=argparse.SUPPRESS)
     parser.add_argument("--no-open", action="store_true")
     parser.add_argument("--native", action="store_true", help="Open workspace inside the native macOS WebKit window instead of the system browser")
     parser.add_argument("--browser", action="store_true", help="Always open workspace in the system browser even if openMode=native")
@@ -310,12 +311,26 @@ def main():
                          CHECKOUT, {**env, "PYTHONPATH": str(backend_pythonpath)}, backend_log)
         wait_for(lambda: healthy(api + "/api/health"), api_proc, "Siling API", backend_log)
     pid_file = runtime / f"web-{args.port}.pid"
-    if args.restart and pid_file.exists():
+    if args.restart or args.apply_update:
         old_pid = None
         try:
             old_pid = int(pid_file.read_text().strip())
-        except ValueError:
-            old_pid = None
+        except (ValueError, FileNotFoundError):
+            pass
+        if args.apply_update:
+            version, host_pid = args.apply_update
+            if not re.fullmatch(r"[0-9a-f]{64}", version) or not host_pid.isdecimal():
+                raise SystemExit("Invalid workspace update request.")
+            try:
+                owner_pgid = os.getpgid(int(host_pid))
+            except OSError:
+                owner_pgid = -1
+            if not old_pid or old_pid <= 1 or owner_pgid != old_pid:
+                raise SystemExit("The requesting workspace no longer owns this launcher process group.")
+            # Build in memory first. A failed build or a newer edit leaves the
+            # currently running host (and its active sessions) serving requests.
+            subprocess.run(["npm", "run", "build", "--", f"--verify-update={version}"], cwd=PLUGIN, env=env, check=True)
+            args.no_open = True
         if old_pid:
             try:
                 os.killpg(old_pid, signal.SIGTERM)
@@ -324,10 +339,12 @@ def main():
                     os.kill(old_pid, signal.SIGTERM)
                 except OSError:
                     pass
-            for _ in range(30):
-                if not entry(log, args.port):
+            for _ in range(50):
+                if not _pid_alive(old_pid) and not entry(log, args.port):
                     break
                 time.sleep(0.2)
+            if args.apply_update and entry(log, args.port):
+                raise SystemExit("Existing workspace process did not stop in time for update.")
     url = entry(log,args.port)
     if not url:
         compiled_bin = args.dsh / "apps/cli/lib/bin.js"
@@ -337,7 +354,15 @@ def main():
             raise SystemExit("Provide a built DSH checkout via --dsh and add node/pnpm to PATH.")
         if not (PLUGIN/"node_modules/esbuild").exists():
             subprocess.run(["npm","ci","--no-audit","--no-fund"],cwd=PLUGIN,env=env,check=True)
-        subprocess.run(["npm","run","build"],cwd=PLUGIN,env=env,check=True)
+        if not args.apply_update:
+            subprocess.run(["npm","run","build"],cwd=PLUGIN,env=env,check=True)
+        restart_args = [sys.executable, str(PLUGIN / "launch.py"), "--library", str(library),
+                        "--dsh", str(args.dsh), "--port", str(args.port), "--no-open"]
+        if args.no_memory_opt:
+            restart_args.append("--no-memory-opt")
+        if args.no_clipper:
+            restart_args.append("--no-clipper")
+        env["SILING_WORKSPACE_RESTART_ARGS"] = json.dumps(restart_args)
         overlay = runtime / "siling.patch.yml"
         plugins = [
             {"id":"siling-paper-index","name":str(PLUGIN/"paper-index/index.mjs"),"config":{"root":str(library),"api":api}},

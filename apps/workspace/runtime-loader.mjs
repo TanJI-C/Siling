@@ -18,7 +18,7 @@ import { homedir } from 'node:os'
 import { extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const CACHE_VERSION = 'v8'
+const CACHE_VERSION = 'v9'
 const cacheDir =
   process.env.DSH_RUNTIME_CACHE_DIR || join(homedir(), '.cache', 'dsh-runtime-min-cache', CACHE_VERSION)
 const cacheAvailable = existsSync(cacheDir)

@@ -11,6 +11,7 @@
  */
 
 import React, { useEffect, useRef, useState } from 'react'
+import { createImeCompositionTracker } from '../shell/ime-guard.mjs'
 import { UawMarkdown } from './uaw-markdown.jsx'
 import { formatDuration, formatRelativeTime, formatTokens, stripAnsi } from './uaw-api.mjs'
 import { segmentTurnItems } from './uaw-timeline-groups.mjs'
@@ -144,6 +145,25 @@ function InheritedHistoryDivider({ count = 0, reason = 'branch' }) {
   )
 }
 
+const SAFE_IMAGE_SRC_RE =
+  /^(?:\/?api\/uaw\.asset\?|data:image\/(?:png|jpeg|jpg|gif|webp|bmp|avif);base64,|https?:\/\/)/i
+
+export function resolveRenderableImageSrc(att) {
+  if (!att || typeof att !== 'object') return ''
+  const isImage = Boolean(
+    att.isImage ||
+      att.kind === 'image' ||
+      /^image\//i.test(String(att.mimeType || '')) ||
+      /^data:image\//i.test(String(att.dataUrl || att.url || '')),
+  )
+  if (!isImage) return ''
+  for (const candidate of [att.assetUrl, att.dataUrl, att.url]) {
+    const src = typeof candidate === 'string' ? candidate.trim() : ''
+    if (src && SAFE_IMAGE_SRC_RE.test(src)) return src
+  }
+  return ''
+}
+
 function UserMessageItem({
   item,
   turn,
@@ -158,12 +178,16 @@ function UserMessageItem({
   onCancelEdit,
   onSubmitEdit,
   onOpenFile,
+  onPreviewImage,
 }) {
   const [draftText, setDraftText] = useState(item.text || '')
   const [draftAtts, setDraftAtts] = useState(() => (Array.isArray(item.attachments) ? item.attachments : []))
   const [submitting, setSubmitting] = useState(false)
   const [editError, setEditError] = useState('')
   const textareaRef = useRef(null)
+  const imeRef = useRef(null)
+  if (!imeRef.current) imeRef.current = createImeCompositionTracker()
+  const ime = imeRef.current
 
   const itemRef = useRef(item)
   itemRef.current = item
@@ -227,11 +251,16 @@ function UserMessageItem({
             value={draftText}
             placeholder="编辑消息内容…"
             onChange={(e) => setDraftText(e.target.value)}
+            onCompositionStart={ime.onCompositionStart}
+            onCompositionUpdate={ime.onCompositionUpdate}
+            onCompositionEnd={ime.onCompositionEnd}
+            onBlur={ime.reset}
             onKeyDown={(e) => {
+              if (ime.shouldIgnoreKeyDown(e)) return
               if (e.key === 'Escape' && !submitting) {
                 e.preventDefault()
                 onCancelEdit?.()
-              } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.nativeEvent.isComposing) {
+              } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                 e.preventDefault()
                 void handleSubmit()
               }
@@ -240,20 +269,27 @@ function UserMessageItem({
 
           {draftAtts.length > 0 && (
             <div className="uaw-msg-edit-atts">
-              {draftAtts.map((att, idx) => (
-                <span key={`${att.path || att.name || idx}-${idx}`} className="uaw-chip">
-                  <PaperclipIcon size={11} />
-                  <span>{att.name || att.path || '附件'}</span>
-                  <button
-                    type="button"
-                    aria-label={`移除附件 ${att.name || att.path || ''}`}
-                    disabled={submitting}
-                    onClick={() => setDraftAtts((prev) => prev.filter((_, i) => i !== idx))}
-                  >
-                    <CloseIcon size={11} />
-                  </button>
-                </span>
-              ))}
+              {draftAtts.map((att, idx) => {
+                const imgSrc = resolveRenderableImageSrc(att)
+                return (
+                  <span key={`${att.id || att.path || att.name || idx}-${idx}`} className="uaw-chip is-att">
+                    {imgSrc ? (
+                      <img src={imgSrc} alt={att.name || 'image'} className="uaw-chip-thumb" />
+                    ) : (
+                      <PaperclipIcon size={11} />
+                    )}
+                    <span>{att.name || att.path || '附件'}</span>
+                    <button
+                      type="button"
+                      aria-label={`移除附件 ${att.name || att.path || ''}`}
+                      disabled={submitting}
+                      onClick={() => setDraftAtts((prev) => prev.filter((_, i) => i !== idx))}
+                    >
+                      <CloseIcon size={11} />
+                    </button>
+                  </span>
+                )
+              })}
             </div>
           )}
 
@@ -267,7 +303,7 @@ function UserMessageItem({
             <span className="uaw-msg-edit-hint">
               {supportsInPlaceRevert
                 ? '将回退至此轮并重新发送（不撤销本地文件改动）'
-                : '将保留原会话，从本轮前开启新分支并重发'}
+                : '将在当前会话中作为新消息重新发送'}
             </span>
             <div className="uaw-msg-edit-acts">
               <button
@@ -305,23 +341,35 @@ function UserMessageItem({
       data-actions-reveal={isLatestUser ? 'always' : 'hover'}
     >
       <div className="uaw-msg-bubble">
-        <div className="uaw-user-text">{item.text}</div>
+        {hasText && <div className="uaw-user-text">{item.text}</div>}
         {Array.isArray(item.attachments) && item.attachments.length > 0 && (
           <div className="uaw-msg-atts">
-            {item.attachments.map((att, i) =>
-              att.assetUrl && (att.isImage || att.kind === 'image') ? (
-                <img key={i} className="uaw-att-thumb" src={att.assetUrl} alt={att.name || 'image'} />
-              ) : (
+            {item.attachments.map((att, i) => {
+              const imgSrc = resolveRenderableImageSrc(att)
+              if (imgSrc) {
+                return (
+                  <button
+                    key={att.id || att.assetUrl || i}
+                    type="button"
+                    className="uaw-att-img-btn"
+                    title={att.name ? `查看大图：${att.name}` : '查看大图'}
+                    onClick={() => onPreviewImage?.({ src: imgSrc, name: att.name || 'image' })}
+                  >
+                    <img className="uaw-att-thumb" src={imgSrc} alt={att.name || 'image'} />
+                  </button>
+                )
+              }
+              return (
                 <button
-                  key={i}
+                  key={att.id || att.path || i}
                   type="button"
                   className="uaw-code-loc"
                   onClick={() => att.path && onOpenFile?.({ filePath: att.path })}
                 >
-                  <PaperclipIcon size={12} /> {att.name || att.path}
+                  <PaperclipIcon size={12} /> {att.name || att.path || '附件'}
                 </button>
-              ),
-            )}
+              )
+            })}
           </div>
         )}
       </div>
@@ -745,17 +793,74 @@ function WebSearchRow({ item }) {
 function ApprovalDock({ requests = [], onRespondApproval, onRespondUserInput }) {
   const [answersByReq, setAnswersByReq] = useState({})
   const [busyId, setBusyId] = useState('')
+  const [errorByReq, setErrorByReq] = useState({})
 
   if (!requests.length) return null
+
+  const getDraft = (reqId, qId) => {
+    const raw = answersByReq[reqId]?.[qId]
+    if (!raw) return { selected: [], custom: '' }
+    if (typeof raw === 'string') return { selected: [], custom: raw }
+    return {
+      selected: Array.isArray(raw.selected) ? raw.selected : [],
+      custom: typeof raw.custom === 'string' ? raw.custom : '',
+    }
+  }
+
+  const updateDraft = (reqId, qId, updater) => {
+    setErrorByReq((prev) => (prev[reqId] ? { ...prev, [reqId]: '' } : prev))
+    setAnswersByReq((prev) => {
+      const curReq = prev[reqId] || {}
+      const curRaw = curReq[qId]
+      const cur =
+        curRaw && typeof curRaw === 'object'
+          ? {
+              selected: Array.isArray(curRaw.selected) ? curRaw.selected : [],
+              custom: typeof curRaw.custom === 'string' ? curRaw.custom : '',
+            }
+          : { selected: [], custom: typeof curRaw === 'string' ? curRaw : '' }
+      const next = updater(cur)
+      return {
+        ...prev,
+        [reqId]: { ...curReq, [qId]: next },
+      }
+    })
+  }
+
+  const buildSubmitPayload = (req) => {
+    const payload = {}
+    for (const q of req.questions || []) {
+      const draft = getDraft(req.requestId, q.id)
+      const selected = draft.selected.filter(Boolean)
+      const custom = draft.custom.trim()
+      if (q.multiSelect) {
+        const merged = custom && !selected.includes(custom) ? [...selected, custom] : selected
+        if (merged.length) payload[q.id] = merged
+      } else if (selected.length && custom) {
+        payload[q.id] = [selected[0], custom]
+      } else if (selected.length) {
+        payload[q.id] = selected[0]
+      } else if (custom) {
+        payload[q.id] = custom
+      }
+    }
+    return payload
+  }
 
   return (
     <div className="uaw-approval-dock" role="region" aria-label="待处理的运行时交互请求">
       {requests.map((req) => {
         const busy = busyId === req.requestId
         if (req.kind === 'user_input') {
-          const answers = answersByReq[req.requestId] || {}
+          const questions = Array.isArray(req.questions) ? req.questions : []
+          const answeredCount = questions.filter((q) => {
+            const d = getDraft(req.requestId, q.id)
+            return d.selected.length > 0 || Boolean(d.custom.trim())
+          }).length
+          const hasRecommended = questions.some((q) => (q.options || []).some((o) => o?.recommended))
+          const reqError = errorByReq[req.requestId] || ''
           return (
-            <div key={req.requestId} className="uaw-approval-card">
+            <div key={req.requestId} className="uaw-approval-card uaw-question-card" data-uaw-user-input-card="">
               <div className="uaw-approval-head">
                 <span className="uaw-approval-title">
                   <SparkleIcon size={15} />
@@ -764,65 +869,171 @@ function ApprovalDock({ requests = [], onRespondApproval, onRespondUserInput }) 
                 <span className="uaw-pill-muted">{req.providerId}</span>
               </div>
               <div className="uaw-question-list">
-                {(req.questions || []).map((q) => (
-                  <div key={q.id} className="uaw-question-item">
-                    <div className="uaw-question-title">
-                      {q.header && <span className="uaw-pill-muted">{q.header}</span>}
-                      <span>{q.question}</span>
-                    </div>
-                    {q.options?.length > 0 && (
-                      <div className="uaw-question-opts">
-                        {q.options.map((opt) => {
-                          const selected = answers[q.id] === opt.label
-                          return (
-                            <button
-                              key={opt.label}
-                              type="button"
-                              className={'uaw-q-opt' + (selected ? ' is-selected' : '')}
-                              onClick={() =>
-                                setAnswersByReq((prev) => ({
-                                  ...prev,
-                                  [req.requestId]: { ...(prev[req.requestId] || {}), [q.id]: opt.label },
-                                }))
-                              }
-                            >
-                              <strong>{opt.label}</strong>
-                              {opt.description && <small>{opt.description}</small>}
-                            </button>
-                          )
-                        })}
+                {questions.map((q, qIdx) => {
+                  const draft = getDraft(req.requestId, q.id)
+                  const opts = Array.isArray(q.options) ? q.options : []
+                  const isStacked =
+                    opts.length >= 3 || opts.some((o) => String(o?.label || '').length > 24 || Boolean(o?.description))
+                  return (
+                    <div key={q.id} className="uaw-question-item" data-uaw-question-id={q.id}>
+                      <div className="uaw-question-title">
+                        {(q.header || questions.length > 1) && (
+                          <span className="uaw-pill-muted">{q.header || `问题 ${qIdx + 1}`}</span>
+                        )}
+                        {q.multiSelect && <span className="uaw-pill-muted uaw-q-multi-tag">多选</span>}
+                        <span>{q.question}</span>
                       </div>
-                    )}
-                    <input
-                      type={q.isSecret ? 'password' : 'text'}
-                      className="uaw-input"
-                      placeholder="或输入自定义回答…"
-                      value={answers[q.id] || ''}
-                      onChange={(e) =>
-                        setAnswersByReq((prev) => ({
-                          ...prev,
-                          [req.requestId]: { ...(prev[req.requestId] || {}), [q.id]: e.target.value },
-                        }))
-                      }
-                    />
-                  </div>
-                ))}
+                      {opts.length > 0 && (
+                        <div className={'uaw-question-opts' + (isStacked ? ' is-stacked' : '')}>
+                          {opts.map((opt, optIdx) => {
+                            const label = String(opt?.label ?? opt ?? '')
+                            const selected = draft.selected.includes(label)
+                            const optNum = opt?.index || optIdx + 1
+                            return (
+                              <button
+                                key={`${q.id}-${optIdx}-${label}`}
+                                type="button"
+                                className={
+                                  'uaw-q-opt' +
+                                  (selected ? ' is-selected' : '') +
+                                  (opt?.recommended ? ' is-recommended' : '')
+                                }
+                                aria-pressed={selected}
+                                onClick={() =>
+                                  updateDraft(req.requestId, q.id, (cur) => {
+                                    if (q.multiSelect) {
+                                      const exists = cur.selected.includes(label)
+                                      return {
+                                        ...cur,
+                                        selected: exists
+                                          ? cur.selected.filter((v) => v !== label)
+                                          : [...cur.selected, label],
+                                      }
+                                    }
+                                    const same = cur.selected.length === 1 && cur.selected[0] === label
+                                    return {
+                                      ...cur,
+                                      selected: same ? [] : [label],
+                                    }
+                                  })
+                                }
+                              >
+                                <span className="uaw-q-opt-main">
+                                  <span className="uaw-q-opt-idx" aria-hidden="true">
+                                    {q.multiSelect ? (selected ? '✓' : '') : optNum}
+                                  </span>
+                                  <span className="uaw-q-opt-copy">
+                                    <strong>{label}</strong>
+                                    {opt?.description && <small>{opt.description}</small>}
+                                  </span>
+                                  {opt?.recommended && <span className="uaw-q-rec-badge">推荐</span>}
+                                </span>
+                              </button>
+                            )
+                          })}
+                        </div>
+                      )}
+                      <input
+                        type={q.isSecret ? 'password' : 'text'}
+                        className="uaw-input uaw-q-custom-input"
+                        placeholder={
+                          opts.length > 0
+                            ? q.multiSelect
+                              ? '其他 / 补充说明（可选）…'
+                              : '其他：输入自定义回答或补充说明…'
+                            : '输入回答…'
+                        }
+                        value={draft.custom}
+                        onChange={(e) => {
+                          const val = e.target.value
+                          updateDraft(req.requestId, q.id, (cur) => ({
+                            ...cur,
+                            custom: val,
+                          }))
+                        }}
+                      />
+                    </div>
+                  )
+                })}
               </div>
+              {reqError && (
+                <div className="uaw-q-error" role="alert">
+                  {reqError}
+                </div>
+              )}
               <div className="uaw-approval-actions">
+                {req.nextTurnReply && (
+                  <button
+                    type="button"
+                    className="uaw-btn uaw-btn-secondary"
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusyId(req.requestId)
+                      setErrorByReq((prev) => ({ ...prev, [req.requestId]: '' }))
+                      try {
+                        await onRespondUserInput(req.requestId, { __dismissed: true })
+                      } catch (err) {
+                        setErrorByReq((prev) => ({ ...prev, [req.requestId]: err?.message || '操作失败' }))
+                      } finally {
+                        setBusyId('')
+                      }
+                    }}
+                  >
+                    跳过
+                  </button>
+                )}
+                {hasRecommended && (
+                  <button
+                    type="button"
+                    className="uaw-btn uaw-btn-secondary"
+                    disabled={busy}
+                    onClick={() => {
+                      setErrorByReq((prev) => ({ ...prev, [req.requestId]: '' }))
+                      setAnswersByReq((prev) => {
+                        const nextReq = { ...(prev[req.requestId] || {}) }
+                        for (const q of questions) {
+                          const rec = (q.options || []).find((o) => o?.recommended)
+                          if (rec?.label) {
+                            const existing = nextReq[q.id]
+                            nextReq[q.id] = {
+                              selected: [rec.label],
+                              custom: typeof existing?.custom === 'string' ? existing.custom : '',
+                            }
+                          }
+                        }
+                        return { ...prev, [req.requestId]: nextReq }
+                      })
+                    }}
+                  >
+                    全部选推荐
+                  </button>
+                )}
                 <button
                   type="button"
                   className="uaw-btn uaw-btn-primary"
-                  disabled={busy}
+                  disabled={busy || answeredCount === 0}
                   onClick={async () => {
+                    const payload = buildSubmitPayload(req)
+                    if (Object.keys(payload).length === 0) {
+                      setErrorByReq((prev) => ({ ...prev, [req.requestId]: '请至少选择或填写一项回答' }))
+                      return
+                    }
                     setBusyId(req.requestId)
+                    setErrorByReq((prev) => ({ ...prev, [req.requestId]: '' }))
                     try {
-                      await onRespondUserInput(req.requestId, answers)
+                      await onRespondUserInput(req.requestId, payload)
+                    } catch (err) {
+                      setErrorByReq((prev) => ({ ...prev, [req.requestId]: err?.message || '提交回答失败' }))
                     } finally {
                       setBusyId('')
                     }
                   }}
                 >
-                  提交回答
+                  {busy
+                    ? '提交中…'
+                    : questions.length > 1
+                      ? `提交回答 (${answeredCount}/${questions.length})`
+                      : '提交回答'}
                 </button>
               </div>
             </div>
@@ -895,6 +1106,7 @@ function renderSingleItem(item, ctx) {
     onBranchTurn,
     onOpenHandoff,
     onClipTurn,
+    onPreviewImage,
     session,
     providerMeta,
     turnFooterMeta,
@@ -918,6 +1130,7 @@ function renderSingleItem(item, ctx) {
         onCancelEdit={onCancelEdit}
         onSubmitEdit={onSubmitEdit}
         onOpenFile={onOpenFile}
+        onPreviewImage={onPreviewImage}
       />
     )
   }
@@ -1043,12 +1256,23 @@ export function UawTimeline({
   const stickBottomRef = useRef(true)
   const [editingKey, setEditingKey] = useState('')
   const [branchingTurnId, setBranchingTurnId] = useState('')
+  const [previewImage, setPreviewImage] = useState(null)
 
   useEffect(() => {
     stickBottomRef.current = true
     setEditingKey('')
     setBranchingTurnId('')
+    setPreviewImage(null)
   }, [session?.sessionKey])
+
+  useEffect(() => {
+    if (!previewImage) return undefined
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setPreviewImage(null)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [previewImage])
 
   const inheritedTurns = Array.isArray(session?.inheritedTurns) ? session.inheritedTurns : []
   const turns = Array.isArray(session?.turns) ? session.turns : []
@@ -1068,10 +1292,15 @@ export function UawTimeline({
   }
 
   const isReadOnly = Boolean(session?.readOnly || providerMeta?.capabilities?.readOnly)
+  const hasOnlyNextTurnInput =
+    session?.status === 'waiting_input' &&
+    pendingRequests.length > 0 &&
+    pendingRequests.every((r) => r.nextTurnReply) &&
+    !turns.some((t) => t.status === 'running')
   const isSessionRunning =
     session?.status === 'running' ||
     session?.status === 'waiting_approval' ||
-    session?.status === 'waiting_input' ||
+    (session?.status === 'waiting_input' && !hasOnlyNextTurnInput) ||
     turns.some((t) => t.status === 'running')
 
   // Identify the latest user message in live turns so its action row stays persistently visible
@@ -1161,6 +1390,7 @@ export function UawTimeline({
               onStartEdit: setEditingKey,
               onCancelEdit: () => setEditingKey(''),
               onSubmitEdit: onEditResendTurn,
+              onPreviewImage: setPreviewImage,
               branchingTurnId,
               onBranchTurn: onBranchTurn ? triggerBranchTurn : null,
               onOpenHandoff,
@@ -1392,6 +1622,29 @@ export function UawTimeline({
         onRespondApproval={onRespondApproval}
         onRespondUserInput={onRespondUserInput}
       />
+
+      {previewImage && (
+        <div
+          className="uaw-img-lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label={previewImage.name || '图片预览'}
+          onClick={() => setPreviewImage(null)}
+        >
+          <div className="uaw-img-lightbox-inner" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              className="uaw-img-lightbox-close"
+              aria-label="关闭图片预览"
+              onClick={() => setPreviewImage(null)}
+            >
+              <CloseIcon size={16} />
+            </button>
+            <img src={previewImage.src} alt={previewImage.name || 'image'} className="uaw-img-lightbox-img" />
+            {previewImage.name && <div className="uaw-img-lightbox-caption">{previewImage.name}</div>}
+          </div>
+        </div>
+      )}
     </div>
   )
 }

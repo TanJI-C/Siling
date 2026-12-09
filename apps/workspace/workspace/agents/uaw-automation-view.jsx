@@ -8,6 +8,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { isImeComposingEvent } from '../shell/ime-guard.mjs'
 import { formatRelativeTime, shortCwd, uawRpc } from './uaw-api.mjs'
 import { BotAvatar } from './uaw-bot-studio.jsx'
 import {
@@ -494,7 +495,7 @@ export function UawAutomationView({
               value={searchText}
               onChange={(e) => setSearchText(e.target.value)}
               onKeyDown={(e) => {
-                if (e.nativeEvent?.isComposing || e.isComposing) return
+                if (isImeComposingEvent(e)) return
                 if (e.key === 'Escape' && searchText) setSearchText('')
               }}
             />

@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { subscribeWorkspaceUpdates, uawRpc } from '../agents/uaw-api.mjs'
 import { AgentConversation, PrimaryConversation, useAgentPage } from '../shell/agent-workspace.jsx'
+import { createImeCompositionTracker } from '../shell/ime-guard.mjs'
 import { PromptInspectBanner, PromptPin, usePromptInspector } from '../library/prompt-inspector.jsx'
-import { SearchField, WorkspaceFrame, WorkspaceSettingsButton, WorkspaceSwitcher } from '../shell/workbench.jsx'
+import { SearchField, WorkspaceFrame, WorkspaceToolbarActions, WorkspaceSwitcher } from '../shell/workbench.jsx'
 import {
   computeEventSpan,
   CURRENCY_SYMBOLS,
@@ -753,6 +754,9 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
   const knownItemSigRef = useRef(null)
   const focusSeqRef = useRef(0)
   const inFlightOpsRef = useRef(0)
+  const checkinImeRef = useRef(null)
+  if (!checkinImeRef.current) checkinImeRef.current = createImeCompositionTracker()
+  const checkinIme = checkinImeRef.current
   const clearCalendarFocus = useCallback(() => setCalendarFocus(null), [])
 
   const focusCalendarItem = useCallback((itemOrDate, { openFullTab = false } = {}) => {
@@ -1032,7 +1036,7 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
         </nav>
         <div className="rd-tools">
           <PromptPin id="personal.chat" label="个人管家 Prompt" />
-          <WorkspaceSettingsButton workspace="personal" />
+          <WorkspaceToolbarActions workspace="personal" />
         </div>
       </header>
 
@@ -1141,8 +1145,13 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
                           placeholder="记一句今天状态或阻断（回车保存）…"
                           value={checkinNote}
                           onChange={(e) => setCheckinNote(e.target.value)}
+                          onCompositionStart={checkinIme.onCompositionStart}
+                          onCompositionUpdate={checkinIme.onCompositionUpdate}
+                          onCompositionEnd={checkinIme.onCompositionEnd}
+                          onBlur={checkinIme.reset}
                           onKeyDown={(e) => {
-                            if (e.key === 'Enter' && !(e.nativeEvent?.isComposing || e.isComposing)) {
+                            if (checkinIme.shouldIgnoreKeyDown(e)) return
+                            if (e.key === 'Enter') {
                               e.preventDefault()
                               void runOp('setCheckin', {
                                 energy: todayEnergy || 'medium',

@@ -18,8 +18,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { formatRelativeTime, uawRpc } from './uaw-api.mjs'
+import { createImeCompositionTracker, isImeComposingEvent } from '../shell/ime-guard.mjs'
 import { UawContextMenu } from './uaw-context-menu.jsx'
-import { SettingsIcon, WorkspaceIcon } from '../shell/workbench.jsx'
+import { SettingsIcon } from '../shell/workbench.jsx'
 import { formatWorkspaceOriginBadge } from '../../agent-chat-window/contract.mjs'
 import {
   ArchiveIcon,
@@ -1762,10 +1763,14 @@ function WorkspaceCleanupModal({
                         )}
                         <div className="uaw-cleanup-row-main">
                           <div className="uaw-cleanup-row-head">
-                            <span className="uaw-cleanup-row-name">{w.label}</span>
-                            {w.isRemote && <span className="uaw-ws-badge is-info">远程</span>}
+                            <span className="uaw-cleanup-row-name">
+                              {w.isRemote && w.projectName ? w.projectName : w.label}
+                            </span>
                             {w.disambiguator && (
                               <span className="uaw-cleanup-row-disambig">{w.disambiguator}</span>
+                            )}
+                            {w.isRemote && (
+                              <span className="uaw-ws-badge is-info">{w.targetName || '远程'}</span>
                             )}
                             {w.classification.badges.map((b) => (
                               <span key={b.id} className={'uaw-ws-badge is-' + b.tone}>
@@ -1842,8 +1847,12 @@ function WorkspaceCleanupModal({
                       )}
                       <div className="uaw-cleanup-row-main">
                         <div className="uaw-cleanup-row-head">
-                          <span className="uaw-cleanup-row-name">{w.label}</span>
-                          {w.isRemote && <span className="uaw-ws-badge is-info">远程</span>}
+                          <span className="uaw-cleanup-row-name">
+                            {w.isRemote && w.projectName ? w.projectName : w.label}
+                          </span>
+                          {w.isRemote && (
+                            <span className="uaw-ws-badge is-info">{w.targetName || '远程'}</span>
+                          )}
                           {w.archivedSessionCount > 0 && (
                             <span className="uaw-ws-badge is-muted">{w.archivedSessionCount} 条已归档</span>
                           )}
@@ -2010,6 +2019,9 @@ export function UawSidebar({
   const [sessionOrderMap, setSessionOrderMap] = useState(() => loadStoredJson(SESSION_ORDER_STORAGE_KEY, {}))
   const [watermarks, setWatermarks] = useState({})
   const [renamingKey, setRenamingKey] = useState('')
+  const renameImeRef = useRef(null)
+  if (!renameImeRef.current) renameImeRef.current = createImeCompositionTracker()
+  const renameIme = renameImeRef.current
   const [renameDraft, setRenameDraft] = useState('')
 
   // Optimistic pin map so clicking Pin gives instantaneous visual reordering even before SSE round-trip
@@ -3126,10 +3138,11 @@ export function UawSidebar({
             setDragSession(null)
           }}
           onDragEnd={() => setDragSession(null)}
-          style={depth > 0 ? { '--uaw-indent': `${depth * 14}px` } : undefined}
+          style={{ '--uaw-indent': `${depth * 14}px` }}
           className={
             'uaw-session-row' +
             (inProject ? ' is-in-project' : '') +
+            (hasSubtopics ? ' has-subtopics' : '') +
             (isChildSubtopic ? ' is-subtopic-child' : '') +
             (isSelected ? ' is-active' : '') +
             (isPinned ? ' is-pinned' : '') +
@@ -3189,9 +3202,16 @@ export function UawSidebar({
                 onClick={(e) => e.stopPropagation()}
                 onContextMenu={(e) => e.stopPropagation()}
                 onChange={(e) => setRenameDraft(e.target.value)}
-                onBlur={() => void commitRename(s.sessionKey)}
+                onCompositionStart={renameIme.onCompositionStart}
+                onCompositionUpdate={renameIme.onCompositionUpdate}
+                onCompositionEnd={renameIme.onCompositionEnd}
+                onBlur={() => {
+                  renameIme.reset()
+                  void commitRename(s.sessionKey)
+                }}
                 onKeyUp={(e) => e.stopPropagation()}
                 onKeyDown={(e) => {
+                  if (renameIme.shouldIgnoreKeyDown(e)) return
                   if (e.key === ' ') e.stopPropagation()
                   if (e.key === 'Enter') {
                     e.preventDefault()
@@ -3277,7 +3297,10 @@ export function UawSidebar({
         </div>
 
         {hasSubtopics && subtopicsOpen && (
-          <div className="uaw-subtopic-children">
+          <div
+            className={'uaw-subtopic-children' + (inProject ? ' is-in-project' : '')}
+            style={{ '--uaw-indent': `${depth * 14}px` }}
+          >
             {subtopicNode.children.map((childNode) =>
               renderSessionRow(childNode.session, {
                 depth: depth + 1,
@@ -3287,6 +3310,7 @@ export function UawSidebar({
                 subtopicNode: childNode,
                 isChildSubtopic: true,
                 containerWorkspaceId,
+                containerFeatureModule,
               }),
             )}
           </div>
@@ -3443,15 +3467,13 @@ export function UawSidebar({
           </span>
 
           <span className="uaw-project-label">
-            {node.isRemote && node.targetName ? (
-              <>
-                <span className="uaw-project-host-pill">{node.targetName}</span>
-                <span className="uaw-project-name">{node.projectName || node.label}</span>
-              </>
-            ) : (
-              <span className="uaw-project-name">{node.label}</span>
-            )}
+            <span className="uaw-project-name">
+              {node.isRemote && node.targetName ? node.projectName || node.label : node.label}
+            </span>
             {node.disambiguator && <span className="uaw-project-disambig">{node.disambiguator}</span>}
+            {node.isRemote && node.targetName && (
+              <span className="uaw-project-host-pill">{node.targetName}</span>
+            )}
           </span>
 
           <span className="uaw-project-resting">
@@ -3846,6 +3868,7 @@ export function UawSidebar({
           'uaw-ws-section' +
           (expanded ? ' is-expanded' : '') +
           (wsNode.containsCurrentDescendant ? ' has-current' : '') +
+          (isContextOpen ? ' is-context-open' : '') +
           ` is-ws-${wsNode.tone || 'default'}`
         }
         data-workspace-group={wsId}
@@ -3870,80 +3893,75 @@ export function UawSidebar({
             }
           }}
         >
-          <span className="uaw-ws-section-chev" aria-hidden="true">
-            <TriangleRightIcon size={9} className={'uaw-tri' + (expanded ? ' is-open' : '')} />
+          <span className="uaw-ws-section-legend">
+            <span className="uaw-ws-section-name">{wsNode.label}</span>
+            <span className="uaw-ws-section-chev" aria-hidden="true">
+              <TriangleRightIcon size={8} className={'uaw-tri' + (expanded ? ' is-open' : '')} />
+            </span>
           </span>
-          <span className={`uaw-ws-section-icon is-${wsNode.tone || 'default'}`} aria-hidden="true">
-            {wsId === 'quick-chat' ? (
-              <SparklesIcon size={12} />
-            ) : wsId === 'agents' || wsId === 'library' || wsId === 'personal' || wsId === 'mail' ? (
-              <WorkspaceIcon kind={wsId} size={12} />
-            ) : (
-              <LayersIcon size={12} />
+
+          <span className="uaw-ws-section-trail">
+            <span className="uaw-ws-section-resting">
+              {wsHasPinned && !expanded && <PinIcon size={10} className="uaw-pin-ic is-pinned" />}
+              {wsNode.hasAttention && !expanded && <span className="uaw-dot is-auth_required" />}
+              <span className="uaw-ws-section-count">{totalCount}</span>
+            </span>
+
+            {hasQuickAction && (
+              <span className="uaw-ws-section-actions" onClick={(e) => e.stopPropagation()}>
+                {wsId === AGENT_WORKSPACE_ID ? (
+                  <>
+                    <button
+                      type="button"
+                      className="uaw-project-new-btn"
+                      title="新增本地项目"
+                      aria-label="新增本地项目"
+                      onClick={() => openAddWorkspace('local')}
+                    >
+                      <PlusIcon size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="uaw-project-new-btn"
+                      title="连接远程 SSH 服务器 / 新增远程项目"
+                      aria-label="新增远程 SSH 项目"
+                      onClick={() => openAddWorkspace('remote')}
+                    >
+                      <ServerIcon size={11} />
+                    </button>
+                    <button
+                      type="button"
+                      className="uaw-project-new-btn"
+                      title="在 Agent 工作台新建会话"
+                      aria-label="在 Agent 工作台新建会话"
+                      onClick={() => {
+                        if (!expanded) toggleGroup(wsNode, false)
+                        const providerId =
+                          agentFilter === 'all' ? selectedNewProviderId || providers[0]?.id || 'codex' : agentFilter
+                        if (providerId === 'chatgpt-web' && !providerMap.get(providerId)?.status?.bridgeConnected) {
+                          openBridgeSettings()
+                        } else {
+                          onStartNew?.(providerId)
+                        }
+                      }}
+                    >
+                      <NewChatIcon size={12} />
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="uaw-project-new-btn"
+                    title={`前往「${wsNode.label}」工作区`}
+                    aria-label={`前往 ${wsNode.label} 工作区`}
+                    onClick={() => onOpenWorkspace?.(wsId)}
+                  >
+                    <ExternalLinkIcon size={11} />
+                  </button>
+                )}
+              </span>
             )}
           </span>
-          <span className="uaw-ws-section-name">{wsNode.label}</span>
-
-          <span className="uaw-ws-section-resting">
-            {wsHasPinned && !expanded && <PinIcon size={10} className="uaw-pin-ic is-pinned" />}
-            {wsNode.hasAttention && !expanded && <span className="uaw-dot is-auth_required" />}
-            <span className="uaw-ws-section-count">{totalCount}</span>
-          </span>
-
-          {hasQuickAction && (
-            <span className="uaw-ws-section-actions" onClick={(e) => e.stopPropagation()}>
-              {wsId === AGENT_WORKSPACE_ID ? (
-                <>
-                  <button
-                    type="button"
-                    className="uaw-project-new-btn"
-                    title="新增本地项目"
-                    aria-label="新增本地项目"
-                    onClick={() => openAddWorkspace('local')}
-                  >
-                    <PlusIcon size={13} />
-                  </button>
-                  <button
-                    type="button"
-                    className="uaw-project-new-btn"
-                    title="连接远程 SSH 服务器 / 新增远程项目"
-                    aria-label="新增远程 SSH 项目"
-                    onClick={() => openAddWorkspace('remote')}
-                  >
-                    <ServerIcon size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    className="uaw-project-new-btn"
-                    title="在 Agent 工作台新建会话"
-                    aria-label="在 Agent 工作台新建会话"
-                    onClick={() => {
-                      if (!expanded) toggleGroup(wsNode, false)
-                      const providerId =
-                        agentFilter === 'all' ? selectedNewProviderId || providers[0]?.id || 'codex' : agentFilter
-                      if (providerId === 'chatgpt-web' && !providerMap.get(providerId)?.status?.bridgeConnected) {
-                        openBridgeSettings()
-                      } else {
-                        onStartNew?.(providerId)
-                      }
-                    }}
-                  >
-                    <NewChatIcon size={13} />
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  className="uaw-project-new-btn"
-                  title={`前往「${wsNode.label}」工作区`}
-                  aria-label={`前往 ${wsNode.label} 工作区`}
-                  onClick={() => onOpenWorkspace?.(wsId)}
-                >
-                  <ExternalLinkIcon size={12} />
-                </button>
-              )}
-            </span>
-          )}
         </div>
 
         {expanded && (
@@ -3967,7 +3985,7 @@ export function UawSidebar({
                       depth: 0,
                       groupKey: wsNode.key,
                       groupSessions: wsNode.sessions,
-                      inProject: true,
+                      inProject: false,
                       subtopicNode: subNode,
                       containerWorkspaceId: wsId,
                     }),
@@ -4246,7 +4264,7 @@ export function UawSidebar({
                         ) : (
                           botForest.map((subNode) =>
                             renderSessionRow(subNode.session, {
-                              depth: 1,
+                              depth: 0,
                               groupKey: `bot:${bot.id}`,
                               groupSessions: botSessions,
                               inProject: true,
@@ -4355,6 +4373,7 @@ export function UawSidebar({
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeComposingEvent(e)) return
                 if (e.key === 'Escape') {
                   setQuery('')
                   setSearchOpen(false)

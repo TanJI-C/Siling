@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef } from 'react'
 import { flushSync } from 'react-dom'
 import { SilingMark } from './siling-brand.jsx'
+import { WorkspaceUpdateButton } from './workspace-update.jsx'
 
 export function WorkspaceFrame({ className, children }) {
   return <div className="lw-frame"><div className={className}>{children}</div></div>
@@ -82,6 +83,15 @@ export function openWorkspaceSettings({ workspace = '', tab = '', section = '' }
   } catch {
     // ignore
   }
+}
+
+export function WorkspaceToolbarActions(props) {
+  return (
+    <>
+      <WorkspaceUpdateButton />
+      <WorkspaceSettingsButton {...props} />
+    </>
+  )
 }
 
 export function WorkspaceSettingsButton({

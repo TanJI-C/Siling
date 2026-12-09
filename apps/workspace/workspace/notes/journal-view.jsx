@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { DocumentDialog, SearchField } from '../shell/workbench.jsx'
+import { createImeCompositionTracker } from '../shell/ime-guard.mjs'
 import { Markdown } from '../shell/markdown.jsx'
 import { AgentConversation, PrimaryConversation } from '../shell/agent-workspace.jsx'
 import { subscribeWorkspaceUpdates } from '../agents/uaw-api.mjs'
@@ -135,6 +136,9 @@ function EditableTitle({ doc, buffer, onRename }) {
   const inputRef = useRef(null)
   const canceling = useRef(false)
   const committing = useRef(false)
+  const titleImeRef = useRef(null)
+  if (!titleImeRef.current) titleImeRef.current = createImeCompositionTracker()
+  const titleIme = titleImeRef.current
 
   useEffect(() => {
     setEditing(false)
@@ -217,9 +221,15 @@ function EditableTitle({ doc, buffer, onRename }) {
               setDraft(e.target.value)
               if (error) setError('')
             }}
-            onBlur={commit}
+            onCompositionStart={titleIme.onCompositionStart}
+            onCompositionUpdate={titleIme.onCompositionUpdate}
+            onCompositionEnd={titleIme.onCompositionEnd}
+            onBlur={() => {
+              titleIme.reset()
+              commit()
+            }}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229) return
+              if (titleIme.shouldIgnoreKeyDown(e)) return
               if (e.key === 'Enter') {
                 e.preventDefault()
                 void commit()

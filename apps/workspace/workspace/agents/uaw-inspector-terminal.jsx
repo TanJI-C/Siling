@@ -1,16 +1,21 @@
 /**
- * Integrated Workspace Terminal & Agent Session Command Runner Panel
+ * Integrated Interactive PTY Workspace Terminal & Agent Session Command Runner Panel
  * for Unified Agent Workspace Right Inspector.
  *
  * Combines:
- * 1. `shell` — Interactive workspace shell anchored to `cwd` (or selected Git worktree / SSH target),
- *              with command history (↑/↓), quick preset chips, bounded output capture, and 1-click
- *              "发给 Agent" (`@terminal` feedback loop).
+ * 1. `shell` — Full interactive TTY terminal powered by `@xterm/xterm` + backend `node-pty`
+ *              (`terminal.pty.*` + `/api/uaw.terminal.stream` SSE), supporting BOTH local shells
+ *              and remote SSH targets (`ssh -tt`) so interactive CLIs/TUIs (`cc-switch`, `vim`,
+ *              `htop`, `tmux`, `claude`, `codex`, interactive prompts) work natively.
+ *              Includes quick command chips, persistent session re-attach across tab switches,
+ *              Cmd+C/Cmd+V copy/paste, auto-resize, dark/light theme sync, and 1-click "发给 Agent".
  * 2. `runs`  — Structured index of every `command_execution` emitted by the active Agent session,
- *              with status filters (`全部` / `失败` / `运行中`), expandable output, "重跑", and "发给 Agent".
+ *              with status filters (`全部` / `失败` / `运行中`), expandable output, "终端重跑", and "发给 Agent".
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Terminal } from '@xterm/xterm'
+import { FitAddon } from '@xterm/addon-fit'
 import { formatDuration, shortCwd, stripAnsi, uawRpc } from './uaw-api.mjs'
 import { extractSessionCommands, formatTerminalQuotePrompt } from './uaw-inspector-helpers.mjs'
 import {
@@ -35,6 +40,58 @@ const QUICK_PRESETS = [
   { label: 'ls -la', cmd: 'ls -la' },
 ]
 
+const DARK_XTERM_THEME = {
+  background: '#111318',
+  foreground: '#e6edf3',
+  cursor: '#58a6ff',
+  cursorAccent: '#111318',
+  selectionBackground: 'rgba(88, 166, 255, 0.28)',
+  black: '#1f242c',
+  red: '#ff7b72',
+  green: '#3fb950',
+  yellow: '#d29922',
+  blue: '#58a6ff',
+  magenta: '#bc8cff',
+  cyan: '#39c5cf',
+  white: '#d0d7de',
+  brightBlack: '#6e7681',
+  brightRed: '#ffa198',
+  brightGreen: '#56d364',
+  brightYellow: '#e3b341',
+  brightBlue: '#79c0ff',
+  brightMagenta: '#d2a8ff',
+  brightCyan: '#56d4dd',
+  brightWhite: '#f0f6fc',
+}
+
+const LIGHT_XTERM_THEME = {
+  background: '#fafbfc',
+  foreground: '#1f2328',
+  cursor: '#2563eb',
+  cursorAccent: '#fafbfc',
+  selectionBackground: 'rgba(37, 99, 235, 0.22)',
+  black: '#24292f',
+  red: '#cf222e',
+  green: '#116329',
+  yellow: '#9a6700',
+  blue: '#0969da',
+  magenta: '#8250df',
+  cyan: '#1b7c83',
+  white: '#6e7781',
+  brightBlack: '#57606a',
+  brightRed: '#a40e26',
+  brightGreen: '#1a7f37',
+  brightYellow: '#bf8700',
+  brightBlue: '#218bff',
+  brightMagenta: '#a475f9',
+  brightCyan: '#3192aa',
+  brightWhite: '#8c959f',
+}
+
+function isDarkThemeActive() {
+  return typeof document !== 'undefined' && document.body?.hasAttribute('data-ds-dark-theme')
+}
+
 export function UawTerminalPanel({
   session = null,
   cwd = '',
@@ -46,17 +103,30 @@ export function UawTerminalPanel({
 }) {
   const [subTab, setSubTab] = useState('shell') // 'shell' | 'runs'
   const [shellCwd, setShellCwd] = useState(overrideCwd || cwd)
-  const [cmdInput, setCmdInput] = useState('')
-  const [running, setRunning] = useState(false)
-  const [entries, setEntries] = useState([]) // { id, command, cwd, exitCode, stdout, stderr, durationMs, truncated, timedOut, at }
-  const [history, setHistory] = useState([])
-  const [historyIdx, setHistoryIdx] = useState(-1)
+  const [ptyState, setPtyState] = useState({
+    status: 'idle', // 'idle' | 'connecting' | 'running' | 'exited' | 'error'
+    ptyId: '',
+    isRemote: false,
+    targetLabel: '',
+    exitCode: null,
+    error: '',
+  })
+  const [restartNonce, setRestartNonce] = useState(0)
+  const [forceNewNext, setForceNewNext] = useState(false)
   const [runsFilter, setRunsFilter] = useState('all') // 'all' | 'failed' | 'running'
   const [expandedRunId, setExpandedRunId] = useState('')
   const [copiedId, setCopiedId] = useState('')
 
-  const inputRef = useRef(null)
-  const outputEndRef = useRef(null)
+  const stageRef = useRef(null)
+  const termRef = useRef(null)
+  const fitRef = useRef(null)
+  const ptyIdRef = useRef('')
+  const seqRef = useRef(0)
+  const inputQueueRef = useRef('')
+  const flushingInputRef = useRef(false)
+  const pendingCommandRef = useRef('')
+  const onCommandCompletedRef = useRef(onCommandCompleted)
+  onCommandCompletedRef.current = onCommandCompleted
 
   useEffect(() => {
     const next = overrideCwd || cwd
@@ -74,89 +144,295 @@ export function UawTerminalPanel({
     return reversed
   }, [sessionCommands, runsFilter])
 
-  const runCommand = useCallback(
-    async (rawCmd) => {
-      const cmd = String(rawCmd ?? cmdInput).trim()
-      if (!cmd || running) return
-      const workDir = shellCwd || cwd
-      if (!workDir) return
-
-      setRunning(true)
-      setCmdInput('')
-      setHistory((prev) => [cmd, ...prev.filter((h) => h !== cmd)].slice(0, 40))
-      setHistoryIdx(-1)
-
-      try {
-        const res = await uawRpc('terminal.exec', {
-          command: cmd,
-          cwd: workDir,
-          targetId,
-          timeoutMs: 30_000,
-        })
-        if (res?.nextCwd) setShellCwd(res.nextCwd)
-        setEntries((prev) => [
-          ...prev.slice(-29),
-          {
-            id: `term-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            command: res?.command || cmd,
-            cwd: res?.cwd || workDir,
-            exitCode: typeof res?.exitCode === 'number' ? res.exitCode : 0,
-            stdout: stripAnsi(res?.stdout || ''),
-            stderr: stripAnsi(res?.stderr || ''),
-            durationMs: res?.durationMs ?? null,
-            truncated: Boolean(res?.truncated),
-            timedOut: Boolean(res?.timedOut),
-            at: Date.now(),
-          },
-        ])
-        onCommandCompleted?.(res)
-        requestAnimationFrame(() => {
-          outputEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
-        })
-      } catch (err) {
-        setEntries((prev) => [
-          ...prev.slice(-29),
-          {
-            id: `term-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            command: cmd,
-            cwd: workDir,
-            exitCode: 1,
-            stdout: '',
-            stderr: err?.message || '命令执行失败',
-            durationMs: 0,
-            truncated: false,
-            timedOut: false,
-            at: Date.now(),
-          },
-        ])
-      } finally {
-        setRunning(false)
-        inputRef.current?.focus()
+  const flushInputQueue = useCallback(async () => {
+    if (flushingInputRef.current) return
+    flushingInputRef.current = true
+    try {
+      while (inputQueueRef.current && ptyIdRef.current) {
+        const batch = inputQueueRef.current
+        inputQueueRef.current = ''
+        const activeId = ptyIdRef.current
+        try {
+          await uawRpc('terminal.pty.write', { ptyId: activeId, data: batch })
+        } catch {
+          break
+        }
       }
+    } finally {
+      flushingInputRef.current = false
+    }
+  }, [])
+
+  const enqueuePtyInput = useCallback(
+    (data) => {
+      if (!data || !ptyIdRef.current) return
+      inputQueueRef.current += data
+      void flushInputQueue()
     },
-    [cmdInput, running, shellCwd, cwd, targetId, onCommandCompleted],
+    [flushInputQueue],
   )
 
-  const handleKeyDown = (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault()
-      void runCommand()
-    } else if (e.key === 'ArrowUp') {
-      if (history.length === 0) return
-      e.preventDefault()
-      const nextIdx = Math.min(history.length - 1, historyIdx + 1)
-      setHistoryIdx(nextIdx)
-      setCmdInput(history[nextIdx] || '')
-    } else if (e.key === 'ArrowDown') {
-      if (historyIdx < 0) return
-      e.preventDefault()
-      const nextIdx = historyIdx - 1
-      setHistoryIdx(nextIdx)
-      setCmdInput(nextIdx >= 0 ? history[nextIdx] || '' : '')
+  const sendCommandToPty = useCallback(
+    (rawCmd) => {
+      const cmd = String(rawCmd || '').trim()
+      if (!cmd) return
+      if (ptyIdRef.current && ptyState.status === 'running') {
+        enqueuePtyInput(`${cmd}\r`)
+        termRef.current?.focus()
+        onCommandCompletedRef.current?.({ command: cmd, cwd: shellCwd })
+      } else {
+        pendingCommandRef.current = cmd
+        setSubTab('shell')
+      }
+    },
+    [enqueuePtyInput, ptyState.status, shellCwd],
+  )
+
+  // Mount xterm.js and connect to persistent backend PTY session
+  useEffect(() => {
+    if (subTab !== 'shell' || !shellCwd) return undefined
+    const hostEl = stageRef.current
+    if (!hostEl) return undefined
+
+    let disposed = false
+    let eventSource = null
+    let reconnectTimer = null
+    let resizeTimer = null
+    let lastCols = 0
+    let lastRows = 0
+
+    const term = new Terminal({
+      cursorBlink: true,
+      fontSize: 12,
+      lineHeight: 1.32,
+      fontFamily: "var(--ds-font-family-code, 'SF Mono', Menlo, Monaco, Consolas, monospace)",
+      scrollback: 4000,
+      theme: isDarkThemeActive() ? DARK_XTERM_THEME : LIGHT_XTERM_THEME,
+      allowTransparency: false,
+    })
+    const fitAddon = new FitAddon()
+    term.loadAddon(fitAddon)
+    term.open(hostEl)
+
+    term.attachCustomKeyEventHandler((ev) => {
+      const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)
+      const mod = isMac ? ev.metaKey : ev.ctrlKey && ev.shiftKey
+      if (ev.type === 'keydown' && mod) {
+        const key = String(ev.key || '').toLowerCase()
+        if (key === 'c' && term.hasSelection()) {
+          const sel = term.getSelection()
+          if (sel) navigator.clipboard?.writeText(sel).catch(() => {})
+          return false
+        }
+        if (key === 'v') {
+          return false
+        }
+        if (key === 'k' && isMac) {
+          term.clear()
+          return false
+        }
+      }
+      return true
+    })
+
+    termRef.current = term
+    fitRef.current = fitAddon
+    ptyIdRef.current = ''
+    seqRef.current = 0
+    inputQueueRef.current = ''
+
+    const syncFit = (notifyServer = true) => {
+      if (disposed) return { cols: 96, rows: 28 }
+      try {
+        fitAddon.fit()
+      } catch {}
+      const cols = Math.max(20, term.cols || 96)
+      const rows = Math.max(5, term.rows || 28)
+      if (notifyServer && ptyIdRef.current && (cols !== lastCols || rows !== lastRows)) {
+        lastCols = cols
+        lastRows = rows
+        void uawRpc('terminal.pty.resize', { ptyId: ptyIdRef.current, cols, rows }).catch(() => {})
+      }
+      return { cols, rows }
     }
-  }
+
+    const dataDisposable = term.onData((data) => {
+      if (disposed) return
+      enqueuePtyInput(data)
+    })
+
+    // Sync xterm color palette whenever Siling switches between light & dark mode
+    const themeObserver = new MutationObserver(() => {
+      if (!disposed) {
+        term.options.theme = isDarkThemeActive() ? DARK_XTERM_THEME : LIGHT_XTERM_THEME
+      }
+    })
+    if (document.body) {
+      themeObserver.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] })
+    }
+
+    const resizeObserver = new ResizeObserver(() => {
+      if (disposed) return
+      if (resizeTimer) clearTimeout(resizeTimer)
+      resizeTimer = setTimeout(() => {
+        syncFit(true)
+      }, 60)
+    })
+    resizeObserver.observe(hostEl)
+
+    const connectStream = (ptyId) => {
+      if (disposed) return
+      if (eventSource) {
+        try { eventSource.close() } catch {}
+        eventSource = null
+      }
+      const url = `api/uaw.terminal.stream?ptyId=${encodeURIComponent(ptyId)}&afterSeq=${encodeURIComponent(String(seqRef.current))}`
+      const es = new EventSource(url)
+      eventSource = es
+
+      es.addEventListener('term', (ev) => {
+        if (disposed) return
+        let msg = null
+        try {
+          msg = JSON.parse(ev.data)
+        } catch {
+          return
+        }
+        if (!msg) return
+        if (msg.type === 'data') {
+          if (typeof msg.seq === 'number' && msg.seq > seqRef.current) {
+            seqRef.current = msg.seq
+          }
+          if (msg.data) term.write(msg.data)
+        } else if (msg.type === 'exit') {
+          setPtyState((prev) => ({
+            ...prev,
+            status: 'exited',
+            exitCode: typeof msg.exitCode === 'number' ? msg.exitCode : 0,
+          }))
+          try { es.close() } catch {}
+          eventSource = null
+        } else if (msg.type === 'error') {
+          setPtyState((prev) => ({
+            ...prev,
+            status: 'error',
+            error: msg.error || '终端流异常中断',
+          }))
+        }
+      })
+
+      es.onerror = () => {
+        if (disposed) return
+        try { es.close() } catch {}
+        eventSource = null
+        if (!ptyIdRef.current) return
+        reconnectTimer = setTimeout(() => {
+          if (!disposed && ptyIdRef.current === ptyId) {
+            connectStream(ptyId)
+          }
+        }, 1000)
+      }
+    }
+
+    const shouldForceNew = forceNewNext
+    if (shouldForceNew) setForceNewNext(false)
+
+    setPtyState({
+      status: 'connecting',
+      ptyId: '',
+      isRemote: targetId !== 'local',
+      targetLabel: '',
+      exitCode: null,
+      error: '',
+    })
+
+    const initialSize = syncFit(false)
+    lastCols = initialSize.cols
+    lastRows = initialSize.rows
+
+    const reuseKey = `${targetId || 'local'}:${shellCwd}`
+    uawRpc('terminal.pty.open', {
+      targetId: targetId || 'local',
+      cwd: shellCwd,
+      cols: initialSize.cols,
+      rows: initialSize.rows,
+      reuseKey,
+      forceNew: shouldForceNew,
+    })
+      .then((res) => {
+        if (disposed) return
+        const sess = res?.session
+        if (!sess?.ptyId) throw new Error('未能创建终端会话')
+        ptyIdRef.current = sess.ptyId
+        setPtyState({
+          status: sess.status === 'exited' ? 'exited' : 'running',
+          ptyId: sess.ptyId,
+          isRemote: Boolean(sess.isRemote),
+          targetLabel: sess.targetLabel || '',
+          exitCode: sess.exitCode ?? null,
+          error: '',
+        })
+        connectStream(sess.ptyId)
+        requestAnimationFrame(() => {
+          if (disposed) return
+          syncFit(true)
+          term.focus()
+          if (pendingCommandRef.current) {
+            const cmd = pendingCommandRef.current
+            pendingCommandRef.current = ''
+            setTimeout(() => {
+              if (!disposed && ptyIdRef.current === sess.ptyId) {
+                enqueuePtyInput(`${cmd}\r`)
+              }
+            }, 120)
+          }
+        })
+      })
+      .catch((err) => {
+        if (disposed) return
+        setPtyState({
+          status: 'error',
+          ptyId: '',
+          isRemote: targetId !== 'local',
+          targetLabel: '',
+          exitCode: null,
+          error: err?.message || '无法启动交互式终端',
+        })
+      })
+
+    return () => {
+      disposed = true
+      if (reconnectTimer) clearTimeout(reconnectTimer)
+      if (resizeTimer) clearTimeout(resizeTimer)
+      if (eventSource) {
+        try { eventSource.close() } catch {}
+      }
+      resizeObserver.disconnect()
+      themeObserver.disconnect()
+      dataDisposable.dispose()
+      term.dispose()
+      termRef.current = null
+      fitRef.current = null
+    }
+  }, [subTab, shellCwd, targetId, restartNonce, enqueuePtyInput])
+
+  const handleRestartPty = useCallback(async () => {
+    const oldId = ptyIdRef.current
+    ptyIdRef.current = ''
+    if (oldId) {
+      await uawRpc('terminal.pty.close', { ptyId: oldId }).catch(() => {})
+    }
+    setForceNewNext(true)
+    setRestartNonce((n) => n + 1)
+  }, [])
+
+  const handleClearScreen = useCallback(() => {
+    termRef.current?.clear()
+    termRef.current?.focus()
+  }, [])
 
   const copyOutput = (text, id) => {
+    if (!text) return
     navigator.clipboard
       ?.writeText(text)
       .then(() => {
@@ -166,16 +442,48 @@ export function UawTerminalPanel({
       .catch(() => {})
   }
 
-  const sendToAgent = (entry) => {
-    const combined = [entry.stdout, entry.stderr].filter(Boolean).join('\n').trim()
+  const grabTerminalText = useCallback(async () => {
+    const selected = termRef.current?.getSelection?.() || ''
+    if (selected.trim()) return selected.trim()
+    if (!ptyIdRef.current) return ''
+    try {
+      const snap = await uawRpc('terminal.pty.snapshot', { ptyId: ptyIdRef.current, maxLines: 80 })
+      return String(snap?.text || '').trim()
+    } catch {
+      return ''
+    }
+  }, [])
+
+  const handleCopyPty = useCallback(async () => {
+    const text = await grabTerminalText()
+    if (text) copyOutput(text, 'pty-copy')
+  }, [grabTerminalText])
+
+  const handleSendPtyToAgent = useCallback(async () => {
+    if (!onInsertToComposer) return
+    const text = await grabTerminalText()
     const snippet = formatTerminalQuotePrompt({
-      command: entry.command,
-      cwd: entry.cwd,
-      exitCode: entry.exitCode,
-      output: combined,
+      command: ptyState.isRemote ? `ssh (${ptyState.targetLabel || targetId}) interactive shell` : 'interactive shell',
+      cwd: shellCwd || cwd,
+      exitCode: ptyState.exitCode ?? 0,
+      output: text || '(终端当前无输出)',
     })
-    onInsertToComposer?.(snippet)
-  }
+    onInsertToComposer(snippet)
+  }, [onInsertToComposer, grabTerminalText, ptyState.isRemote, ptyState.targetLabel, ptyState.exitCode, targetId, shellCwd, cwd])
+
+  const ptyRunning = ptyState.status === 'running'
+  const ptyStatusLabel =
+    ptyState.status === 'running'
+      ? ptyState.isRemote
+        ? `SSH TTY · ${ptyState.targetLabel || targetId}`
+        : 'TTY 已连接'
+      : ptyState.status === 'connecting'
+        ? '正在连接 TTY…'
+        : ptyState.status === 'exited'
+          ? `已退出 (${ptyState.exitCode ?? 0})`
+          : ptyState.status === 'error'
+            ? '连接失败'
+            : ''
 
   return (
     <div className="uaw-term-panel" data-uaw-terminal-panel>
@@ -191,7 +499,7 @@ export function UawTerminalPanel({
         >
           <TerminalIcon size={12} />
           <span>工作区终端</span>
-          {entries.length > 0 && <span className="uaw-git-subtab-badge uaw-tabular">{entries.length}</span>}
+          {ptyRunning && <span className="uaw-term-live-dot" title="交互式 TTY 运行中" />}
         </button>
         <button
           type="button"
@@ -213,11 +521,25 @@ export function UawTerminalPanel({
 
       {subTab === 'shell' ? (
         <div className="uaw-term-shell-body">
-          {/* Working Directory Strip */}
+          {/* Working Directory & PTY Status Strip */}
           <div className="uaw-term-cwd-bar">
             <div className="uaw-term-cwd-left" title={shellCwd || cwd}>
               <FolderIcon size={12} />
               <span>{shellCwd ? shortCwd(shellCwd) : '未绑定工作区目录'}</span>
+              {ptyStatusLabel && (
+                <span
+                  className={
+                    'uaw-term-pty-pill ' +
+                    (ptyState.status === 'running'
+                      ? 'is-ok'
+                      : ptyState.status === 'error' || ptyState.status === 'exited'
+                        ? 'is-err'
+                        : 'is-wait')
+                  }
+                >
+                  {ptyStatusLabel}
+                </span>
+              )}
             </div>
             <div className="uaw-term-cwd-acts">
               {((overrideCwd && overrideCwd !== cwd) || (shellCwd && cwd && shellCwd !== cwd)) && (
@@ -230,24 +552,44 @@ export function UawTerminalPanel({
                     setShellCwd(cwd)
                   }}
                 >
-                  回到根目录
+                  根目录
                 </button>
               )}
-              {entries.length > 0 && (
-                <button
-                  type="button"
-                  className="uaw-ghost-icon is-sm"
-                  title="清空终端输出"
-                  aria-label="清空终端输出"
-                  onClick={() => setEntries([])}
-                >
-                  <TrashIcon size={12} />
-                </button>
+              {shellCwd && (
+                <>
+                  <button
+                    type="button"
+                    className="uaw-ghost-icon is-sm"
+                    title="复制选中文本或最近终端输出"
+                    aria-label="复制终端输出"
+                    onClick={() => void handleCopyPty()}
+                  >
+                    {copiedId === 'pty-copy' ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+                  </button>
+                  <button
+                    type="button"
+                    className="uaw-ghost-icon is-sm"
+                    title="清屏 (⌘K)"
+                    aria-label="清空终端屏幕"
+                    onClick={handleClearScreen}
+                  >
+                    <TrashIcon size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="uaw-ghost-icon is-sm"
+                    title="重启交互式终端会话"
+                    aria-label="重启交互式终端"
+                    onClick={() => void handleRestartPty()}
+                  >
+                    <RotateCcwIcon size={12} />
+                  </button>
+                </>
               )}
             </div>
           </div>
 
-          {/* Quick Command Presets */}
+          {/* Quick Command Presets + Send to Agent */}
           {shellCwd && (
             <div className="uaw-term-presets" aria-label="快捷命令">
               {QUICK_PRESETS.map((p) => (
@@ -255,140 +597,73 @@ export function UawTerminalPanel({
                   key={p.cmd}
                   type="button"
                   className="uaw-term-preset-chip"
-                  disabled={running}
-                  title={`执行: ${p.cmd}`}
-                  onClick={() => void runCommand(p.cmd)}
+                  disabled={!ptyRunning}
+                  title={`在终端中执行: ${p.cmd}`}
+                  onClick={() => sendCommandToPty(p.cmd)}
                 >
                   {p.label}
                 </button>
               ))}
+              {onInsertToComposer && (
+                <button
+                  type="button"
+                  className="uaw-tiny-btn is-accent uaw-term-preset-send"
+                  disabled={!ptyIdRef.current}
+                  title="将选中文本或最近终端输出发给 Agent (@terminal)"
+                  onClick={() => void handleSendPtyToAgent()}
+                >
+                  <MessageSquareIcon size={11} />
+                  <span>发给 Agent</span>
+                </button>
+              )}
             </div>
           )}
 
-          {/* Transcript Scroll Area */}
-          <div className="uaw-term-transcript">
-            {!shellCwd ? (
+          {/* Real Interactive xterm.js PTY Canvas */}
+          {!shellCwd ? (
+            <div className="uaw-term-transcript">
               <div className="uaw-git-empty-card">
                 <TerminalIcon size={18} />
                 <strong>未绑定工作目录</strong>
-                <p>选择本地或远程工作目录后，可直接在此执行 Shell 命令并将结果一键发给 Agent 排查。</p>
+                <p>选择本地或远程工作目录后，将自动打开完整交互式 TTY 终端，支持 TUI 工具、彩色输出与一键发给 Agent。</p>
               </div>
-            ) : entries.length === 0 ? (
-              <div className="uaw-term-welcome">
-                <TerminalIcon size={18} />
-                <strong>交互工作区终端</strong>
-                <p>在当前工作区（或任意 Worktree）直接运行测试、Git 检查与诊断命令，支持 ↑/↓ 历史与一键「发给 Agent」。</p>
-              </div>
-            ) : (
-              entries.map((entry) => {
-                const ok = entry.exitCode === 0 && !entry.timedOut
-                const combinedOut = [entry.stdout, entry.stderr].filter(Boolean).join('\n').trim()
-                return (
-                  <article
-                    key={entry.id}
-                    className={'uaw-term-card' + (ok ? '' : ' is-failed')}
-                    data-uaw-term-entry
+            </div>
+          ) : (
+            <div className="uaw-term-pty-wrap">
+              <div
+                ref={stageRef}
+                className="uaw-term-pty-stage"
+                data-uaw-term-pty
+                onClick={() => termRef.current?.focus()}
+              />
+              {ptyState.status === 'exited' && (
+                <div className="uaw-term-pty-banner">
+                  <span>终端进程已退出（exit {ptyState.exitCode ?? 0}）</span>
+                  <button
+                    type="button"
+                    className="uaw-tiny-btn is-accent"
+                    onClick={() => void handleRestartPty()}
                   >
-                    <header className="uaw-term-card-head">
-                      <span className={'uaw-term-exit-dot ' + (ok ? 'is-ok' : 'is-err')} />
-                      <code className="uaw-term-cmd-text" title={entry.command}>
-                        $ {entry.command}
-                      </code>
-                      <span className={'uaw-term-code-pill uaw-tabular ' + (ok ? 'is-ok' : 'is-err')}>
-                        {entry.timedOut ? 'TIMEOUT' : `exit ${entry.exitCode}`}
-                      </span>
-                      {entry.durationMs != null && (
-                        <span className="uaw-term-dur uaw-tabular">{formatDuration(entry.durationMs)}</span>
-                      )}
-                    </header>
-
-                    {combinedOut ? (
-                      <pre className="uaw-term-out">
-                        {entry.stdout}
-                        {entry.stderr && (
-                          <span className="uaw-term-stderr">
-                            {entry.stdout && !entry.stdout.endsWith('\n') ? '\n' : ''}
-                            {entry.stderr}
-                          </span>
-                        )}
-                      </pre>
-                    ) : (
-                      <div className="uaw-term-empty-out">(无输出)</div>
-                    )}
-
-                    {entry.truncated && (
-                      <div className="uaw-git-diff-trunc">输出超过 128 KB，已截断显示。</div>
-                    )}
-
-                    <footer className="uaw-term-card-foot">
-                      <button
-                        type="button"
-                        className="uaw-tiny-btn"
-                        title="复制命令输出"
-                        onClick={() => copyOutput(combinedOut || entry.command, entry.id)}
-                      >
-                        {copiedId === entry.id ? <CheckIcon size={11} /> : <CopyIcon size={11} />}
-                        <span>{copiedId === entry.id ? '已复制' : '复制'}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="uaw-tiny-btn"
-                        disabled={running}
-                        title="重新执行此命令"
-                        onClick={() => void runCommand(entry.command)}
-                      >
-                        <RotateCcwIcon size={11} />
-                        <span>重跑</span>
-                      </button>
-                      {onInsertToComposer && (
-                        <button
-                          type="button"
-                          className="uaw-tiny-btn is-accent"
-                          title="将此终端输出引用到对话输入框 (@terminal)"
-                          onClick={() => sendToAgent(entry)}
-                        >
-                          <MessageSquareIcon size={11} />
-                          <span>发给 Agent</span>
-                        </button>
-                      )}
-                    </footer>
-                  </article>
-                )
-              })
-            )}
-            <div ref={outputEndRef} />
-          </div>
-
-          {/* Sticky Bottom Command Input */}
-          <form
-            className="uaw-term-input-bar"
-            onSubmit={(e) => {
-              e.preventDefault()
-              void runCommand()
-            }}
-          >
-            <span className="uaw-term-prompt-sig">$</span>
-            <input
-              ref={inputRef}
-              type="text"
-              className="uaw-term-input"
-              data-uaw-term-input
-              placeholder={shellCwd ? '输入 Shell 命令后按 Enter 执行…' : '需先选择工作区目录'}
-              aria-label="在工作区终端中执行命令"
-              value={cmdInput}
-              disabled={!shellCwd || running}
-              onChange={(e) => setCmdInput(e.target.value)}
-              onKeyDown={handleKeyDown}
-            />
-            <button
-              type="submit"
-              className="uaw-term-run-btn"
-              disabled={!shellCwd || running || !cmdInput.trim()}
-              title="执行命令"
-            >
-              {running ? <span className="uaw-spin-xs" /> : <PlayIcon size={12} />}
-            </button>
-          </form>
+                    <RotateCcwIcon size={11} />
+                    <span>重新启动</span>
+                  </button>
+                </div>
+              )}
+              {ptyState.status === 'error' && (
+                <div className="uaw-term-pty-banner is-error">
+                  <span>{ptyState.error || '无法连接交互式 TTY 终端'}</span>
+                  <button
+                    type="button"
+                    className="uaw-tiny-btn is-accent"
+                    onClick={() => void handleRestartPty()}
+                  >
+                    <RotateCcwIcon size={11} />
+                    <span>重试</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       ) : (
         /* SUB-VIEW 2: SESSION COMMAND RUNS */
@@ -491,10 +766,10 @@ export function UawTerminalPanel({
                             <button
                               type="button"
                               className="uaw-tiny-btn"
-                              title="在工作区终端中重新执行"
+                              title="在工作区交互终端中重新执行"
                               onClick={() => {
                                 setSubTab('shell')
-                                void runCommand(run.command)
+                                sendCommandToPty(run.command)
                               }}
                             >
                               <RotateCcwIcon size={11} />
