@@ -1,6 +1,6 @@
 # AGENTS.md
 
-This repository (**Siling**) is a local research library and personal assistant. Work from the repository root; use existing interfaces and keep corpus, code and generated data in `papers/`, `code/` and `data/`.
+This repository (**Siling**) is a local research library and personal assistant. Work from the repository root; keep software code in `apps/`, `services/`, `vendor/`, `assets/`, and `scripts/`, and keep personal corpus, notes, and generated runtime data under `Data/` (gitignored; configurable via `SILING_HOME`, with automatic fallback to legacy root paths prior to physical cutover).
 
 ## Evidence and trust
 
@@ -25,10 +25,10 @@ Read only the relevant authority, following its references as needed:
 - Research note CRUD: `skills/research-notes/SKILL.md`. All newly generated Markdown notes follow `docs/NOTE_METADATA_SPEC.md`.
 - Source conversion and meeting notes: `skills/source-to-markdown/SKILL.md`.
 - Personal management: `skills/personal-manager/SKILL.md`.
-- Reading queue: `papers/待读/待读清单.md`; follow its grouping rules and mark an existing row complete rather than removing it.
+- Reading queue: `Data/papers/待读/待读清单.md` (legacy: `papers/待读/待读清单.md`); follow its grouping rules and mark an existing row complete rather than removing it.
 
 ## Development only
 
-Before editing, inspect `git status --short --branch` and relevant `git diff`. For cross-module changes read `README.md`, `docs/ARCHITECTURE.md`, `docs/INTERFACES.md`, `docs/DIRECTORY_STRUCTURE.md` and the relevant workspace specification. Prefer existing boundaries; update code, tests and interface docs together. Frontends must not access SQLite directly; preserve page/section/chunk provenance. Do not edit the upstream submodule `code/deepseek-harness/`.
+Before editing, inspect `git status --short --branch` and relevant `git diff`. For cross-module changes read `README.md`, `docs/ARCHITECTURE.md`, `docs/INTERFACES.md`, `docs/DIRECTORY_STRUCTURE.md` and the relevant workspace specification. Prefer existing boundaries; update code, tests and interface docs together. Frontends must not access SQLite directly; preserve page/section/chunk provenance. Do not edit the upstream submodule `vendor/deepseek-harness/`.
 
-From the root, set `PYTHONPATH=code`; discover commands with `python3 -m backend.cli --help`. Test changes with focused tests and the relevant full suite (backend: `python3 -m unittest discover -s code/tests -p 'test_*.py'`); for workspace changes follow `docs/AGENT_BASE_WORKSPACE_SPEC.md`. Review final diff/status.
+From the root, set `PYTHONPATH=services/library-api`; discover commands with `python3 -m backend.cli --help`. Test changes with focused tests and the relevant full suite (backend: `python3 -m unittest discover -s services/library-api/tests -p 'test_*.py'`; workspace: `cd apps/workspace && npm run build && npm test`; desktop: `cd apps/desktop-macos && bash test_core.sh`); for workspace changes follow `docs/AGENT_BASE_WORKSPACE_SPEC.md`. Review final diff/status.

@@ -1,7 +1,7 @@
 # 外置盘归档
 
-`code/scripts/offload_storage.py` 负责辅助材料的分层存储，不调用论文保留期清理。
-白名单仅有 `data/tmp/` 和 `data/output/codex/` 的直接子目录。`papers/`、
+`scripts/offload_storage.py` 负责辅助材料的分层存储，不调用论文保留期清理。
+白名单仅有 `SILING_HOME`（默认 `Data/`）下 `data/tmp/` 和 `data/output/codex/` 的直接子目录。`papers/`、
 `data/processed/`、数据库、研究笔记和偏好仍留在本机，论文保护状态不变。
 
 目录中最近一次修改（包含所有子文件和子目录）满足以下任一条件时归档：
@@ -32,8 +32,8 @@
 从仓库根目录手动运行，无需配置模型或启动 Web 服务：
 
 ```bash
-python3 code/scripts/offload_storage.py           # 只预览
-python3 code/scripts/offload_storage.py --apply   # 执行
+python3 scripts/offload_storage.py           # 只预览
+python3 scripts/offload_storage.py --apply   # 执行
 ```
 
 执行流程是复制到外置盘临时目录、逐文件 SHA-256 校验并刷盘、重新校验本机内容、

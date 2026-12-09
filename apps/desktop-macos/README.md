@@ -29,19 +29,19 @@
 ## 进程生命周期与 Web 一站式控制
 
 - **Web 端一站式控制**：在任意工作区（`Agent 工作台` / `Library` / `个人管家` / `邮件`）点击顶部导航栏最右侧的 **⚙ 设置**，即可在 **「外观与偏好」** 快捷开关桌面悬浮栏，或在 **「桌面悬浮助手」** 页一站式完成启动/退出、悬浮栏热显隐、随工作台自动拉起、全局快捷键、`⌥X` 唤出方式、独立浮窗置顶、权限设置跳转以及一键重新构建重启（经本地认证回环接口 `/api/siling.clipper` ↔ `RecorderBridgeServer` `/assistant/*` 与 `~/.siling.json` 双向同步）。
-- **默认跟随 DeepSeek Harness 生命周期**：由 `code/dsh-workspace/launch.py` 自动在后台拉起并绑定对应的 `dsh` PID 与端口（若在 Web 设置中关闭了「随工作台启动自动拉起桌面悬浮助手」，`launch.py` 会自动跳过）；**关闭 DeepSeek Harness 后自动退出**（若正在会议录音中则保护不中断，停录后再跟随退出）。
+- **默认跟随 DeepSeek Harness 生命周期**：由 `apps/workspace/launch.py` 自动在后台拉起并绑定对应的 `dsh` PID 与端口（若在 Web 设置中关闭了「随工作台启动自动拉起桌面悬浮助手」，`launch.py` 会自动跳过）；**关闭 DeepSeek Harness 后自动退出**（若正在会议录音中则保护不中断，停录后再跟随退出）。
 - 传 `python3 launch.py --no-clipper` 可临时跳过拉起。
 - 菜单栏同样可随时勾选「显示桌面悬浮栏」或「跟随 DeepSeek Harness 退出」，与 Web 设置实时互通。
 
 ## 构建与测试
 
 ```bash
-cd code/mac-clipper
+cd apps/desktop-macos
 ./test_core.sh
 ./build_app.sh
 ```
 
-`./build_app.sh` 会自动将应用安装到 **`/Applications/Siling.app`**（若 `/Applications` 不可写则回退至 `~/Applications/Siling.app`），并在 `Info.plist` 写入解析好的 `SilingPythonExecutable` 与 `SilingSourceFingerprint` 源码指纹。`launch.py` 与工作台设置会自动比对源码指纹：当 `code/mac-clipper` 源码有更新且未处于会议录音中时可一键重新构建替换。
+`./build_app.sh` 会自动将应用安装到 **`/Applications/Siling.app`**（若 `/Applications` 不可写则回退至 `~/Applications/Siling.app`），并在 `Info.plist` 写入解析好的 `SilingPythonExecutable` 与 `SilingSourceFingerprint` 源码指纹。`launch.py` 与工作台设置会自动比对源码指纹：当 `apps/desktop-macos` 源码有更新且未处于会议录音中时可一键重新构建替换。
 
 ## 权限说明
 

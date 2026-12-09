@@ -2,7 +2,7 @@
 
 ## Codex-first daily operation
 
-Chat-first note maintenance is implemented separately in `code/backend/notes/`.
+Chat-first note maintenance is implemented separately in `services/library-api/backend/notes/`.
 `NotesService` receives the existing `SQLiteStore` connection and owns only
 `research_notes`, `research_note_revisions`, and `research_note_requests`.
 The public `backend.cli notes` entry point and `skills/research-notes/` support

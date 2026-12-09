@@ -14,7 +14,7 @@ description: "本地文献检索、原文定位、入库准备、证据核验、
 
 ## 库操作
 
-从仓库根目录设 `PYTHONPATH=code`，用 `python3 -m backend.cli --help` 或公开 Web API（默认 `http://127.0.0.1:8787`）；契约见 [INTERFACES.md](../../docs/INTERFACES.md)。
+从仓库根目录设 `PYTHONPATH=services/library-api`（数据根默认自动识别 `Data/` 或 `SILING_HOME`），用 `python3 -m backend.cli --help` 或公开 Web API（默认 `http://127.0.0.1:8787`）；契约见 [INTERFACES.md](../../docs/INTERFACES.md)。
 
 - **检索和证据**：`search`（keyword / semantic / hybrid）、`ingest`、`process`；按稳定 paper_id 查询，阅读实际 Markdown/chunk，必要时核对 PDF 原页。无页界标 `non-page-aware`。可用 `analyze` 或 `/api/papers/<paper_id>/context`（full / section / keyword）及 `/glossary`；划词/批注 `is_source=false`。
 - **反馈**：`feedback`、`recommend`、`profile`；按真实行为或明确意图记录 `viewed`、`opened`、`liked`、`saved`、`disliked`、`skipped`、`not_relevant`。`starred`、`unliked`、`unsaved`、`unstarred` 走 `/api/papers/<paper_id>/events`，不把 starred 映射为 saved。

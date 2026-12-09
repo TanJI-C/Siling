@@ -25,4 +25,4 @@
 - `siling-brand-logo-sheet.png`：完整品牌 Logo 设计规范总图（`2000 × 1540`）
 - `siling-logo-1024-dark.png` / `siling-logo-1024-light.png`：`1024 × 1024` 满幅高清位图
 - `siling-macos-icon-1024.png`：`1024 × 1024` macOS Squircle 透明底图标成品图
-- `AppIcon.icns`：多分辨率 macOS 应用图标备份（由 `code/mac-clipper/Sources/IconGenerator/generate_icon.swift` 矢量生成）
+- `AppIcon.icns`：多分辨率 macOS 应用图标备份（由 `apps/desktop-macos/Sources/IconGenerator/generate_icon.swift` 矢量生成）

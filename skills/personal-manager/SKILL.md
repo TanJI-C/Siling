@@ -25,15 +25,15 @@ description: "处理随手记、日程、待办、承诺、等待、周期生活
 CLI 从仓库根目录调用：
 
 ```bash
-node code/dsh-workspace/workspace/personal-cli.mjs calendar --from 2026-12-07 --to 2026-12-14
-node code/dsh-workspace/workspace/personal-cli.mjs schedule "论文讨论组会" --date 2026-12-08 --time 14:00 --end-time 15:30 --location "502会议室"
-node code/dsh-workspace/workspace/personal-cli.mjs capture "下周三前发实验数据"
-node code/dsh-workspace/workspace/personal-cli.mjs today
-node code/dsh-workspace/workspace/personal-cli.mjs list --kind commitment
-node code/dsh-workspace/workspace/personal-cli.mjs subs
-node code/dsh-workspace/workspace/personal-cli.mjs drift
-node code/dsh-workspace/workspace/personal-cli.mjs checkin --energy high --note "完成实验脚本"
-node code/dsh-workspace/workspace/personal-cli.mjs proposals
+node apps/workspace/workspace/personal/personal-cli.mjs calendar --from 2026-12-07 --to 2026-12-14
+node apps/workspace/workspace/personal/personal-cli.mjs schedule "论文讨论组会" --date 2026-12-08 --time 14:00 --end-time 15:30 --location "502会议室"
+node apps/workspace/workspace/personal/personal-cli.mjs capture "下周三前发实验数据"
+node apps/workspace/workspace/personal/personal-cli.mjs today
+node apps/workspace/workspace/personal/personal-cli.mjs list --kind commitment
+node apps/workspace/workspace/personal/personal-cli.mjs subs
+node apps/workspace/workspace/personal/personal-cli.mjs drift
+node apps/workspace/workspace/personal/personal-cli.mjs checkin --energy high --note "完成实验脚本"
+node apps/workspace/workspace/personal/personal-cli.mjs proposals
 ```
 
 支持 `--json`。数据与 UI 契约见 [PERSONAL_MANAGER_DESIGN.md](../../docs/PERSONAL_MANAGER_DESIGN.md)（仅开发时读取）。

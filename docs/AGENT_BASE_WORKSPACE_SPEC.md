@@ -32,8 +32,8 @@ retrieval_questions:
 # Agent Base & Workspace Chat Plugin Architecture Specification
 
 > **Status**: Authoritative Single Source of Truth (SSOT) for the Agent-Base Refactor  
-> **Scope**: `code/dsh-workspace/` (`agent-hub/`, `agent-plugins/`, `agent-chat-window/`, `workspace/`, `mail-hub/`)  
-> **Non-Goal**: Patching `code/deepseek-harness/` submodule (zero-intrusion Cordis plugin architecture remains mandatory; see ADR-001 in [UNIFIED_AGENT_WORKSPACE_DESIGN.md](UNIFIED_AGENT_WORKSPACE_DESIGN.md)).
+> **Scope**: `apps/workspace/` (`agent-hub/`, `agent-plugins/`, `agent-chat-window/`, `workspace/{shell,agents,library,notes,capture,personal,mail}/`, `mail-hub/`)  
+> **Non-Goal**: Patching `vendor/deepseek-harness/` submodule (zero-intrusion Cordis plugin architecture remains mandatory; see ADR-001 in [UNIFIED_AGENT_WORKSPACE_DESIGN.md](UNIFIED_AGENT_WORKSPACE_DESIGN.md)).
 
 ---
 
@@ -91,7 +91,7 @@ flowchart TB
 ## 2. Unified Agent Runtime Base (`agent-hub` + `agent-plugins/dsh`)
 
 ### 2.1 DSH as a First-Class `AgentHub` Runtime Plugin
-- **Location**: `code/dsh-workspace/agent-plugins/dsh/index.mjs`
+- **Location**: `apps/workspace/agent-plugins/dsh/index.mjs`
 - **Cordis Plugin**: `name = 'unified-agent-dsh'`, `inject = ['agentHub', 'sessions', 'agents', 'sessionController', 'sessionQuery', 'sessionProjections', 'workspaceRegistry', 'llm', 'agentDefaultModel', 'permissionPresets', 'commands']`
 - **Provider ID**: `'dsh'` (`badge: 'DSH'`, `name: 'DSH 内置'`, `protocol: 'dsh-host/cordis-inprocess'`)
 - **Capabilities**:
@@ -153,12 +153,12 @@ export interface WorkspaceOrigin {
 
 ---
 
-## 4. Reusable Agent Chat Window Plugin (`code/dsh-workspace/agent-chat-window/`)
+## 4. Reusable Agent Chat Window Plugin (`apps/workspace/agent-chat-window/`)
 
 ### 4.1 Strict Separation of Responsibilities
 Extra workspaces (`Library`, `个人管家`, `邮件`, and future workspaces) **MUST NOT** implement their own floating windows, resize handles, snap-to-dock logic, composer cards, model/permission pickers, or DSH `conversation.content` embeds.
 
-Instead, every extra workspace registers with **`AgentChatWindowPlugin`** under `code/dsh-workspace/agent-chat-window/`:
+Instead, every extra workspace registers with **`AgentChatWindowPlugin`** under `apps/workspace/agent-chat-window/`:
 
 | File | Responsibility |
 | :--- | :--- |
@@ -254,8 +254,8 @@ When a user operates the Agent Chat Window inside `Library` (any of its 10 modul
 ## 7. Safety & Verification Invariants
 
 1. **Human Confirmation Gates Preserved**: Proposals (`personal_manager.propose`, `siling_clip.propose`, `siling_meeting.propose`, `siling_journal.propose`, `siling_mail.create_draft` / `propose_triage`) NEVER auto-commit or auto-send without human UI confirmation, regardless of runtime (`dsh`, `codex`, `antigravity`).
-2. **Zero Submodule Edits**: `code/deepseek-harness/` remains completely unmodified.
-3. **No Cross-Workspace Window Duplication**: Mail, Personal Manager, and Library all mount `<AgentChatWindow>` from `code/dsh-workspace/agent-chat-window/`; `MailNativeChat` is retired.
+2. **Zero Submodule Edits**: `vendor/deepseek-harness/` remains completely unmodified.
+3. **No Cross-Workspace Window Duplication**: Mail, Personal Manager, and Library all mount `<AgentChatWindow>` from `apps/workspace/agent-chat-window/`; `MailNativeChat` is retired.
 4. **Verification Suite**:
    - Unit tests for `DshProvider`, `workspaceOrigin` inference & persistence, `WorkspaceAdapter` bridge, `AgentChatWindow` contract & state helpers, plus full existing `npm test` suite.
    - Real build (`npm run build`) and Playwright / browser E2E verification on an isolated port (`3088`) confirming:
