@@ -5,7 +5,9 @@ __pycache__/
 .venv/
 node_modules/
 
-# The paper corpus and generated artifacts stay local.
+# Personal corpus, notes, and local runtime data live under /Data/ (SILING_HOME).
+/Data/
+# Legacy in-place corpus/data paths (retained during migration window).
 papers/
 /具身学习日志/
 /普通笔记/
@@ -18,22 +20,11 @@ papers/
 *.jpeg
 *.gif
 *.webp
-!code/mac-clipper/Resources/**/*.webp
-!code/mac-clipper/Resources/**/*.png
-# Keep local research material out of Git while allowing the directory markers below.
-/data/*
-!/data/runtime/
-!/data/processed/
-!/data/user/
-!/data/catalog/
-data/runtime/*
-!data/runtime/.gitkeep
-data/processed/*
-!data/processed/.gitkeep
-data/user/*
-!data/user/.gitkeep
-data/catalog/*
-!data/catalog/.gitkeep
+!apps/desktop-macos/Resources/**/*.webp
+!apps/desktop-macos/Resources/**/*.png
+!assets/brand/**/*.png
+# Legacy in-place data directory (replaced by /Data/ after physical cutover).
+/data/
 
 .DS_Store
 
@@ -51,5 +42,7 @@ data/catalog/*
 *.sqlite3-*
 *.db-*
 /{{pkgetc}}/
+apps/desktop-macos/.build/
+apps/desktop-macos/build/
 code/mac-clipper/.build/
 code/mac-clipper/build/

@@ -1,7 +1,7 @@
 # 外置盘归档
 
-`code/scripts/offload_storage.py` 负责辅助材料的分层存储，不调用论文保留期清理。
-白名单仅有 `data/tmp/` 和 `data/output/codex/` 的直接子目录。`papers/`、
+`scripts/offload_storage.py` 负责辅助材料的分层存储，不调用论文保留期清理。
+白名单仅有 `SILING_HOME`（默认 `Data/`）下 `data/tmp/` 和 `data/output/codex/` 的直接子目录。`papers/`、
 `data/processed/`、数据库、研究笔记和偏好仍留在本机，论文保护状态不变。
 
 目录中最近一次修改（包含所有子文件和子目录）满足以下任一条件时归档：
@@ -14,26 +14,26 @@
 符号链接指向外置盘同名目录，已有文件链接继续有效；往已归档目录写入的文件
 直接落到外置盘，新日期目录仍在本机创建，直到满足归档条件。
 
-## 当前机器配置
+## 配置示例
 
 配置保存在不纳入 Git 的 `data/runtime/storage-offload.json`：
 
 ```json
 {
-  "mount": "/Volumes/PSSD",
-  "volume_uuid": "84FEB0B4-8762-3A12-A654-04DD76C8DC93",
-  "destination": "/Volumes/PSSD/Documents/Document/Work/Reasech/Library"
+  "mount": "/Volumes/ExternalSSD",
+  "volume_uuid": "00000000-0000-0000-0000-000000000000",
+  "destination": "/Volumes/ExternalSSD/SilingArchive"
 }
 ```
 
-保留用户指定路径中的 `Reasech` 拼写。脚本检查真实挂载点与卷 UUID；未挂载、
-挂载了同名的其他盘、目标不可用时返回 `skipped`，不会自动创建 `/Volumes/PSSD`。
+脚本检查真实挂载点与卷 UUID；未挂载、挂载了同名的其他盘、目标不可用时返回 `skipped`，
+不会自动创建挂载点目录。
 
 从仓库根目录手动运行，无需配置模型或启动 Web 服务：
 
 ```bash
-python3 code/scripts/offload_storage.py           # 只预览
-python3 code/scripts/offload_storage.py --apply   # 执行
+python3 scripts/offload_storage.py           # 只预览
+python3 scripts/offload_storage.py --apply   # 执行
 ```
 
 执行流程是复制到外置盘临时目录、逐文件 SHA-256 校验并刷盘、重新校验本机内容、
@@ -49,7 +49,7 @@ ExFAT 上 macOS 自动生成的 AppleDouble 元数据旁车（`._` 前缀且有�
 
 ## 定时执行与日常使用
 
-Codex 自动化「Library 外置盘归档」每日北京时间 04:30 在本聊天执行同一脚本。
+可配合定时任务（例如每日执行一次）运行同一脚本。
 只执行既定白名单和阈值，不扩展到论文、正文或笔记。无候选或外置盘未挂载时
 保持安静，实际迁移或发生需要处理的错误时报告。
 执行本地任务需要电脑开机且 Codex 应用运行；计划时间以应用实际调度为准。

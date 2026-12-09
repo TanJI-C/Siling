@@ -6,7 +6,7 @@ evolving research assistant.
 ## DeepSeek Harness
 
 The DeepSeek Harness source is pinned as a Git submodule under
-`code/deepseek-harness/`. To check out the pinned version after cloning Siling,
+`vendor/deepseek-harness/`. To check out the pinned version after cloning Siling,
 run this command from the repository root:
 
 ```bash
@@ -15,16 +15,18 @@ git submodule update --init --recursive
 
 ## Current status
 
-- `papers/` contains the existing PDFs and hand-curated topic directories.
-- `code/` contains the backend, frontend, maintenance scripts, and tests.
-- `data/catalog/` contains generated inventories of local materials.
-- `data/processed/` contains downloaded and parsed document artifacts.
-- `data/runtime/` stores the local SQLite state database and is intentionally ignored by Git.
-- `data/output/` and `data/tmp/` contain other generated or temporary artifacts.
-- `docs/` describes the directory and backend contracts.
-- `skills/` contains the repository-local Codex skill package.
+- `apps/desktop-macos/` contains the native macOS desktop app (`Siling.app`, `SilingCore` / `SilingApp`).
+- `apps/workspace/` contains the Unified Agent Workspace, Library, Personal Manager, Mail UI, and Cordis hubs (`agent-hub/`, `agent-plugins/`, `agent-chat-window/`, `mail-hub/`, `paper-index/`, `workspace/{shell,agents,library,notes,capture,personal,mail}/`).
+- `apps/browser-extension/` contains the Chrome MV3 ChatGPT companion extension.
+- `services/library-api/` contains the Python backend (`backend/`) and test suite (`tests/`).
+- `vendor/deepseek-harness/` contains the pinned upstream DeepSeek Harness Git submodule.
+- `assets/brand/` contains shared Siling Gestalt brand logos and icon assets.
+- `scripts/` contains maintenance, inventory, offload, launch, and migration scripts.
+- `docs/` describes the directory, architecture, and backend/workspace contracts.
+- `skills/` contains the repository-local agent skill packages.
+- `Data/` (gitignored, resolved via `SILING_HOME`, defaulting to `<repo>/Data` with automatic fallback to legacy root layout prior to migration) stores personal `papers/`, `具身学习日志/`, `普通笔记/`, and `data/{catalog,processed,runtime,user,output,tmp}/`.
 
-辅助材料的外置盘归档使用 `python3 code/scripts/offload_storage.py` 预览、
+辅助材料的外置盘归档使用 `python3 scripts/offload_storage.py` 预览、
 加 `--apply` 执行；仅迁移满足时间和大小条件的临时材料及 Codex 历史输出，
 原路径保留符号链接。配置、恢复和定时运行见 [外置盘归档](docs/STORAGE_OFFLOAD.md)。
 
@@ -33,7 +35,7 @@ git submodule update --init --recursive
 日常使用以 **Codex 为主**：Codex 定时调用后台准备论文，直接阅读本地原文并生成日报，
 在 Codex 里查看、追问和记录偏好。无需启动前端。完整操作见
 [Codex 每日阅读流程](docs/CODEX_WORKFLOW.md)。后台准备使用
-`PYTHONPATH=code python3 -m backend.cli worker --once --prepare-only`；下面的 Web 和
+`PYTHONPATH=services/library-api python3 -m backend.cli worker --once --prepare-only`；下面的 Web 和
 后端模型分析命令保留为旧入口。
 
 研究笔记也以 **Codex 聊天为输入入口**：使用 `$research-notes`，或直接说“把刚才的讨论
@@ -42,11 +44,11 @@ git submodule update --init --recursive
 操作说明与技能源文件位于 [skills/research-notes/SKILL.md](skills/research-notes/SKILL.md)
 与 [operations.md](skills/research-notes/references/operations.md)。后端入口为 `python3 -m backend.cli notes --help`。
 
-Run commands from the repository root. The backend now lives under `code/`, so
-set its import path once in the shell:
+Run commands from the repository root. The Python backend lives under
+`services/library-api/`, so set its import path once in the shell:
 
 ```bash
-export PYTHONPATH=code
+export PYTHONPATH=services/library-api
 ```
 
 Initialize the local state database:
@@ -68,7 +70,7 @@ python3 -m backend.cli ingest \
 Seed the backend with the existing local PDF corpus:
 
 ```bash
-python3 code/scripts/seed_local_corpus.py
+python3 scripts/seed_local_corpus.py
 ```
 
 Record feedback and generate recommendations:
@@ -117,14 +119,14 @@ When `SILING_LLM_MODEL_EFFORT` is set, the OpenAI-compatible client sends it
 as `reasoning_effort`. The client retries without optional provider-specific
 fields when a compatible endpoint rejects JSON mode, effort, or temperature.
 
-`code/scripts/llm_request.py` is standalone and imports only Python's standard
+`scripts/llm_request.py` is standalone and imports only Python's standard
 library, so it can be copied to another project. Test one model request
 without touching the library database:
 
 ```bash
-python3 code/scripts/llm_request.py
-python3 code/scripts/llm_request.py --prompt "请用中文回答：现在的模型连接是否正常？"
-python3 code/scripts/llm_request.py --stream
+python3 scripts/llm_request.py
+python3 scripts/llm_request.py --prompt "请用中文回答：现在的模型连接是否正常？"
+python3 scripts/llm_request.py --stream
 ```
 
 Mem0 and Graphiti are optional mirrors, never the local source of truth. They
@@ -248,8 +250,8 @@ python3 -m backend.cli web --host 127.0.0.1 --port 8787
 或者直接使用启动脚本：
 
 ```bash
-sh code/scripts/start_web.sh
-sh code/scripts/start_web.sh 127.0.0.1 8788
+sh scripts/start_web.sh
+sh scripts/start_web.sh 127.0.0.1 8788
 ```
 
 脚本会自动定位项目根目录；默认端口已在运行时会直接提示，服务本身以前台进程运行。

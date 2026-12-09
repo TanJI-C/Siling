@@ -16,12 +16,21 @@ def main() -> None:
     parser.add_argument("--notes-dir", type=Path)
     options, remaining = parser.parse_known_args()
     checkout = Path(__file__).resolve().parents[3]
-    root = options.library_root or Path(os.environ.get("RESEARCH_LIBRARY_ROOT", str(checkout)))
+    root = options.library_root or Path(
+        os.environ.get("SILING_CODE_ROOT")
+        or os.environ.get("RESEARCH_LIBRARY_ROOT")
+        or str(checkout)
+    )
     root = root.expanduser().resolve()
-    if not (root / "code" / "backend" / "notes" / "cli.py").is_file():
-        parser.error("Research library not found; set RESEARCH_LIBRARY_ROOT or --library-root")
-    sys.path.insert(0, str(root / "code"))
-    sys.argv = [str(root / "code" / "backend" / "cli.py")]
+    backend_parent = None
+    for candidate in (root / "services" / "library-api", root / "code"):
+        if (candidate / "backend" / "notes" / "cli.py").is_file():
+            backend_parent = candidate
+            break
+    if backend_parent is None:
+        parser.error("Siling backend not found; set SILING_CODE_ROOT or --library-root")
+    sys.path.insert(0, str(backend_parent))
+    sys.argv = [str(backend_parent / "backend" / "cli.py")]
     if options.db:
         sys.argv += ["--db", str(options.db.expanduser().resolve())]
     sys.argv += ["notes"]

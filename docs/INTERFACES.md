@@ -1,8 +1,8 @@
 # Cross-module Interfaces
 
 The project keeps SQLite as the local source of truth. Modules communicate through
-small Python contracts in `code/backend/contracts.py` and the HTTP API in
-`code/backend/web.py`; UI code does not read SQLite directly.
+small Python contracts in `services/library-api/backend/contracts.py` and the HTTP API in
+`services/library-api/backend/web.py`; UI code does not read SQLite directly.
 
 ## Contract status
 
@@ -20,7 +20,7 @@ file as authoritative state.
 `python3 -m backend.cli notes --help` exposes note maintenance without HTTP or
 model calls. This is independent of the paper-reader `notes` annotation routes.
 The CLI returns `{ok, data, error}` and exits 2 on operational or validation
-errors. The implementation is `code/backend/notes/` using the existing
+errors. The implementation is `services/library-api/backend/notes/` using the existing
 application-managed SQLiteStore connection; clients must not issue SQL.
 
 - `create --file <JSON|-> [--request-id ID] [--source-key KEY]` saves one note.

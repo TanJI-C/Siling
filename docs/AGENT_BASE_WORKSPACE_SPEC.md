@@ -32,8 +32,8 @@ retrieval_questions:
 # Agent Base & Workspace Chat Plugin Architecture Specification
 
 > **Status**: Authoritative Single Source of Truth (SSOT) for the Agent-Base Refactor  
-> **Scope**: `code/dsh-workspace/` (`agent-hub/`, `agent-plugins/`, `agent-chat-window/`, `workspace/`, `mail-hub/`)  
-> **Non-Goal**: Patching `code/deepseek-harness/` submodule (zero-intrusion Cordis plugin architecture remains mandatory; see ADR-001 in [UNIFIED_AGENT_WORKSPACE_DESIGN.md](UNIFIED_AGENT_WORKSPACE_DESIGN.md)).
+> **Scope**: `apps/workspace/` (`agent-hub/`, `agent-plugins/`, `agent-chat-window/`, `workspace/{shell,agents,library,notes,capture,personal,mail}/`, `mail-hub/`)  
+> **Non-Goal**: Patching `vendor/deepseek-harness/` submodule (zero-intrusion Cordis plugin architecture remains mandatory; see ADR-001 in [UNIFIED_AGENT_WORKSPACE_DESIGN.md](UNIFIED_AGENT_WORKSPACE_DESIGN.md)).
 
 ---
 
@@ -91,7 +91,7 @@ flowchart TB
 ## 2. Unified Agent Runtime Base (`agent-hub` + `agent-plugins/dsh`)
 
 ### 2.1 DSH as a First-Class `AgentHub` Runtime Plugin
-- **Location**: `code/dsh-workspace/agent-plugins/dsh/index.mjs`
+- **Location**: `apps/workspace/agent-plugins/dsh/index.mjs`
 - **Cordis Plugin**: `name = 'unified-agent-dsh'`, `inject = ['agentHub', 'sessions', 'agents', 'sessionController', 'sessionQuery', 'sessionProjections', 'workspaceRegistry', 'llm', 'agentDefaultModel', 'permissionPresets', 'commands']`
 - **Provider ID**: `'dsh'` (`badge: 'DSH'`, `name: 'DSH 内置'`, `protocol: 'dsh-host/cordis-inprocess'`)
 - **Capabilities**:
@@ -135,11 +135,17 @@ export interface WorkspaceOrigin {
 ```
 
 ### 3.2 Automatic Appending & Two-Tier Grouping Rules
-1. **Two-Tier Sidebar Grouping (Workspace First → Directory Second)**: In `Agent 工作台`'s default sidebar mode (`workspace`: **按工作区 · 目录平级**; optional `workspace-tree`: **按工作区 · 目录树**), sessions are first separated into collapsible **App Workspace sections** in canonical order (**`Agent 工作台`** → **`Library`** → **`个人管家`** → **`邮件`** → **`随心聊`**), and then partitioned by **project directory** (flat directories by default, or nested directory tree) within each workspace.
-   - Sessions without an extra `workspaceOrigin` belong to **`Agent 工作台`**, where Git worktrees (`并行工作树`) and explicit project directories (`customWorkspaces`) are attached cleanly without leaking into domain workspaces.
-   - Sessions from `Library`, `个人管家`, `邮件`, and `随心聊` still carry their real `cwd` (e.g., `libraryRoot`, `Library/具身学习日志`, survey/news subdirectories) so directory trees within each workspace stay accurate and collision-free.
+1. **Workspace-First Hierarchy (`Agent 工作台` by Project · Domain Workspaces by Feature)**: In `Agent 工作台`'s default sidebar mode (`workspace`: **按工作区（项目 / 功能）**; optional `workspace-tree`: **按工作区 · 子目录树**), sessions are first separated into collapsible **App Workspace sections** in canonical order (**`Agent 工作台`** → **`Library`** → **`个人管家`** → **`邮件`** → **`随心聊`**), and Level 2 follows each workspace's actual mental model:
+   - **`Agent 工作台`**: Grouped by **project directory** — supporting both **local projects** (`customWorkspaces`) and **remote SSH / WS server projects** (`customRemoteWorkspaces`, rendered with server host badge, remote Codex / Antigravity CLI sync button, and Git worktrees for local repos).
+     - The sidebar exposes a dedicated **Add Remote SSH Server / Project** entry (`+` / server icon) that opens the two-tab `AddWorkspaceDialog` (**`本地项目`** | **`远程 SSH 项目`**). The remote tab reads `~/.ssh/config` host presets (read-only, no keys stored), probes remote `codex` and `agy` CLIs via `targets.test`, syncs remote sessions via `targets.sync`, and interactively browses remote SSH directories via `files.listDirs({ targetId })`.
+     - Multi-target session aggregation (`_buildMergedSessions`) merges local and configured remote targets without wiping one when syncing the other; local-only providers (`dsh`, `chatgpt-web`) are skipped on remote targets, and remote `provider.status` / `provider.quota` SSE events route to per-target `targetRuntimes[targetId][providerId]`.
+   - **Domain Workspaces (`Library`, `个人管家`, `邮件`)**: Grouped by the **feature/module** (`workspaceOrigin.module`, `isFeatureGroup: true`) where the conversation was started rather than by filesystem `cwd`:
+     - `Library`: `随手剪藏` (`clip`), `论文阅读` (`paper`), `论文库` (`catalog`), `具身日志` (`journal`), `普通笔记` (`notes`), `会议语音` (`meeting`), `每日资讯` (`news`), `深度调研` (`survey`), `语义检索` (`search`), `新增待读` (`add`), `整理笔记` (`organize`), `自由对话` (`general`).
+     - `个人管家`: `管家对话` (`personal`), `自由对话` (`personal-general`).
+     - `邮件`: `当前邮件` (`mail-thread`), `全邮箱助手` (`mail-global`).
+   - **`随心聊`**: Single-feature workspace — sessions render directly under `随心聊` without a redundant intermediate folder.
    - Single-tier `directory-tree` (`仅按目录树`), `agent` (`按 Agent`), and `flat` (`平铺列表`) remain available in the sidebar view menu.
-2. **Origin Badge Display**: Any session carrying `workspaceOrigin` displays a compact, color-toned origin badge on the sidebar row and active session header in `Agent 工作台`, and is searchable by its workspace/module label. Inside a matching Level-1 workspace section, redundant workspace prefixes are trimmed to the concise module pill (e.g., `Library · 待读` → `待读`, `邮件 · 线程` → `线程`, `邮件` → omitted) to maximize title readability.
+2. **Origin Badge Display**: Any session carrying `workspaceOrigin` displays a compact, color-toned origin badge on the sidebar row (when not already inside a matching feature group) and active session header in `Agent 工作台`, and is searchable by its workspace/module label. Inside a matching Level-2 feature group, redundant module pills are omitted so titles have maximum horizontal room.
 3. **Zero-Migration Historical Inference**: `agent-hub/contract.mjs` exports `inferWorkspaceOrigin(nativeSessionId)` which deterministically infers `workspaceOrigin` for pre-existing `library-*` DSH sessions so legacy history immediately shows accurate origin badges without requiring a store migration.
 4. **Scoped In-Window Drawer + Jump to Base**:
    - Inside an extra workspace's floating `AgentChatWindow`, the session drawer filters to sessions matching `workspaceOrigin.workspace === workspaceId` (with optional sub-scope toggle for the current entity/module vs. all sessions in that workspace).
@@ -147,12 +153,12 @@ export interface WorkspaceOrigin {
 
 ---
 
-## 4. Reusable Agent Chat Window Plugin (`code/dsh-workspace/agent-chat-window/`)
+## 4. Reusable Agent Chat Window Plugin (`apps/workspace/agent-chat-window/`)
 
 ### 4.1 Strict Separation of Responsibilities
 Extra workspaces (`Library`, `个人管家`, `邮件`, and future workspaces) **MUST NOT** implement their own floating windows, resize handles, snap-to-dock logic, composer cards, model/permission pickers, or DSH `conversation.content` embeds.
 
-Instead, every extra workspace registers with **`AgentChatWindowPlugin`** under `code/dsh-workspace/agent-chat-window/`:
+Instead, every extra workspace registers with **`AgentChatWindowPlugin`** under `apps/workspace/agent-chat-window/`:
 
 | File | Responsibility |
 | :--- | :--- |
@@ -248,8 +254,8 @@ When a user operates the Agent Chat Window inside `Library` (any of its 10 modul
 ## 7. Safety & Verification Invariants
 
 1. **Human Confirmation Gates Preserved**: Proposals (`personal_manager.propose`, `siling_clip.propose`, `siling_meeting.propose`, `siling_journal.propose`, `siling_mail.create_draft` / `propose_triage`) NEVER auto-commit or auto-send without human UI confirmation, regardless of runtime (`dsh`, `codex`, `antigravity`).
-2. **Zero Submodule Edits**: `code/deepseek-harness/` remains completely unmodified.
-3. **No Cross-Workspace Window Duplication**: Mail, Personal Manager, and Library all mount `<AgentChatWindow>` from `code/dsh-workspace/agent-chat-window/`; `MailNativeChat` is retired.
+2. **Zero Submodule Edits**: `vendor/deepseek-harness/` remains completely unmodified.
+3. **No Cross-Workspace Window Duplication**: Mail, Personal Manager, and Library all mount `<AgentChatWindow>` from `apps/workspace/agent-chat-window/`; `MailNativeChat` is retired.
 4. **Verification Suite**:
    - Unit tests for `DshProvider`, `workspaceOrigin` inference & persistence, `WorkspaceAdapter` bridge, `AgentChatWindow` contract & state helpers, plus full existing `npm test` suite.
    - Real build (`npm run build`) and Playwright / browser E2E verification on an isolated port (`3088`) confirming:

@@ -1,0 +1,600 @@
+/**
+ * Cordis Plugin: `unified-agent-hub`
+ *
+ * Provides `ctx.agentHub` for all Agent Runtime plugins (`codex`, `antigravity`,
+ * and any future plugins) and mounts owner-authenticated HTTP + SSE endpoints
+ * on DeepSeek Harness's native connection layer.
+ */
+
+import { mkdir, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { dirname, join } from 'node:path'
+import { CompanionServer } from './companion-server.mjs'
+import { AgentDesktopNotifier } from './desktop-bridge.mjs'
+import { AgentHub } from './hub.mjs'
+
+const _require = createRequire(import.meta.url)
+let _wfsMod = null
+const readUploadedAsset = (...args) => (_wfsMod ??= _require('./workspace-fs.mjs')).readUploadedAsset(...args)
+
+export const name = 'unified-agent-hub'
+export const inject = ['connection']
+
+function detectInitialOriginFromArgv() {
+  const idx = process.argv.indexOf('--port')
+  if (idx >= 0 && process.argv[idx + 1] && /^\d+$/.test(process.argv[idx + 1])) {
+    const hostIdx = process.argv.indexOf('--host')
+    const host = hostIdx >= 0 && process.argv[hostIdx + 1] ? process.argv[hostIdx + 1] : '127.0.0.1'
+    return `http://${host}:${process.argv[idx + 1]}`
+  }
+  return ''
+}
+
+async function writeBridgeDescriptor(hub, origin) {
+  if (!origin || !hub?.bridgeFile) return
+  if (hub.bridgeBaseUrl === origin) return
+  hub.bridgeBaseUrl = origin
+  try {
+    await mkdir(dirname(hub.bridgeFile), { recursive: true })
+    await writeFile(
+      hub.bridgeFile,
+      JSON.stringify({ baseUrl: origin, token: hub.bridgeToken, pid: process.pid, updatedAt: new Date().toISOString() }, null, 2),
+      { encoding: 'utf8', mode: 0o600 },
+    )
+  } catch {}
+}
+
+export async function apply(ctx, config = {}) {
+  const defaultCwd = config.defaultCwd || config.root || process.cwd()
+  const dataDir =
+    config.dataDir ||
+    join(process.env.DSH_HOME || join(defaultCwd, 'data/runtime/uaw'), 'uaw')
+
+  const autoWarmup = Boolean(config.autoWarmup || process.env.UAW_AUTO_WARMUP === '1')
+  const hub = new AgentHub({ defaultCwd, dataDir, autoWarmup })
+  await hub.init()
+  const desktopNotifier = new AgentDesktopNotifier({
+    libraryRoot: defaultCwd,
+    bridgeFile: config.desktopBridgeFile || '',
+    platform: config.enableDesktopBridge === false ? 'disabled' : process.platform,
+  })
+  desktopNotifier.attach(hub)
+  hub._desktopNotifier = desktopNotifier
+  const companion = new CompanionServer({ hub })
+  hub.attachCompanionServer(companion)
+  await companion.start().catch((err) => {
+    hub.recordDiagnostic('companion', 'warn', `CompanionServer failed to start: ${err?.message || err}`)
+  })
+
+  // Keep the dedicated loopback bridge server (`hub._bridgeServer`) authoritative
+  // because DSH's main webserver protects `/api/*` with cookie/session auth while
+  // the dedicated bridge listener validates the per-process Bearer token directly.
+  if (!hub._bridgeServer) {
+    const initialOrigin = detectInitialOriginFromArgv()
+    if (initialOrigin) void writeBridgeDescriptor(hub, initialOrigin)
+  }
+  ctx.provide('agentHub', hub)
+
+  // Only warm heavy agent runtimes eagerly on boot when explicitly requested;
+  // default mode hydrates cached status/sessions from disk instantly (<5ms)
+  // and connects local runtimes on demand so idle DSH instances keep 0 child processes.
+  let warmupTimer = null
+  if (autoWarmup) {
+    warmupTimer = setTimeout(() => {
+      if (!hub.disposed) void hub.warmup('local')
+    }, 60)
+    warmupTimer.unref?.()
+  }
+
+  ctx.effect(() => () => {
+    if (warmupTimer) clearTimeout(warmupTimer)
+    desktopNotifier.dispose()
+    void companion.stop()
+    void hub.dispose()
+  })
+
+  // 1. Real-time Server-Sent Events stream (`/api/uaw.events`)
+  ctx.connection.fetch.register({
+    path: '/api/uaw.events',
+    methods: ['GET'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      const url = new URL(request.url)
+      const sinceParam = url.searchParams.get('since') || request.headers.get('last-event-id') || '0'
+      const sinceSeq = Number(sinceParam) || 0
+      const encoder = new TextEncoder()
+      let unsubscribe = null
+      let heartbeat = null
+
+      const stream = new ReadableStream({
+        start(controller) {
+          const write = (chunk) => {
+            try {
+              controller.enqueue(encoder.encode(chunk))
+            } catch {
+              // Stream already closed
+            }
+          }
+          const sendEvent = (ev) => {
+            write(`id: ${ev.seq}\nevent: uaw\ndata: ${JSON.stringify(ev)}\n\n`)
+          }
+
+          write(`retry: 2000\n: connected seq=${hub.seq}\n\n`)
+          if (sinceSeq > 0) {
+            for (const ev of hub.replaySince(sinceSeq)) sendEvent(ev)
+          }
+
+          unsubscribe = hub.subscribe(sendEvent)
+          heartbeat = setInterval(() => {
+            write(`: ping ${Date.now()}\n\n`)
+          }, 15_000)
+          heartbeat.unref?.()
+
+          request.signal?.addEventListener(
+            'abort',
+            () => {
+              if (heartbeat) clearInterval(heartbeat)
+              unsubscribe?.()
+              try { controller.close() } catch {}
+            },
+            { once: true },
+          )
+        },
+        cancel() {
+          if (heartbeat) clearInterval(heartbeat)
+          unsubscribe?.()
+        },
+      })
+
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
+        },
+      })
+    },
+  })
+
+  // 2. Unified JSON RPC endpoint (`/api/uaw.rpc`)
+  ctx.connection.fetch.register({
+    path: '/api/uaw.rpc',
+    methods: ['POST'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      try {
+        if (!hub._bridgeServer) {
+          const origin = new URL(request.url).origin
+          if (origin && origin !== hub.bridgeBaseUrl) void writeBridgeDescriptor(hub, origin)
+        }
+        const body = await request.json()
+        const op = body?.op
+        const result = await dispatchRpc(hub, op, body)
+        return Response.json(result, { headers: { 'Cache-Control': 'no-store' } })
+      } catch (err) {
+        return Response.json(
+          { error: err?.message || String(err) },
+          { status: 400, headers: { 'Cache-Control': 'no-store' } },
+        )
+      }
+    },
+  })
+
+  // 2b. Loopback Workspace Bridge endpoint (`/api/uaw.workspace-bridge`)
+  // Allows external runtimes (Codex / Antigravity) to invoke registered workspace
+  // adapters via `workspace-bridge-cli.mjs` using the ephemeral per-process bearer token.
+  ctx.connection.fetch.register({
+    path: '/api/uaw.workspace-bridge',
+    methods: ['POST'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      try {
+        const auth = request.headers.get('authorization') || ''
+        if (auth && auth !== `Bearer ${hub.bridgeToken}`) {
+          return Response.json({ error: 'Invalid bridge token' }, { status: 403 })
+        }
+        const body = await request.json()
+        if (body?.op === 'list') {
+          return Response.json({ workspaces: hub.listWorkspaceAdapters() }, { headers: { 'Cache-Control': 'no-store' } })
+        }
+        if (body?.op === 'context') {
+          const context = await hub.resolveWorkspaceContext(body)
+          return Response.json({ context }, { headers: { 'Cache-Control': 'no-store' } })
+        }
+        const result = await hub.executeWorkspaceAction({
+          workspace: body?.workspace,
+          action: body?.action,
+          args: body?.args || {},
+          sessionId: body?.sessionId || '',
+        })
+        return Response.json({ ok: true, result }, { headers: { 'Cache-Control': 'no-store' } })
+      } catch (err) {
+        return Response.json(
+          { error: err?.message || String(err) },
+          { status: 400, headers: { 'Cache-Control': 'no-store' } },
+        )
+      }
+    },
+  })
+
+  // 3. Attachment Upload endpoint (`/api/uaw.upload`)
+  ctx.connection.fetch.register({
+    path: '/api/uaw.upload',
+    methods: ['POST'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      try {
+        const body = await request.json()
+        const uploaded = await hub.saveUpload(body || {})
+        return Response.json(uploaded, { headers: { 'Cache-Control': 'no-store' } })
+      } catch (err) {
+        return Response.json(
+          { error: err?.message || String(err) },
+          { status: 400, headers: { 'Cache-Control': 'no-store' } },
+        )
+      }
+    },
+  })
+
+  // 4. Scoped Asset Reader (`/api/uaw.asset`)
+  ctx.connection.fetch.register({
+    path: '/api/uaw.asset',
+    methods: ['GET'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      try {
+        const url = new URL(request.url)
+        const id = url.searchParams.get('id') || ''
+        const fileName = url.searchParams.get('name') || ''
+        const { buffer, mimeType } = await readUploadedAsset(hub.uploadDir, id, fileName)
+        return new Response(buffer, {
+          status: 200,
+          headers: {
+            'Content-Type': mimeType,
+            'Cache-Control': 'private, max-age=3600',
+          },
+        })
+      } catch (err) {
+        return Response.json({ error: err?.message || 'Not found' }, { status: 404 })
+      }
+    },
+  })
+}
+
+const uiFocusState = { seq: 0, sessionKey: '', at: 0 }
+
+async function dispatchRpc(hub, op, body = {}) {
+  switch (op) {
+    case 'ui.focus': {
+      uiFocusState.seq += 1
+      uiFocusState.sessionKey = String(body.sessionKey || '').trim()
+      uiFocusState.at = Date.now()
+      hub.emitEvent?.('ui.focus', {
+        focusSeq: uiFocusState.seq,
+        sessionKey: uiFocusState.sessionKey,
+        focusAt: uiFocusState.at,
+      })
+      return {
+        ok: true,
+        focusSeq: uiFocusState.seq,
+        sessionKey: uiFocusState.sessionKey,
+        focusAt: uiFocusState.at,
+      }
+    }
+    case 'ui.focusStatus':
+      return {
+        focusSeq: uiFocusState.seq,
+        sessionKey: uiFocusState.sessionKey,
+        focusAt: uiFocusState.at,
+      }
+    case 'pet.status':
+      return hub._desktopNotifier
+        ? hub._desktopNotifier.getSnapshot()
+        : {
+            state: 'idle',
+            runningCount: 0,
+            waitingCount: 0,
+            sessionKey: '',
+            providerId: '',
+            label: '',
+            detail: '',
+            updatedAtMs: Date.now(),
+          }
+    case 'bootstrap':
+      return hub.getBootstrap({ targetId: body.targetId || 'local', refresh: Boolean(body.refresh) })
+    case 'providers.status':
+      return hub.getProviderStatus(body.providerId, body.targetId || 'local')
+    case 'providers.quota':
+      return hub.refreshQuota(body.providerId, body.targetId || 'local')
+    case 'chatgpt.config':
+      return hub.readChatGptConfig(body.sessionKey || '')
+    case 'config.get':
+      return hub.getConfig(body.providerId, body.targetId || 'local', body.sessionKey || null)
+    case 'config.update':
+      return hub.updateConfig(body.providerId, body.patch || {}, body.targetId || 'local', body.sessionKey || null)
+    case 'sessions.list':
+      return hub.listAllSessions({
+        providerId: body.providerId || null,
+        targetId: body.targetId || 'local',
+        workspace: body.workspace || '',
+        query: body.query || '',
+        includeArchived: Boolean(body.includeArchived),
+      })
+    case 'sessions.sync':
+      return hub.syncSessions({
+        providerId: body.providerId || null,
+        targetId: body.targetId || 'local',
+        force: body.force !== false,
+        onlyIfChanged: Boolean(body.onlyIfChanged),
+        includeRemoteTargets: Boolean(body.includeRemoteTargets),
+      })
+    case 'sessions.create':
+      return hub.createSession(body)
+    case 'sessions.load':
+      return hub.loadSession(body.sessionKey, { cwd: body.cwd || '', optional: Boolean(body.optional) })
+    case 'sessions.fork':
+      return hub.forkSession(body.sessionKey, {
+        turnId: body.turnId || null,
+        turnIndex: typeof body.turnIndex === 'number' ? body.turnIndex : null,
+        title: body.title || '',
+      })
+    case 'sessions.rename':
+      return hub.renameSession(body.sessionKey, body.title)
+    case 'sessions.archive':
+      return hub.archiveSession(body.sessionKey, body.archived !== false)
+    case 'sessions.pin':
+      return hub.pinSession(body.sessionKey, body.pinned !== false)
+    case 'sessions.updateMeta':
+      return hub.updateSessionMeta({
+        sessionKey: body.sessionKey,
+        pinned: body.pinned,
+        title: body.title,
+        archived: body.archived,
+        workspaceOrigin: body.workspaceOrigin,
+        tags: body.tags,
+      })
+    case 'sessions.bindWorktree':
+      return hub.bindSessionWorktree({
+        sessionKey: body.sessionKey,
+        worktreePath: body.worktreePath || '',
+        source: body.source || 'manual',
+        dismissPath: body.dismissPath || '',
+      })
+    case 'workspace.context':
+      return { context: await hub.resolveWorkspaceContext(body) }
+    case 'workspace.action':
+      return {
+        ok: true,
+        result: await hub.executeWorkspaceAction({
+          workspace: body.workspace,
+          action: body.action,
+          args: body.args || {},
+          sessionId: body.sessionId || '',
+        }),
+      }
+    case 'workspaces.add':
+      return hub.addWorkspace({ path: body.path, targetId: body.targetId || 'local' })
+    case 'workspaces.remove':
+      return hub.removeWorkspace({
+        path: body.path,
+        targetId: body.targetId || 'local',
+        archiveSessions: Boolean(body.archiveSessions),
+      })
+    case 'workspaces.restore':
+      return hub.restoreWorkspace({
+        path: body.path,
+        targetId: body.targetId || 'local',
+        unarchiveSessions: Boolean(body.unarchiveSessions),
+      })
+    case 'turns.send':
+      return hub.sendPrompt(body.sessionKey, body)
+    case 'turns.editResend':
+      return hub.editAndResendTurn(body.sessionKey, {
+        turnId: body.turnId || null,
+        turnIndex: typeof body.turnIndex === 'number' ? body.turnIndex : null,
+        text: body.text || '',
+        attachments: Array.isArray(body.attachments) ? body.attachments : [],
+        references: Array.isArray(body.references) ? body.references : [],
+        model: body.model,
+        effort: body.effort,
+        mode: body.mode,
+        sandbox: body.sandbox,
+      })
+    case 'turns.interrupt':
+      return hub.interruptSession(body.sessionKey)
+    case 'turns.steer':
+      return hub.steerSession(body.sessionKey, body)
+    case 'approvals.respond':
+      return hub.respondApproval(body.requestId, body.decision)
+    case 'userInput.respond':
+      return hub.respondUserInput(body.requestId, body.answers || {})
+    case 'handoff.create':
+      return hub.migrateSession(body)
+    case 'git.inspect':
+      return hub.inspectGit(body.cwd, body.targetId || 'local', { commitLimit: body.commitLimit })
+    case 'git.fileDiff':
+      return hub.getGitFileDiff({
+        cwd: body.cwd,
+        filePath: body.filePath,
+        staged: Boolean(body.staged),
+        targetId: body.targetId || 'local',
+      })
+    case 'git.commitDetail':
+      return hub.getGitCommitDetail({
+        cwd: body.cwd,
+        hash: body.hash,
+        targetId: body.targetId || 'local',
+      })
+    case 'git.stage':
+      return hub.stageGitFiles({
+        cwd: body.cwd,
+        paths: body.paths,
+        all: Boolean(body.all),
+        targetId: body.targetId || 'local',
+      })
+    case 'git.unstage':
+      return hub.unstageGitFiles({
+        cwd: body.cwd,
+        paths: body.paths,
+        all: Boolean(body.all),
+        targetId: body.targetId || 'local',
+      })
+    case 'git.discard':
+      return hub.discardGitFiles({
+        cwd: body.cwd,
+        paths: body.paths,
+        untracked: Boolean(body.untracked),
+        targetId: body.targetId || 'local',
+      })
+    case 'git.commit':
+      return hub.commitGitStaged({
+        cwd: body.cwd,
+        message: body.message,
+        targetId: body.targetId || 'local',
+      })
+    case 'git.checkout':
+      return hub.checkoutGitBranch({
+        cwd: body.cwd,
+        branch: body.branch,
+        targetId: body.targetId || 'local',
+      })
+    case 'git.worktrees.list':
+      return hub.listWorktrees({ cwd: body.cwd || '', targetId: body.targetId || 'local' })
+    case 'git.worktrees.create':
+      return hub.createWorktree(body)
+    case 'git.worktrees.preflight':
+      return hub.preflightRemoveWorktree({
+        repoPath: body.repoPath || '',
+        worktreePath: body.worktreePath || '',
+      })
+    case 'git.worktrees.remove':
+      return hub.removeWorktree({
+        repoPath: body.repoPath || '',
+        worktreePath: body.worktreePath || '',
+        deleteBranch: Boolean(body.deleteBranch),
+        force: Boolean(body.force),
+        archiveSessions: body.archiveSessions !== false,
+      })
+    case 'git.worktrees.updateMeta':
+      return hub.updateWorktreeMeta(body)
+    case 'sessions.createSubtopic':
+      return hub.createSubtopic(body)
+    case 'items.list':
+      return { items: await hub.listItems(body) }
+    case 'items.create':
+      return hub.createItem(body)
+    case 'items.update':
+      return hub.updateItem(body)
+    case 'items.answer':
+      return hub.answerItem(body)
+    case 'items.delete':
+      return hub.deleteItem(body)
+    case 'bots.list':
+      return { bots: await hub.listBots() }
+    case 'bots.create':
+      return hub.createBot(body)
+    case 'bots.update':
+      return hub.updateBot(body)
+    case 'bots.delete':
+      return hub.deleteBot(body)
+    case 'bots.openHome':
+      return hub.openBotHome(body)
+    case 'bots.chatTree':
+      return hub.getBotChatTree(body)
+    case 'bots.files.list':
+      return hub.readBotFiles(body)
+    case 'bots.files.read':
+      return hub.readBotFile(body)
+    case 'bots.files.write':
+      return hub.writeBotFile(body)
+    case 'bots.memory.forget':
+      return hub.forgetBotMemory(body)
+    case 'bots.memory.tidyPreview':
+      return hub.previewBotMemoryTidy(body)
+    case 'bots.memory.tidyApply':
+      return hub.applyBotMemoryTidy(body)
+    case 'bots.schedules.save':
+      return hub.saveBotSchedule(body)
+    case 'bots.schedules.delete':
+      return hub.deleteBotSchedule(body)
+    case 'bots.schedules.runNow':
+      return hub.runBotScheduleNow(body)
+    case 'automations.list':
+      return hub.listAutomations(body)
+    case 'automations.save':
+      return hub.saveAutomation(body.automation || body)
+    case 'automations.toggle':
+      return hub.toggleAutomation(body)
+    case 'automations.delete':
+      return hub.deleteAutomation(body)
+    case 'automations.runNow':
+      return hub.runAutomationNow(body)
+    case 'files.search':
+      return { items: await hub.searchFiles(body.cwd, body.query || '', body.targetId || 'local') }
+    case 'files.listDirs':
+      return hub.listDirs({ path: body.path || '', targetId: body.targetId || 'local' })
+    case 'files.listEntries':
+      return hub.listEntries({
+        path: body.path || '',
+        showHidden: Boolean(body.showHidden),
+        targetId: body.targetId || 'local',
+      })
+    case 'files.grep':
+      return hub.grepFiles({
+        cwd: body.cwd || '',
+        query: body.query || '',
+        caseSensitive: Boolean(body.caseSensitive),
+        limit: body.limit,
+        targetId: body.targetId || 'local',
+      })
+    case 'files.preview':
+      return hub.previewFile(body)
+    case 'files.reveal':
+      return hub.revealFile({
+        filePath: body.filePath || '',
+        cwd: body.cwd || '',
+        targetId: body.targetId || 'local',
+      })
+    case 'terminal.exec':
+      return hub.execTerminalCommand({
+        command: body.command || '',
+        cwd: body.cwd || '',
+        timeoutMs: body.timeoutMs,
+        targetId: body.targetId || 'local',
+      })
+    case 'targets.list':
+      return { targets: await hub.listTargets() }
+    case 'targets.sshConfigHosts':
+      return { hosts: await hub.listSshConfigHosts() }
+    case 'targets.save':
+      return { target: await hub.saveTarget(body.target) }
+    case 'targets.delete':
+      return hub.removeTarget(body.targetId)
+    case 'targets.test':
+      return hub.testTarget(body.target)
+    case 'targets.sync':
+      return hub.syncTarget({
+        targetId: body.targetId,
+        providerId: body.providerId || null,
+        force: body.force !== false,
+      })
+    case 'preferences.update':
+      return { preferences: await hub.store.updatePreferences(body.patch || {}) }
+    case 'agents.consult':
+      return hub.consultAgent(body)
+    case 'agents.consultLog':
+      return { items: hub.getConsultLog(body.limit) }
+    case 'companion.info':
+      return hub.getCompanionInfo()
+    case 'chatgpt.import':
+      return hub.importChatGptConversation(body)
+    case 'chatgpt.delete':
+      return hub.deleteChatGptConversation(body.sessionKey || body.conversationId || body.id || '')
+    case 'diagnostics.get':
+      return hub.getDiagnostics()
+    default:
+      throw new Error(`未知 UAW RPC 操作: ${String(op)}`)
+  }
+}
