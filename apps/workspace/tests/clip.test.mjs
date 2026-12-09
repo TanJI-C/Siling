@@ -376,24 +376,24 @@ test('registerClip saves and appends to real backend.cli research-notes in isola
 test('parseLocalPathReferences recognizes Antigravity @[path:L72-L86], file://, IDE URIs, and preserves prose', () => {
   const sampleSwift = join(REPO_ROOT, 'apps/desktop-macos/Sources/SilingCore/ClipboardSnapshot.swift')
   const ag = `@[${sampleSwift}:L72-L86]`
-  const refs = parseLocalPathReferences(ag, '/Users/tanji')
+  const refs = parseLocalPathReferences(ag, '/Users/demo')
   assert.equal(refs.length, 1)
   assert.equal(refs[0].path, sampleSwift)
   assert.equal(refs[0].lineStart, 72)
   assert.equal(refs[0].lineEnd, 86)
 
   const multi = parseLocalPathReferences(
-    '[paper.pdf](file:///Users/tanji/My%20Paper.pdf)\nantigravity://file/Users/tanji/demo.py:10-25\n~/notes.md',
-    '/Users/tanji',
+    '[paper.pdf](file:///Users/demo/My%20Paper.pdf)\nantigravity://file/Users/demo/demo.py:10-25\n~/notes.md',
+    '/Users/demo',
   )
   assert.equal(multi.length, 3)
-  assert.equal(multi[0].path, '/Users/tanji/My Paper.pdf')
-  assert.equal(multi[1].path, '/Users/tanji/demo.py')
+  assert.equal(multi[0].path, '/Users/demo/My Paper.pdf')
+  assert.equal(multi[1].path, '/Users/demo/demo.py')
   assert.equal(multi[1].lineStart, 10)
   assert.equal(multi[1].lineEnd, 25)
-  assert.equal(multi[2].path, '/Users/tanji/notes.md')
+  assert.equal(multi[2].path, '/Users/demo/notes.md')
 
-  const prose = parseLocalPathReferences('请看 /Users/tanji/notes.md 里的总结内容。', '/Users/tanji')
+  const prose = parseLocalPathReferences('请看 /Users/demo/notes.md 里的总结内容。', '/Users/demo')
   assert.deepEqual(prose, [])
 })
 

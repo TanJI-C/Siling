@@ -255,7 +255,7 @@ try {
         await rpc('account.save', {
           account: {
             name: '学校邮箱',
-            email: 'tanji@university.edu.cn',
+            email: 'student@university.edu.cn',
             presetId: 'university-imap',
             color: '#2563eb',
             imap: { host: 'mail.university.edu.cn', port: 993, secure: true },
@@ -269,7 +269,7 @@ try {
         await rpc('account.save', {
           account: {
             name: 'QQ 邮箱',
-            email: '1024888@qq.com',
+            email: '123456@qq.com',
             presetId: 'qq',
             color: '#f59e0b',
             password: 'demo-qq-auth-code',
@@ -286,7 +286,7 @@ try {
     {
       eml1: buildEml({
         from: '张教授 <prof.zhang@university.edu.cn>',
-        to: 'tanji@university.edu.cn',
+        to: 'student@university.edu.cn',
         subject: 'ICRA 2027 论文投稿与消融实验安排',
         messageId: '<edu-1@university.edu.cn>',
         date: 'Sat, 05 Dec 2026 14:20:00 +0800',
@@ -295,7 +295,7 @@ try {
       }),
       eml2: buildEml({
         from: '张教授 <prof.zhang@university.edu.cn>',
-        to: 'tanji@university.edu.cn',
+        to: 'student@university.edu.cn',
         subject: 'Re: ICRA 2027 论文投稿与消融实验安排',
         messageId: '<edu-2@university.edu.cn>',
         inReplyTo: '<edu-1@university.edu.cn>',
@@ -313,7 +313,7 @@ try {
       }),
       eml4: buildEml({
         from: '航旅电子发票 <invoice@travel.qq.com>',
-        to: '1024888@qq.com',
+        to: '123456@qq.com',
         subject: '北京-深圳学术会议往返机票电子发票',
         messageId: '<qq-1@travel.qq.com>',
         date: 'Sun, 06 Dec 2026 08:30:00 +0800',
@@ -387,7 +387,7 @@ try {
           mode: 'reply',
           to: ['prof.zhang@university.edu.cn'],
           subject: 'Re: ICRA 2027 论文投稿与消融实验安排',
-          bodyMarkdown: '张老师您好，\n\n收到！我会在周三组会前核对好 Table 2 的推理延迟数据，并在周四前把完整的消融实验发您审阅。\n\n祝好，\nTanji',
+          bodyMarkdown: '张老师您好，\n\n收到！我会在周三组会前核对好 Table 2 的推理延迟数据，并在周四前把完整的消融实验发您审阅。\n\n祝好，\nAlex',
           origin: 'agent',
           aiRationale: '根据张教授两封往来邮件，确认周三组会核对 Table 2 与周四提交消融实验的 DDL。',
           openInUi: true,

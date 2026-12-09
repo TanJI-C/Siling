@@ -848,17 +848,17 @@ runTest("RecorderBridgeServer handles POST /mail/notify with token auth") {
 }
 
 runTest("DockDropParser parses Antigravity @[path:L72-L86] links, file URLs, IDE URIs, and merges line ranges") {
-    let sampleSwiftPath = "/Users/tanji/Projects/Siling/apps/desktop-macos/Sources/SilingCore/ClipboardSnapshot.swift"
+    let sampleSwiftPath = "/Users/demo/Projects/Siling/apps/desktop-macos/Sources/SilingCore/ClipboardSnapshot.swift"
     let existingPaths: Set<String> = [
         sampleSwiftPath,
-        "/Users/tanji/Documents/My Paper.pdf",
-        "/Users/tanji/notes/demo.md",
+        "/Users/demo/Documents/My Paper.pdf",
+        "/Users/demo/notes/demo.md",
     ]
     let exists: (String) -> Bool = { existingPaths.contains($0) }
 
     // 1. Exact Antigravity link format with line range
     let agLink = "@[\(sampleSwiftPath):L72-L86]"
-    let agRes = DockDropParser.parse(fileURLs: [], text: agLink, homeDirectory: "/Users/tanji", fileExists: exists)
+    let agRes = DockDropParser.parse(fileURLs: [], text: agLink, homeDirectory: "/Users/demo", fileExists: exists)
     if case .files(let refs) = agRes {
         check(refs.count == 1, "expected 1 Antigravity file ref")
         check(refs[0].path == sampleSwiftPath, "path mismatch")
@@ -871,7 +871,7 @@ runTest("DockDropParser parses Antigravity @[path:L72-L86] links, file URLs, IDE
 
     // 2. Merges line range from Antigravity text when pasteboard ALSO carries a bare fileURL
     let bareURL = URL(fileURLWithPath: sampleSwiftPath)
-    let merged = DockDropParser.parse(fileURLs: [bareURL], text: agLink, homeDirectory: "/Users/tanji", fileExists: exists)
+    let merged = DockDropParser.parse(fileURLs: [bareURL], text: agLink, homeDirectory: "/Users/demo", fileExists: exists)
     if case .files(let refs) = merged {
         check(refs.count == 1 && refs[0].lineStart == 72 && refs[0].lineEnd == 86, "merged fileURL must retain line range")
     } else {
@@ -879,44 +879,44 @@ runTest("DockDropParser parses Antigravity @[path:L72-L86] links, file URLs, IDE
     }
 
     // 3. Markdown file:// link with percent-encoded space & HTML link chip
-    let mdLink = "[My Paper.pdf](file:///Users/tanji/Documents/My%20Paper.pdf)"
-    let mdRes = DockDropParser.parse(fileURLs: [], text: mdLink, homeDirectory: "/Users/tanji", fileExists: exists)
+    let mdLink = "[My Paper.pdf](file:///Users/demo/Documents/My%20Paper.pdf)"
+    let mdRes = DockDropParser.parse(fileURLs: [], text: mdLink, homeDirectory: "/Users/demo", fileExists: exists)
     if case .files(let refs) = mdRes {
-        check(refs.count == 1 && refs[0].path == "/Users/tanji/Documents/My Paper.pdf", "Markdown file:// decode failed")
+        check(refs.count == 1 && refs[0].path == "/Users/demo/Documents/My Paper.pdf", "Markdown file:// decode failed")
     } else {
         check(false, "expected .files for Markdown link")
     }
 
     let htmlChip = DockDropParser.parse(
         fileURLs: [],
-        html: "<a href=\"file:///Users/tanji/notes/demo.md#L10-L20\">demo.md</a>",
+        html: "<a href=\"file:///Users/demo/notes/demo.md#L10-L20\">demo.md</a>",
         text: "demo.md",
-        homeDirectory: "/Users/tanji",
+        homeDirectory: "/Users/demo",
         fileExists: exists
     )
     if case .files(let refs) = htmlChip {
-        check(refs.count == 1 && refs[0].path == "/Users/tanji/notes/demo.md" && refs[0].lineStart == 10 && refs[0].lineEnd == 20, "HTML link chip failed")
+        check(refs.count == 1 && refs[0].path == "/Users/demo/notes/demo.md" && refs[0].lineStart == 10 && refs[0].lineEnd == 20, "HTML link chip failed")
     } else {
         check(false, "expected .files for HTML link chip")
     }
 
     // 4. IDE URI + tilde path + multiple refs
     let multi = """
-    antigravity://file/Users/tanji/notes/demo.md:5-12
+    antigravity://file/Users/demo/notes/demo.md:5-12
     ~/Documents/My\\ Paper.pdf
     """
-    let multiRes = DockDropParser.parse(fileURLs: [], text: multi, homeDirectory: "/Users/tanji", fileExists: exists)
+    let multiRes = DockDropParser.parse(fileURLs: [], text: multi, homeDirectory: "/Users/demo", fileExists: exists)
     if case .files(let refs) = multiRes {
         check(refs.count == 2, "expected 2 refs, got \(refs.count)")
         check(refs[0].lineStart == 5 && refs[0].lineEnd == 12, "IDE URI line range mismatch")
-        check(refs[1].path == "/Users/tanji/Documents/My Paper.pdf", "tilde + shell unescape mismatch")
+        check(refs[1].path == "/Users/demo/Documents/My Paper.pdf", "tilde + shell unescape mismatch")
     } else {
         check(false, "expected .files for multi-line refs")
     }
 
     // 5. Ordinary prose mentioning a path must remain .text (never discard prose)
-    let prose = "请参考 /Users/tanji/notes/demo.md 里的第二章，对比实验结果后再决定。"
-    let proseRes = DockDropParser.parse(fileURLs: [], text: prose, homeDirectory: "/Users/tanji", fileExists: exists)
+    let prose = "请参考 /Users/demo/notes/demo.md 里的第二章，对比实验结果后再决定。"
+    let proseRes = DockDropParser.parse(fileURLs: [], text: prose, homeDirectory: "/Users/demo", fileExists: exists)
     if case .text(_, let txt, _) = proseRes {
         check(txt == prose, "prose should pass through intact")
     } else {
@@ -924,9 +924,9 @@ runTest("DockDropParser parses Antigravity @[path:L72-L86] links, file URLs, IDE
     }
 
     // 6. Non-existent explicit Antigravity reference surfaces .missingFiles
-    let missing = DockDropParser.parse(fileURLs: [], text: "@[/Users/tanji/does-not-exist.swift:L1-L5]", homeDirectory: "/Users/tanji", fileExists: exists)
+    let missing = DockDropParser.parse(fileURLs: [], text: "@[/Users/demo/does-not-exist.swift:L1-L5]", homeDirectory: "/Users/demo", fileExists: exists)
     if case .missingFiles(let paths) = missing {
-        check(paths == ["/Users/tanji/does-not-exist.swift"], "expected missing file path")
+        check(paths == ["/Users/demo/does-not-exist.swift"], "expected missing file path")
     } else {
         check(false, "expected .missingFiles, got \(missing)")
     }

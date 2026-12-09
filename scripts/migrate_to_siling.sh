@@ -2,23 +2,24 @@
 set -euo pipefail
 
 # Out-of-session Plan B physical migration script:
-#   1. Moves repo:   /Users/tanji/Documents/Document/Work/Research/Library -> .../Siling
+#   1. Moves repo:   /path/to/Library -> /path/to/Siling
 #   2. Moves data:   papers/, 具身学习日志/, 普通笔记/, data/ -> Siling/Data/{papers,具身学习日志,普通笔记,data}
 #      (APFS case-insensitive safe 2-step rename for data/ -> Data/data/)
 #   3. Updates parent symlink ../deepseek-harness -> Siling/vendor/deepseek-harness
 #   4. Repairs Git linked worktrees and updates ~/.siling.json (workspaceCheckout=Siling, libraryRoot=Siling/Data)
 #   5. Optionally moves loose root PDFs/HTML into Data/papers/inbox/ (--tidy-root)
-#   6. Optionally migrates PSSD offload dir & symlinks (--migrate-pssd, reads `destination` key)
-#   7. Optionally updates Git remote origin to TanJI-C/Siling.git (--update-remote)
+#   6. Optionally migrates external drive offload dir & symlinks (--migrate-pssd, reads `destination` key)
+#   7. Optionally updates Git remote origin (--update-remote --new-remote <url>)
 #   8. Rebuilds & reinstalls /Applications/Siling.app from apps/desktop-macos/build_app.sh
 #
 # Default mode is DRY-RUN (prints every planned action without mutating anything).
 # Run from OUTSIDE the repository directory (e.g., `cd ~`) with `--apply`:
-#   cd ~ && bash /Users/tanji/Documents/Document/Work/Research/Library/scripts/migrate_to_siling.sh --stop-running --apply
+#   cd ~ && bash /path/to/Library/scripts/migrate_to_siling.sh --stop-running --apply
 
-OLD_DIR="/Users/tanji/Documents/Document/Work/Research/Library"
-NEW_DIR="/Users/tanji/Documents/Document/Work/Research/Siling"
-NEW_REMOTE="https://github.com/TanJI-C/Siling.git"
+SCRIPT_REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+OLD_DIR="$SCRIPT_REPO_DIR"
+NEW_DIR=""
+NEW_REMOTE=""
 
 APPLY=0
 UPDATE_REMOTE=0
@@ -31,14 +32,15 @@ usage() {
 Usage: migrate_to_siling.sh [options]
 
 Options:
-  --apply          Actually perform the migration (default: dry-run preview)
-  --stop-running   Gracefully stop running Siling.app / DSH / Siling API processes before moving
-  --tidy-root      Move loose root PDFs/HTML into Data/papers/inbox/ and remove stray {{pkgetc}}/
-  --update-remote  Also run `git remote set-url origin https://github.com/TanJI-C/Siling.git`
-  --migrate-pssd   Also rename PSSD offload `.../Library` -> `.../Siling` and relink symlinks (if mounted)
-  --old-dir PATH   Override source repo path (default: /Users/tanji/Documents/Document/Work/Research/Library)
-  --new-dir PATH   Override target repo path (default: /Users/tanji/Documents/Document/Work/Research/Siling)
-  -h, --help       Show this help
+  --apply            Actually perform the migration (default: dry-run preview)
+  --stop-running     Gracefully stop running Siling.app / DSH / Siling API processes before moving
+  --tidy-root        Move loose root PDFs/HTML into Data/papers/inbox/ and remove stray {{pkgetc}}/
+  --update-remote    Also run `git remote set-url origin <url>` (requires --new-remote)
+  --new-remote URL   Target Git remote URL used with --update-remote
+  --migrate-pssd     Also rename external offload `.../Library` -> `.../Siling` and relink symlinks (if mounted)
+  --old-dir PATH     Override source repo path (default: directory containing this script's repo)
+  --new-dir PATH     Override target repo path (default: <parent-of-old-dir>/Siling)
+  -h, --help         Show this help
 EOF
 }
 
@@ -48,6 +50,7 @@ while [[ $# -gt 0 ]]; do
     --stop-running) STOP_RUNNING=1 ;;
     --tidy-root) TIDY_ROOT=1 ;;
     --update-remote) UPDATE_REMOTE=1 ;;
+    --new-remote) NEW_REMOTE="$2"; shift ;;
     --migrate-pssd) MIGRATE_PSSD=1 ;;
     --old-dir) OLD_DIR="$2"; shift ;;
     --new-dir) NEW_DIR="$2"; shift ;;
@@ -56,6 +59,10 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
+
+if [[ -z "$NEW_DIR" ]]; then
+  NEW_DIR="$(dirname "$OLD_DIR")/Siling"
+fi
 
 run() {
   if [[ "$APPLY" == "1" ]]; then
@@ -276,9 +283,13 @@ fi
 
 # 10. Optional Git remote update (run after renaming repo on GitHub)
 if [[ "$UPDATE_REMOTE" == "1" ]]; then
+  if [[ -z "$NEW_REMOTE" ]]; then
+    echo "ERROR: --update-remote requires --new-remote <url>." >&2
+    exit 2
+  fi
   run git -C "$NEW_DIR" remote set-url origin "$NEW_REMOTE"
-else
-  echo "Note: After renaming the GitHub repo to Siling, run:"
+elif [[ -n "$NEW_REMOTE" ]]; then
+  echo "Note: After renaming the GitHub repo, run:"
   echo "  git -C \"$NEW_DIR\" remote set-url origin \"$NEW_REMOTE\""
 fi
 

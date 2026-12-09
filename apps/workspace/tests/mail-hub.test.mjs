@@ -586,8 +586,8 @@ test('ImapSmtpTransport pools a single connection for non-IDLE Coremail servers,
     const account = {
       id: 'acc_coremail',
       name: '学校邮',
-      email: 'student@std.uestc.edu.cn',
-      username: 'student@std.uestc.edu.cn',
+      email: 'student@example.edu.cn',
+      username: 'student@example.edu.cn',
       authType: 'password',
       imap: { host: 'edu.icoremail.net', port: 993, secure: true },
       smtp: { host: 'edu.icoremail.net', port: 465, secure: true },
@@ -905,7 +905,7 @@ test('MailHub keep-alive supervisor auto-recovers transient Unexpected close wit
   try {
     const { account } = await hub.saveAccount({
       name: '学校邮',
-      email: 'student@std.uestc.edu.cn',
+      email: 'student@example.edu.cn',
       presetId: 'university-imap',
       imap: { host: 'edu.icoremail.net', port: 993, secure: true },
       smtp: { host: 'edu.icoremail.net', port: 465, secure: true },

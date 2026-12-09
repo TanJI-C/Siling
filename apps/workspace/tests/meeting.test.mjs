@@ -120,8 +120,8 @@ test('MeetingAudioStorage archives directly to mounted external drive and migrat
   assert.equal((await readFile(updatedEntry2.externalPath, 'utf8')), 'FAKE_M4A_BYTES_PENDING_OFFLOAD')
 
   // Verify diskutil plist UUID parsing helper
-  const samplePlist = `<plist><dict><key>VolumeUUID</key><string>84FEB0B4-8762-3A12-A654-04DD76C8DC93</string></dict></plist>`
-  assert.equal(parseDiskutilPlistUuid(samplePlist), '84FEB0B4-8762-3A12-A654-04DD76C8DC93')
+  const samplePlist = `<plist><dict><key>VolumeUUID</key><string>11111111-2222-3333-4444-555555555555</string></dict></plist>`
+  assert.equal(parseDiskutilPlistUuid(samplePlist), '11111111-2222-3333-4444-555555555555')
 })
 
 test('Silence trimming remaps timestamps accurately, dual-track RMS attributes speakers at 1x cost, and Doubao Flash client validates payload', async (t) => {
