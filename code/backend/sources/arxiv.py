@@ -51,18 +51,6 @@ def _clean_text(value: str | None) -> str:
     return " ".join((value or "").split())
 
 
-def _iso_datetime(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
-
-
 def _submitted_query_time(value: datetime) -> str:
     value = value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
     return value.strftime("%Y%m%d%H%M")

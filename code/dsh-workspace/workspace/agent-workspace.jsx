@@ -173,7 +173,6 @@ export function PrimaryConversation({ children }) {
 }
 
 export function AgentWorkspace({
-  legacy,
   workspaceKind = 'library',
   historyChat,
   onOpenInAgentBase,
@@ -511,10 +510,10 @@ export function AgentWorkspace({
     <Agent.Provider value={contextValue}>
       <div
         ref={hostRef}
-        className={'lw-root' + (legacy ? '' : ' rd-root') + (isPersonal ? ' pmw-root' : '')}
+        className={'lw-root rd-root' + (isPersonal ? ' pmw-root' : '')}
         data-library-workspace
         data-personal-workspace={isPersonal || undefined}
-        data-research-desk={legacy || isPersonal ? undefined : true}
+        data-research-desk={isPersonal ? undefined : true}
         data-agent-docked={layout.docked || undefined}
         data-acw-docked={layout.docked ? 'true' : undefined}
         style={{

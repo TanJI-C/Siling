@@ -4,38 +4,22 @@
  */
 
 let _bootstrapCache = null
-let _bootstrapCachedAt = 0
 let _bootstrapInFlight = null
 
 export function getCachedBootstrap() {
   return _bootstrapCache
 }
 
-export function getCachedBootstrapAge() {
-  return _bootstrapCachedAt ? Date.now() - _bootstrapCachedAt : Infinity
-}
-
 export function setCachedBootstrap(data) {
-  if (data && typeof data === 'object') {
-    _bootstrapCache = data
-    _bootstrapCachedAt = Date.now()
-  }
+  if (data && typeof data === 'object') _bootstrapCache = data
   return _bootstrapCache
 }
 
 export function patchCachedBootstrap(updater) {
   if (!_bootstrapCache || typeof updater !== 'function') return _bootstrapCache
   const next = updater(_bootstrapCache)
-  if (next && typeof next === 'object') {
-    _bootstrapCache = next
-    _bootstrapCachedAt = Date.now()
-  }
+  if (next && typeof next === 'object') _bootstrapCache = next
   return _bootstrapCache
-}
-
-export function invalidateBootstrapCache() {
-  _bootstrapCache = null
-  _bootstrapCachedAt = 0
 }
 
 export function prefetchUawBootstrap({ targetId = 'local', refresh = false } = {}) {
@@ -136,10 +120,6 @@ export async function uawRpc(op, payload = {}, signal = null) {
   return data
 }
 
-export function uawConsultAgent(payload = {}, signal = null) {
-  return uawRpc('agents.consult', payload, signal)
-}
-
 export function uawGetConsultLog(limit = 50, signal = null) {
   return uawRpc('agents.consultLog', { limit }, signal)
 }
@@ -150,10 +130,6 @@ export function uawGetCompanionInfo(signal = null) {
 
 export function uawImportChatGpt(payload = {}, signal = null) {
   return uawRpc('chatgpt.import', payload, signal)
-}
-
-export function uawDeleteChatGpt(id, signal = null) {
-  return uawRpc('chatgpt.delete', { id }, signal)
 }
 
 export async function uawUploadFile(file) {

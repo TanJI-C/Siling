@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 from backend.contracts import SearchHit, SearchQuery
 from backend.evolution.models import FeedbackEvent, PaperRecord
 from backend.evolution.store import SQLiteStore
-from backend.web import DEFAULT_FRONTEND_DIR, DEFAULT_DB_PATH, WebDependencies, create_server, serve
+from backend.web import DEFAULT_DB_PATH, WebDependencies, create_server, serve
 
 
 class FakeDocumentService:
@@ -635,27 +635,15 @@ class WebApiTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
-    def test_static_resources_exist(self) -> None:
-        resources = (
-            ("/", "Siling"),
-            ("/", "立即抓取"),
-            ("/", "常见原因（可多选）"),
-            ("/app.js", "fetch"),
-            ("/inbox.js", "last_deprioritized_reason_codes"),
-            ("/styles.css", "--accent"),
-            ("/search.html", "检索整篇论文"),
-            ("/library.html", "我的文献库"),
-            ("/reader.html", "阅读论文"),
-            ("/memory.html", "偏好与记忆"),
-            ("/common.js", "window.RL"),
-            ("/reader.js", "selectedText"),
-        )
-        for path, marker in resources:
-            request = Request(self.base_url + path)
-            with urlopen(request, timeout=3) as response:
-                content = response.read().decode("utf-8")
-                self.assertEqual(response.status, 200)
-                self.assertIn(marker, content)
+    def test_root_returns_api_info_and_unknown_non_api_returns_404(self) -> None:
+        status, payload = self.request("/")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["data"]["service"], "research-library-api")
+        self.assertEqual(payload["data"]["ui"], "dsh-workspace")
+
+        status, payload = self.request("/legacy-missing.html")
+        self.assertEqual(status, 404)
+        self.assertEqual(payload["error"]["code"], "not_found")
 
     def test_invalid_event_and_missing_paper_are_json_errors(self) -> None:
         status, payload = self.request("/api/papers/p1/events", "POST", {"event_type": "unknown"})
@@ -984,7 +972,7 @@ class WebApiTests(unittest.TestCase):
         self.assertEqual(context["preferences"][0]["scope"], "idea")
 
     def test_stable_serve_entrypoint_has_expected_defaults(self) -> None:
-        self.assertEqual(serve.__defaults__, ("127.0.0.1", 8787, DEFAULT_DB_PATH, DEFAULT_FRONTEND_DIR))
+        self.assertEqual(serve.__defaults__, ("127.0.0.1", 8787, DEFAULT_DB_PATH, None))
 
 
 if __name__ == "__main__":

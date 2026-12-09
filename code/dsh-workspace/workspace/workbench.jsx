@@ -232,7 +232,7 @@ export function SearchField({ label, placeholder, value, onChange, onReveal }) {
     function shortcut(event) {
       if (event.defaultPrevented || event.isComposing || event.key !== '/' || event.altKey || event.metaKey || event.ctrlKey) return
       const target = event.target
-      if (target.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"]), dialog, [role="dialog"], .lw-chat')) return
+      if (target.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"]), dialog, [role="dialog"], .acw-window')) return
       const workspace = input.current?.closest('.lw-root')
       if (!workspace || (target !== document.body && !workspace.contains(target))) return
       event.preventDefault()

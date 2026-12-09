@@ -32,7 +32,6 @@ from backend.contracts import SearchQuery
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DB_PATH = ROOT / "data" / "runtime" / "siling.db"
-DEFAULT_FRONTEND_DIR = ROOT / "code" / "frontend"
 MAX_BODY_BYTES = 2 * 1024 * 1024
 MAX_PAGE_SIZE = 100
 WEB_STATE_VERSION = 1
@@ -59,23 +58,6 @@ SUPPORTED_EVENTS = frozenset(
     | set(FEEDBACK_CANCEL_TARGETS)
 )
 SEARCH_MODES = frozenset({"keyword", "semantic", "hybrid"})
-STATIC_FILES = frozenset(
-    {
-        "index.html",
-        "search.html",
-        "library.html",
-        "reader.html",
-        "memory.html",
-        "app.js",
-        "common.js",
-        "inbox.js",
-        "search.js",
-        "library.js",
-        "reader.js",
-        "memory.js",
-        "styles.css",
-    }
-)
 PAPER_VIEWS = frozenset(
     {"daily", "saved", "starred", "liked", "downloaded", "processed", "unread", "all"}
 )
@@ -436,11 +418,11 @@ class LibraryWebApp:
         self,
         dependencies: WebDependencies,
         *,
-        frontend_dir: str | Path = DEFAULT_FRONTEND_DIR,
+        frontend_dir: str | Path | None = None,
         owns_store: bool = False,
     ) -> None:
         self.dependencies = dependencies
-        self.frontend_dir = Path(frontend_dir).resolve()
+        self.frontend_dir = Path(frontend_dir).resolve() if frontend_dir is not None else None
         self.owns_store = owns_store
         self.request_lock = threading.RLock()
         self._web_repository = _WebJsonRepository(self._resolve_web_state_path())
@@ -498,8 +480,13 @@ class LibraryWebApp:
         query = parse_qs(split.query, keep_blank_values=True)
         if parts and parts[0] == "api":
             return self._handle_api(method, parts[1:], query, headers, body)
+        if method == "GET" and split.path in {"", "/"}:
+            return self._json(
+                200,
+                self._success({"service": "research-library-api", "ui": "dsh-workspace"}),
+            )
         if method == "GET":
-            return self._static(split.path)
+            raise WebError(404, "not_found", "resource not found")
         raise WebError(405, "method_not_allowed", f"{method} is not supported for this path")
 
     def _handle_api(
@@ -4627,22 +4614,6 @@ class LibraryWebApp:
             raise WebError(400, "invalid_json", "request body must be a JSON object")
         return dict(value)
 
-    def _static(self, path: str) -> WebResponse:
-        relative = "index.html" if path in {"", "/"} else path.lstrip("/")
-        if relative not in STATIC_FILES:
-            raise WebError(404, "not_found", "static resource not found")
-        target = (self.frontend_dir / relative).resolve()
-        if self.frontend_dir not in target.parents and target != self.frontend_dir:
-            raise WebError(404, "not_found", "static resource not found")
-        try:
-            content = target.read_bytes()
-        except FileNotFoundError as exc:
-            raise WebError(404, "not_found", "frontend resource is missing") from exc
-        content_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
-        if content_type.startswith("text/") or target.suffix in {".js", ".css"}:
-            content_type += "; charset=utf-8"
-        return WebResponse(200, content, content_type, {"Cache-Control": "no-cache"})
-
     @staticmethod
     def _success(data: Any) -> dict[str, Any]:
         return {"ok": True, "data": _jsonable(data), "error": None}
@@ -4819,7 +4790,7 @@ def create_server(
     *,
     db_path: str | Path | None = None,
     dependencies: WebDependencies | None = None,
-    frontend_dir: str | Path = DEFAULT_FRONTEND_DIR,
+    frontend_dir: str | Path | None = None,
 ) -> LibraryHTTPServer:
     """Create a server suitable for embedding or ``python -m backend.web``."""
     owns_store = False
@@ -4851,19 +4822,14 @@ def serve(
     host: str = "127.0.0.1",
     port: int = 8787,
     db_path: str | Path | None = DEFAULT_DB_PATH,
-    root: str | Path | None = DEFAULT_FRONTEND_DIR,
+    root: str | Path | None = None,
 ) -> None:
-    """Start the local API and static frontend until interrupted.
-
-    ``root`` is the directory containing ``index.html``, ``app.js`` and
-    ``styles.css``.  The function intentionally owns the server lifecycle so
-    a future CLI can call this stable entry point directly.
-    """
+    """Start the local API server until interrupted."""
     server = create_server(
         host,
         port,
         db_path=db_path,
-        frontend_dir=root or DEFAULT_FRONTEND_DIR,
+        frontend_dir=root,
     )
     try:
         server.serve_forever()
