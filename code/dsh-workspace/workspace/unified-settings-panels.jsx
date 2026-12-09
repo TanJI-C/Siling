@@ -321,6 +321,8 @@ export function DesktopAssistantPanel({
   onAction,
   onBuild,
 }) {
+  const [refreshingPets, setRefreshingPets] = useState(false)
+
   if (loading && !status) {
     return <div className="uaw-settings-empty">正在检测 macOS 桌面悬浮助手状态…</div>
   }
@@ -558,11 +560,18 @@ export function DesktopAssistantPanel({
             <button
               type="button"
               className="uaw-mini-btn"
-              disabled={busy}
-              onClick={() => onAction?.('refreshPets')}
+              disabled={busy || refreshingPets}
+              onClick={async () => {
+                setRefreshingPets(true)
+                try {
+                  await onAction?.('refreshPets')
+                } finally {
+                  setRefreshingPets(false)
+                }
+              }}
             >
-              <RefreshIcon size={12} />
-              <span>刷新宠物</span>
+              <RefreshIcon size={12} className={refreshingPets ? 'uaw-spin-svg' : ''} />
+              <span>{refreshingPets ? '刷新中' : '刷新宠物'}</span>
             </button>
             <button
               type="button"

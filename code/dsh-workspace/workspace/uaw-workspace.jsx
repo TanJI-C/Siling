@@ -44,10 +44,12 @@ import { HandoffModal, TargetsModal } from './uaw-modals.jsx'
 import { CreateWorktreeModal, DeleteWorktreeModal } from './uaw-worktree-modals.jsx'
 import { CreateSubtopicModal } from './uaw-subtopic-modal.jsx'
 import { BotAvatar, BotStudioView, CreateBotModal } from './uaw-bot-studio.jsx'
+import { UawAutomationView } from './uaw-automation-view.jsx'
 import { DshMenuSelect } from './uaw-menu-select.jsx'
 import { DETAIL_MODES } from './uaw-timeline-groups.mjs'
 import {
   ArrowLeftIcon,
+  CalendarClockIcon,
   CheckIcon,
   ChevronDownIcon,
   CloseIcon,
@@ -102,6 +104,41 @@ function baseFolderName(p = '') {
   return parts[parts.length - 1] || p || '无工作区'
 }
 
+const PROVIDER_DISPLAY_RANK = { codex: 0, antigravity: 1, dsh: 2, 'chatgpt-web': 90 }
+function sortProvidersForDisplay(list = []) {
+  return [...(list || [])].sort((a, b) => {
+    const ra = Object.prototype.hasOwnProperty.call(PROVIDER_DISPLAY_RANK, a?.id)
+      ? PROVIDER_DISPLAY_RANK[a.id]
+      : 50
+    const rb = Object.prototype.hasOwnProperty.call(PROVIDER_DISPLAY_RANK, b?.id)
+      ? PROVIDER_DISPLAY_RANK[b.id]
+      : 50
+    if (ra !== rb) return ra - rb
+    return String(a?.name || a?.id || '').localeCompare(String(b?.name || b?.id || ''))
+  })
+}
+
+function providerSupportsTargetObj(provider, target) {
+  if (!provider) return false
+  if (!target || target.id === 'local' || target.kind === 'local') return true
+  if (target.kind === 'ssh') return Boolean(provider.capabilities?.remoteSsh)
+  if (target.kind === 'ws') return Boolean(provider.capabilities?.remoteWs)
+  return false
+}
+
+function pickBestRemoteProvider(providers = [], target = null, targetRuntimes = {}) {
+  const supported = (providers || []).filter((p) => providerSupportsTargetObj(p, target))
+  if (!supported.length) return ''
+  const rtMap = (target?.id && targetRuntimes?.[target.id]) || {}
+  const ready = supported.find((p) => rtMap[p.id]?.status?.state === 'ready')
+  if (ready) return ready.id
+  return (
+    supported.find((p) => p.id === 'codex')?.id ||
+    supported.find((p) => p.id === 'antigravity')?.id ||
+    supported[0].id
+  )
+}
+
 export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, onOrdinary, onLibrary, onMail, onPersonal }) {
   const initialBootRef = useRef(undefined)
   if (initialBootRef.current === undefined) {
@@ -116,19 +153,28 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
 
   const [providers, setProviders] = useState(() => initialBoot?.providers || [])
   const [targets, setTargets] = useState(() => initialBoot?.targets || [])
+  const [targetRuntimes, setTargetRuntimes] = useState(() => initialBoot?.targetRuntimes || {})
   const [sessions, setSessions] = useState(() => initialBoot?.sessions || [])
   const [recentCwds, setRecentCwds] = useState(() => initialBoot?.recentCwds || [])
   const [customWorkspaces, setCustomWorkspaces] = useState(() => initialBoot?.customWorkspaces || [])
   const [hiddenWorkspaces, setHiddenWorkspaces] = useState(() => initialBoot?.hiddenWorkspaces || [])
+  const [customRemoteWorkspaces, setCustomRemoteWorkspaces] = useState(
+    () => initialBoot?.customRemoteWorkspaces || [],
+  )
+  const [hiddenRemoteWorkspaces, setHiddenRemoteWorkspaces] = useState(
+    () => initialBoot?.hiddenRemoteWorkspaces || [],
+  )
   const [defaultCwd, setDefaultCwd] = useState(() => initialBoot?.defaultCwd || '')
   const [homeDir, setHomeDir] = useState(() => initialBoot?.homeDir || '')
   const [pendingRequests, setPendingRequests] = useState(() => initialBoot?.pendingRequests || [])
   const [worktreeMeta, setWorktreeMeta] = useState(() => initialBoot?.worktreeMeta || {})
   const [bots, setBots] = useState(() => initialBoot?.bots || [])
+  const [automations, setAutomations] = useState(() => initialBoot?.automations || [])
   const [botTemplates, setBotTemplates] = useState(() => initialBoot?.botTemplates || [])
   const [botAccents, setBotAccents] = useState(() => initialBoot?.botAccents || [])
   const [items, setItems] = useState(() => initialBoot?.items || [])
   const [activeBotStudioId, setActiveBotStudioId] = useState('')
+  const [automationsOpen, setAutomationsOpen] = useState(false)
   const [companionInfo, setCompanionInfo] = useState(() => initialBoot?.companion || null)
   const [consultLog, setConsultLog] = useState(() => initialBoot?.consultLog || [])
 
@@ -218,6 +264,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   activeSessionRef.current = activeSession
   const streamRef = useRef(null)
 
+  const orderedProviders = useMemo(() => sortProvidersForDisplay(providers), [providers])
   const providerMap = useMemo(() => new Map(providers.map((p) => [p.id, p])), [providers])
   const targetMap = useMemo(() => new Map(targets.map((t) => [t.id, t])), [targets])
   const runnableProviders = useMemo(
@@ -335,15 +382,25 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     if (!data) return
     if (Array.isArray(data.providers)) setProviders(data.providers)
     if (Array.isArray(data.targets)) setTargets(data.targets)
+    if (data.targetRuntimes && typeof data.targetRuntimes === 'object') {
+      setTargetRuntimes(data.targetRuntimes)
+    }
     if (Array.isArray(data.sessions)) setSessions(data.sessions)
     if (Array.isArray(data.recentCwds)) setRecentCwds(data.recentCwds)
     if (Array.isArray(data.customWorkspaces)) setCustomWorkspaces(data.customWorkspaces)
     if (Array.isArray(data.hiddenWorkspaces)) setHiddenWorkspaces(data.hiddenWorkspaces)
+    if (Array.isArray(data.customRemoteWorkspaces)) {
+      setCustomRemoteWorkspaces(data.customRemoteWorkspaces)
+    }
+    if (Array.isArray(data.hiddenRemoteWorkspaces)) {
+      setHiddenRemoteWorkspaces(data.hiddenRemoteWorkspaces)
+    }
     if (data.defaultCwd) setDefaultCwd(data.defaultCwd)
     if (data.homeDir) setHomeDir(data.homeDir)
     if (Array.isArray(data.pendingRequests)) setPendingRequests(data.pendingRequests)
     if (data.worktreeMeta && typeof data.worktreeMeta === 'object') setWorktreeMeta(data.worktreeMeta)
     if (Array.isArray(data.bots)) setBots(data.bots)
+    if (Array.isArray(data.automations)) setAutomations(data.automations)
     if (Array.isArray(data.botTemplates)) setBotTemplates(data.botTemplates)
     if (Array.isArray(data.botAccents)) setBotAccents(data.botAccents)
     if (Array.isArray(data.items)) setItems(data.items)
@@ -381,6 +438,23 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               ? { ...bootData, sessions: synced.sessions }
               : bootData
           applyBootstrapData(merged)
+          const remoteTargets = (merged?.targets || []).filter((t) => t.id !== 'local')
+          if (remoteTargets.length > 0) {
+            void Promise.allSettled(
+              remoteTargets.map((t) =>
+                uawRpc('targets.sync', { targetId: t.id, force: true })
+                  .then((res) => {
+                    if (res?.runtimes && typeof res.runtimes === 'object') {
+                      setTargetRuntimes((prev) => ({ ...prev, [t.id]: res.runtimes }))
+                    }
+                    if (Array.isArray(res?.sessions)) {
+                      setSessions(res.sessions)
+                    }
+                  })
+                  .catch(() => {}),
+              ),
+            )
+          }
           return merged
         }
         const data = await prefetchUawBootstrap()
@@ -427,6 +501,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
 
   const openSession = useCallback(async (sessionKey) => {
     setActiveBotStudioId('')
+    setAutomationsOpen(false)
     if (!sessionKey) {
       setActiveSessionKey('')
       setActiveSession(null)
@@ -465,37 +540,78 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
           if (!alive || !ev) return
           const { type, payload } = ev
           if (type === 'provider.status') {
-            setProviders((prev) =>
-              prev.map((p) => (p.id === payload.providerId ? { ...p, status: payload.status } : p)),
-            )
-            patchCachedBootstrap((prev) => ({
-              ...prev,
-              providers: (prev.providers || []).map((p) =>
-                p.id === payload.providerId ? { ...p, status: payload.status } : p,
-              ),
-            }))
-            if (payload.providerId === 'chatgpt-web' && payload.status) {
-              const st = payload.status
-              const bridgePatch = {
-                ...(typeof st.bridgeConnected === 'boolean' ? { bridgeConnected: st.bridgeConnected } : {}),
-                ...(typeof st.openTabCount === 'number' ? { openTabCount: st.openTabCount } : {}),
-                ...(typeof st.extensionVersion === 'string' && st.extensionVersion
-                  ? { extensionVersion: st.extensionVersion }
-                  : {}),
-                ...(typeof st.syncedCount === 'number' ? { chatgptSyncedCount: st.syncedCount } : {}),
+            const evTargetId = payload.targetId || 'local'
+            if (evTargetId === 'local') {
+              setProviders((prev) =>
+                prev.map((p) => (p.id === payload.providerId ? { ...p, status: payload.status } : p)),
+              )
+              patchCachedBootstrap((prev) => ({
+                ...prev,
+                providers: (prev.providers || []).map((p) =>
+                  p.id === payload.providerId ? { ...p, status: payload.status } : p,
+                ),
+              }))
+              if (payload.providerId === 'chatgpt-web' && payload.status) {
+                const st = payload.status
+                const bridgePatch = {
+                  ...(typeof st.bridgeConnected === 'boolean' ? { bridgeConnected: st.bridgeConnected } : {}),
+                  ...(typeof st.openTabCount === 'number' ? { openTabCount: st.openTabCount } : {}),
+                  ...(typeof st.extensionVersion === 'string' && st.extensionVersion
+                    ? { extensionVersion: st.extensionVersion }
+                    : {}),
+                  ...(typeof st.syncedCount === 'number' ? { chatgptSyncedCount: st.syncedCount } : {}),
+                }
+                if (Object.keys(bridgePatch).length > 0) {
+                  setCompanionInfo((prev) => ({ ...(prev || {}), ...bridgePatch }))
+                  patchCachedBootstrap((prev) => ({
+                    ...prev,
+                    companion: { ...(prev.companion || {}), ...bridgePatch },
+                  }))
+                }
               }
-              if (Object.keys(bridgePatch).length > 0) {
-                setCompanionInfo((prev) => ({ ...(prev || {}), ...bridgePatch }))
-                patchCachedBootstrap((prev) => ({
-                  ...prev,
-                  companion: { ...(prev.companion || {}), ...bridgePatch },
-                }))
-              }
+            } else {
+              setTargetRuntimes((prev) => ({
+                ...prev,
+                [evTargetId]: {
+                  ...(prev[evTargetId] || {}),
+                  [payload.providerId]: {
+                    ...(prev[evTargetId]?.[payload.providerId] || {}),
+                    status: payload.status,
+                  },
+                },
+              }))
+              patchCachedBootstrap((prev) => ({
+                ...prev,
+                targetRuntimes: {
+                  ...(prev.targetRuntimes || {}),
+                  [evTargetId]: {
+                    ...(prev.targetRuntimes?.[evTargetId] || {}),
+                    [payload.providerId]: {
+                      ...(prev.targetRuntimes?.[evTargetId]?.[payload.providerId] || {}),
+                      status: payload.status,
+                    },
+                  },
+                },
+              }))
             }
           } else if (type === 'provider.quota') {
-            setProviders((prev) =>
-              prev.map((p) => (p.id === payload.providerId ? { ...p, quota: payload.quota } : p)),
-            )
+            const evTargetId = payload.targetId || 'local'
+            if (evTargetId === 'local') {
+              setProviders((prev) =>
+                prev.map((p) => (p.id === payload.providerId ? { ...p, quota: payload.quota } : p)),
+              )
+            } else {
+              setTargetRuntimes((prev) => ({
+                ...prev,
+                [evTargetId]: {
+                  ...(prev[evTargetId] || {}),
+                  [payload.providerId]: {
+                    ...(prev[evTargetId]?.[payload.providerId] || {}),
+                    quota: payload.quota,
+                  },
+                },
+              }))
+            }
           } else if (type === 'targets.updated') {
             const nextTargets = payload.targets || []
             setTargets(nextTargets)
@@ -511,6 +627,11 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               setBots(payload.bots)
               patchCachedBootstrap((prev) => ({ ...prev, bots: payload.bots }))
             }
+          } else if (type === 'automations.updated') {
+            if (Array.isArray(payload.automations)) {
+              setAutomations(payload.automations)
+              patchCachedBootstrap((prev) => ({ ...prev, automations: payload.automations }))
+            }
           } else if (type === 'items.updated') {
             if (Array.isArray(payload.items)) {
               setItems(payload.items)
@@ -519,6 +640,12 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
           } else if (type === 'workspaces.updated') {
             if (Array.isArray(payload.customWorkspaces)) setCustomWorkspaces(payload.customWorkspaces)
             if (Array.isArray(payload.hiddenWorkspaces)) setHiddenWorkspaces(payload.hiddenWorkspaces)
+            if (Array.isArray(payload.customRemoteWorkspaces)) {
+              setCustomRemoteWorkspaces(payload.customRemoteWorkspaces)
+            }
+            if (Array.isArray(payload.hiddenRemoteWorkspaces)) {
+              setHiddenRemoteWorkspaces(payload.hiddenRemoteWorkspaces)
+            }
             if (Array.isArray(payload.recentCwds)) setRecentCwds(payload.recentCwds)
             patchCachedBootstrap((prev) => ({
               ...prev,
@@ -528,6 +655,12 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               hiddenWorkspaces: Array.isArray(payload.hiddenWorkspaces)
                 ? payload.hiddenWorkspaces
                 : prev.hiddenWorkspaces,
+              customRemoteWorkspaces: Array.isArray(payload.customRemoteWorkspaces)
+                ? payload.customRemoteWorkspaces
+                : prev.customRemoteWorkspaces,
+              hiddenRemoteWorkspaces: Array.isArray(payload.hiddenRemoteWorkspaces)
+                ? payload.hiddenRemoteWorkspaces
+                : prev.hiddenRemoteWorkspaces,
               recentCwds: Array.isArray(payload.recentCwds) ? payload.recentCwds : prev.recentCwds,
             }))
           } else if (type === 'sessions.synced') {
@@ -688,7 +821,10 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   }, [openSession])
 
   // Load launchpad native config whenever launchProviderId / launchTargetId changes (or becomes ready)
-  const launchProviderState = providerMap.get(launchProviderId)?.status?.state || ''
+  const launchProviderState =
+    launchTargetId !== 'local'
+      ? targetRuntimes?.[launchTargetId]?.[launchProviderId]?.status?.state || ''
+      : providerMap.get(launchProviderId)?.status?.state || ''
   useEffect(() => {
     if (!launchProviderId || activeSessionKey) return
     setLaunchConfig(null)
@@ -789,9 +925,21 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     }
   }, [currentCwd, currentTargetId, gitRefreshTick])
 
-  const activeProviderMeta = activeSession
+  const rawActiveProviderMeta = activeSession
     ? providerMap.get(activeSession.providerId)
     : providerMap.get(launchProviderId)
+
+  const activeProviderMeta = useMemo(() => {
+    if (!rawActiveProviderMeta) return null
+    const tId = activeSession ? activeSession.targetId || 'local' : launchTargetId || 'local'
+    if (tId === 'local') return rawActiveProviderMeta
+    const rt = targetRuntimes?.[tId]?.[rawActiveProviderMeta.id]
+    return {
+      ...rawActiveProviderMeta,
+      status: rt?.status || { state: 'unknown', detail: '远程待探测' },
+      quota: rt?.quota !== undefined ? rt.quota : null,
+    }
+  }, [rawActiveProviderMeta, activeSession, launchTargetId, targetRuntimes])
 
   const sessionPendingRequests = useMemo(
     () => pendingRequests.filter((r) => r.sessionKey === activeSessionKey),
@@ -1002,10 +1150,12 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     finally { setDeleting(false); setDeleteTarget(null) }
   }, [])
 
-  const handleAddWorkspace = useCallback(async (path) => {
-    const res = await uawRpc('workspaces.add', { path })
+  const handleAddWorkspace = useCallback(async (path, targetId = 'local') => {
+    const res = await uawRpc('workspaces.add', { path, targetId: targetId || 'local' })
     if (Array.isArray(res?.customWorkspaces)) setCustomWorkspaces(res.customWorkspaces)
     if (Array.isArray(res?.hiddenWorkspaces)) setHiddenWorkspaces(res.hiddenWorkspaces)
+    if (Array.isArray(res?.customRemoteWorkspaces)) setCustomRemoteWorkspaces(res.customRemoteWorkspaces)
+    if (Array.isArray(res?.hiddenRemoteWorkspaces)) setHiddenRemoteWorkspaces(res.hiddenRemoteWorkspaces)
     if (Array.isArray(res?.recentCwds)) setRecentCwds(res.recentCwds)
     return res
   }, [])
@@ -1013,10 +1163,13 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   const handleRemoveWorkspace = useCallback(async (path, opts = {}) => {
     const res = await uawRpc('workspaces.remove', {
       path,
+      targetId: opts?.targetId || 'local',
       archiveSessions: Boolean(opts?.archiveSessions),
     })
     if (Array.isArray(res?.customWorkspaces)) setCustomWorkspaces(res.customWorkspaces)
     if (Array.isArray(res?.hiddenWorkspaces)) setHiddenWorkspaces(res.hiddenWorkspaces)
+    if (Array.isArray(res?.customRemoteWorkspaces)) setCustomRemoteWorkspaces(res.customRemoteWorkspaces)
+    if (Array.isArray(res?.hiddenRemoteWorkspaces)) setHiddenRemoteWorkspaces(res.hiddenRemoteWorkspaces)
     if (Array.isArray(res?.recentCwds)) setRecentCwds(res.recentCwds)
     return res
   }, [])
@@ -1024,12 +1177,35 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   const handleRestoreWorkspace = useCallback(async (path, opts = {}) => {
     const res = await uawRpc('workspaces.restore', {
       path,
+      targetId: opts?.targetId || 'local',
       unarchiveSessions: Boolean(opts?.unarchiveSessions),
     })
     if (Array.isArray(res?.customWorkspaces)) setCustomWorkspaces(res.customWorkspaces)
     if (Array.isArray(res?.hiddenWorkspaces)) setHiddenWorkspaces(res.hiddenWorkspaces)
+    if (Array.isArray(res?.customRemoteWorkspaces)) setCustomRemoteWorkspaces(res.customRemoteWorkspaces)
+    if (Array.isArray(res?.hiddenRemoteWorkspaces)) setHiddenRemoteWorkspaces(res.hiddenRemoteWorkspaces)
     if (Array.isArray(res?.recentCwds)) setRecentCwds(res.recentCwds)
     return res
+  }, [])
+
+  const handleSyncTarget = useCallback(async (targetId) => {
+    if (!targetId || targetId === 'local') return null
+    const res = await uawRpc('targets.sync', { targetId, force: true })
+    if (res?.runtimes && typeof res.runtimes === 'object') {
+      setTargetRuntimes((prev) => ({ ...prev, [targetId]: res.runtimes }))
+    }
+    if (Array.isArray(res?.sessions)) {
+      setSessions(res.sessions)
+    }
+    return res
+  }, [])
+
+  const handleTargetSaved = useCallback(async () => {
+    const res = await uawRpc('targets.list')
+    const nextTargets = Array.isArray(res?.targets) ? res.targets : []
+    setTargets(nextTargets)
+    patchCachedBootstrap((prev) => ({ ...prev, targets: nextTargets }))
+    return nextTargets
   }, [])
 
   const handleBranchTurn = useCallback(async ({ turnId = null, turnIndex = null } = {}) => {
@@ -1043,6 +1219,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
         turnIndex,
       })
       setActiveBotStudioId('')
+      setAutomationsOpen(false)
       setActiveSessionKey(forked.sessionKey)
       setActiveSession(forked)
       setSessions((prev) => [forked, ...prev.filter((s) => s.sessionKey !== forked.sessionKey)])
@@ -1068,6 +1245,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
       })
       if (res?.session) {
         setActiveBotStudioId('')
+        setAutomationsOpen(false)
         setActiveSessionKey(res.session.sessionKey)
         setActiveSession(res.session)
         setSessions((prev) => [
@@ -1146,15 +1324,48 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
       : typeof companionInfo?.openTabCount === 'number'
         ? companionInfo.openTabCount
         : 0
+  const isHeroRemote = launchTargetId !== 'local' && !isHeroChatGptWeb
   const heroBadgeText = isHeroChatGptWeb
     ? heroChatGptOnline
       ? '双向桥接在线'
       : '等待扩展连接'
-    : activeProviderMeta?.status?.account?.planType ||
-      (activeProviderMeta?.status?.state === 'ready' ? '原生就绪' : activeProviderMeta?.protocol || '原生接入')
+    : isHeroRemote
+      ? activeProviderMeta?.status?.state === 'ready'
+        ? `远程就绪 · ${heroTarget?.name || launchTargetId}`
+        : activeProviderMeta?.status?.state === 'unavailable'
+          ? `远程未就绪 · ${heroTarget?.name || launchTargetId}`
+          : `SSH 远程 · ${heroTarget?.name || launchTargetId}`
+      : activeProviderMeta?.status?.account?.planType ||
+        (activeProviderMeta?.status?.state === 'ready' ? '原生就绪' : activeProviderMeta?.protocol || '原生接入')
 
   const launchCwdChoices = useMemo(() => {
-    const norm = (p) => String(p || '').trim().replace(/\/+$/, '')
+    const norm = (p) => String(p || '').trim().replace(/\/+$/, '') || (String(p || '').trim() === '/' ? '/' : '')
+    if (launchTargetId && launchTargetId !== 'local') {
+      const hiddenSet = new Set(
+        (hiddenRemoteWorkspaces || [])
+          .filter((item) => item.targetId === launchTargetId)
+          .map((item) => norm(item.path))
+          .filter(Boolean),
+      )
+      const seen = new Set()
+      const list = []
+      const pushRemote = (rawPath, subLabel) => {
+        const np = norm(rawPath)
+        if (!np || seen.has(np) || hiddenSet.has(np)) return
+        seen.add(np)
+        list.push({ path: np, label: shortCwd(np), sub: subLabel || np, isWorktree: false, isRemote: true })
+      }
+      for (const r of customRemoteWorkspaces || []) {
+        if (r.targetId === launchTargetId) pushRemote(r.path, r.path)
+      }
+      if (heroTarget?.remoteCwd) pushRemote(heroTarget.remoteCwd, `${heroTarget.remoteCwd} · 默认目录`)
+      for (const s of sessions || []) {
+        if ((s.targetId || 'local') === launchTargetId && !s.archived && s.cwd) {
+          pushRemote(s.cwd, s.cwd)
+        }
+      }
+      return list
+    }
     const hiddenSet = new Set((hiddenWorkspaces || []).map(norm).filter(Boolean))
     const seen = new Set()
     const list = []
@@ -1180,7 +1391,17 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
       }
     }
     return list
-  }, [customWorkspaces, hiddenWorkspaces, gitInfo?.worktrees, recentCwds])
+  }, [
+    launchTargetId,
+    heroTarget?.remoteCwd,
+    customRemoteWorkspaces,
+    hiddenRemoteWorkspaces,
+    sessions,
+    customWorkspaces,
+    hiddenWorkspaces,
+    gitInfo?.worktrees,
+    recentCwds,
+  ])
 
   return (
     <div
@@ -1212,7 +1433,13 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
         </div>
 
         <div className="uaw-topbar-center">
-          {activeBotStudioId ? (
+          {automationsOpen ? (
+            <div className="uaw-chat-heading">
+              <CalendarClockIcon size={16} className="uaw-chat-heading-ic" />
+              <span className="uaw-topbar-title">自动化</span>
+              <span className="uaw-branch-pill">跨 Agent 定时任务</span>
+            </div>
+          ) : activeBotStudioId ? (
             (() => {
               const studioBot = bots.find((b) => b.id === activeBotStudioId)
               return studioBot ? (
@@ -1349,7 +1576,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
             </button>
           )}
 
-          {activeSession && activeProviderMeta?.capabilities?.sessionFork && (
+          {activeSession && !activeBotStudioId && !automationsOpen && activeProviderMeta?.capabilities?.sessionFork && (
             <button
               type="button"
               className="uaw-ghost-icon"
@@ -1372,7 +1599,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
             </button>
           )}
 
-          {activeSession && !activeBotStudioId && (
+          {activeSession && !activeBotStudioId && !automationsOpen && (
             <button
               type="button"
               className="uaw-ghost-btn"
@@ -1390,7 +1617,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
             </button>
           )}
 
-          {activeSession && !activeBotStudioId && (
+          {activeSession && !activeBotStudioId && !automationsOpen && (
             <button
               type="button"
               className="uaw-ghost-btn"
@@ -1424,26 +1651,44 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
           <>
             <UawSidebar
               width={sidebarWidth}
-              providers={providers}
+              providers={orderedProviders}
               sessions={sessions}
               targets={targets}
+              targetRuntimes={targetRuntimes}
               homeDir={homeDir}
               defaultCwd={defaultCwd}
               customWorkspaces={customWorkspaces}
               hiddenWorkspaces={hiddenWorkspaces}
+              customRemoteWorkspaces={customRemoteWorkspaces}
+              hiddenRemoteWorkspaces={hiddenRemoteWorkspaces}
               worktreeMeta={worktreeMeta}
               liveWorktrees={gitInfo?.worktrees || []}
               bots={bots}
+              automations={automations}
               items={items}
               activeSessionKey={activeSessionKey}
               activeBotStudioId={activeBotStudioId}
+              automationsOpen={automationsOpen}
               selectedNewProviderId={launchProviderId}
               sseStatus={sseStatus}
               refreshing={refreshing}
               onSelectSession={(key) => void openSession(key)}
+              onOpenAutomations={() => {
+                setActiveBotStudioId('')
+                setAutomationsOpen(true)
+              }}
               onStartNew={(pid) => {
                 setActiveBotStudioId('')
-                if (pid) setLaunchProviderId(pid)
+                setAutomationsOpen(false)
+                if (pid) {
+                  setLaunchProviderId(pid)
+                  if (launchTargetId !== 'local') {
+                    const p = providerMap.get(pid)
+                    if (!providerSupportsTargetObj(p, heroTarget)) {
+                      setLaunchTargetId('local')
+                    }
+                  }
+                }
                 setActiveSessionKey('')
                 setActiveSession(null)
                 setSessionError('')
@@ -1451,11 +1696,24 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               }}
               onStartNewInProject={(cwd, targetId = 'local') => {
                 setActiveBotStudioId('')
+                setAutomationsOpen(false)
+                const nextTargetId = targetId || 'local'
+                setLaunchTargetId(nextTargetId)
                 if (cwd) {
                   launchCwdClearedRef.current = false
                   setLaunchCwd(cwd)
+                } else {
+                  launchCwdClearedRef.current = true
+                  setLaunchCwd('')
                 }
-                if (targetId) setLaunchTargetId(targetId)
+                if (nextTargetId !== 'local') {
+                  const nextTarget = targetMap.get(nextTargetId)
+                  const curProvider = providerMap.get(launchProviderId)
+                  if (!providerSupportsTargetObj(curProvider, nextTarget)) {
+                    const nextPid = pickBestRemoteProvider(orderedProviders, nextTarget, targetRuntimes)
+                    if (nextPid) setLaunchProviderId(nextPid)
+                  }
+                }
                 setActiveSessionKey('')
                 setActiveSession(null)
                 setSessionError('')
@@ -1467,6 +1725,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               onDeleteChat={setDeleteTarget}
               onForkSession={async (key) => {
                 setActiveBotStudioId('')
+                setAutomationsOpen(false)
                 const forked = await uawRpc('sessions.fork', { sessionKey: key })
                 setActiveSessionKey(forked.sessionKey)
                 setActiveSession(forked)
@@ -1483,11 +1742,15 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                 await uawRpc('git.worktrees.updateMeta', { worktreePath: wtPath, ...patch })
               }}
               onBindSessionWorktree={handleBindSessionWorktree}
-              onOpenBotStudio={(botId) => setActiveBotStudioId(botId)}
+              onOpenBotStudio={(botId) => {
+                setAutomationsOpen(false)
+                setActiveBotStudioId(botId)
+              }}
               onOpenBotHome={async (botId) => {
                 const res = await uawRpc('bots.openHome', { botId })
                 if (res?.session?.sessionKey) {
                   setActiveBotStudioId('')
+                  setAutomationsOpen(false)
                   setActiveSessionKey(res.session.sessionKey)
                   setActiveSession(res.session)
                   try { sessionStorage.setItem('uaw.activeSession', res.session.sessionKey) } catch {}
@@ -1499,6 +1762,8 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               onAddWorkspace={handleAddWorkspace}
               onRemoveWorkspace={handleRemoveWorkspace}
               onRestoreWorkspace={handleRestoreWorkspace}
+              onSyncTarget={handleSyncTarget}
+              onTargetSaved={handleTargetSaved}
               onOpenTargets={() => setTargetsModalOpen(true)}
               onOpenBridgeSettings={() => openSettings('bridge')}
               onOpenInspector={() => openSettings('runtimes')}
@@ -1539,6 +1804,27 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                 重试连接
               </button>
             </div>
+          ) : automationsOpen ? (
+            <UawAutomationView
+              automations={automations}
+              bots={bots}
+              providers={orderedProviders}
+              workspaceChoices={launchCwdChoices}
+              defaultProviderId={launchProviderId}
+              defaultCwd={currentCwd || launchCwd}
+              onAutomationsUpdated={(next) => {
+                if (Array.isArray(next)) setAutomations(next)
+              }}
+              onBotsUpdated={(nextBots) => {
+                if (Array.isArray(nextBots)) setBots(nextBots)
+              }}
+              onSelectSession={(key) => void openSession(key)}
+              onOpenBotStudio={(botId) => {
+                setAutomationsOpen(false)
+                setActiveBotStudioId(botId)
+              }}
+              onClose={() => setAutomationsOpen(false)}
+            />
           ) : activeBotStudioId ? (
             <BotStudioView
               bot={bots.find((b) => b.id === activeBotStudioId) || null}
@@ -1582,78 +1868,147 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                   <span className="uaw-hero-badge">{heroBadgeText}</span>
                 </div>
 
-                {/* Borderless Ghost Control Row directly above Composer */}
-                <div className="uaw-hero-controls" ref={heroPickerRef}>
-                  {/* 1. Native Agent Runtime Switcher */}
-                  <div className="uaw-picker-wrap">
-                    <button
-                      type="button"
-                      className={'uaw-hero-trigger' + (heroPicker === 'agent' ? ' is-open' : '')}
-                      data-uaw-picker="agent"
-                      onClick={() => setHeroPicker((p) => (p === 'agent' ? '' : 'agent'))}
-                    >
-                      <span className={'uaw-dot is-' + (activeProviderMeta?.status?.state || 'unavailable')} />
-                      <span>{activeProviderMeta?.name || launchProviderId}</span>
-                      <ChevronDownIcon size={13} className="uaw-chev" />
-                    </button>
-
-                    {heroPicker === 'agent' && (
-                      <div className="uaw-menu-pop uaw-picker-pop" role="listbox" aria-label="选择 Agent 运行时">
-                        <div className="uaw-menu-group-label">Agent 运行时</div>
-                        {providers.map((p) => {
-                          const selected = launchProviderId === p.id
-                          const pct = primaryQuotaPct(p)
-                          const st = p.status?.state || 'unavailable'
-                          const isWeb = p.id === 'chatgpt-web'
-                          const webOnline = Boolean(p.status?.bridgeConnected)
-                          const webTabs = typeof p.status?.openTabCount === 'number' ? p.status.openTabCount : 0
-                          return (
-                            <button
-                              key={p.id}
-                              type="button"
-                              role="option"
-                              aria-selected={selected}
-                              data-agent-option={p.id}
-                              className={'uaw-menu-item uaw-agent-option' + (selected ? ' is-selected' : '')}
-                              onClick={() => {
-                                const clean = writeSharedRuntime(p.id)
-                                setLaunchProviderId(clean)
-                                setHeroPicker('')
-                                uawRpc('preferences.update', { patch: { defaultProviderId: clean } }).catch(() => {})
-                              }}
-                            >
-                              <RuntimeMark providerId={p.id} size={15} />
-                              <div className="uaw-menu-item-copy">
-                                <strong>{p.name}</strong>
-                                <small>
-                                  {isWeb
-                                    ? webOnline
-                                      ? `双向桥接在线${webTabs > 0 ? ` · ${webTabs} 个标签页` : ''}`
-                                      : '等待 Chrome v0.4.0 扩展连接'
-                                    : `${p.status?.account?.planType || (st === 'ready' ? '已就绪' : '未连接')}${pct !== null ? ` · 剩余 ${pct}%` : ''}`}
-                                </small>
-                              </div>
-                              {selected && <CheckIcon size={14} className="uaw-menu-check" />}
-                            </button>
-                          )
-                        })}
-                        <div className="uaw-menu-sep" />
+                {/* First-Class Horizontal Coding Agent Switcher (replaces cluttered sidebar agent chips) */}
+                {orderedProviders.length > 0 && (
+                  <div
+                    className="uaw-hero-agent-bar"
+                    role="radiogroup"
+                    aria-label="选择 Coding Agent"
+                    data-uaw-hero-agent-switcher=""
+                  >
+                    {orderedProviders.map((p, idx) => {
+                      const selected = launchProviderId === p.id
+                      const isRemoteTarget = launchTargetId !== 'local'
+                      const supportedOnTarget = !isRemoteTarget || providerSupportsTargetObj(p, heroTarget)
+                      const remoteRt = isRemoteTarget ? targetRuntimes?.[launchTargetId]?.[p.id] : null
+                      const effectiveMeta = isRemoteTarget && remoteRt ? { ...p, ...remoteRt } : p
+                      const pct = primaryQuotaPct(effectiveMeta)
+                      const st = isRemoteTarget
+                        ? supportedOnTarget
+                          ? remoteRt?.status?.state || 'unknown'
+                          : 'local_only'
+                        : p.status?.state || 'unavailable'
+                      const isWeb = p.id === 'chatgpt-web'
+                      const webOnline = Boolean(p.status?.bridgeConnected)
+                      const shortName = String(p.name || p.id).replace(/\s+CLI$/i, '')
+                      const selectAgent = (pid) => {
+                        const clean = writeSharedRuntime(pid)
+                        setLaunchProviderId(clean)
+                        const chosen = providerMap.get(clean)
+                        if (launchTargetId !== 'local' && !providerSupportsTargetObj(chosen, heroTarget)) {
+                          setLaunchTargetId('local')
+                          const isLocalKnown =
+                            !launchCwd ||
+                            customWorkspaces.includes(launchCwd) ||
+                            recentCwds.includes(launchCwd) ||
+                            launchCwd === defaultCwd
+                          if (!isLocalKnown) {
+                            launchCwdClearedRef.current = !defaultCwd
+                            setLaunchCwd(defaultCwd || '')
+                          }
+                        }
+                        setHeroPicker('')
+                        uawRpc('preferences.update', { patch: { defaultProviderId: clean } }).catch(() => {})
+                      }
+                      const tooltip = isRemoteTarget
+                        ? !supportedOnTarget
+                          ? `${p.name} · 仅支持本机运行（点击将切回本机）`
+                          : `${p.name}（${heroTarget?.name || launchTargetId}）· ${
+                              st === 'ready' ? '远程已就绪' : st === 'unavailable' ? '远程未检测到 CLI' : '点击可连接远程探测'
+                            }${pct !== null ? ` · 剩余配额 ${pct}%` : ''}`
+                        : isWeb
+                          ? webOnline
+                            ? `${p.name} · Chrome 双向桥接在线`
+                            : `${p.name} · 等待 Chrome 伴随扩展连接`
+                          : `${p.name} · ${p.status?.account?.planType || (st === 'ready' ? '已就绪' : '未连接')}${pct !== null ? ` · 剩余配额 ${pct}%` : ''}`
+                      return (
                         <button
+                          key={p.id}
                           type="button"
-                          className="uaw-menu-item uaw-menu-action"
-                          onClick={() => {
-                            setHeroPicker('')
-                            openSettings('bridge')
+                          role="radio"
+                          aria-checked={selected}
+                          data-agent-option={p.id}
+                          data-runtime-id={p.id}
+                          tabIndex={selected ? 0 : -1}
+                          title={tooltip}
+                          className={
+                            'uaw-hero-agent-pill uaw-agent-option' +
+                            (selected ? ' is-active' : '') +
+                            (isWeb ? ' is-web-companion' : '') +
+                            ((st === 'unavailable' && !isWeb) || st === 'local_only' ? ' is-offline' : '')
+                          }
+                          onClick={() => selectAgent(p.id)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+                              e.preventDefault()
+                              const next = orderedProviders[(idx + 1) % orderedProviders.length]
+                              if (next) {
+                                selectAgent(next.id)
+                                e.currentTarget.parentElement
+                                  ?.querySelector(`[data-agent-option="${next.id}"]`)
+                                  ?.focus()
+                              }
+                            } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+                              e.preventDefault()
+                              const prev = orderedProviders[(idx - 1 + orderedProviders.length) % orderedProviders.length]
+                              if (prev) {
+                                selectAgent(prev.id)
+                                e.currentTarget.parentElement
+                                  ?.querySelector(`[data-agent-option="${prev.id}"]`)
+                                  ?.focus()
+                              }
+                            }
                           }}
                         >
-                          <GlobeIcon size={14} />
-                          <span>配置或手动导入 ChatGPT 网页…</span>
+                          <RuntimeMark providerId={p.id} size={14} className="uaw-hero-agent-ic" />
+                          <span className="uaw-hero-agent-name">{shortName}</span>
+                          <span className="uaw-hero-agent-meta">
+                            {isRemoteTarget ? (
+                              !supportedOnTarget ? (
+                                <span>仅本机</span>
+                              ) : (
+                                <>
+                                  <span
+                                    className={
+                                      'uaw-dot is-' +
+                                      (st === 'ready' ? 'ready' : st === 'unavailable' ? 'unavailable' : 'degraded')
+                                    }
+                                    aria-hidden="true"
+                                  />
+                                  {pct !== null ? (
+                                    <span>{pct}%</span>
+                                  ) : st === 'unavailable' ? (
+                                    <span>离线</span>
+                                  ) : st === 'unknown' ? (
+                                    <span>远程</span>
+                                  ) : null}
+                                </>
+                              )
+                            ) : (
+                              <>
+                                <span
+                                  className={'uaw-dot is-' + (isWeb ? (webOnline ? 'ready' : 'degraded') : st)}
+                                  aria-hidden="true"
+                                />
+                                {isWeb ? (
+                                  <span>{webOnline ? '在线' : '未连'}</span>
+                                ) : pct !== null ? (
+                                  <span>{pct}%</span>
+                                ) : st !== 'ready' ? (
+                                  <span>离线</span>
+                                ) : null}
+                              </>
+                            )}
+                          </span>
                         </button>
-                      </div>
-                    )}
+                      )
+                    })}
                   </div>
+                )}
 
-                  {/* 2. Workspace Directory Picker OR Chrome Web Bridge Status Pill for ChatGPT Web */}
+                {/* Borderless Ghost Control Row directly above Composer (Workspace / Bridge Context) */}
+                <div className="uaw-hero-controls" ref={heroPickerRef}>
+                  {/* Workspace Directory Picker OR Chrome Web Bridge Status Pill for ChatGPT Web */}
                   {isHeroChatGptWeb ? (
                     <>
                       <span className="uaw-hero-web-pill" data-uaw-hero-web-context>
@@ -1795,9 +2150,26 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                             className={'uaw-menu-item' + (launchTargetId === t.id ? ' is-selected' : '')}
                             onClick={() => {
                               setLaunchTargetId(t.id)
-                              if (t.remoteCwd) {
-                                launchCwdClearedRef.current = false
-                                setLaunchCwd(t.remoteCwd)
+                              if (t.id !== 'local') {
+                                const currentP = providerMap.get(launchProviderId)
+                                if (!providerSupportsTargetObj(currentP, t)) {
+                                  const nextPid = pickBestRemoteProvider(orderedProviders, t, targetRuntimes)
+                                  if (nextPid) setLaunchProviderId(nextPid)
+                                }
+                                const firstRemoteWs = customRemoteWorkspaces.find((r) => r.targetId === t.id)?.path
+                                const nextCwd = t.remoteCwd || firstRemoteWs || ''
+                                launchCwdClearedRef.current = !nextCwd
+                                setLaunchCwd(nextCwd)
+                              } else {
+                                const isLocalKnown =
+                                  !launchCwd ||
+                                  customWorkspaces.includes(launchCwd) ||
+                                  recentCwds.includes(launchCwd) ||
+                                  launchCwd === defaultCwd
+                                if (!isLocalKnown) {
+                                  launchCwdClearedRef.current = !defaultCwd
+                                  setLaunchCwd(defaultCwd || '')
+                                }
                               }
                               setHeroPicker('')
                             }}
@@ -1897,7 +2269,13 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                   consultAvailable={runnableProviders.length > 0}
                   draftText={launchPrompt}
                   onDraftChange={setLaunchPrompt}
-                  disabled={creating || activeProviderMeta?.status?.state === 'unavailable'}
+                  disabled={
+                    creating ||
+                    (launchTargetId !== 'local'
+                      ? !providerSupportsTargetObj(rawActiveProviderMeta, heroTarget) ||
+                        targetRuntimes?.[launchTargetId]?.[launchProviderId]?.status?.state === 'unavailable'
+                      : activeProviderMeta?.status?.state === 'unavailable')
+                  }
                   onSend={(payload) => handleLaunchNewSession(payload)}
                 />
               </div>
@@ -2122,6 +2500,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               }
               onNewSessionInCwd={(cwd) => {
                 setActiveBotStudioId('')
+                setAutomationsOpen(false)
                 launchCwdClearedRef.current = !cwd
                 setLaunchCwd(cwd || '')
                 setActiveSessionKey('')
@@ -2192,11 +2571,10 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
       <TargetsModal
         open={targetsModalOpen}
         targets={targets}
+        targetRuntimes={targetRuntimes}
+        onSyncTarget={handleSyncTarget}
         onClose={() => setTargetsModalOpen(false)}
-        onSaved={async () => {
-          const res = await uawRpc('targets.list')
-          setTargets(res.targets || [])
-        }}
+        onSaved={handleTargetSaved}
       />
 
       <CreateWorktreeModal
@@ -2209,6 +2587,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
           setGitRefreshTick((n) => n + 1)
           if (res?.session?.sessionKey) {
             setActiveBotStudioId('')
+            setAutomationsOpen(false)
             setActiveSessionKey(res.session.sessionKey)
             setActiveSession(res.session)
             try { sessionStorage.setItem('uaw.activeSession', res.session.sessionKey) } catch {}
@@ -2241,6 +2620,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
         onCreated={(res) => {
           if (res?.session?.sessionKey) {
             setActiveBotStudioId('')
+            setAutomationsOpen(false)
             setActiveSessionKey(res.session.sessionKey)
             setActiveSession(res.session)
             try { sessionStorage.setItem('uaw.activeSession', res.session.sessionKey) } catch {}
@@ -2262,7 +2642,10 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
         onClose={() => setCreateBotOpen(false)}
         onCreated={(res) => {
           if (Array.isArray(res?.bots)) setBots(res.bots)
-          if (res?.bot?.id) setActiveBotStudioId(res.bot.id)
+          if (res?.bot?.id) {
+            setAutomationsOpen(false)
+            setActiveBotStudioId(res.bot.id)
+          }
         }}
       />
     </div>

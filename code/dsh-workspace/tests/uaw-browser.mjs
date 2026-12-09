@@ -156,13 +156,42 @@ try {
   await agentsSwitch.click()
 
   await page.locator('[data-uaw-workspace]').waitFor({ timeout: 15_000 })
-  await page.locator('.uaw-rt-card').first().waitFor({ timeout: 25_000 })
+  await page.locator('[data-uaw-hero-agent-switcher] [data-agent-option]').first().waitFor({ timeout: 25_000 })
 
-  // Verify both Codex and Antigravity runtime cards appear
-  const runtimeCards = await page.locator('.uaw-rt-card').allInnerTexts()
-  console.log('Runtime cards:', runtimeCards.map((t) => t.replace(/\s+/g, ' ').trim()))
-  assert.ok(runtimeCards.some((t) => /Codex/i.test(t)), 'Codex card missing')
-  assert.ok(runtimeCards.some((t) => /Antigravity/i.test(t)), 'Antigravity card missing')
+  // Verify deformed sidebar coding-agent buttons are removed, keeping ONLY 新会话 + 自动化 + collapsible 常驻 Bots
+  assert.equal(await page.locator('.uaw-sidebar .uaw-rt-chip, .uaw-sidebar .uaw-rt-grid').count(), 0, 'Sidebar should have no coding agent chips')
+  assert.equal(await page.locator('.uaw-sidebar .uaw-all-chip').count(), 0, 'Sidebar should have no 全部 pill beside 新会话')
+  await page.locator('[data-uaw-new-session]').waitFor({ timeout: 5_000 })
+  await page.locator('[data-uaw-open-automations]').waitFor({ timeout: 5_000 })
+  await page.locator('[data-uaw-bots-toggle]').waitFor({ timeout: 5_000 })
+
+  // Verify collapsible Bots toggles cleanly
+  const botsToggle = page.locator('[data-uaw-bots-toggle]')
+  const botsInitial = await botsToggle.getAttribute('aria-expanded')
+  await botsToggle.click()
+  assert.notEqual(await botsToggle.getAttribute('aria-expanded'), botsInitial, 'Bots section should toggle aria-expanded')
+  await botsToggle.click()
+  assert.equal(await botsToggle.getAttribute('aria-expanded'), botsInitial, 'Bots section should restore aria-expanded')
+
+  // Verify both Codex and Antigravity appear directly in the right main Hero Coding Agent switcher
+  const heroAgents = await page.locator('[data-uaw-hero-agent-switcher] [data-agent-option]').allInnerTexts()
+  console.log('Hero Coding Agents:', heroAgents.map((t) => t.replace(/\s+/g, ' ').trim()))
+  assert.ok(heroAgents.some((t) => /Codex/i.test(t)), 'Codex switcher option missing in Hero')
+  assert.ok(heroAgents.some((t) => /Antigravity/i.test(t)), 'Antigravity switcher option missing in Hero')
+
+  // Verify Coding Agent filtering lives inside the sidebar filter menu and shows dismissible active filter chip
+  await page.locator('[data-uaw-filter-trigger]').click()
+  await page.locator('[data-uaw-filter-menu]').waitFor({ timeout: 5_000 })
+  await page.locator('[data-uaw-filter-agent="codex"]').click()
+  await page.locator('[data-uaw-active-agent-filter="codex"]').waitFor({ timeout: 5_000 })
+  await page.locator('[data-uaw-active-agent-filter="codex"]').click()
+  assert.equal(await page.locator('[data-uaw-active-filters]').count(), 0, 'Clearing active agent filter chip should dismiss bar')
+
+  // Verify 自动化 button opens Automations Center view cleanly and 新会话 returns to Hero
+  await page.locator('[data-uaw-open-automations]').click()
+  await page.locator('[data-uaw-automation-view]').waitFor({ timeout: 5_000 })
+  await page.locator('[data-uaw-new-session]').click()
+  await page.locator('[data-uaw-hero-agent-switcher]').waitFor({ timeout: 5_000 })
 
   // Verify real native Codex historical sessions streamed/loaded into collapsible project groups!
   const projectRows = page.locator('.uaw-project-row')
@@ -248,10 +277,9 @@ try {
   await page.locator('[data-uaw-artifacts-panel]').waitFor({ timeout: 5_000 })
   await page.locator('[data-uaw-inspector-toggle]').click()
 
-  // 4. Launch a brand-new REAL Antigravity session from the centered DSH Hero
+  // 4. Launch a brand-new REAL Antigravity session from the centered DSH Hero (1-click Hero Coding Agent switcher)
   await page.locator('.uaw-new-btn').click()
-  await page.locator('[data-uaw-picker="agent"]').click()
-  await page.locator('.uaw-agent-option', { hasText: 'Antigravity' }).click()
+  await page.locator('[data-uaw-hero-agent-switcher] [data-agent-option="antigravity"]').click()
   // Pick fast low-effort model using the unified Codex-style Model + Effort slider popover
   const modelEffortTrigger = page.locator('[data-uaw-select="model-effort"]')
   await modelEffortTrigger.waitFor({ timeout: 10_000 }).catch(() => {})

@@ -34,7 +34,7 @@ import {
   resolveUnifiedPermissionPatch,
   toNativePermission,
 } from './permissions.mjs'
-import { normalizeWorkspacePath, UawStore } from './store.mjs'
+import { normalizeRemoteWorkspacePath, normalizeWorkspacePath, UawStore } from './store.mjs'
 
 const _require = createRequire(import.meta.url)
 let _wfsMod = null
@@ -56,10 +56,12 @@ const gitStageFiles = (...a) => _wfs().gitStageFiles(...a)
 const gitUnstageFiles = (...a) => _wfs().gitUnstageFiles(...a)
 const grepWorkspaceFiles = (...a) => _wfs().grepWorkspaceFiles(...a)
 const inspectGitWorkspace = (...a) => _wfs().inspectGitWorkspace(...a)
+const listSshConfigHosts = (...a) => _wfs().listSshConfigHosts(...a)
 const listWorkspaceDirs = (...a) => _wfs().listWorkspaceDirs(...a)
 const listWorkspaceEntries = (...a) => _wfs().listWorkspaceEntries(...a)
 const probeRemoteTarget = (...a) => _wfs().probeRemoteTarget(...a)
 const readFilePreview = (...a) => _wfs().readFilePreview(...a)
+const resolveRemoteWorkspaceDir = (...a) => _wfs().resolveRemoteWorkspaceDir(...a)
 const revealInFileManager = (...a) => _wfs().revealInFileManager(...a)
 const saveUploadedAttachment = (...a) => _wfs().saveUploadedAttachment(...a)
 const searchWorkspaceFiles = (...a) => _wfs().searchWorkspaceFiles(...a)
@@ -79,11 +81,15 @@ const applyMemoryTidyUp = (...a) => _bots().applyMemoryTidyUp(...a)
 const botHomeDir = (...a) => _bots().botHomeDir(...a)
 const buildBotPreamble = (...a) => _bots().buildBotPreamble(...a)
 const cronMatchesDate = (...a) => _bots().cronMatchesDate(...a)
+const discoverCodexAutomations = (...a) => _bots().discoverCodexAutomations(...a)
 const ensureBotHome = (...a) => _bots().ensureBotHome(...a)
 const forgetBotMemoryFact = (...a) => _bots().forgetBotMemoryFact(...a)
 const getBotTemplate = (...a) => _bots().getBotTemplate(...a)
+const getNextCronRun = (...a) => _bots().getNextCronRun(...a)
 const normalizeAccent = (...a) => _bots().normalizeAccent(...a)
+const normalizeAutomation = (...a) => _bots().normalizeAutomation(...a)
 const normalizeSchedule = (...a) => _bots().normalizeSchedule(...a)
+const validateCronExpr = (...a) => _bots().validateCronExpr(...a)
 const parseMemoryFactLines = (...a) => _bots().parseMemoryFactLines(...a)
 const planMemoryTidyUp = (...a) => _bots().planMemoryTidyUp(...a)
 const readBotHomeBundle = (...a) => _bots().readBotHomeBundle(...a)
@@ -199,6 +205,16 @@ function isCwdWithinWorkspace(cwd, workspacePath) {
   if (!cwd || !workspacePath) return false
   const normCwd = normalizeWorkspacePath(cwd)
   const normWs = normalizeWorkspacePath(workspacePath)
+  if (!normCwd || !normWs) return false
+  if (normCwd === normWs) return true
+  if (normWs === '/') return normCwd.startsWith('/')
+  return normCwd.startsWith(`${normWs}/`)
+}
+
+function isRemoteCwdWithinWorkspace(cwd, workspacePath) {
+  if (!cwd || !workspacePath) return false
+  const normCwd = normalizeRemoteWorkspacePath(cwd)
+  const normWs = normalizeRemoteWorkspacePath(workspacePath)
   if (!normCwd || !normWs) return false
   if (normCwd === normWs) return true
   if (normWs === '/') return normCwd.startsWith('/')
@@ -1189,6 +1205,34 @@ export class AgentHub {
       .join('\n')}`
   }
 
+  _providerSupportsTarget(meta, target = null) {
+    if (!meta) return false
+    if (!target || target.kind === 'local' || target.id === 'local') return true
+    if (target.kind === 'ssh') return Boolean(meta.capabilities?.remoteSsh)
+    if (target.kind === 'ws') return Boolean(meta.capabilities?.remoteWs)
+    return false
+  }
+
+  _buildTargetRuntimes(targets = this.store.listTargets()) {
+    const out = {}
+    const providerList = [...this.providers.values()].map(({ meta }) => meta)
+    for (const target of targets || []) {
+      if (!target || target.id === 'local' || target.kind === 'local') continue
+      const map = {}
+      for (const meta of providerList) {
+        if (!this._providerSupportsTarget(meta, target)) continue
+        const cacheKey = `${meta.id}:${target.id}`
+        const status = this.statusCache.get(cacheKey) || null
+        const quota = this.quotaCache.get(cacheKey) || null
+        if (status || quota) {
+          map[meta.id] = { status, quota }
+        }
+      }
+      out[target.id] = map
+    }
+    return out
+  }
+
   /**
    * Fast, independent session-list synchronization for a single provider.
    * Never blocked by slow runtime status checks or CLI quota calls (e.g. `agy usage --json`).
@@ -1219,6 +1263,10 @@ export class AgentHub {
         await initPromise.catch(() => {})
       }
       if (this.disposed || this.providers.get(providerId)?.provider !== provider) return []
+      const target = this.store.getTarget(targetId)
+      if (!target || !this._providerSupportsTarget(meta, target)) {
+        return []
+      }
 
       const workspacePaths = targetId === 'local' ? this.getActiveLocalWorkspacePaths() : null
       try {
@@ -1242,7 +1290,7 @@ export class AgentHub {
           this._scheduleRuntimeCacheSave()
         }
         if (emitSessionsSynced && (!onlyIfChanged || changed)) {
-          const merged = this._buildMergedSessions({ targetId, includeArchived: true })
+          const merged = this._buildMergedSessions({ targetId: 'all', includeArchived: true })
           this.emitEvent('sessions.synced', {
             targetId,
             providerId,
@@ -1261,7 +1309,7 @@ export class AgentHub {
           fingerprint: latestPrev?.fingerprint || '',
         })
         if (emitSessionsSynced) {
-          const merged = this._buildMergedSessions({ targetId, includeArchived: true })
+          const merged = this._buildMergedSessions({ targetId: 'all', includeArchived: true })
           this.emitEvent('sessions.synced', {
             targetId,
             providerId,
@@ -1284,21 +1332,96 @@ export class AgentHub {
   }
 
   /**
-   * Fast parallel session synchronization across all (or one) provider(s).
+   * Fast parallel session synchronization across all (or one) provider(s) and target(s).
    */
-  async syncSessions({ targetId = 'local', providerId = null, force = true, onlyIfChanged = false } = {}) {
+  async syncSessions({
+    targetId = 'local',
+    providerId = null,
+    force = true,
+    onlyIfChanged = false,
+    includeRemoteTargets = false,
+  } = {}) {
     await this.store.load()
     const ids = providerId ? [providerId] : [...this.providers.keys()]
+    const targetIds =
+      targetId === 'all' || includeRemoteTargets
+        ? this.store.listTargets().map((t) => t.id)
+        : [targetId || 'local']
+
+    const jobs = []
+    for (const tid of targetIds) {
+      const target = this.store.getTarget(tid)
+      if (!target) continue
+      for (const pid of ids) {
+        const entry = this.providers.get(pid)
+        if (!entry || !this._providerSupportsTarget(entry.meta, target)) continue
+        jobs.push(
+          this.syncProviderSessions(pid, tid, {
+            force,
+            emitSessionsSynced: true,
+            onlyIfChanged,
+          }),
+        )
+      }
+    }
+    await Promise.allSettled(jobs)
+    return this._buildMergedSessions({ targetId: 'all', providerId, includeArchived: true })
+  }
+
+  /**
+   * Explicitly connect to a remote target (SSH / WS), refresh status + quota + sessions
+   * for all providers that support it (e.g. Codex CLI and Antigravity CLI), and stream updates.
+   */
+  async syncTarget({ targetId, providerId = null, force = true } = {}) {
+    await this.store.load()
+    const cleanTargetId = String(targetId || '').trim()
+    if (!cleanTargetId) throw new Error('缺少目标主机 ID')
+    const target = this.store.getTarget(cleanTargetId)
+    if (!target) throw new Error(`未找到目标主机: ${cleanTargetId}`)
+
+    const candidateEntries = providerId
+      ? [this._getProvider(providerId)]
+      : [...this.providers.values()]
+    const supported = candidateEntries.filter(({ meta }) => this._providerSupportsTarget(meta, target))
+
     await Promise.allSettled(
-      ids.map((pid) =>
-        this.syncProviderSessions(pid, targetId, {
-          force,
-          emitSessionsSynced: true,
-          onlyIfChanged,
-        }),
-      ),
+      supported.map(async ({ meta }) => {
+        const pid = meta.id
+        const tasks = [
+          this.syncProviderSessions(pid, cleanTargetId, {
+            force,
+            emitSessionsSynced: true,
+            onlyIfChanged: false,
+          }),
+          this.getProviderStatus(pid, cleanTargetId).catch((err) => {
+            const stamped = {
+              state: 'unavailable',
+              available: false,
+              authenticated: false,
+              error: err?.message || String(err),
+              updatedAt: new Date().toISOString(),
+            }
+            this.statusCache.set(`${pid}:${cleanTargetId}`, stamped)
+            this.emitEvent('provider.status', { providerId: pid, targetId: cleanTargetId, status: stamped })
+            return stamped
+          }),
+        ]
+        if (meta.capabilities.quotaTracking) {
+          tasks.push(this.refreshQuota(pid, cleanTargetId).catch(() => null))
+        }
+        await Promise.allSettled(tasks)
+      }),
     )
-    return this._buildMergedSessions({ targetId, providerId, includeArchived: true })
+
+    const mergedAll = this._buildMergedSessions({ targetId: 'all', providerId, includeArchived: true })
+    const targetOnly = this._buildMergedSessions({ targetId: cleanTargetId, providerId, includeArchived: true })
+    return {
+      targetId: cleanTargetId,
+      runtimes: this._buildTargetRuntimes([target])[cleanTargetId] || {},
+      sessions: mergedAll.sessions,
+      targetSessions: targetOnly.sessions,
+      warnings: targetOnly.warnings,
+    }
   }
 
   /**
@@ -1325,6 +1448,8 @@ export class AgentHub {
         await initPromise.catch(() => {})
       }
       if (this.disposed || this.providers.get(providerId)?.provider !== provider) return
+      const target = this.store.getTarget(targetId)
+      if (!target || !this._providerSupportsTarget(meta, target)) return
 
       const parallelTasks = []
 
@@ -1449,7 +1574,7 @@ export class AgentHub {
   _mergeAndSortSessions(
     rawLists,
     warnings = [],
-    { providerId = null, workspace = '', query = '', includeArchived = false } = {},
+    { providerId = null, targetId = 'all', workspace = '', query = '', includeArchived = false } = {},
   ) {
     const byKey = new Map()
     for (const list of rawLists) {
@@ -1462,6 +1587,7 @@ export class AgentHub {
     for (const [key, live] of this.liveSessions.entries()) {
       if (this._activeConsultSessionKeys.has(key)) continue
       if (providerId && live.providerId !== providerId) continue
+      if (targetId && targetId !== 'all' && (live.targetId || 'local') !== targetId) continue
       if (!byKey.has(key)) {
         const sum = normalizeProviderSession(live.providerId, live.targetId, live)
         if (sum) byKey.set(key, this._mergeOverlay(sum))
@@ -1511,18 +1637,24 @@ export class AgentHub {
     return { sessions, warnings }
   }
 
-  _buildMergedSessions({ providerId = null, targetId = 'local', query = '', includeArchived = false } = {}) {
+  _buildMergedSessions({ providerId = null, targetId = 'all', query = '', includeArchived = false } = {}) {
     const entries = providerId ? [this._getProvider(providerId)] : [...this.providers.values()]
+    const targetIds =
+      targetId === 'all'
+        ? this.store.listTargets().map((t) => t.id)
+        : [targetId || 'local']
     const rawLists = []
     const warnings = []
-    for (const { meta } of entries) {
-      const cached = this.providerSessionsCache.get(`${meta.id}:${targetId}`)
-      if (cached) {
-        if (Array.isArray(cached.rows) && cached.rows.length) rawLists.push(cached.rows)
-        if (cached.warning) warnings.push(cached.warning)
+    for (const tid of targetIds) {
+      for (const { meta } of entries) {
+        const cached = this.providerSessionsCache.get(`${meta.id}:${tid}`)
+        if (cached) {
+          if (Array.isArray(cached.rows) && cached.rows.length) rawLists.push(cached.rows)
+          if (cached.warning) warnings.push(cached.warning)
+        }
       }
     }
-    return this._mergeAndSortSessions(rawLists, warnings, { providerId, query, includeArchived })
+    return this._mergeAndSortSessions(rawLists, warnings, { providerId, targetId, query, includeArchived })
   }
 
   /**
@@ -1590,7 +1722,7 @@ export class AgentHub {
       }
     })
 
-    const sessionsResult = this._buildMergedSessions({ targetId, includeArchived: true })
+    const sessionsResult = this._buildMergedSessions({ targetId: 'all', includeArchived: true })
     const warming =
       this._targetWarmPromises.has(targetId) ||
       providerList.some((meta) => this._providerWarmPromises.has(`${meta.id}:${targetId}`))
@@ -1598,6 +1730,7 @@ export class AgentHub {
     const hiddenWorkspaces = this.store.listHiddenWorkspaces()
     const visibleRecentCwds = this._getVisibleRecentCwds(hiddenWorkspaces)
     const bots = await this.listBots()
+    const automations = this._listEnrichedAutomations()
     const items = this.store.listItems({ includeClosed: true })
     const compInfo = this.companionServer?.getInfo?.() || null
     const chatgptSyncedCount = await this.getChatGptSyncedCount()
@@ -1609,13 +1742,17 @@ export class AgentHub {
       recentCwds: visibleRecentCwds,
       customWorkspaces: this.store.listCustomWorkspaces(),
       hiddenWorkspaces,
+      customRemoteWorkspaces: this.store.listCustomRemoteWorkspaces(),
+      hiddenRemoteWorkspaces: this.store.listHiddenRemoteWorkspaces(),
       worktreeMeta: this.store.getWorktreeMetaMap(),
       bots,
+      automations,
       botTemplates: _botTpl().BOT_TEMPLATES,
       botAccents: _bots().BOT_ACCENTS,
       items,
       preferences: this.store.data.preferences,
       targets,
+      targetRuntimes: this._buildTargetRuntimes(targets),
       providers: runtimeSnapshots,
       sessions: sessionsResult.sessions,
       sessionWarnings: sessionsResult.warnings,
@@ -1769,9 +1906,13 @@ export class AgentHub {
       : [...this.providers.values()]
 
     const warnings = []
+    const target = this.store.getTarget(targetId)
     const workspacePaths = targetId === 'local' ? this.getActiveLocalWorkspacePaths() : null
     const rawLists = await Promise.all(
       entries.map(async ({ meta, provider }) => {
+        if (targetId !== 'local' && (!target || !this._providerSupportsTarget(meta, target))) {
+          return []
+        }
         try {
           const rows = await provider.listSessions({ targetId, includeArchived, workspacePaths })
           const normalized = (Array.isArray(rows) ? rows : [])
@@ -1794,7 +1935,7 @@ export class AgentHub {
       }),
     )
 
-    return this._mergeAndSortSessions(rawLists, warnings, { providerId, workspace, query, includeArchived })
+    return this._mergeAndSortSessions(rawLists, warnings, { providerId, targetId, workspace, query, includeArchived })
   }
 
   /**
@@ -2933,8 +3074,48 @@ export class AgentHub {
     return { sessionKey, ...patch }
   }
 
-  async addWorkspace({ path } = {}) {
+  async addWorkspace({ path, targetId = 'local' } = {}) {
     await this.store.load()
+    const cleanTargetId = String(targetId || 'local').trim() || 'local'
+
+    if (cleanTargetId !== 'local') {
+      const target = this.store.getTarget(cleanTargetId)
+      if (!target) throw new Error(`未找到目标主机: ${cleanTargetId}`)
+      let resolvedPath = ''
+      if (target.kind === 'ssh') {
+        resolvedPath = await resolveRemoteWorkspaceDir(target, path || target.remoteCwd || '~')
+      } else {
+        resolvedPath = normalizeRemoteWorkspacePath(path || target.remoteCwd || '')
+        if (!resolvedPath) throw new Error('远程工作区路径不能为空')
+      }
+      const res = await this.store.addRemoteWorkspace(cleanTargetId, resolvedPath)
+      const customWorkspaces = this.store.listCustomWorkspaces()
+      const hiddenWorkspaces = this.store.listHiddenWorkspaces()
+      const recentCwds = this._getVisibleRecentCwds(hiddenWorkspaces)
+      this.emitEvent('workspaces.updated', {
+        customWorkspaces,
+        hiddenWorkspaces,
+        customRemoteWorkspaces: res.customRemoteWorkspaces,
+        hiddenRemoteWorkspaces: res.hiddenRemoteWorkspaces,
+        recentCwds,
+      })
+      if (this.providers.size > 0) {
+        await Promise.race([
+          this.syncTarget({ targetId: cleanTargetId, force: true }),
+          this._sleep(1200),
+        ]).catch(() => {})
+      }
+      return {
+        targetId: cleanTargetId,
+        path: resolvedPath,
+        customWorkspaces,
+        hiddenWorkspaces,
+        customRemoteWorkspaces: res.customRemoteWorkspaces,
+        hiddenRemoteWorkspaces: res.hiddenRemoteWorkspaces,
+        recentCwds,
+      }
+    }
+
     const norm = normalizeWorkspacePath(path)
     if (!norm) throw new Error('工作区路径不能为空')
     let info
@@ -2947,10 +3128,14 @@ export class AgentHub {
       throw new Error(`指定路径不是目录: ${norm}`)
     }
     const res = await this.store.addCustomWorkspace(norm)
+    const customRemoteWorkspaces = this.store.listCustomRemoteWorkspaces()
+    const hiddenRemoteWorkspaces = this.store.listHiddenRemoteWorkspaces()
     const recentCwds = this._getVisibleRecentCwds(res.hiddenWorkspaces)
     this.emitEvent('workspaces.updated', {
       customWorkspaces: res.customWorkspaces,
       hiddenWorkspaces: res.hiddenWorkspaces,
+      customRemoteWorkspaces,
+      hiddenRemoteWorkspaces,
       recentCwds,
     })
     if (this.providers.size > 0) {
@@ -2959,11 +3144,69 @@ export class AgentHub {
         this._sleep(800),
       ]).catch(() => {})
     }
-    return { ...res, recentCwds }
+    return { ...res, customRemoteWorkspaces, hiddenRemoteWorkspaces, recentCwds }
   }
 
-  async removeWorkspace({ path, archiveSessions = false } = {}) {
+  async removeWorkspace({ path, targetId = 'local', archiveSessions = false } = {}) {
     await this.store.load()
+    const cleanTargetId = String(targetId || 'local').trim() || 'local'
+
+    if (cleanTargetId !== 'local') {
+      const norm = normalizeRemoteWorkspacePath(path)
+      if (!norm) throw new Error('远程工作区路径不能为空')
+      const res = await this.store.removeRemoteWorkspace(cleanTargetId, norm)
+      let archivedCount = 0
+
+      if (archiveSessions) {
+        const listed = this._buildMergedSessions({ targetId: cleanTargetId, includeArchived: true })
+        const targetsToArchive = listed.sessions.filter(
+          (s) => !s.archived && s.targetId === cleanTargetId && isRemoteCwdWithinWorkspace(s.cwd, norm),
+        )
+        for (const s of targetsToArchive) {
+          try {
+            await this.archiveSession(s.sessionKey, true)
+            archivedCount += 1
+          } catch {
+            await this.store.patchSessionMeta(s.sessionKey, { archived: true })
+            this.emitEvent('session.updated', {
+              sessionKey: s.sessionKey,
+              patch: { archived: true, archiveMode: 'overlay' },
+            })
+            archivedCount += 1
+          }
+        }
+        if (archivedCount > 0) {
+          const synced = this._buildMergedSessions({ targetId: 'all', includeArchived: true })
+          this.emitEvent('sessions.synced', {
+            targetId: cleanTargetId,
+            sessions: synced.sessions,
+            warnings: synced.warnings,
+          })
+        }
+      }
+
+      const customWorkspaces = this.store.listCustomWorkspaces()
+      const hiddenWorkspaces = this.store.listHiddenWorkspaces()
+      const recentCwds = this._getVisibleRecentCwds(hiddenWorkspaces)
+      this.emitEvent('workspaces.updated', {
+        customWorkspaces,
+        hiddenWorkspaces,
+        customRemoteWorkspaces: res.customRemoteWorkspaces,
+        hiddenRemoteWorkspaces: res.hiddenRemoteWorkspaces,
+        recentCwds,
+      })
+      return {
+        targetId: cleanTargetId,
+        path: res.path,
+        customWorkspaces,
+        hiddenWorkspaces,
+        customRemoteWorkspaces: res.customRemoteWorkspaces,
+        hiddenRemoteWorkspaces: res.hiddenRemoteWorkspaces,
+        recentCwds,
+        archivedCount,
+      }
+    }
+
     const norm = normalizeWorkspacePath(path)
     if (!norm) throw new Error('工作区路径不能为空')
     const res = await this.store.removeWorkspace(norm)
@@ -2973,10 +3216,10 @@ export class AgentHub {
       const listed =
         this.providerSessionsCache.size === 0 && this.providers.size > 0
           ? await this.listAllSessions({ includeArchived: true })
-          : this._buildMergedSessions({ includeArchived: true })
+          : this._buildMergedSessions({ targetId: 'local', includeArchived: true })
 
       const targetsToArchive = listed.sessions.filter(
-        (s) => !s.archived && isCwdWithinWorkspace(s.cwd, norm),
+        (s) => !s.archived && (s.targetId || 'local') === 'local' && isCwdWithinWorkspace(s.cwd, norm),
       )
       for (const s of targetsToArchive) {
         try {
@@ -2993,7 +3236,7 @@ export class AgentHub {
         }
       }
       if (archivedCount > 0) {
-        const synced = this._buildMergedSessions({ includeArchived: true })
+        const synced = this._buildMergedSessions({ targetId: 'all', includeArchived: true })
         this.emitEvent('sessions.synced', {
           targetId: 'local',
           sessions: synced.sessions,
@@ -3002,10 +3245,14 @@ export class AgentHub {
       }
     }
 
+    const customRemoteWorkspaces = this.store.listCustomRemoteWorkspaces()
+    const hiddenRemoteWorkspaces = this.store.listHiddenRemoteWorkspaces()
     const recentCwds = this._getVisibleRecentCwds(res.hiddenWorkspaces)
     this.emitEvent('workspaces.updated', {
       customWorkspaces: res.customWorkspaces,
       hiddenWorkspaces: res.hiddenWorkspaces,
+      customRemoteWorkspaces,
+      hiddenRemoteWorkspaces,
       recentCwds,
     })
     if (this.providers.size > 0) {
@@ -3015,13 +3262,76 @@ export class AgentHub {
       path: res.path,
       customWorkspaces: res.customWorkspaces,
       hiddenWorkspaces: res.hiddenWorkspaces,
+      customRemoteWorkspaces,
+      hiddenRemoteWorkspaces,
       recentCwds,
       archivedCount,
     }
   }
 
-  async restoreWorkspace({ path, unarchiveSessions = false } = {}) {
+  async restoreWorkspace({ path, targetId = 'local', unarchiveSessions = false } = {}) {
     await this.store.load()
+    const cleanTargetId = String(targetId || 'local').trim() || 'local'
+
+    if (cleanTargetId !== 'local') {
+      const norm = normalizeRemoteWorkspacePath(path)
+      if (!norm) throw new Error('远程工作区路径不能为空')
+      const res = await this.store.restoreRemoteWorkspace(cleanTargetId, norm)
+      let unarchivedCount = 0
+
+      if (unarchiveSessions) {
+        const listed = this._buildMergedSessions({ targetId: cleanTargetId, includeArchived: true })
+        const targetsToRestore = listed.sessions.filter(
+          (s) => s.archived && s.targetId === cleanTargetId && isRemoteCwdWithinWorkspace(s.cwd, norm),
+        )
+        for (const s of targetsToRestore) {
+          try {
+            await this.archiveSession(s.sessionKey, false)
+            unarchivedCount += 1
+          } catch {
+            await this.store.patchSessionMeta(s.sessionKey, { archived: false })
+            this.emitEvent('session.updated', {
+              sessionKey: s.sessionKey,
+              patch: { archived: false, archiveMode: 'overlay' },
+            })
+            unarchivedCount += 1
+          }
+        }
+        if (unarchivedCount > 0) {
+          const synced = this._buildMergedSessions({ targetId: 'all', includeArchived: true })
+          this.emitEvent('sessions.synced', {
+            targetId: cleanTargetId,
+            sessions: synced.sessions,
+            warnings: synced.warnings,
+          })
+        }
+      }
+
+      const customWorkspaces = this.store.listCustomWorkspaces()
+      const hiddenWorkspaces = this.store.listHiddenWorkspaces()
+      const recentCwds = this._getVisibleRecentCwds(hiddenWorkspaces)
+      this.emitEvent('workspaces.updated', {
+        customWorkspaces,
+        hiddenWorkspaces,
+        customRemoteWorkspaces: res.customRemoteWorkspaces,
+        hiddenRemoteWorkspaces: res.hiddenRemoteWorkspaces,
+        recentCwds,
+      })
+      if (this.providers.size > 0 && this.store.getTarget(cleanTargetId)) {
+        void this.syncTarget({ targetId: cleanTargetId, force: true }).catch(() => {})
+      }
+      return {
+        targetId: cleanTargetId,
+        path: res.path,
+        customWorkspaces,
+        hiddenWorkspaces,
+        customRemoteWorkspaces: res.customRemoteWorkspaces,
+        hiddenRemoteWorkspaces: res.hiddenRemoteWorkspaces,
+        recentCwds,
+        unarchivedCount,
+      }
+    }
+
     const norm = normalizeWorkspacePath(path)
     if (!norm) throw new Error('工作区路径不能为空')
     const res = await this.store.restoreWorkspace(norm)
@@ -3031,10 +3341,10 @@ export class AgentHub {
       const listed =
         this.providerSessionsCache.size === 0 && this.providers.size > 0
           ? await this.listAllSessions({ includeArchived: true })
-          : this._buildMergedSessions({ includeArchived: true })
+          : this._buildMergedSessions({ targetId: 'local', includeArchived: true })
 
       const targetsToRestore = listed.sessions.filter(
-        (s) => s.archived && isCwdWithinWorkspace(s.cwd, norm),
+        (s) => s.archived && (s.targetId || 'local') === 'local' && isCwdWithinWorkspace(s.cwd, norm),
       )
       for (const s of targetsToRestore) {
         try {
@@ -3051,7 +3361,7 @@ export class AgentHub {
         }
       }
       if (unarchivedCount > 0) {
-        const synced = this._buildMergedSessions({ includeArchived: true })
+        const synced = this._buildMergedSessions({ targetId: 'all', includeArchived: true })
         this.emitEvent('sessions.synced', {
           targetId: 'local',
           sessions: synced.sessions,
@@ -3060,10 +3370,14 @@ export class AgentHub {
       }
     }
 
+    const customRemoteWorkspaces = this.store.listCustomRemoteWorkspaces()
+    const hiddenRemoteWorkspaces = this.store.listHiddenRemoteWorkspaces()
     const recentCwds = this._getVisibleRecentCwds(res.hiddenWorkspaces)
     this.emitEvent('workspaces.updated', {
       customWorkspaces: res.customWorkspaces,
       hiddenWorkspaces: res.hiddenWorkspaces,
+      customRemoteWorkspaces,
+      hiddenRemoteWorkspaces,
       recentCwds,
     })
     if (this.providers.size > 0) {
@@ -3076,6 +3390,8 @@ export class AgentHub {
       path: res.path,
       customWorkspaces: res.customWorkspaces,
       hiddenWorkspaces: res.hiddenWorkspaces,
+      customRemoteWorkspaces,
+      hiddenRemoteWorkspaces,
       recentCwds,
       unarchivedCount,
     }
@@ -4059,6 +4375,156 @@ export class AgentHub {
     }
   }
 
+  _enrichAutomation(auto) {
+    if (!auto) return null
+    const nextRunAt = auto.enabled && auto.cron ? getNextCronRun(auto.cron) : null
+    return { ...auto, nextRunAt }
+  }
+
+  _listEnrichedAutomations() {
+    return this.store.listAutomations().map((a) => this._enrichAutomation(a))
+  }
+
+  async listAutomations({ includeCodex = true, codexHome = '' } = {}) {
+    await this.store.load()
+    const automations = this._listEnrichedAutomations()
+    const codexAutomations = includeCodex
+      ? await discoverCodexAutomations({ codexHome }).catch(() => [])
+      : []
+    return { automations, codexAutomations }
+  }
+
+  async saveAutomation(raw = {}) {
+    await this.store.load()
+    const existing = raw?.id ? this.store.getAutomation(raw.id) : null
+    const merged = {
+      ...(existing || {}),
+      ...raw,
+      id: existing?.id || raw?.id || undefined,
+    }
+    const norm = normalizeAutomation(merged)
+    if (!norm.name) throw new Error('自动化任务名称不能为空')
+    if (!norm.prompt) throw new Error('自动化任务指令不能为空')
+    const cronCheck = validateCronExpr(norm.cron)
+    if (!cronCheck.valid) throw new Error(cronCheck.error || 'Cron 表达式无效')
+    norm.cron = cronCheck.normalized
+    if (!norm.providerId) {
+      const firstRunnable = [...this.providers.values()].find(
+        (p) => !p.capabilities?.readOnly && p.id !== 'chatgpt-web',
+      )
+      norm.providerId = firstRunnable?.id || 'codex'
+    }
+    if (norm.providerId === 'chatgpt-web') {
+      throw new Error('自动化任务不支持网页伴随模式，请选择 Codex、Antigravity 或 DSH 内置')
+    }
+    const saved = await this.store.upsertAutomation(norm)
+    const automations = this._listEnrichedAutomations()
+    this.emitEvent('automations.updated', { automations })
+    return { automation: this._enrichAutomation(saved), automations }
+  }
+
+  async toggleAutomation({ id, enabled } = {}) {
+    await this.store.load()
+    const existing = this.store.getAutomation(id)
+    if (!existing) throw new Error(`未找到自动化任务: ${id}`)
+    const nextEnabled = enabled === undefined ? !existing.enabled : Boolean(enabled)
+    const saved = await this.store.upsertAutomation({ ...existing, enabled: nextEnabled })
+    const automations = this._listEnrichedAutomations()
+    this.emitEvent('automations.updated', { automations })
+    return { automation: this._enrichAutomation(saved), automations }
+  }
+
+  async deleteAutomation({ id } = {}) {
+    await this.store.load()
+    const ok = await this.store.deleteAutomation(id)
+    if (!ok) throw new Error(`未找到自动化任务: ${id}`)
+    const automations = this._listEnrichedAutomations()
+    this.emitEvent('automations.updated', { automations })
+    return { ok: true, automations }
+  }
+
+  async runAutomationNow({ id } = {}) {
+    await this.store.load()
+    const auto = this.store.getAutomation(id)
+    if (!auto) throw new Error(`未找到自动化任务: ${id}`)
+    const providerId = auto.providerId
+    if (!this.providers.has(providerId)) {
+      throw new Error(`执行运行时 "${providerId}" 当前未注册或不可用`)
+    }
+
+    const now = new Date()
+    const minuteKey = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()} ${now.getHours()}:${now.getMinutes()}`
+    const stamp = now.toISOString().slice(5, 16).replace('T', ' ')
+    const targetId = auto.targetId || 'local'
+    const cwd = auto.cwd || ''
+
+    let session = null
+    if (auto.sessionMode === 'reuse' && auto.lastSessionKey) {
+      try {
+        const parsed = parseSessionKey(auto.lastSessionKey)
+        if (parsed.providerId === providerId && (parsed.targetId || 'local') === targetId) {
+          session = await this.loadSession(auto.lastSessionKey, { cwd })
+        }
+      } catch {
+        session = null
+      }
+    }
+
+    if (!session) {
+      const title = `⏱ ${auto.name}${auto.sessionMode === 'reuse' ? '' : ` (${stamp})`}`
+      session = await this.createSession({
+        providerId,
+        targetId,
+        cwd,
+        title,
+      })
+      await this.store.patchSessionMeta(session.sessionKey, {
+        topicKind: 'automation',
+        automationId: auto.id,
+        alias: title,
+      })
+      this.emitEvent('session.updated', {
+        sessionKey: session.sessionKey,
+        patch: { title, topicKind: 'automation', automationId: auto.id },
+      })
+    }
+
+    let status = 'running'
+    let errMsg = null
+    try {
+      await this.sendPrompt(session.sessionKey, { text: auto.prompt })
+    } catch (err) {
+      status = 'failed'
+      errMsg = err?.message || String(err)
+      this.recordDiagnostic('error', `Automation "${auto.name}" failed: ${errMsg}`)
+    }
+
+    const runEntry = {
+      id: `run-${randomUUID().slice(0, 8)}`,
+      startedAt: now.toISOString(),
+      status,
+      sessionKey: session.sessionKey,
+      error: errMsg,
+    }
+    const prevRuns = Array.isArray(auto.runs) ? auto.runs : []
+    const nextAuto = await this.store.upsertAutomation({
+      ...auto,
+      lastRunAt: now.toISOString(),
+      lastRunMinuteKey: minuteKey,
+      lastSessionKey: session.sessionKey,
+      lastStatus: status,
+      runCount: (Number(auto.runCount) || 0) + 1,
+      runs: [runEntry, ...prevRuns].slice(0, 20),
+    })
+    const automations = this._listEnrichedAutomations()
+    this.emitEvent('automations.updated', { automations })
+    return {
+      automation: this._enrichAutomation(nextAuto),
+      session: this._decorateDetail(this.liveSessions.get(session.sessionKey) || session),
+      automations,
+    }
+  }
+
   async _tickBotSchedules() {
     await this.store.load()
     const now = new Date()
@@ -4070,6 +4536,13 @@ export class AgentHub {
         if (cronMatchesDate(sch.cron, now)) {
           await this.runBotScheduleNow({ botId: bot.id, scheduleId: sch.id }).catch(() => {})
         }
+      }
+    }
+    for (const auto of this.store.listAutomations()) {
+      if (!auto.enabled || !auto.cron || !this.providers.has(auto.providerId)) continue
+      if (auto.lastRunMinuteKey === minuteKey) continue
+      if (cronMatchesDate(auto.cron, now)) {
+        await this.runAutomationNow({ id: auto.id }).catch(() => {})
       }
     }
   }
@@ -4125,8 +4598,14 @@ export class AgentHub {
     return gitCheckoutBranch({ cwd: cwd || this.defaultCwd, branch, target })
   }
 
-  async listDirs({ path = '' } = {}) {
-    return listWorkspaceDirs(path)
+  async listDirs({ path = '', targetId = 'local' } = {}) {
+    await this.store.load()
+    const cleanTargetId = String(targetId || 'local').trim() || 'local'
+    const target = cleanTargetId !== 'local' ? this.store.getTarget(cleanTargetId) : null
+    if (cleanTargetId !== 'local' && !target) {
+      throw new Error(`未找到目标主机: ${cleanTargetId}`)
+    }
+    return listWorkspaceDirs(path, { target })
   }
 
   async listEntries({ path = '', showHidden = false, targetId = 'local' } = {}) {
@@ -4186,6 +4665,10 @@ export class AgentHub {
     return this.store.listTargets()
   }
 
+  async listSshConfigHosts() {
+    return listSshConfigHosts()
+  }
+
   async saveTarget(target) {
     const saved = await this.store.upsertTarget(target)
     this.emitEvent('targets.updated', { targets: this.store.listTargets() })
@@ -4194,7 +4677,32 @@ export class AgentHub {
 
   async removeTarget(targetId) {
     await this.store.deleteTarget(targetId)
+    const suffix = `:${targetId}`
+    for (const k of this.statusCache.keys()) {
+      if (k.endsWith(suffix)) this.statusCache.delete(k)
+    }
+    for (const k of this.quotaCache.keys()) {
+      if (k.endsWith(suffix)) this.quotaCache.delete(k)
+    }
+    for (const k of this.providerSessionsCache.keys()) {
+      if (k.endsWith(suffix)) this.providerSessionsCache.delete(k)
+    }
+    this._scheduleRuntimeCacheSave()
     this.emitEvent('targets.updated', { targets: this.store.listTargets() })
+    const hiddenWorkspaces = this.store.listHiddenWorkspaces()
+    this.emitEvent('workspaces.updated', {
+      customWorkspaces: this.store.listCustomWorkspaces(),
+      hiddenWorkspaces,
+      customRemoteWorkspaces: this.store.listCustomRemoteWorkspaces(),
+      hiddenRemoteWorkspaces: this.store.listHiddenRemoteWorkspaces(),
+      recentCwds: this._getVisibleRecentCwds(hiddenWorkspaces),
+    })
+    const merged = this._buildMergedSessions({ targetId: 'all', includeArchived: true })
+    this.emitEvent('sessions.synced', {
+      targetId: 'all',
+      sessions: merged.sessions,
+      warnings: merged.warnings,
+    })
     return { ok: true }
   }
 
@@ -4333,7 +4841,7 @@ export class AgentHub {
       warning: null,
       updatedAt: Date.now(),
     })
-    const merged = this._buildMergedSessions({ targetId: 'local', includeArchived: true })
+    const merged = this._buildMergedSessions({ targetId: 'all', includeArchived: true })
     this.emitEvent('sessions.synced', {
       targetId: 'local',
       providerId: 'chatgpt-web',

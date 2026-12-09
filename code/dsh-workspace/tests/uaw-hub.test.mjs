@@ -8,7 +8,7 @@ import { CompanionServer } from '../agent-hub/companion-server.mjs'
 import { makeSessionKey, parseSessionKey, validateProvider } from '../agent-hub/contract.mjs'
 import { ChatGptWebProvider } from '../agent-plugins/chatgpt-web/index.mjs'
 import { CodexProvider, normalizeCodexItem } from '../agent-plugins/codex/index.mjs'
-import { AntigravityProvider } from '../agent-plugins/antigravity/index.mjs'
+import { AntigravityProvider, isAntigravitySubagentSession } from '../agent-plugins/antigravity/index.mjs'
 
 function createMockProvider(id, overrides = {}) {
   const sessions = new Map()
@@ -1218,6 +1218,123 @@ test('AgentHub fast session sync: decouples slow quota, refreshes stale disk cac
   }
 })
 
+test('AntigravityProvider filters subagents and swarm workers in local DB fast path and ACP fallback', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const temp = await mkdtemp(join(tmpdir(), 'uaw-agy-subagent-'))
+  try {
+    // 1. Pure predicate checks
+    assert.equal(isAntigravitySubagentSession({ sessionId: 'top-1', title: 'Main chat' }), false)
+    assert.equal(isAntigravitySubagentSession({ parent_conversation_id: 'parent-1' }), true)
+    assert.equal(isAntigravitySubagentSession({ nesting_depth: 1 }), true)
+    assert.equal(isAntigravitySubagentSession({ agent_name: 'image-generator' }), true)
+    assert.equal(isAntigravitySubagentSession({ _meta: { antigravity: { parentConversationId: 'p-2' } } }), true)
+    assert.equal(isAntigravitySubagentSession({ _meta: { isSubagent: true } }), true)
+
+    // 2. Full schema local SQLite fast path
+    const fullDbPath = join(temp, 'conversation_summaries.db')
+    const db = new DatabaseSync(fullDbPath)
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT "",
+        preview TEXT NOT NULL DEFAULT "",
+        last_modified_time TEXT NOT NULL,
+        workspace_uris TEXT NOT NULL DEFAULT "[]",
+        status TEXT NOT NULL DEFAULT "",
+        source TEXT NOT NULL DEFAULT "",
+        agent_name TEXT NOT NULL DEFAULT "",
+        parent_conversation_id TEXT NOT NULL DEFAULT "",
+        nesting_depth INTEGER NOT NULL DEFAULT 0,
+        app_data_dir TEXT NOT NULL DEFAULT "antigravity"
+      );
+      CREATE TABLE conversation_parents (
+        conversation_id TEXT PRIMARY KEY,
+        parent_id TEXT NOT NULL
+      ) WITHOUT ROWID;
+    `)
+    const ins = db.prepare(`
+      INSERT INTO conversation_summaries
+        (conversation_id, title, preview, last_modified_time, workspace_uris, status, source, agent_name, parent_conversation_id, nesting_depth, app_data_dir)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+    const ws = JSON.stringify([`file://${temp}`])
+    ins.run('top-ide', 'Main IDE Chat', 'hello', '2026-12-09 02:10:00+00:00', ws, 'CASCADE_RUN_STATUS_IDLE', '', '', '', 0, 'antigravity')
+    ins.run('top-cli', 'Main CLI Chat', 'cli hello', '2026-12-09 02:09:00+00:00', ws, 'CASCADE_RUN_STATUS_IDLE', 'CORTEX_TRAJECTORY_SOURCE_CLI', '', '', 0, 'antigravity')
+    ins.run('sub-img', '', '', '2026-12-09 02:15:00+00:00', ws, 'CASCADE_RUN_STATUS_IDLE', '', 'image-generator', 'top-ide', 1, 'antigravity')
+    ins.run('sub-research', '', '', '2026-12-09 02:14:00+00:00', ws, 'CASCADE_RUN_STATUS_IDLE', '', 'research', 'top-ide', 1, 'antigravity')
+    ins.run('sub-swarm', '', '', '2026-12-09 02:13:00+00:00', ws, 'CASCADE_RUN_STATUS_IDLE', '', 'sidebar-ux', 'top-ide', 1, 'antigravity')
+    ins.run('sub-depth-only', 'Nested Only', '', '2026-12-09 02:12:00+00:00', ws, 'CASCADE_RUN_STATUS_IDLE', '', '', '', 1, 'antigravity')
+    ins.run('sub-agent-only', 'Agent Name Only', '', '2026-12-09 02:11:30+00:00', ws, 'CASCADE_RUN_STATUS_IDLE', '', 'browser', '', 0, 'antigravity')
+    ins.run('sub-parents-tbl', 'Parents Table Child', '', '2026-12-09 02:11:00+00:00', ws, 'CASCADE_RUN_STATUS_IDLE', '', '', '', 0, 'antigravity')
+    db.prepare('INSERT INTO conversation_parents (conversation_id, parent_id) VALUES (?, ?)').run('sub-parents-tbl', 'top-ide')
+    db.close()
+
+    const provider = new AntigravityProvider({ localSessionDbPath: fullDbPath })
+    const sessions = await provider.listSessions({ targetId: 'local', workspacePaths: [temp] })
+    assert.deepEqual(
+      sessions.map((s) => s.nativeSessionId),
+      ['top-ide', 'top-cli'],
+      'Local DB fast path must return only top-level conversations and exclude all subagents/swarm workers',
+    )
+    assert.equal(provider.sessionMetaCache.has('local:sub-img'), false)
+    assert.equal(provider.sessionMetaCache.has('local:top-ide'), true)
+
+    // 3. Legacy minimal schema compatibility (no subagent columns or conversation_parents table)
+    const legacyDbPath = join(temp, 'legacy.db')
+    const legacyDb = new DatabaseSync(legacyDbPath)
+    legacyDb.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT "",
+        preview TEXT NOT NULL DEFAULT "",
+        last_modified_time TEXT NOT NULL,
+        workspace_uris TEXT NOT NULL DEFAULT "[]",
+        app_data_dir TEXT NOT NULL DEFAULT "antigravity"
+      );
+    `)
+    legacyDb
+      .prepare('INSERT INTO conversation_summaries (conversation_id, title, preview, last_modified_time, workspace_uris, app_data_dir) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('legacy-top', 'Legacy Chat', 'hi', '2026-12-09 01:00:00+00:00', ws, 'antigravity')
+    legacyDb.close()
+
+    const legacyProvider = new AntigravityProvider({ localSessionDbPath: legacyDbPath })
+    const legacyRows = await legacyProvider.listSessions({ targetId: 'local', workspacePaths: [temp] })
+    assert.deepEqual(
+      legacyRows.map((s) => s.nativeSessionId),
+      ['legacy-top'],
+      'Legacy schema without subagent columns must still load cleanly',
+    )
+
+    // 4. ACP fallback defensively filters subagent payloads
+    const acpProvider = new AntigravityProvider({ appDataDir: 'custom-acp-dir' })
+    acpProvider.connections.set('local', {
+      ready: true,
+      lastActivityAt: Date.now(),
+      rpc: {
+        closed: false,
+        async request(method) {
+          assert.equal(method, 'session/list')
+          return {
+            sessions: [
+              { sessionId: 'acp-top', title: 'Top ACP', cwd: temp, updatedAt: '2026-12-09T02:00:00Z' },
+              { sessionId: 'acp-sub-1', title: 'Child ACP', cwd: temp, parentConversationId: 'acp-top' },
+              { sessionId: 'acp-sub-2', title: 'Meta Sub', cwd: temp, _meta: { agentName: 'research', nestingDepth: 1 } },
+            ],
+          }
+        },
+      },
+    })
+    const acpRows = await acpProvider.listSessions({ targetId: 'local' })
+    assert.deepEqual(
+      acpRows.map((s) => s.nativeSessionId),
+      ['acp-top'],
+      'ACP fallback must exclude any session carrying subagent metadata',
+    )
+  } finally {
+    await rm(temp, { recursive: true, force: true })
+  }
+})
+
 test('Real AntigravityProvider integration: status, quota, config, session create, live prompt streaming, and reload', async (t) => {
   const temp = await mkdtemp(join(tmpdir(), 'uaw-agy-real-'))
   const hub = new AgentHub({ defaultCwd: temp, dataDir: join(temp, 'uaw') })
@@ -1276,5 +1393,158 @@ test('Real AntigravityProvider integration: status, quota, config, session creat
     await hub.dispose()
     await rm(temp, { recursive: true, force: true })
     await rm(join(homedir(), '.gemini', testAppDir), { recursive: true, force: true }).catch(() => {})
+  }
+})
+
+test('AgentHub multi-target SSH sync merges local + remote sessions, persists remote workspaces, and skips local-only providers', async () => {
+  const temp = await mkdtemp(join(tmpdir(), 'uaw-remote-sync-'))
+  const dataDir = join(temp, 'uaw')
+  const hub = new AgentHub({ defaultCwd: temp, dataDir, autoWarmup: false })
+  await hub.init()
+
+  const localOnlyCalls = []
+  const remoteCapableCalls = []
+
+  const localOnlyProvider = {
+    ...createMockProvider('dsh-mock', { capabilities: { remoteSsh: false, remoteWs: false } }),
+    async getRuntimeStatus({ targetId }) {
+      localOnlyCalls.push(`status:${targetId}`)
+      return { state: 'ready', available: true, authenticated: true }
+    },
+    async listSessions({ targetId }) {
+      localOnlyCalls.push(`list:${targetId}`)
+      return [
+        {
+          nativeSessionId: 'dsh-local-1',
+          title: 'Local DSH Chat',
+          cwd: temp,
+          updatedAt: '2026-12-09T01:00:00Z',
+        },
+      ]
+    },
+  }
+
+  const remoteCapableProvider = {
+    ...createMockProvider('codex-mock', { capabilities: { remoteSsh: true, remoteWs: true } }),
+    async getRuntimeStatus({ targetId }) {
+      remoteCapableCalls.push(`status:${targetId}`)
+      return {
+        state: 'ready',
+        available: true,
+        authenticated: true,
+        version: targetId === 'local' ? '0.9.0-local' : '0.9.0-remote',
+      }
+    },
+    async listSessions({ targetId }) {
+      remoteCapableCalls.push(`list:${targetId}`)
+      if (targetId === 'gpu-lab') {
+        return [
+          {
+            nativeSessionId: 'remote-sess-1',
+            title: 'Remote GPU Training',
+            cwd: '/srv/models/vla',
+            updatedAt: '2026-12-09T02:00:00Z',
+          },
+        ]
+      }
+      if (targetId === 'ws-lab') {
+        return [
+          {
+            nativeSessionId: 'ws-sess-1',
+            title: 'Remote WS Session',
+            cwd: '/srv/ws/app',
+            updatedAt: '2026-12-09T02:10:00Z',
+          },
+        ]
+      }
+      return [
+        {
+          nativeSessionId: 'local-codex-1',
+          title: 'Local Codex Chat',
+          cwd: temp,
+          updatedAt: '2026-12-09T01:30:00Z',
+        },
+      ]
+    },
+  }
+
+  const dispose1 = hub.registerProvider(localOnlyProvider)
+  const dispose2 = hub.registerProvider(remoteCapableProvider)
+
+  try {
+    await hub.saveTarget({
+      id: 'gpu-lab',
+      name: 'GPU Lab',
+      kind: 'ssh',
+      host: 'gpu-lab.internal',
+      remoteCwd: '/srv/models',
+    })
+
+    // Sync local first
+    const localSync = await hub.syncSessions({ targetId: 'local', force: true })
+    assert.equal(localSync.sessions.length, 2)
+
+    // Sync remote SSH target
+    const remoteSync = await hub.syncTarget({ targetId: 'gpu-lab', force: true })
+    assert.equal(remoteSync.targetId, 'gpu-lab')
+    assert.equal(remoteSync.targetSessions.length, 1)
+    assert.equal(remoteSync.targetSessions[0].sessionKey, 'codex-mock:gpu-lab:remote-sess-1')
+    assert.equal(remoteSync.runtimes['codex-mock']?.status?.version, '0.9.0-remote')
+    assert.ok(
+      !localOnlyCalls.some((c) => c.includes('gpu-lab')),
+      'Local-only providers must never be invoked for SSH targets',
+    )
+    assert.ok(remoteCapableCalls.includes('list:gpu-lab'))
+
+    // Merged session list preserves BOTH local and remote sessions
+    assert.equal(remoteSync.sessions.length, 3)
+
+    // Subsequent local sync must NOT wipe remote sessions
+    const afterLocalSync = await hub.syncSessions({ targetId: 'local', force: true })
+    assert.equal(afterLocalSync.sessions.length, 3)
+    assert.ok(afterLocalSync.sessions.some((s) => s.targetId === 'gpu-lab'))
+
+    // Remote workspace CRUD + persistence + target deletion cleanup
+    // Direct store add for unreachable mock SSH host + hub.addWorkspace for WS target
+    await hub.store.addRemoteWorkspace('gpu-lab', '/srv/models/vla/')
+    await hub.saveTarget({
+      id: 'ws-lab',
+      name: 'Codex WS',
+      kind: 'ws',
+      wsUrl: 'ws://127.0.0.1:9999',
+      remoteCwd: '/srv/ws',
+    })
+    const addedWs = await hub.addWorkspace({ path: '/srv/ws/app/', targetId: 'ws-lab' })
+    assert.ok(
+      addedWs.customRemoteWorkspaces.some((w) => w.targetId === 'ws-lab' && w.path === '/srv/ws/app'),
+    )
+
+    const boot = await hub.getBootstrap()
+    assert.ok(
+      boot.customRemoteWorkspaces.some((w) => w.targetId === 'gpu-lab' && w.path === '/srv/models/vla'),
+    )
+    assert.equal(boot.targetRuntimes['gpu-lab']?.['codex-mock']?.status?.state, 'ready')
+    assert.equal(boot.sessions.length, 4)
+
+    const removed = await hub.removeWorkspace({ path: '/srv/models/vla', targetId: 'gpu-lab' })
+    assert.ok(!removed.customRemoteWorkspaces.some((w) => w.targetId === 'gpu-lab'))
+    assert.deepEqual(removed.hiddenRemoteWorkspaces, [{ targetId: 'gpu-lab', path: '/srv/models/vla' }])
+
+    const restored = await hub.restoreWorkspace({ path: '/srv/models/vla', targetId: 'gpu-lab' })
+    assert.ok(
+      restored.customRemoteWorkspaces.some((w) => w.targetId === 'gpu-lab' && w.path === '/srv/models/vla'),
+    )
+    assert.deepEqual(restored.hiddenRemoteWorkspaces, [])
+
+    await hub.removeTarget('gpu-lab')
+    const bootAfterDelete = await hub.getBootstrap()
+    assert.ok(!bootAfterDelete.customRemoteWorkspaces.some((w) => w.targetId === 'gpu-lab'))
+    assert.ok(!bootAfterDelete.sessions.some((s) => s.targetId === 'gpu-lab'))
+    assert.equal(bootAfterDelete.targetRuntimes['gpu-lab'], undefined)
+  } finally {
+    dispose1()
+    dispose2()
+    await hub.dispose()
+    await rm(temp, { recursive: true, force: true })
   }
 })

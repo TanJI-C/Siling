@@ -112,8 +112,8 @@ export function SlidersIcon(props) {
 export function RefreshIcon(props) {
   return (
     <Svg {...props}>
-      <path d="M20 11a8 8 0 1 0 2 5.3" />
-      <path d="M20 4v7h-7" />
+      <path d="M21 12a9 9 0 1 1-3-6.71L21 8" />
+      <path d="M21 3v5h-5" />
     </Svg>
   )
 }

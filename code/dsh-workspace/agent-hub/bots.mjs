@@ -20,6 +20,7 @@
 
 import { createHash, randomUUID } from 'node:crypto'
 import { appendFile, lstat, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { BOT_ACCENTS, getBotTemplate, starterBotSoul } from './bot-templates.mjs'
 
@@ -533,30 +534,84 @@ export async function applyMemoryTidyUp(botsRoot, bot, plan) {
  * Lightweight Cron Matcher (5-field standard cron: min hour dom month dow)
  * ============================================================================ */
 
-function matchCronField(expr, value) {
+const CRON_FIELD_BOUNDS = [
+  [0, 59], // min
+  [0, 23], // hour
+  [1, 31], // dom
+  [1, 12], // month
+  [0, 7],  // dow (0 or 7 = Sunday)
+]
+
+function validateCronField(expr, minBound, maxBound) {
+  const s = String(expr || '').trim()
+  if (!s) return false
+  for (const part of s.split(',')) {
+    if (!part) return false
+    const stepParts = part.split('/')
+    if (stepParts.length > 2) return false
+    if (stepParts.length === 2) {
+      if (!/^\d+$/.test(stepParts[1])) return false
+      const step = Number.parseInt(stepParts[1], 10)
+      if (!Number.isFinite(step) || step <= 0) return false
+    }
+    const range = stepParts[0]
+    if (range === '*') continue
+    if (range.includes('-')) {
+      const bounds = range.split('-')
+      if (bounds.length !== 2 || !/^\d+$/.test(bounds[0]) || !/^\d+$/.test(bounds[1])) return false
+      const a = Number.parseInt(bounds[0], 10)
+      const b = Number.parseInt(bounds[1], 10)
+      if (a < minBound || b > maxBound || a > b) return false
+      continue
+    }
+    if (!/^\d+$/.test(range)) return false
+    const single = Number.parseInt(range, 10)
+    if (single < minBound || single > maxBound) return false
+  }
+  return true
+}
+
+export function validateCronExpr(cronExpr) {
+  const parts = String(cronExpr || '').trim().split(/\s+/)
+  if (parts.length !== 5) return { valid: false, error: 'Cron 表达式需要 5 段（分 时 日 月 周）' }
+  for (let i = 0; i < 5; i++) {
+    const [minB, maxB] = CRON_FIELD_BOUNDS[i]
+    if (!validateCronField(parts[i], minB, maxB)) {
+      return { valid: false, error: `Cron 第 ${i + 1} 段 "${parts[i]}" 格式无效` }
+    }
+  }
+  return { valid: true, normalized: parts.join(' ') }
+}
+
+function matchCronField(expr, value, isDow = false) {
   const s = String(expr || '*').trim()
   if (s === '*') return true
-  for (const part of s.split(',')) {
-    const stepParts = part.split('/')
-    const step = stepParts[1] ? Number.parseInt(stepParts[1], 10) : 1
-    if (!Number.isFinite(step) || step <= 0) continue
-    const range = stepParts[0]
-    if (range === '*') {
-      if (value % step === 0) return true
-      continue
-    }
-    if (range.includes('-')) {
-      const [aRaw, bRaw] = range.split('-')
-      const a = Number.parseInt(aRaw, 10)
-      const b = Number.parseInt(bRaw, 10)
-      if (Number.isFinite(a) && Number.isFinite(b) && value >= a && value <= b && (value - a) % step === 0) {
-        return true
+  const testVal = (v) => {
+    for (const part of s.split(',')) {
+      const stepParts = part.split('/')
+      const step = stepParts[1] ? Number.parseInt(stepParts[1], 10) : 1
+      if (!Number.isFinite(step) || step <= 0) continue
+      const range = stepParts[0]
+      if (range === '*') {
+        if (v % step === 0) return true
+        continue
       }
-      continue
+      if (range.includes('-')) {
+        const [aRaw, bRaw] = range.split('-')
+        const a = Number.parseInt(aRaw, 10)
+        const b = Number.parseInt(bRaw, 10)
+        if (Number.isFinite(a) && Number.isFinite(b) && v >= a && v <= b && (v - a) % step === 0) {
+          return true
+        }
+        continue
+      }
+      const single = Number.parseInt(range, 10)
+      if (Number.isFinite(single) && v === single) return true
     }
-    const single = Number.parseInt(range, 10)
-    if (Number.isFinite(single) && value === single) return true
+    return false
   }
+  if (testVal(value)) return true
+  if (isDow && value === 0 && testVal(7)) return true
   return false
 }
 
@@ -569,8 +624,40 @@ export function cronMatchesDate(cronExpr, date = new Date()) {
     matchCronField(hour, date.getHours()) &&
     matchCronField(dom, date.getDate()) &&
     matchCronField(month, date.getMonth() + 1) &&
-    matchCronField(dow, date.getDay())
+    matchCronField(dow, date.getDay(), true)
   )
+}
+
+export function getNextCronRun(cronExpr, fromDate = new Date()) {
+  const check = validateCronExpr(cronExpr)
+  if (!check.valid) return null
+  const [minF, hourF, domF, monthF, dowF] = check.normalized.split(' ')
+  const cur = new Date(fromDate instanceof Date ? fromDate.getTime() : Date.now())
+  cur.setSeconds(0, 0)
+  cur.setMinutes(cur.getMinutes() + 1)
+  const limitMs = cur.getTime() + 366 * 24 * 60 * 60 * 1000
+  while (cur.getTime() <= limitMs) {
+    if (!matchCronField(monthF, cur.getMonth() + 1)) {
+      cur.setMonth(cur.getMonth() + 1, 1)
+      cur.setHours(0, 0, 0, 0)
+      continue
+    }
+    if (!matchCronField(domF, cur.getDate()) || !matchCronField(dowF, cur.getDay(), true)) {
+      cur.setDate(cur.getDate() + 1)
+      cur.setHours(0, 0, 0, 0)
+      continue
+    }
+    if (!matchCronField(hourF, cur.getHours())) {
+      cur.setHours(cur.getHours() + 1, 0, 0, 0)
+      continue
+    }
+    if (!matchCronField(minF, cur.getMinutes())) {
+      cur.setMinutes(cur.getMinutes() + 1, 0, 0)
+      continue
+    }
+    return cur.toISOString()
+  }
+  return null
 }
 
 export function normalizeSchedule(raw = {}) {
@@ -595,6 +682,187 @@ export function normalizeSchedule(raw = {}) {
     lastSessionKey: raw.lastSessionKey || null,
     lastStatus: raw.lastStatus || null,
   }
+}
+
+export function normalizeAutomation(raw = {}) {
+  const base = normalizeSchedule(raw)
+  const sessionMode = raw.sessionMode === 'reuse' ? 'reuse' : 'new'
+  const runs = Array.isArray(raw.runs)
+    ? raw.runs
+        .filter((r) => r && typeof r === 'object')
+        .slice(0, 20)
+        .map((r) => ({
+          id: String(r.id || `run-${randomUUID().slice(0, 6)}`),
+          startedAt: r.startedAt || null,
+          status: String(r.status || 'running'),
+          sessionKey: r.sessionKey || null,
+          error: r.error ? String(r.error).slice(0, 400) : null,
+        }))
+    : []
+  return {
+    ...base,
+    id: String(raw.id || `auto-${randomUUID().slice(0, 8)}`),
+    providerId: String(raw.providerId || 'codex').trim(),
+    targetId: String(raw.targetId || 'local').trim() || 'local',
+    cwd: String(raw.cwd || '').trim(),
+    sessionMode,
+    runCount: Number.isFinite(Number(raw.runCount)) ? Math.max(0, Math.floor(Number(raw.runCount))) : runs.length,
+    runs,
+    sourceRef: raw.sourceRef ? String(raw.sourceRef).slice(0, 160) : null,
+    createdAt: raw.createdAt || null,
+    updatedAt: raw.updatedAt || null,
+  }
+}
+
+function unescapeTomlString(raw = '') {
+  return String(raw)
+    .replace(/\\n/g, '\n')
+    .replace(/\\r/g, '\r')
+    .replace(/\\t/g, '\t')
+    .replace(/\\"/g, '"')
+    .replace(/\\\\/g, '\\')
+}
+
+function parseSimpleToml(text = '') {
+  const src = String(text || '').replace(/\r\n/g, '\n')
+  const out = {}
+  const lines = src.split('\n')
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim()
+    if (!line || line.startsWith('#') || line.startsWith('[')) continue
+    const eqIdx = line.indexOf('=')
+    if (eqIdx <= 0) continue
+    const key = line.slice(0, eqIdx).trim()
+    if (!/^[a-zA-Z0-9_-]+$/.test(key)) continue
+    let val = line.slice(eqIdx + 1).trim()
+    if (val.startsWith('"""')) {
+      let body = val.slice(3)
+      if (body.endsWith('"""') && body.length >= 3) {
+        out[key] = unescapeTomlString(body.slice(0, -3).replace(/^\n/, ''))
+      } else {
+        const buf = [body]
+        while (++i < lines.length) {
+          const nextLine = lines[i]
+          const endIdx = nextLine.indexOf('"""')
+          if (endIdx >= 0) {
+            buf.push(nextLine.slice(0, endIdx))
+            break
+          }
+          buf.push(nextLine)
+        }
+        out[key] = unescapeTomlString(buf.join('\n').replace(/^\n/, ''))
+      }
+      continue
+    }
+    if (val.startsWith('"')) {
+      const m = /^"((?:[^"\\]|\\.)*)"/.exec(val)
+      if (m) out[key] = unescapeTomlString(m[1])
+      continue
+    }
+    if (val.startsWith('[')) {
+      let arrText = val
+      while (!arrText.includes(']') && ++i < lines.length) {
+        arrText += ' ' + lines[i].trim()
+      }
+      const items = []
+      const re = /"((?:[^"\\]|\\.)*)"/g
+      let m
+      while ((m = re.exec(arrText)) !== null) items.push(unescapeTomlString(m[1]))
+      out[key] = items
+      continue
+    }
+    if (val === 'true' || val === 'false') {
+      out[key] = val === 'true'
+    } else if (/^-?\d+$/.test(val)) {
+      out[key] = Number.parseInt(val, 10)
+    }
+  }
+  return out
+}
+
+const RRULE_DOW_TO_CRON = { SU: '0', MO: '1', TU: '2', WE: '3', TH: '4', FR: '5', SA: '6' }
+
+export function parseRruleToCron(rrule = '') {
+  const clean = String(rrule || '').trim().replace(/^RRULE:/i, '')
+  if (!clean) return { cron: '0 9 * * *', label: '自定义计划' }
+  const parts = {}
+  for (const seg of clean.split(';')) {
+    const idx = seg.indexOf('=')
+    if (idx > 0) parts[seg.slice(0, idx).trim().toUpperCase()] = seg.slice(idx + 1).trim().toUpperCase()
+  }
+  const freq = parts.FREQ || ''
+  const interval = Number.parseInt(parts.INTERVAL || '1', 10) || 1
+  const hour = /^\d+$/.test(parts.BYHOUR || '') ? Number.parseInt(parts.BYHOUR, 10) : 9
+  const min = /^\d+$/.test(parts.BYMINUTE || '') ? Number.parseInt(parts.BYMINUTE, 10) : 0
+  const hhmm = `${String(hour).padStart(2, '0')}:${String(min).padStart(2, '0')}`
+  if (freq === 'HOURLY') {
+    const cron = interval > 1 ? `${min} */${interval} * * *` : `${min} * * * *`
+    return { cron, label: interval > 1 ? `每 ${interval} 小时` : '每小时' }
+  }
+  if (freq === 'DAILY') {
+    const cron = interval > 1 ? `${min} ${hour} */${interval} * *` : `${min} ${hour} * * *`
+    return { cron, label: interval > 1 ? `每 ${interval} 天 ${hhmm}` : `每天 ${hhmm}` }
+  }
+  if (freq === 'WEEKLY') {
+    const days = (parts.BYDAY || 'MO')
+      .split(',')
+      .map((d) => RRULE_DOW_TO_CRON[d.trim()])
+      .filter(Boolean)
+    const dowExpr = days.length ? days.join(',') : '1'
+    const isWeekdays = dowExpr === '1,2,3,4,5'
+    return {
+      cron: `${min} ${hour} * * ${isWeekdays ? '1-5' : dowExpr}`,
+      label: isWeekdays ? `工作日 ${hhmm}` : `每周 (${parts.BYDAY || 'MO'}) ${hhmm}`,
+    }
+  }
+  return { cron: `${min} ${hour} * * *`, label: clean }
+}
+
+/**
+ * Read-only discovery of local Codex Desktop automations (`~/.codex/automations/<id>/automation.toml`).
+ * Never writes to `~/.codex/`.
+ */
+export async function discoverCodexAutomations({ codexHome = '' } = {}) {
+  const baseHome = codexHome || process.env.CODEX_HOME || join(homedir(), '.codex')
+  const autoRoot = join(baseHome, 'automations')
+  let entries = []
+  try {
+    entries = await readdir(autoRoot, { withFileTypes: true })
+  } catch {
+    return []
+  }
+  const found = []
+  for (const ent of entries) {
+    if (!ent.isDirectory()) continue
+    const tomlPath = join(autoRoot, ent.name, 'automation.toml')
+    const raw = await readTextOrNull(tomlPath)
+    if (!raw) continue
+    const parsed = parseSimpleToml(raw)
+    const id = String(parsed.id || ent.name).trim()
+    const name = String(parsed.name || id).trim()
+    const prompt = String(parsed.prompt || '').trim()
+    if (!name && !prompt) continue
+    const cwds = Array.isArray(parsed.cwds) ? parsed.cwds.filter((c) => typeof c === 'string' && c.trim()) : []
+    const rrule = String(parsed.rrule || '').trim()
+    const { cron, label } = parseRruleToCron(rrule)
+    const status = String(parsed.status || 'ACTIVE').toUpperCase()
+    found.push({
+      id,
+      name,
+      status,
+      enabled: status === 'ACTIVE' || status === 'ENABLED',
+      rrule,
+      cron,
+      scheduleLabel: label,
+      cwds,
+      cwd: cwds[0] || '',
+      prompt,
+      providerId: 'codex',
+      source: 'codex-local',
+      filePath: tomlPath,
+    })
+  }
+  return found.sort((a, b) => a.name.localeCompare(b.name))
 }
 
 export function normalizeAccent(accentId = 'indigo') {

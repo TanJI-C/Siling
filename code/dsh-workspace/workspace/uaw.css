@@ -73,7 +73,18 @@
   opacity: 0.45;
   cursor: default;
 }
-.uaw-ghost-icon.is-spinning svg {
+.uaw-ghost-icon.is-spinning:disabled {
+  opacity: 0.78;
+}
+.uaw-ghost-icon.is-spinning svg,
+.uaw-project-more-btn.is-spinning svg,
+.uaw-mini-btn.is-spinning svg,
+.uaw-project-empty-sync.is-spinning svg,
+svg.is-spinning,
+.uaw-spin-svg {
+  display: block;
+  flex: none;
+  transform-origin: 50% 50%;
   animation: uaw-spin 700ms linear infinite;
 }
 
@@ -205,11 +216,13 @@
 
 .uaw-spin-xs,
 .uaw-spin-sm {
+  box-sizing: border-box;
   display: inline-block;
   flex: none;
   border-radius: 999px;
   border: 1.5px solid var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.14));
   border-top-color: var(--dsw-alias-state-business-primary, #4176e6);
+  transform-origin: 50% 50%;
   animation: uaw-spin 700ms linear infinite;
 }
 .uaw-spin-xs {
@@ -221,6 +234,7 @@
   height: 15px;
 }
 @keyframes uaw-spin {
+  from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
 }
 
@@ -820,10 +834,12 @@ body[data-ds-dark-theme] .uaw-menu-pop {
   margin-left: auto;
 }
 .uaw-project-row:hover .uaw-project-actions,
-.uaw-project-actions:focus-within {
+.uaw-project-actions:focus-within,
+.uaw-project-actions:has(.is-spinning) {
   display: inline-flex;
 }
-.uaw-project-row:has(.uaw-project-actions):hover .uaw-project-resting {
+.uaw-project-row:has(.uaw-project-actions):hover .uaw-project-resting,
+.uaw-project-row:has(.uaw-project-actions .is-spinning) .uaw-project-resting {
   display: none;
 }
 .uaw-project-new-btn {

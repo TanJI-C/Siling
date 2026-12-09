@@ -16,6 +16,9 @@
 }
 
 .uaw-spin-svg {
+  display: block;
+  flex: none;
+  transform-origin: 50% 50%;
   animation: uaw-spin 700ms linear infinite;
 }
 

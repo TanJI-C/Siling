@@ -468,7 +468,8 @@ function FileExplorerPane({
           {explorerMode === 'tree' && cwd && !explorerCollapsed && (
             <button
               type="button"
-              className="uaw-ghost-icon is-sm"
+              className={'uaw-ghost-icon is-sm' + (loadingDirs[cwd] ? ' is-spinning' : '')}
+              disabled={Boolean(loadingDirs[cwd])}
               title="刷新目录树"
               aria-label="刷新目录树"
               onClick={() => {

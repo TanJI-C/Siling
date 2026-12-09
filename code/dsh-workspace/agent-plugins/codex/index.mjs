@@ -1526,8 +1526,10 @@ export class CodexProvider {
     const nativePerm = permRes.changed ? toNativePermission('codex', permRes.profile) : null
     const effectiveMode = nativePerm?.approvalPolicy || mode || undefined
     const effectiveSandbox = nativePerm?.sandbox || sandbox || undefined
+    const isLocal = !conn.target || conn.target.kind === 'local'
+    const effectiveCwd = cwd || (isLocal ? process.cwd() : conn.target?.remoteCwd || '')
     const params = {
-      cwd: cwd || process.cwd(),
+      ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
       ...(model ? { model } : {}),
       ...(effectiveMode ? { approvalPolicy: effectiveMode } : {}),
       ...(effectiveSandbox ? { sandbox: effectiveSandbox } : {}),

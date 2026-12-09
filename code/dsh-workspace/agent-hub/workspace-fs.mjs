@@ -655,11 +655,169 @@ export async function getGitCommitDetail({ cwd, hash, target = null }) {
   }
 }
 
+function buildRemoteCdExpr(rawPath = '') {
+  const s = String(rawPath || '').trim()
+  if (!s || s === '~') return '"$HOME"'
+  if (s.startsWith('~/')) {
+    const rest = s.slice(2).replace(/^\/+/, '')
+    return rest ? `"$HOME"/${shellQuote(rest)}` : '"$HOME"'
+  }
+  return shellQuote(s)
+}
+
+/**
+ * Pure parser for OpenSSH `~/.ssh/config` content.
+ * Returns concrete (non-wildcard) Host aliases with optional HostName/User/Port/IdentityFile.
+ */
+export function parseSshConfigText(rawText = '') {
+  const hosts = []
+  const byAlias = new Map()
+  let activeEntries = []
+
+  for (const rawLine of String(rawText || '').split(/\r?\n/)) {
+    const noComment = rawLine.replace(/^\s*#.*$/, '').trim()
+    if (!noComment) continue
+    // Split `Key Value` or `Key=Value`
+    const m = /^([A-Za-z][A-Za-z0-9_-]*)(?:\s*=\s*|\s+)(.+)$/.exec(noComment)
+    if (!m) continue
+    const key = m[1].toLowerCase()
+    const val = m[2].replace(/\s+#.*$/, '').trim().replace(/^"(.*)"$/, '$1')
+    if (!val) continue
+
+    if (key === 'match') {
+      activeEntries = []
+      continue
+    }
+    if (key === 'host') {
+      activeEntries = []
+      const tokens = val.split(/\s+/).filter(Boolean)
+      for (const alias of tokens) {
+        if (/[*?!/\s]/.test(alias)) continue
+        let entry = byAlias.get(alias)
+        if (!entry) {
+          entry = {
+            alias,
+            hostName: '',
+            user: '',
+            port: '',
+            identityFile: '',
+          }
+          byAlias.set(alias, entry)
+          hosts.push(entry)
+        }
+        activeEntries.push(entry)
+      }
+      continue
+    }
+
+    if (!activeEntries.length) continue
+    for (const entry of activeEntries) {
+      if (key === 'hostname' && !entry.hostName) entry.hostName = val
+      else if (key === 'user' && !entry.user) entry.user = val
+      else if (key === 'port' && !entry.port) entry.port = val
+      else if (key === 'identityfile' && !entry.identityFile) entry.identityFile = val
+    }
+  }
+
+  return hosts
+}
+
+/**
+ * Read local `~/.ssh/config` host aliases safely (read-only; never reads key files).
+ */
+export async function listSshConfigHosts(configPath = '') {
+  const filePath = configPath || join(homedir(), '.ssh', 'config')
+  try {
+    const raw = await readFile(filePath, 'utf8')
+    return parseSshConfigText(raw)
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Validate and resolve a remote directory path over SSH, expanding `~` on the remote host.
+ */
+export async function resolveRemoteWorkspaceDir(target, dirPath = '') {
+  if (!target || target.kind !== 'ssh') {
+    throw new Error('仅支持验证 SSH 远程服务器的目录')
+  }
+  const cdExpr = buildRemoteCdExpr(dirPath)
+  try {
+    const { stdout } = await runRemoteShell(target, `cd ${cdExpr} && pwd`, 10_000)
+    const resolved = stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .pop()
+    if (!resolved) {
+      throw new Error(`远端目录不存在或无法访问: ${dirPath || '~'}`)
+    }
+    return resolved === '/' ? '/' : resolved.replace(/\/+$/, '')
+  } catch (err) {
+    const detail = (err?.stderr || err?.message || '').trim()
+    throw new Error(detail ? `远端目录无法访问 (${dirPath || '~'}): ${detail}` : `远端目录无法访问: ${dirPath || '~'}`)
+  }
+}
+
 /**
  * List direct subdirectories of `dirPath` (defaulting to user's home directory)
- * for the Add Workspace directory picker.
+ * for the Add Workspace directory picker (supports both local and SSH targets).
  */
-export async function listWorkspaceDirs(dirPath = '') {
+export async function listWorkspaceDirs(dirPath = '', { target = null } = {}) {
+  if (target && target.kind === 'ssh') {
+    const sepHome = '---UAW_DIR_HOME_SEP---'
+    const sepList = '---UAW_DIR_LIST_SEP---'
+    const cdExpr = buildRemoteCdExpr(dirPath)
+    const script = [
+      `cd ${cdExpr}`,
+      'pwd',
+      `echo ${shellQuote(sepHome)}`,
+      'printf "%s\\n" "$HOME"',
+      `echo ${shellQuote(sepList)}`,
+      'for d in */; do [ -d "$d" ] || continue; name="${d%/}"; [ "$name" = "node_modules" ] && continue; if [ -e "$name/.git" ]; then printf "1\\t%s\\n" "$name"; else printf "0\\t%s\\n" "$name"; fi; done',
+    ].join(' && ')
+    let stdout
+    try {
+      ;({ stdout } = await runRemoteShell(target, script, 12_000))
+    } catch (err) {
+      const detail = (err?.stderr || err?.message || '').trim()
+      throw new Error(detail ? `无法读取远端目录: ${detail}` : '无法读取远端目录，请检查 SSH 连接与路径')
+    }
+    const [headPart = '', restPart = ''] = stdout.split(sepHome)
+    const [homePart = '', listPart = ''] = restPart.split(sepList)
+    const rawCur = headPart.trim().split(/\r?\n/).pop()?.trim() || ''
+    const currentPath = rawCur === '/' ? '/' : rawCur.replace(/\/+$/, '')
+    const remoteHomeRaw = homePart.trim().split(/\r?\n/).pop()?.trim() || ''
+    const remoteHome = remoteHomeRaw === '/' ? '/' : remoteHomeRaw.replace(/\/+$/, '')
+    const basePrefix = currentPath === '/' ? '' : currentPath
+    const dirs = listPart
+      .split(/\r?\n/)
+      .map((line) => line.replace(/\r$/, ''))
+      .filter(Boolean)
+      .map((line) => {
+        const tab = line.indexOf('\t')
+        const isGitRepo = tab > 0 ? line.slice(0, tab) === '1' : false
+        const name = tab > 0 ? line.slice(tab + 1) : line
+        if (!name || name === '.' || name === '..') return null
+        return {
+          name,
+          path: `${basePrefix}/${name}`,
+          isGitRepo,
+        }
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
+    const slashIdx = currentPath.lastIndexOf('/')
+    const parentPath = !currentPath || currentPath === '/' ? '' : slashIdx <= 0 ? '/' : currentPath.slice(0, slashIdx)
+    return {
+      currentPath,
+      parentPath,
+      homeDir: remoteHome,
+      dirs,
+    }
+  }
+
   let targetPath = String(dirPath || '').trim()
   if (!targetPath) targetPath = homedir()
   else if (targetPath === '~') targetPath = homedir()
@@ -716,6 +874,7 @@ export async function listWorkspaceDirs(dirPath = '') {
   return {
     currentPath,
     parentPath,
+    homeDir: homedir(),
     dirs,
   }
 }

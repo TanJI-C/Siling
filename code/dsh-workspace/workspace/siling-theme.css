@@ -311,6 +311,12 @@ html:not([data-siling-accent='blue']) .uaw-spin-sm {
   margin: 2px;
 }
 
+html:not([data-siling-accent='blue']) .uaw-btn-primary .uaw-spin-xs,
+html:not([data-siling-accent='blue']) .uaw-spin-xs.uaw-consult-btn-spin {
+  border-color: #ffffff;
+  background: rgba(255, 255, 255, 0.24);
+}
+
 /* ============================================================================
  * 4. All Resize Handles, Splitters & Drag Glows (Zero Floating Blue Glow)
  * ============================================================================ */

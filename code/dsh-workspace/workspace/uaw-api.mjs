@@ -69,6 +69,15 @@ export async function uawRpc(op, payload = {}, signal = null) {
       ...prev,
       sessions: data.sessions,
     }))
+  } else if (op === 'targets.sync' && _bootstrapCache) {
+    patchCachedBootstrap((prev) => ({
+      ...prev,
+      sessions: Array.isArray(data?.sessions) ? data.sessions : prev.sessions,
+      targetRuntimes:
+        data?.targetId && data?.runtimes
+          ? { ...(prev.targetRuntimes || {}), [data.targetId]: data.runtimes }
+          : prev.targetRuntimes,
+    }))
   } else if (
     (op === 'workspaces.add' || op === 'workspaces.remove' || op === 'workspaces.restore') &&
     _bootstrapCache
@@ -77,6 +86,12 @@ export async function uawRpc(op, payload = {}, signal = null) {
       ...prev,
       customWorkspaces: Array.isArray(data.customWorkspaces) ? data.customWorkspaces : prev.customWorkspaces,
       hiddenWorkspaces: Array.isArray(data.hiddenWorkspaces) ? data.hiddenWorkspaces : prev.hiddenWorkspaces,
+      customRemoteWorkspaces: Array.isArray(data.customRemoteWorkspaces)
+        ? data.customRemoteWorkspaces
+        : prev.customRemoteWorkspaces,
+      hiddenRemoteWorkspaces: Array.isArray(data.hiddenRemoteWorkspaces)
+        ? data.hiddenRemoteWorkspaces
+        : prev.hiddenRemoteWorkspaces,
       recentCwds: Array.isArray(data.recentCwds) ? data.recentCwds : prev.recentCwds,
     }))
   } else if ((op === 'sessions.pin' || op === 'sessions.updateMeta') && _bootstrapCache?.sessions && data?.sessionKey) {
@@ -227,19 +242,76 @@ function _applyStreamEventToCache(ev) {
   if (!_bootstrapCache || !ev) return
   const { type, payload } = ev
   if (type === 'provider.status' && payload?.providerId) {
-    patchCachedBootstrap((prev) => ({
-      ...prev,
-      providers: (prev.providers || []).map((p) =>
-        p.id === payload.providerId ? { ...p, status: payload.status } : p,
-      ),
-    }))
+    const tid = payload.targetId || 'local'
+    if (tid === 'local') {
+      patchCachedBootstrap((prev) => ({
+        ...prev,
+        providers: (prev.providers || []).map((p) =>
+          p.id === payload.providerId ? { ...p, status: payload.status } : p,
+        ),
+      }))
+    } else {
+      patchCachedBootstrap((prev) => {
+        const curMap = prev.targetRuntimes || {}
+        const curTarget = curMap[tid] || {}
+        return {
+          ...prev,
+          targetRuntimes: {
+            ...curMap,
+            [tid]: {
+              ...curTarget,
+              [payload.providerId]: {
+                ...(curTarget[payload.providerId] || {}),
+                status: payload.status,
+              },
+            },
+          },
+        }
+      })
+    }
   } else if (type === 'provider.quota' && payload?.providerId) {
+    const tid = payload.targetId || 'local'
+    if (tid === 'local') {
+      patchCachedBootstrap((prev) => ({
+        ...prev,
+        providers: (prev.providers || []).map((p) =>
+          p.id === payload.providerId ? { ...p, quota: payload.quota } : p,
+        ),
+      }))
+    } else {
+      patchCachedBootstrap((prev) => {
+        const curMap = prev.targetRuntimes || {}
+        const curTarget = curMap[tid] || {}
+        return {
+          ...prev,
+          targetRuntimes: {
+            ...curMap,
+            [tid]: {
+              ...curTarget,
+              [payload.providerId]: {
+                ...(curTarget[payload.providerId] || {}),
+                quota: payload.quota,
+              },
+            },
+          },
+        }
+      })
+    }
+  } else if (type === 'workspaces.updated' && payload) {
     patchCachedBootstrap((prev) => ({
       ...prev,
-      providers: (prev.providers || []).map((p) =>
-        p.id === payload.providerId ? { ...p, quota: payload.quota } : p,
-      ),
+      customWorkspaces: Array.isArray(payload.customWorkspaces) ? payload.customWorkspaces : prev.customWorkspaces,
+      hiddenWorkspaces: Array.isArray(payload.hiddenWorkspaces) ? payload.hiddenWorkspaces : prev.hiddenWorkspaces,
+      customRemoteWorkspaces: Array.isArray(payload.customRemoteWorkspaces)
+        ? payload.customRemoteWorkspaces
+        : prev.customRemoteWorkspaces,
+      hiddenRemoteWorkspaces: Array.isArray(payload.hiddenRemoteWorkspaces)
+        ? payload.hiddenRemoteWorkspaces
+        : prev.hiddenRemoteWorkspaces,
+      recentCwds: Array.isArray(payload.recentCwds) ? payload.recentCwds : prev.recentCwds,
     }))
+  } else if (type === 'targets.updated' && Array.isArray(payload?.targets)) {
+    patchCachedBootstrap((prev) => ({ ...prev, targets: payload.targets }))
   } else if (type === 'sessions.synced' && Array.isArray(payload?.sessions)) {
     patchCachedBootstrap((prev) => ({ ...prev, sessions: payload.sessions }))
   } else if (type === 'session.created' && payload?.session?.sessionKey) {

@@ -328,6 +328,7 @@ async function dispatchRpc(hub, op, body = {}) {
         targetId: body.targetId || 'local',
         force: body.force !== false,
         onlyIfChanged: Boolean(body.onlyIfChanged),
+        includeRemoteTargets: Boolean(body.includeRemoteTargets),
       })
     case 'sessions.create':
       return hub.createSession(body)
@@ -374,15 +375,17 @@ async function dispatchRpc(hub, op, body = {}) {
         }),
       }
     case 'workspaces.add':
-      return hub.addWorkspace({ path: body.path })
+      return hub.addWorkspace({ path: body.path, targetId: body.targetId || 'local' })
     case 'workspaces.remove':
       return hub.removeWorkspace({
         path: body.path,
+        targetId: body.targetId || 'local',
         archiveSessions: Boolean(body.archiveSessions),
       })
     case 'workspaces.restore':
       return hub.restoreWorkspace({
         path: body.path,
+        targetId: body.targetId || 'local',
         unarchiveSessions: Boolean(body.unarchiveSessions),
       })
     case 'turns.send':
@@ -518,10 +521,20 @@ async function dispatchRpc(hub, op, body = {}) {
       return hub.deleteBotSchedule(body)
     case 'bots.schedules.runNow':
       return hub.runBotScheduleNow(body)
+    case 'automations.list':
+      return hub.listAutomations(body)
+    case 'automations.save':
+      return hub.saveAutomation(body.automation || body)
+    case 'automations.toggle':
+      return hub.toggleAutomation(body)
+    case 'automations.delete':
+      return hub.deleteAutomation(body)
+    case 'automations.runNow':
+      return hub.runAutomationNow(body)
     case 'files.search':
       return { items: await hub.searchFiles(body.cwd, body.query || '', body.targetId || 'local') }
     case 'files.listDirs':
-      return hub.listDirs({ path: body.path || '' })
+      return hub.listDirs({ path: body.path || '', targetId: body.targetId || 'local' })
     case 'files.listEntries':
       return hub.listEntries({
         path: body.path || '',
@@ -553,12 +566,20 @@ async function dispatchRpc(hub, op, body = {}) {
       })
     case 'targets.list':
       return { targets: await hub.listTargets() }
+    case 'targets.sshConfigHosts':
+      return { hosts: await hub.listSshConfigHosts() }
     case 'targets.save':
       return { target: await hub.saveTarget(body.target) }
     case 'targets.delete':
       return hub.removeTarget(body.targetId)
     case 'targets.test':
       return hub.testTarget(body.target)
+    case 'targets.sync':
+      return hub.syncTarget({
+        targetId: body.targetId,
+        providerId: body.providerId || null,
+        force: body.force !== false,
+      })
     case 'preferences.update':
       return { preferences: await hub.store.updatePreferences(body.patch || {}) }
     case 'agents.consult':

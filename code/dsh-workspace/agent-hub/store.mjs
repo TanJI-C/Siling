@@ -29,6 +29,14 @@ export function normalizeWorkspacePath(rawPath = '') {
   return resolved.replace(/\/+$/, '')
 }
 
+export function normalizeRemoteWorkspacePath(rawPath = '') {
+  const s = String(rawPath || '').trim()
+  if (!s) return ''
+  const unified = s.replace(/\\/g, '/').replace(/\/{2,}/g, '/')
+  if (unified === '/') return '/'
+  return unified.replace(/\/+$/, '')
+}
+
 function dedupeWorkspacePaths(list) {
   if (!Array.isArray(list)) return []
   const seen = new Set()
@@ -39,6 +47,23 @@ function dedupeWorkspacePaths(list) {
     if (!norm || seen.has(norm)) continue
     seen.add(norm)
     out.push(norm)
+  }
+  return out
+}
+
+function dedupeRemoteWorkspaces(list) {
+  if (!Array.isArray(list)) return []
+  const seen = new Set()
+  const out = []
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue
+    const targetId = String(item.targetId || '').trim()
+    const path = normalizeRemoteWorkspacePath(item.path)
+    if (!targetId || targetId === 'local' || !path) continue
+    const key = `${targetId}:${path}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({ targetId, path })
   }
   return out
 }
@@ -56,11 +81,14 @@ const DEFAULT_DATA = () => ({
   targets: {},
   worktrees: {},
   bots: {},
+  automations: {},
   items: {},
   nextItemNumber: 1,
   recentCwds: [],
   customWorkspaces: [],
   hiddenWorkspaces: [],
+  customRemoteWorkspaces: [],
+  hiddenRemoteWorkspaces: [],
   companionToken: '',
   consultHistory: [],
   preferences: {
@@ -94,6 +122,7 @@ export class UawStore {
           targets: parsed.targets && typeof parsed.targets === 'object' ? parsed.targets : {},
           worktrees: parsed.worktrees && typeof parsed.worktrees === 'object' ? parsed.worktrees : {},
           bots: parsed.bots && typeof parsed.bots === 'object' ? parsed.bots : {},
+          automations: parsed.automations && typeof parsed.automations === 'object' ? parsed.automations : {},
           items: parsed.items && typeof parsed.items === 'object' ? parsed.items : {},
           nextItemNumber:
             typeof parsed.nextItemNumber === 'number' && parsed.nextItemNumber >= 1
@@ -102,6 +131,8 @@ export class UawStore {
           recentCwds: Array.isArray(parsed.recentCwds) ? parsed.recentCwds.filter((x) => typeof x === 'string') : [],
           customWorkspaces: dedupeWorkspacePaths(parsed.customWorkspaces),
           hiddenWorkspaces: dedupeWorkspacePaths(parsed.hiddenWorkspaces),
+          customRemoteWorkspaces: dedupeRemoteWorkspaces(parsed.customRemoteWorkspaces),
+          hiddenRemoteWorkspaces: dedupeRemoteWorkspaces(parsed.hiddenRemoteWorkspaces),
           companionToken: typeof parsed.companionToken === 'string' ? parsed.companionToken.trim() : '',
           consultHistory: Array.isArray(parsed.consultHistory)
             ? parsed.consultHistory.filter((x) => x && typeof x === 'object').slice(0, MAX_CONSULT_HISTORY)
@@ -236,6 +267,8 @@ export class UawStore {
     await this.load()
     if (!targetId || targetId === 'local') throw new Error('不能删除内置本机目标')
     delete this.data.targets[targetId]
+    this.data.customRemoteWorkspaces = (this.data.customRemoteWorkspaces || []).filter((w) => w.targetId !== targetId)
+    this.data.hiddenRemoteWorkspaces = (this.data.hiddenRemoteWorkspaces || []).filter((w) => w.targetId !== targetId)
     await this.save()
   }
 
@@ -254,6 +287,85 @@ export class UawStore {
 
   listHiddenWorkspaces() {
     return [...(this.data.hiddenWorkspaces || [])]
+  }
+
+  listCustomRemoteWorkspaces() {
+    return (this.data.customRemoteWorkspaces || []).map((w) => ({ ...w }))
+  }
+
+  listHiddenRemoteWorkspaces() {
+    return (this.data.hiddenRemoteWorkspaces || []).map((w) => ({ ...w }))
+  }
+
+  async addRemoteWorkspace(targetId, rawPath) {
+    await this.load()
+    const cleanTargetId = String(targetId || '').trim()
+    if (!cleanTargetId || cleanTargetId === 'local') {
+      throw new Error('远程工作区需要指定有效的远程目标 ID')
+    }
+    const norm = normalizeRemoteWorkspacePath(rawPath)
+    if (!norm) throw new Error('远程工作区路径不能为空')
+    const same = (w) => w.targetId === cleanTargetId && w.path === norm
+    this.data.customRemoteWorkspaces = [
+      { targetId: cleanTargetId, path: norm },
+      ...(this.data.customRemoteWorkspaces || []).filter((w) => !same(w)),
+    ]
+    this.data.hiddenRemoteWorkspaces = (this.data.hiddenRemoteWorkspaces || []).filter((w) => !same(w))
+    await this.save()
+    return {
+      targetId: cleanTargetId,
+      path: norm,
+      customRemoteWorkspaces: this.listCustomRemoteWorkspaces(),
+      hiddenRemoteWorkspaces: this.listHiddenRemoteWorkspaces(),
+    }
+  }
+
+  async removeRemoteWorkspace(targetId, rawPath) {
+    await this.load()
+    const cleanTargetId = String(targetId || '').trim()
+    if (!cleanTargetId || cleanTargetId === 'local') {
+      throw new Error('远程工作区需要指定有效的远程目标 ID')
+    }
+    const norm = normalizeRemoteWorkspacePath(rawPath)
+    if (!norm) throw new Error('远程工作区路径不能为空')
+    const same = (w) => w.targetId === cleanTargetId && w.path === norm
+    this.data.customRemoteWorkspaces = (this.data.customRemoteWorkspaces || []).filter((w) => !same(w))
+    this.data.hiddenRemoteWorkspaces = [
+      { targetId: cleanTargetId, path: norm },
+      ...(this.data.hiddenRemoteWorkspaces || []).filter((w) => !same(w)),
+    ]
+    await this.save()
+    return {
+      targetId: cleanTargetId,
+      path: norm,
+      customRemoteWorkspaces: this.listCustomRemoteWorkspaces(),
+      hiddenRemoteWorkspaces: this.listHiddenRemoteWorkspaces(),
+    }
+  }
+
+  async restoreRemoteWorkspace(targetId, rawPath) {
+    await this.load()
+    const cleanTargetId = String(targetId || '').trim()
+    if (!cleanTargetId || cleanTargetId === 'local') {
+      throw new Error('远程工作区需要指定有效的远程目标 ID')
+    }
+    const norm = normalizeRemoteWorkspacePath(rawPath)
+    if (!norm) throw new Error('远程工作区路径不能为空')
+    const same = (w) => w.targetId === cleanTargetId && w.path === norm
+    this.data.hiddenRemoteWorkspaces = (this.data.hiddenRemoteWorkspaces || []).filter((w) => !same(w))
+    if (!(this.data.customRemoteWorkspaces || []).some(same)) {
+      this.data.customRemoteWorkspaces = [
+        { targetId: cleanTargetId, path: norm },
+        ...(this.data.customRemoteWorkspaces || []),
+      ]
+    }
+    await this.save()
+    return {
+      targetId: cleanTargetId,
+      path: norm,
+      customRemoteWorkspaces: this.listCustomRemoteWorkspaces(),
+      hiddenRemoteWorkspaces: this.listHiddenRemoteWorkspaces(),
+    }
   }
 
   async addCustomWorkspace(rawPath) {
@@ -388,6 +500,44 @@ export class UawStore {
     await this.load()
     if (!botId || !this.data.bots[botId]) return false
     delete this.data.bots[botId]
+    await this.save()
+    return true
+  }
+
+  /* --------------------------------------------------------------------------
+   * Standalone Multi-Agent Automations
+   * ------------------------------------------------------------------------ */
+
+  listAutomations() {
+    return Object.values(this.data.automations || {}).sort((a, b) =>
+      String(a.createdAt || '').localeCompare(String(b.createdAt || '')),
+    )
+  }
+
+  getAutomation(automationId) {
+    return automationId ? this.data.automations[automationId] || null : null
+  }
+
+  async upsertAutomation(auto) {
+    await this.load()
+    if (!auto?.id) throw new Error('自动化任务缺少 ID')
+    const now = new Date().toISOString()
+    const prev = this.data.automations[auto.id] || {}
+    const next = {
+      ...prev,
+      ...auto,
+      createdAt: prev.createdAt || auto.createdAt || now,
+      updatedAt: now,
+    }
+    this.data.automations[auto.id] = next
+    await this.save()
+    return next
+  }
+
+  async deleteAutomation(automationId) {
+    await this.load()
+    if (!automationId || !this.data.automations[automationId]) return false
+    delete this.data.automations[automationId]
     await this.save()
     return true
   }

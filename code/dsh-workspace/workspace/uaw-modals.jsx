@@ -215,18 +215,36 @@ const EMPTY_TARGET = {
   wsTokenEnv: '',
 }
 
-export function TargetsModal({ open, targets = [], onClose, onSaved }) {
+function slugifyTargetId(raw = '') {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-_]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 38)
+}
+
+export function TargetsModal({ open, targets = [], targetRuntimes = {}, onClose, onSaved, onSyncTarget }) {
   const [draft, setDraft] = useState(EMPTY_TARGET)
+  const [idTouched, setIdTouched] = useState(false)
+  const [sshHosts, setSshHosts] = useState([])
   const [testing, setTesting] = useState(false)
+  const [syncingId, setSyncingId] = useState('')
   const [probeResult, setProbeResult] = useState(null)
+  const [syncNotice, setSyncNotice] = useState('')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
 
   useEffect(() => {
     if (open) {
       setDraft(EMPTY_TARGET)
+      setIdTouched(false)
       setProbeResult(null)
+      setSyncNotice('')
       setError('')
+      uawRpc('targets.sshConfigHosts')
+        .then((res) => setSshHosts(Array.isArray(res?.hosts) ? res.hosts : []))
+        .catch(() => setSshHosts([]))
     }
   }, [open])
 
@@ -244,6 +262,7 @@ export function TargetsModal({ open, targets = [], onClose, onSaved }) {
   const runProbe = async (targetObj) => {
     setTesting(true)
     setProbeResult(null)
+    setSyncNotice('')
     setError('')
     try {
       const res = await uawRpc('targets.test', { target: targetObj })
@@ -255,15 +274,39 @@ export function TargetsModal({ open, targets = [], onClose, onSaved }) {
     }
   }
 
+  const runSync = async (targetId) => {
+    if (!targetId || syncingId) return
+    setSyncingId(targetId)
+    setError('')
+    setSyncNotice('')
+    try {
+      const res = onSyncTarget
+        ? await onSyncTarget(targetId)
+        : await uawRpc('targets.sync', { targetId, force: true })
+      const count = Array.isArray(res?.targetSessions) ? res.targetSessions.length : 0
+      setSyncNotice(`已同步「${targetId}」远端 CLI（发现 ${count} 条会话）`)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setSyncingId('')
+    }
+  }
+
   const handleSave = async (e) => {
     e.preventDefault()
     setSaving(true)
     setError('')
+    setSyncNotice('')
     try {
-      await uawRpc('targets.save', { target: draft })
+      const payload = {
+        ...draft,
+        id: draft.id.trim() || slugifyTargetId(draft.name || draft.host || 'remote'),
+      }
+      const savedRes = await uawRpc('targets.save', { target: payload })
       setDraft(EMPTY_TARGET)
+      setIdTouched(false)
       setProbeResult(null)
-      await onSaved?.()
+      await onSaved?.(savedRes?.target || payload)
     } catch (err) {
       setError(err.message)
     } finally {
@@ -281,6 +324,24 @@ export function TargetsModal({ open, targets = [], onClose, onSaved }) {
     }
   }
 
+  const applySshHostPreset = (entry) => {
+    const slug = slugifyTargetId(entry.alias || entry.hostName)
+    setIdTouched(false)
+    setDraft((prev) => ({
+      ...EMPTY_TARGET,
+      ...prev,
+      kind: 'ssh',
+      id: slug,
+      name: entry.alias,
+      host: entry.alias,
+      user: entry.user || '',
+      port: entry.port || '',
+      identityFile: entry.identityFile || '',
+    }))
+    setProbeResult(null)
+    setError('')
+  }
+
   return (
     <div className="uaw-modal-backdrop" onClick={onClose}>
       <div className="uaw-modal uaw-modal-wide" role="dialog" aria-modal="true" aria-label="远程服务器 CLI 管理" onClick={(e) => e.stopPropagation()}>
@@ -288,7 +349,7 @@ export function TargetsModal({ open, targets = [], onClose, onSaved }) {
           <div>
             <h3>远程服务器 CLI 连接管理</h3>
             <p className="uaw-muted">
-              通过 OpenSSH 隧道（支持 Codex CLI 与 Antigravity CLI）或 Codex 原生 WebSocket 接入远端服务器。凭据仅引用本地 SSH Config 或环境变量名，不保存明文密钥。
+              通过 OpenSSH 隧道接入远端服务器上的 Codex CLI 与 Antigravity CLI（也支持 Codex 原生 WebSocket）。凭据仅引用本地 SSH Config 或环境变量名，不保存明文密钥。
             </p>
           </div>
           <button type="button" className="uaw-ghost-icon" aria-label="关闭" onClick={onClose}>
@@ -299,38 +360,91 @@ export function TargetsModal({ open, targets = [], onClose, onSaved }) {
         <div className="uaw-modal-body uaw-targets-grid">
           <div className="uaw-targets-list">
             <h4>已配置目标 ({targets.length})</h4>
-            {targets.map((t) => (
-              <div key={t.id} className="uaw-target-card">
-                <div>
-                  <strong>{t.name}</strong>
-                  <span className="uaw-tag">{t.kind}</span>
-                  <div className="uaw-muted">
-                    {t.kind === 'local'
-                      ? '本机原生进程'
-                      : t.kind === 'ssh'
-                        ? `${t.user ? `${t.user}@` : ''}${t.host}${t.remoteCwd ? ` · ${t.remoteCwd}` : ''}`
-                        : t.wsUrl}
+            {targets.map((t) => {
+              const rt = targetRuntimes?.[t.id] || {}
+              const codexState = rt.codex?.status?.state
+              const agyState = rt.antigravity?.status?.state
+              return (
+                <div key={t.id} className="uaw-target-card">
+                  <div>
+                    <strong>{t.name}</strong>
+                    <span className="uaw-tag">{t.kind}</span>
+                    <div className="uaw-muted">
+                      {t.kind === 'local'
+                        ? '本机原生进程'
+                        : t.kind === 'ssh'
+                          ? `${t.user ? `${t.user}@` : ''}${t.host}${t.remoteCwd ? ` · ${t.remoteCwd}` : ''}`
+                          : t.wsUrl}
+                    </div>
+                    {!t.builtin && (codexState || agyState) && (
+                      <div className="uaw-target-cli-pills">
+                        {codexState && (
+                          <span className={'uaw-ws-badge ' + (codexState === 'ready' ? 'is-git' : 'is-muted')}>
+                            Codex: {codexState === 'ready' ? '在线' : codexState === 'auth_required' ? '需登录' : '未就绪'}
+                          </span>
+                        )}
+                        {agyState && (
+                          <span className={'uaw-ws-badge ' + (agyState === 'ready' ? 'is-git' : 'is-muted')}>
+                            Antigravity: {agyState === 'ready' ? '在线' : agyState === 'auth_required' ? '需登录' : '未就绪'}
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
+                  {!t.builtin && (
+                    <div className="uaw-target-card-acts">
+                      <button
+                        type="button"
+                        className="uaw-mini-btn"
+                        disabled={syncingId === t.id}
+                        onClick={() => void runSync(t.id)}
+                      >
+                        {syncingId === t.id ? '同步中…' : '同步会话'}
+                      </button>
+                      <button
+                        type="button"
+                        className="uaw-mini-btn"
+                        onClick={() => {
+                          setIdTouched(true)
+                          setDraft({ ...EMPTY_TARGET, ...t, port: t.port || '' })
+                        }}
+                      >
+                        编辑
+                      </button>
+                      <button type="button" className="uaw-mini-btn" onClick={() => void runProbe(t)}>
+                        探测
+                      </button>
+                      <button type="button" className="uaw-mini-btn is-danger" onClick={() => void handleDelete(t.id)}>
+                        删除
+                      </button>
+                    </div>
+                  )}
                 </div>
-                {!t.builtin && (
-                  <div className="uaw-target-card-acts">
-                    <button type="button" className="uaw-mini-btn" onClick={() => setDraft({ ...EMPTY_TARGET, ...t, port: t.port || '' })}>
-                      编辑
-                    </button>
-                    <button type="button" className="uaw-mini-btn" onClick={() => void runProbe(t)}>
-                      探测
-                    </button>
-                    <button type="button" className="uaw-mini-btn is-danger" onClick={() => void handleDelete(t.id)}>
-                      删除
-                    </button>
-                  </div>
-                )}
-              </div>
-            ))}
+              )
+            })}
+            {syncNotice && <div className="uaw-notice is-ok">{syncNotice}</div>}
           </div>
 
           <form className="uaw-target-form" onSubmit={handleSave}>
             <h4>新增 / 编辑远程目标</h4>
+            {draft.kind === 'ssh' && sshHosts.length > 0 && (
+              <div className="uaw-ssh-presets">
+                <span className="uaw-ssh-presets-label">从 ~/.ssh/config 快速填入：</span>
+                <div className="uaw-ssh-presets-list">
+                  {sshHosts.slice(0, 10).map((h) => (
+                    <button
+                      key={h.alias}
+                      type="button"
+                      className={'uaw-ssh-preset-chip' + (draft.host === h.alias ? ' is-active' : '')}
+                      title={`${h.user ? `${h.user}@` : ''}${h.hostName || h.alias}${h.port ? `:${h.port}` : ''}`}
+                      onClick={() => applySshHostPreset(h)}
+                    >
+                      {h.alias}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
             <div className="uaw-form-grid">
               <label className="uaw-field">
                 <span>目标 ID</span>
@@ -339,7 +453,10 @@ export function TargetsModal({ open, targets = [], onClose, onSaved }) {
                   required
                   placeholder="例如 gpu-box"
                   value={draft.id}
-                  onChange={(e) => setDraft((d) => ({ ...d, id: e.target.value }))}
+                  onChange={(e) => {
+                    setIdTouched(true)
+                    setDraft((d) => ({ ...d, id: e.target.value }))
+                  }}
                 />
               </label>
               <label className="uaw-field">
@@ -348,7 +465,14 @@ export function TargetsModal({ open, targets = [], onClose, onSaved }) {
                   className="uaw-input"
                   placeholder="例如 Lab GPU 4090"
                   value={draft.name}
-                  onChange={(e) => setDraft((d) => ({ ...d, name: e.target.value }))}
+                  onChange={(e) => {
+                    const val = e.target.value
+                    setDraft((d) => ({
+                      ...d,
+                      name: val,
+                      ...(!idTouched && !d.host ? { id: slugifyTargetId(val) } : {}),
+                    }))
+                  }}
                 />
               </label>
             </div>
@@ -375,7 +499,15 @@ export function TargetsModal({ open, targets = [], onClose, onSaved }) {
                       required
                       placeholder="~/.ssh/config 别名或 IP"
                       value={draft.host}
-                      onChange={(e) => setDraft((d) => ({ ...d, host: e.target.value }))}
+                      onChange={(e) => {
+                        const val = e.target.value
+                        setDraft((d) => ({
+                          ...d,
+                          host: val,
+                          ...(!idTouched ? { id: slugifyTargetId(val) } : {}),
+                          ...(!d.name ? { name: val } : {}),
+                        }))
+                      }}
                     />
                   </label>
                   <label className="uaw-field">

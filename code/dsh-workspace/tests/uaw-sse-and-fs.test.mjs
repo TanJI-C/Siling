@@ -18,6 +18,7 @@ import {
   inspectGitWorkspace,
   listWorkspaceDirs,
   listWorkspaceEntries,
+  parseSshConfigText,
   readFilePreview,
   readUploadedAsset,
   saveUploadedAttachment,
@@ -206,10 +207,13 @@ import {
   canonicalProjectPath,
   collectDiscoveredWorkspaces,
   deriveProjectGroups,
+  featureGroupKey,
   isSessionInExplicitWorkspaces,
   matchAllowedWorkspace,
+  remoteWorkspaceKey,
   requiredWatermark,
   resolveAllowedWorkspacePaths,
+  resolveSessionFeature,
   UNGROUPED_KEY,
   watermarkRows,
   workspaceSectionKey,
@@ -381,7 +385,7 @@ test('uaw-project-tree explicitWorkspacesOnly hides auto-discovered dirs and kee
   assert.equal(matchAllowedWorkspace(`${library}/sub`, [library], home).root, library)
   assert.equal(isSessionInExplicitWorkspaces(sessions[3], { homeDir: home, defaultCwd: library }), false)
 
-  // collectDiscoveredWorkspaces only reports explicitly added workspaces as active
+  // collectDiscoveredWorkspaces reports explicitly added local workspaces + active remote workspaces
   const disc = collectDiscoveredWorkspaces(sessions, {
     homeDir: home,
     defaultCwd: library,
@@ -389,10 +393,17 @@ test('uaw-project-tree explicitWorkspacesOnly hides auto-discovered dirs and kee
     hiddenWorkspaces: [],
     explicitWorkspacesOnly: true,
   })
-  assert.deepEqual(disc.active.map((w) => w.label).sort(), ['Library', 'SIGKDD'])
+  assert.deepEqual(
+    disc.active.filter((w) => !w.isRemote).map((w) => w.label).sort(),
+    ['Library', 'SIGKDD'],
+  )
+  assert.deepEqual(
+    disc.active.filter((w) => w.isRemote).map((w) => w.label),
+    ['ssh-1 · remote-proj'],
+  )
 })
 
-test('uaw-project-tree separates app workspaces first, then partitions each workspace by directory tree', () => {
+test('uaw-project-tree separates app workspaces first, projects under Agent 工作台, features under domain workspaces, direct sessions under 随心聊', () => {
   const home = '/Users/dev'
   const library = '/Users/dev/proj/Library'
   const journalDir = `${library}/具身学习日志`
@@ -415,6 +426,24 @@ test('uaw-project-tree separates app workspaces first, then partitions each work
       title: '这封邮件的审稿意见',
       updatedAt: '2026-12-08T12:30:00Z',
       workspaceOrigin: { workspace: 'mail', module: 'mail-thread', label: '邮件 · 线程' },
+    },
+    {
+      sessionKey: 'dsh:local:mail-global-1',
+      providerId: 'dsh',
+      targetId: 'local',
+      cwd: library,
+      title: '整理本周所有未回复邮件',
+      updatedAt: '2026-12-08T12:10:00Z',
+      workspaceOrigin: { workspace: 'mail', module: 'mail-global', label: '邮件' },
+    },
+    {
+      sessionKey: 'antigravity:local:lib-clip',
+      providerId: 'antigravity',
+      targetId: 'local',
+      cwd: library,
+      title: '剪藏一篇 VLA 博客',
+      updatedAt: '2026-12-08T11:55:00Z',
+      workspaceOrigin: { workspace: 'library', module: 'clip', label: 'Library · 剪藏' },
     },
     {
       sessionKey: 'antigravity:local:lib-add',
@@ -479,7 +508,7 @@ test('uaw-project-tree separates app workspaces first, then partitions each work
 
   const [agentsWs, libraryWs, personalWs, mailWs, quickChatWs] = tree.roots
 
-  // Agent 工作台 only contains Agent 工作台 sessions (and explicitWorkspacesOnly filters out unadded OtherRepo)
+  // Agent 工作台 only contains Agent 工作台 project directories (explicitWorkspacesOnly filters out OtherRepo)
   assert.equal(agentsWs.children.length, 1)
   assert.equal(agentsWs.children[0].key, library)
   assert.deepEqual(
@@ -487,47 +516,50 @@ test('uaw-project-tree separates app workspaces first, then partitions each work
     ['antigravity:local:a-lib'],
   )
 
-  // Library workspace partitions by directory tree (`Library` -> nested `具身学习日志`) with collision-free keys
+  // Library workspace groups by feature/module instead of filesystem directories (sorted by recency)
   assert.equal(libraryWs.containsCurrentDescendant, true)
-  assert.equal(libraryWs.children.length, 1)
-  const libDirInLibWs = libraryWs.children[0]
-  assert.equal(libDirInLibWs.label, 'Library')
-  assert.notEqual(libDirInLibWs.key, agentsWs.children[0].key, 'Shared cwd across workspaces must use distinct keys')
-  assert.equal(libDirInLibWs.sessions.length, 1)
-  assert.equal(libDirInLibWs.children.length, 1)
-  assert.equal(libDirInLibWs.children[0].label, '具身学习日志')
-  assert.equal(tree.parentOf.get(libDirInLibWs.children[0].key), libDirInLibWs.key)
-  assert.equal(tree.parentOf.get(libDirInLibWs.key), libraryWs.key)
+  assert.deepEqual(
+    libraryWs.children.map((g) => g.label),
+    ['随手剪藏', '新增待读', '具身日志'],
+  )
+  assert.ok(libraryWs.children.every((g) => g.isFeatureGroup === true && g.workspaceId === 'library'))
+  const clipGroup = libraryWs.children.find((g) => g.featureModule === 'clip')
+  const journalGroup = libraryWs.children.find((g) => g.featureModule === 'journal')
+  assert.equal(clipGroup.key, featureGroupKey('library', 'clip'))
+  assert.deepEqual(clipGroup.sessions.map((s) => s.sessionKey), ['antigravity:local:lib-clip'])
+  assert.equal(journalGroup.containsCurrent, true)
+  assert.equal(tree.parentOf.get(journalGroup.key), libraryWs.key)
 
-  // Mail / Personal / Quick Chat stay completely isolated from Agent 工作台's Library dir
-  assert.equal(personalWs.children[0].label, 'Library')
-  assert.deepEqual(
-    personalWs.children[0].sessions.map((s) => s.sessionKey),
-    ['dsh:local:personal-1'],
-  )
-  assert.equal(mailWs.children[0].label, 'Library')
-  assert.deepEqual(
-    mailWs.children[0].sessions.map((s) => s.sessionKey),
-    ['dsh:local:mail-1'],
-  )
-  assert.equal(quickChatWs.children[0].label, 'Library')
-  assert.deepEqual(
-    quickChatWs.children[0].sessions.map((s) => s.sessionKey),
-    ['dsh:local:qc-1'],
-  )
+  // Personal & Mail also group by feature/module
+  assert.deepEqual(personalWs.children.map((g) => g.label), ['管家对话'])
+  assert.equal(personalWs.children[0].isFeatureGroup, true)
+  assert.deepEqual(personalWs.children[0].sessions.map((s) => s.sessionKey), ['dsh:local:personal-1'])
 
-  // In flat `workspace` mode, subdirectories inside Library workspace appear as sibling directories
-  const flatDirTree = deriveProjectGroups(sessions, {
+  assert.deepEqual(mailWs.children.map((g) => g.label), ['当前邮件', '全邮箱助手'])
+  assert.ok(mailWs.children.every((g) => g.isFeatureGroup === true))
+  assert.deepEqual(mailWs.children[0].sessions.map((s) => s.sessionKey), ['dsh:local:mail-1'])
+  assert.deepEqual(mailWs.children[1].sessions.map((s) => s.sessionKey), ['dsh:local:mail-global-1'])
+
+  // Quick Chat renders sessions directly under 随心聊 without a redundant child folder
+  assert.equal(quickChatWs.children.length, 0)
+  assert.deepEqual(quickChatWs.sessions.map((s) => s.sessionKey), ['dsh:local:qc-1'])
+
+  // Flat `workspace` mode also preserves feature grouping for domain workspaces
+  const flatTree = deriveProjectGroups(sessions, {
     homeDir: home,
     defaultCwd: library,
     groupBy: 'workspace',
     explicitWorkspacesOnly: true,
   })
-  const libWsFlat = flatDirTree.roots.find((w) => w.workspaceId === 'library')
+  const libWsFlat = flatTree.roots.find((w) => w.workspaceId === 'library')
   assert.deepEqual(
     libWsFlat.children.map((d) => d.label),
-    ['Library', '具身学习日志'],
+    ['随手剪藏', '新增待读', '具身日志'],
   )
+
+  // Feature resolution helper defaults cleanly for missing modules
+  assert.equal(resolveSessionFeature('library', { workspaceOrigin: { workspace: 'library', module: 'clip' } }).label, '随手剪藏')
+  assert.equal(resolveSessionFeature('library', { workspaceOrigin: { workspace: 'library' } }).label, '自由对话')
 
   // Hiding Library from Agent 工作台 must NOT drop Library / Mail / Personal / Quick Chat domain workspace sessions
   const hiddenTree = deriveProjectGroups(sessions, {
@@ -542,6 +574,147 @@ test('uaw-project-tree separates app workspaces first, then partitions each work
     hiddenTree.roots.map((w) => w.workspaceId),
     ['library', 'personal', 'mail', 'quick-chat'],
   )
+})
+
+test('uaw-project-tree supports remote SSH projects, explicit remote filtering, empty seeds, and cleanup discovery', () => {
+  const home = '/Users/dev'
+  const library = '/Users/dev/proj/Library'
+  const targets = [
+    { id: 'local', name: '本机', kind: 'local' },
+    { id: 'gpu-1', name: 'GPU 4090', kind: 'ssh', host: 'gpu-1' },
+    { id: 'gpu-2', name: 'Cluster A100', kind: 'ssh', host: 'gpu-2' },
+  ]
+  const sessions = [
+    {
+      sessionKey: 'codex:local:l1',
+      providerId: 'codex',
+      targetId: 'local',
+      cwd: library,
+      title: 'Local work',
+      updatedAt: '2026-12-08T12:00:00Z',
+    },
+    {
+      sessionKey: 'codex:gpu-1:r1',
+      providerId: 'codex',
+      targetId: 'gpu-1',
+      cwd: '/srv/vla/train',
+      title: 'Train VLA',
+      updatedAt: '2026-12-08T11:50:00Z',
+    },
+    {
+      sessionKey: 'antigravity:gpu-1:r2',
+      providerId: 'antigravity',
+      targetId: 'gpu-1',
+      cwd: '/srv/other-unpinned',
+      title: 'Other Remote',
+      updatedAt: '2026-12-08T11:40:00Z',
+    },
+    {
+      sessionKey: 'codex:gpu-2:r3',
+      providerId: 'codex',
+      targetId: 'gpu-2',
+      cwd: '/data/eval',
+      title: 'Auto Discovered Remote',
+      updatedAt: '2026-12-08T11:30:00Z',
+    },
+  ]
+
+  const tree = deriveProjectGroups(sessions, {
+    homeDir: home,
+    defaultCwd: library,
+    targets,
+    customRemoteWorkspaces: [
+      { targetId: 'gpu-1', path: '/srv/vla' },
+      { targetId: 'gpu-1', path: '/srv/empty-proj' },
+    ],
+    hiddenRemoteWorkspaces: [],
+    groupBy: 'workspace-tree',
+    explicitWorkspacesOnly: true,
+  })
+
+  const agentsWs = tree.roots.find((r) => r.workspaceId === AGENT_WORKSPACE_ID)
+  assert.ok(agentsWs)
+
+  // gpu-1 has explicit roots (/srv/vla and /srv/empty-proj), so /srv/vla/train matches /srv/vla,
+  // /srv/empty-proj is seeded even with 0 sessions, and /srv/other-unpinned is filtered out.
+  const remoteNodes = agentsWs.children.filter((n) => n.isRemote)
+  const vlaNode = remoteNodes.find((n) => n.targetId === 'gpu-1' && n.cwd === '/srv/vla')
+  const emptyNode = remoteNodes.find((n) => n.targetId === 'gpu-1' && n.cwd === '/srv/empty-proj')
+  const otherNode = remoteNodes.find((n) => n.targetId === 'gpu-1' && n.cwd === '/srv/other-unpinned')
+  const evalNode = remoteNodes.find((n) => n.targetId === 'gpu-2' && n.cwd === '/data/eval')
+
+  assert.ok(vlaNode, 'Expected explicit remote project /srv/vla')
+  assert.equal(vlaNode.targetName, 'GPU 4090')
+  assert.equal(vlaNode.projectName, 'vla')
+  assert.equal(vlaNode.children.length, 1)
+  assert.equal(vlaNode.children[0].cwd, '/srv/vla/train')
+  assert.ok(emptyNode, 'Expected empty remote project to be seeded in Agent 工作台')
+  assert.equal(emptyNode.sessions.length, 0)
+  assert.equal(otherNode, undefined, 'Unpinned directory on target with explicit roots should be filtered')
+  // gpu-2 has NO explicit remote roots configured, so synced remote sessions remain visible
+  assert.ok(evalNode, 'Synced remote sessions on a server with no explicit roots should stay visible')
+  assert.equal(evalNode.targetName, 'Cluster A100')
+
+  // Hidden remote workspace excludes /data/eval
+  const hiddenTree = deriveProjectGroups(sessions, {
+    homeDir: home,
+    defaultCwd: library,
+    targets,
+    customRemoteWorkspaces: [{ targetId: 'gpu-1', path: '/srv/vla' }],
+    hiddenRemoteWorkspaces: [{ targetId: 'gpu-2', path: '/data/eval' }],
+    groupBy: 'workspace-tree',
+    explicitWorkspacesOnly: true,
+  })
+  const agentsHidden = hiddenTree.roots.find((r) => r.workspaceId === AGENT_WORKSPACE_ID)
+  assert.ok(!agentsHidden.children.some((n) => n.targetId === 'gpu-2' && n.cwd === '/data/eval'))
+
+  // collectDiscoveredWorkspaces includes both local and remote active/hidden entries
+  const disc = collectDiscoveredWorkspaces(sessions, {
+    homeDir: home,
+    defaultCwd: library,
+    targets,
+    customRemoteWorkspaces: [{ targetId: 'gpu-1', path: '/srv/vla' }],
+    hiddenRemoteWorkspaces: [{ targetId: 'gpu-2', path: '/data/eval' }],
+    explicitWorkspacesOnly: true,
+  })
+  assert.ok(disc.active.some((w) => !w.isRemote && w.path === library))
+  assert.ok(disc.active.some((w) => w.isRemote && w.workspaceKey === remoteWorkspaceKey('gpu-1', '/srv/vla')))
+  assert.ok(disc.hidden.some((w) => w.isRemote && w.workspaceKey === remoteWorkspaceKey('gpu-2', '/data/eval')))
+})
+
+test('parseSshConfigText extracts concrete Host aliases and ignores wildcards and comments', () => {
+  const sample = `
+# Lab servers
+Host *
+  ServerAliveInterval 60
+
+Host gpu-4090 !gpu-old
+  HostName 10.0.0.42
+  User researcher
+  Port 2222
+  IdentityFile ~/.ssh/id_lab
+
+Host a100-cluster prod-*
+  HostName 192.168.1.90
+  User mlops
+`
+  const hosts = parseSshConfigText(sample)
+  assert.deepEqual(hosts, [
+    {
+      alias: 'gpu-4090',
+      hostName: '10.0.0.42',
+      user: 'researcher',
+      port: '2222',
+      identityFile: '~/.ssh/id_lab',
+    },
+    {
+      alias: 'a100-cluster',
+      hostName: '192.168.1.90',
+      user: 'mlops',
+      port: '',
+      identityFile: '',
+    },
+  ])
 })
 
 test('searchWorkspaceFiles, readFilePreview, and attachment upload/read round-trip safely', async () => {

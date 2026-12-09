@@ -75,9 +75,16 @@
   cursor: pointer;
   transition: background-color 110ms ease, color 110ms ease;
 }
-.uaw-project-more-btn:hover {
+.uaw-project-more-btn:hover:not(:disabled) {
   background: var(--dsw-alias-interactive-bg-active, rgba(38, 49, 72, 0.1));
   color: var(--dsw-alias-label-primary, #0f1115);
+}
+.uaw-project-more-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.uaw-project-more-btn.is-spinning:disabled {
+  opacity: 0.78;
 }
 
 /* Empty custom workspace inline CTA */
@@ -1147,4 +1154,433 @@ body[data-ds-dark-theme] .uaw-ws-section-count {
   font-size: 10px;
   padding: 0 5px;
   line-height: 1.4;
+}
+
+/* ==================== Remote SSH Projects & Feature Groups ==================== */
+
+.uaw-side-ssh-btn.has-remotes {
+  color: var(--dsw-alias-brand-primary, #4d6bfe);
+}
+
+.uaw-ws-modal.is-remote-tab {
+  max-width: 660px;
+}
+
+.uaw-ws-mode-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.uaw-ws-mode-bar .uaw-cleanup-tabs {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.uaw-ws-mode-bar .uaw-cleanup-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.uaw-ssh-server-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.uaw-ssh-server-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(38, 49, 72, 0.14));
+  background: var(--dsw-alias-bg-secondary, rgba(38, 49, 72, 0.03));
+  color: var(--dsw-alias-label-secondary, #4f5560);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.uaw-ssh-server-chip:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.07));
+  color: var(--dsw-alias-label-primary, #0f1115);
+}
+
+.uaw-ssh-server-chip.is-active {
+  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #4d6bfe) 45%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #4d6bfe) 10%, transparent);
+  color: var(--dsw-alias-brand-primary, #3b58e8);
+  font-weight: 600;
+}
+
+.uaw-ssh-server-chip.is-add {
+  border-style: dashed;
+}
+
+body[data-ds-dark-theme] .uaw-ssh-server-chip {
+  border-color: rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: rgba(255, 255, 255, 0.78);
+}
+
+body[data-ds-dark-theme] .uaw-ssh-server-chip:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+}
+
+body[data-ds-dark-theme] .uaw-ssh-server-chip.is-active {
+  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #6d8dff) 55%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #4d6bfe) 20%, transparent);
+  color: color-mix(in srgb, var(--dsw-alias-brand-primary, #6d8dff) 65%, #ffffff);
+}
+
+.uaw-ssh-kind-tag {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(38, 49, 72, 0.08);
+  color: var(--dsw-alias-label-tertiary, #7a808a);
+}
+
+body[data-ds-dark-theme] .uaw-ssh-kind-tag {
+  background: rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.62);
+}
+
+.uaw-ssh-presets {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(38, 49, 72, 0.1));
+  background: var(--dsw-alias-bg-secondary, rgba(38, 49, 72, 0.025));
+}
+
+body[data-ds-dark-theme] .uaw-ssh-presets {
+  border-color: rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.uaw-ssh-presets-label {
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-tertiary, #6d737d);
+}
+
+.uaw-ssh-presets-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.uaw-ssh-preset-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(38, 49, 72, 0.14));
+  background: var(--dsw-alias-bg-primary, #fff);
+  color: var(--dsw-alias-label-primary, #1f2430);
+  font-size: 11.5px;
+  font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace);
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.uaw-ssh-preset-chip small {
+  font-family: inherit;
+  font-size: 10px;
+  color: var(--dsw-alias-label-tertiary, #808691);
+}
+
+.uaw-ssh-preset-chip:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #4d6bfe) 45%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #4d6bfe) 8%, transparent);
+}
+
+.uaw-ssh-preset-chip.is-active {
+  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #4d6bfe) 50%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #4d6bfe) 12%, transparent);
+  color: var(--dsw-alias-brand-primary, #3b58e8);
+}
+
+.uaw-ssh-preset-chip:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+body[data-ds-dark-theme] .uaw-ssh-preset-chip {
+  border-color: rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+  color: rgba(255, 255, 255, 0.88);
+}
+
+body[data-ds-dark-theme] .uaw-ssh-preset-chip.is-active {
+  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #6d8dff) 55%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #4d6bfe) 22%, transparent);
+  color: color-mix(in srgb, var(--dsw-alias-brand-primary, #6d8dff) 65%, #ffffff);
+}
+
+.uaw-ssh-new-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.uaw-ssh-adv-toggle {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: none;
+  background: transparent;
+  padding: 2px 0;
+  color: var(--dsw-alias-label-secondary, #5a606c);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.uaw-ssh-adv-toggle:hover {
+  color: var(--dsw-alias-label-primary, #0f1115);
+}
+
+body[data-ds-dark-theme] .uaw-ssh-adv-toggle {
+  color: rgba(255, 255, 255, 0.68);
+}
+
+body[data-ds-dark-theme] .uaw-ssh-adv-toggle:hover {
+  color: #fff;
+}
+
+.uaw-ssh-adv-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(38, 49, 72, 0.1));
+  background: var(--dsw-alias-bg-secondary, rgba(38, 49, 72, 0.025));
+}
+
+body[data-ds-dark-theme] .uaw-ssh-adv-grid {
+  border-color: rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.uaw-ssh-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(38, 49, 72, 0.11));
+  background: var(--dsw-alias-bg-secondary, rgba(38, 49, 72, 0.025));
+}
+
+body[data-ds-dark-theme] .uaw-ssh-status-bar {
+  border-color: rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.uaw-ssh-status-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.uaw-ssh-status-host {
+  font-size: 12.5px;
+  font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace);
+  color: var(--dsw-alias-label-primary, #0f1115);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+body[data-ds-dark-theme] .uaw-ssh-status-host {
+  color: rgba(255, 255, 255, 0.92);
+}
+
+.uaw-target-cli-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.uaw-ssh-status-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.uaw-ssh-status-acts .uaw-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.uaw-ws-badge.is-warn {
+  background: rgba(217, 119, 6, 0.12);
+  color: #b45309;
+}
+
+.uaw-ws-badge.is-muted {
+  background: rgba(38, 49, 72, 0.07);
+  color: var(--dsw-alias-label-tertiary, #7a808a);
+}
+
+body[data-ds-dark-theme] .uaw-ws-badge.is-warn {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
+}
+
+body[data-ds-dark-theme] .uaw-ws-badge.is-muted {
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.56);
+}
+
+.uaw-ws-dir-list.is-remote {
+  max-height: 220px;
+}
+
+/* Sidebar Remote Project & Domain Feature Group Styles */
+.uaw-project-folder.is-remote {
+  color: #0284c7;
+}
+
+.uaw-project-folder.is-remote.is-active {
+  color: #0369a1;
+}
+
+body[data-ds-dark-theme] .uaw-project-folder.is-remote {
+  color: #5cc8ff;
+}
+
+body[data-ds-dark-theme] .uaw-project-folder.is-remote.is-active {
+  color: #82d7ff;
+}
+
+.uaw-project-host-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  max-width: 82px;
+  height: 16px;
+  padding: 0 5px;
+  margin-right: 5px;
+  border-radius: 4px;
+  background: rgba(2, 132, 199, 0.11);
+  color: #0369a1;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+body[data-ds-dark-theme] .uaw-project-host-pill {
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+}
+
+.uaw-project-folder.is-feature {
+  color: var(--dsw-alias-label-tertiary, #747b87);
+}
+
+.uaw-project-folder.is-feature.is-ws-library {
+  color: #16a34a;
+}
+
+.uaw-project-folder.is-feature.is-ws-personal {
+  color: #9333ea;
+}
+
+.uaw-project-folder.is-feature.is-ws-mail {
+  color: #d97706;
+}
+
+body[data-ds-dark-theme] .uaw-project-folder.is-feature.is-ws-library {
+  color: #4ade80;
+}
+
+body[data-ds-dark-theme] .uaw-project-folder.is-feature.is-ws-personal {
+  color: #c084fc;
+}
+
+body[data-ds-dark-theme] .uaw-project-folder.is-feature.is-ws-mail {
+  color: #fbbf24;
+}
+
+.uaw-project-empty-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: calc(100% - 16px - var(--uaw-indent, 0px));
+  margin-left: calc(16px + var(--uaw-indent, 0px));
+}
+
+.uaw-project-empty-actions > .uaw-project-empty-new {
+  width: 100%;
+  margin-left: 0;
+}
+
+.uaw-project-empty-sync {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(38, 49, 72, 0.12));
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #5c6370);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.uaw-project-empty-sync:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.06));
+  color: var(--dsw-alias-label-primary, #0f1115);
+}
+
+body[data-ds-dark-theme] .uaw-project-empty-sync {
+  border-color: rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.68);
+}
+
+body[data-ds-dark-theme] .uaw-project-empty-sync:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.07);
+  color: #fff;
+}
+
+.uaw-cleanup-row-ic.is-remote {
+  color: #0284c7;
+}
+
+body[data-ds-dark-theme] .uaw-cleanup-row-ic.is-remote {
+  color: #5cc8ff;
+}
+
+.uaw-ws-section-body > .uaw-session-row-wrap {
+  margin-left: 2px;
 }

@@ -1202,6 +1202,7 @@ export function UawGitPanel({
             <button
               type="button"
               className={'uaw-ghost-icon is-sm' + (gitLoading ? ' is-spinning' : '')}
+              disabled={gitLoading}
               title="刷新 Git 状态与提交图"
               aria-label="刷新 Git 状态"
               onClick={() => onRefreshGit()}

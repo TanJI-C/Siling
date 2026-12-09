@@ -801,8 +801,15 @@ export function BotStudioView({
                 <h3>话题树（Home 置顶 · Needs You 优先）</h3>
                 <p className="uaw-muted">主对话长期常驻，专项任务拆为子话题或独立 Worktree Worker 并行执行。</p>
               </div>
-              <button type="button" className="uaw-ghost-icon" title="刷新" onClick={() => void loadChatTree()}>
-                <RefreshIcon size={14} className={loadingTree ? 'is-spinning' : ''} />
+              <button
+                type="button"
+                className={'uaw-ghost-icon' + (loadingTree ? ' is-spinning' : '')}
+                disabled={loadingTree}
+                title="刷新"
+                aria-label="刷新话题树"
+                onClick={() => void loadChatTree()}
+              >
+                <RefreshIcon size={14} />
               </button>
             </div>
 

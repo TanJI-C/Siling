@@ -19,7 +19,14 @@ import {
   preflightRemoveWorktree,
   removeGitWorktree,
 } from '../agent-hub/worktrees.mjs'
-import { cronMatchesDate, planMemoryTidyUp } from '../agent-hub/bots.mjs'
+import {
+  cronMatchesDate,
+  discoverCodexAutomations,
+  getNextCronRun,
+  parseRruleToCron,
+  planMemoryTidyUp,
+  validateCronExpr,
+} from '../agent-hub/bots.mjs'
 import {
   buildSessionSubtopicForest,
   groupProjectSessionsByWorktree,
@@ -561,6 +568,153 @@ test('Dynamic in-session Worktree auto-binding (Option A): live detect, undo dis
     assert.equal(hub.store.getSessionMeta(s2.sessionKey).worktreePath, '')
   } finally {
     await hub.dispose()
+    await rm(temp, { recursive: true, force: true })
+  }
+})
+
+test('Standalone multi-agent Automations: Cron validation, next-run, persistence, runNow (new & reuse), scheduler tick, and Codex TOML discovery', async () => {
+  // 1. Cron validation & next-run prediction
+  assert.equal(validateCronExpr('0 9 * * 1-5').valid, true)
+  assert.equal(validateCronExpr('*/15 8-18 * * 0,7').valid, true)
+  assert.equal(validateCronExpr('bad cron').valid, false)
+  assert.equal(validateCronExpr('65 9 * * *').valid, false)
+
+  const base = new Date('2026-12-09T08:30:00')
+  const nextIso = getNextCronRun('0 9 * * *', base)
+  assert.ok(nextIso, 'Expected a valid next run ISO timestamp')
+  const nextDate = new Date(nextIso)
+  assert.equal(nextDate.getHours(), 9)
+  assert.equal(nextDate.getMinutes(), 0)
+
+  // 2. RRULE -> Cron helper
+  assert.equal(parseRruleToCron('RRULE:FREQ=DAILY;INTERVAL=1;BYHOUR=8;BYMINUTE=30').cron, '30 8 * * *')
+  assert.equal(parseRruleToCron('RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0').cron, '0 9 * * 1-5')
+
+  // 3. Read-only Codex TOML discovery
+  const temp = await mkdtemp(join(tmpdir(), 'uaw-auto-test-'))
+  try {
+    const fakeCodexHome = join(temp, 'codex-home')
+    const sampleDir = join(fakeCodexHome, 'automations', 'daily-digest')
+    await mkdir(sampleDir, { recursive: true })
+    await writeFile(
+      join(sampleDir, 'automation.toml'),
+      [
+        'id = "daily-digest"',
+        'name = "每日论文日报"',
+        'status = "ACTIVE"',
+        'kind = "cron"',
+        'rrule = "RRULE:FREQ=DAILY;INTERVAL=1;BYHOUR=8;BYMINUTE=15"',
+        'cwds = ["/tmp/demo-repo"]',
+        'prompt = """',
+        '汇总最新论文并输出简报',
+        '"""',
+      ].join('\n'),
+      'utf8',
+    )
+    const discovered = await discoverCodexAutomations({ codexHome: fakeCodexHome })
+    assert.equal(discovered.length, 1)
+    assert.equal(discovered[0].id, 'daily-digest')
+    assert.equal(discovered[0].name, '每日论文日报')
+    assert.equal(discovered[0].cron, '15 8 * * *')
+    assert.equal(discovered[0].cwd, '/tmp/demo-repo')
+    assert.match(discovered[0].prompt, /汇总最新论文/)
+
+    // 4. AgentHub standalone automations lifecycle
+    const dataDir = join(temp, 'uaw-data')
+    const hub = new AgentHub({ dataDir, defaultCwd: temp, enableScheduler: false, enableBridgeServer: false })
+    const codexMock = makeMockProvider('codex')
+    hub.registerProvider(codexMock)
+    await hub.init()
+
+    const autoEvents = []
+    hub.subscribe((ev) => {
+      if (ev.type === 'automations.updated') autoEvents.push(ev)
+    })
+
+    // Save & reject invalid inputs
+    await assert.rejects(
+      () => hub.saveAutomation({ name: 'bad', prompt: 'hi', cron: '99 * * * *', providerId: 'codex' }),
+      /无效|范围|格式/,
+    )
+    await assert.rejects(
+      () => hub.saveAutomation({ name: 'bad-web', prompt: 'hi', cron: '0 9 * * *', providerId: 'chatgpt-web' }),
+      /不支持网页伴随/,
+    )
+
+    const created = await hub.saveAutomation({
+      name: '每日仓库巡检',
+      providerId: 'codex',
+      cwd: temp,
+      preset: 'weekdays',
+      cron: '0 9 * * 1-5',
+      sessionMode: 'reuse',
+      prompt: '检查 git status 并汇报',
+      enabled: true,
+    })
+    assert.ok(created.automation.id.startsWith('auto-'))
+    assert.ok(created.automation.nextRunAt, 'Enabled automation should expose nextRunAt')
+    assert.equal(created.automations.length, 1)
+    assert.ok(autoEvents.length >= 1)
+
+    // First runNow creates a session & records run history
+    const run1 = await hub.runAutomationNow({ id: created.automation.id })
+    assert.ok(run1.session.sessionKey)
+    assert.equal(run1.automation.runCount, 1)
+    assert.equal(run1.automation.runs.length, 1)
+    assert.equal(codexMock.promptsSent.length, 1)
+
+    // Second runNow with sessionMode='reuse' reuses the exact same sessionKey!
+    const run2 = await hub.runAutomationNow({ id: created.automation.id })
+    assert.equal(run2.session.sessionKey, run1.session.sessionKey)
+    assert.equal(run2.automation.runCount, 2)
+    assert.equal(codexMock.promptsSent.length, 2)
+
+    // Switch to sessionMode='new' -> creates a fresh sessionKey on next run
+    await hub.saveAutomation({ id: created.automation.id, sessionMode: 'new' })
+    const run3 = await hub.runAutomationNow({ id: created.automation.id })
+    assert.notEqual(run3.session.sessionKey, run1.session.sessionKey)
+    assert.equal(run3.automation.runCount, 3)
+
+    // Toggle pause -> nextRunAt clears
+    const toggled = await hub.toggleAutomation({ id: created.automation.id, enabled: false })
+    assert.equal(toggled.automation.enabled, false)
+    assert.equal(toggled.automation.nextRunAt, null)
+
+    // Reload store from disk and confirm persistence
+    const hub2 = new AgentHub({ dataDir, defaultCwd: temp, enableScheduler: false, enableBridgeServer: false })
+    hub2.registerProvider(codexMock)
+    await hub2.init()
+    const listed = await hub2.listAutomations({ includeCodex: true, codexHome: fakeCodexHome })
+    assert.equal(listed.automations.length, 1)
+    assert.equal(listed.automations[0].name, '每日仓库巡检')
+    assert.equal(listed.automations[0].runCount, 3)
+    assert.equal(listed.codexAutomations.length, 1)
+
+    // Scheduler tick triggers an enabled '* * * * *' automation once per minute
+    const everyMin = await hub2.saveAutomation({
+      name: '每分钟心跳',
+      providerId: 'codex',
+      cwd: temp,
+      cron: '* * * * *',
+      prompt: '心跳检查',
+      enabled: true,
+    })
+    const beforePrompts = codexMock.promptsSent.length
+    await hub2._tickBotSchedules()
+    assert.equal(codexMock.promptsSent.length, beforePrompts + 1)
+    // Calling tick again in the same minute does NOT double-fire
+    await hub2._tickBotSchedules()
+    assert.equal(codexMock.promptsSent.length, beforePrompts + 1)
+
+    // Delete cleans up cleanly
+    await hub2.deleteAutomation({ id: everyMin.automation.id })
+    await hub2.deleteAutomation({ id: created.automation.id })
+    const afterDel = await hub2.listAutomations({ includeCodex: false })
+    assert.equal(afterDel.automations.length, 0)
+
+    await hub.dispose()
+    await hub2.dispose()
+  } finally {
     await rm(temp, { recursive: true, force: true })
   }
 })

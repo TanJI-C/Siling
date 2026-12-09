@@ -103,6 +103,10 @@ Each provider receives a `TargetSpec`:
 - `local`: Spawns the local binary directly.
 - `ssh`: Spawns `ssh -T -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 [user@]host "<remoteCommand>"`, carrying the exact same JSON-RPC 2.0 stdio protocol (`codex app-server --stdio` or `agy acp --stdio`) over an authenticated OpenSSH channel.
 - `ws` (Codex native): Connects to a remote `codex app-server --listen ws://...` / `wss://...` endpoint with optional Bearer/Capability token header.
+- **Discovery, Directory Browsing & Multi-Target Sync**:
+  - `targets.sshConfigHosts` performs read-only parsing of `~/.ssh/config` concrete `Host` aliases (ignoring wildcards, never reading private keys) to prefill SSH forms.
+  - `targets.sync` probes and syncs remote-capable providers (`codex`, `antigravity`; skipping local-only providers like `dsh` / `chatgpt-web`), updating `targetRuntimes[targetId][providerId]` and merging remote sessions with local sessions in `sessions.synced` without wiping other targets.
+  - `files.listDirs({ targetId, path })` and `workspaces.add/remove/restore({ targetId, path })` allow browsing remote SSH directories and pinning remote server projects (`customRemoteWorkspaces` / `hiddenRemoteWorkspaces` in `UawStore`) directly inside `Agent 工作台`'s left sidebar.
 
 ---
 

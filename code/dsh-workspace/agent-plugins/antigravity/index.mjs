@@ -146,6 +146,49 @@ function normalizeAcpStatus(raw) {
   return 'completed'
 }
 
+/**
+ * Determine whether an Antigravity conversation summary / ACP session record
+ * belongs to an agent-spawned subagent or swarm worker rather than a top-level
+ * user conversation.
+ */
+export function isAntigravitySubagentSession(row) {
+  if (!row || typeof row !== 'object') return false
+  const meta = row._meta && typeof row._meta === 'object' ? row._meta : null
+  const agyMeta = meta?.antigravity && typeof meta.antigravity === 'object' ? meta.antigravity : null
+  const parentId =
+    row.parent_conversation_id ??
+    row.parentConversationId ??
+    row.parentSessionId ??
+    row.parent_id ??
+    meta?.parentConversationId ??
+    meta?.parentSessionId ??
+    agyMeta?.parentConversationId ??
+    agyMeta?.parentSessionId ??
+    ''
+  if (String(parentId || '').trim()) return true
+
+  const depthRaw =
+    row.nesting_depth ??
+    row.nestingDepth ??
+    meta?.nestingDepth ??
+    agyMeta?.nestingDepth ??
+    0
+  if (Number(depthRaw) > 0) return true
+
+  const agentName =
+    row.agent_name ??
+    row.agentName ??
+    meta?.agentName ??
+    agyMeta?.agentName ??
+    ''
+  if (String(agentName || '').trim()) return true
+
+  if (row.isSubagent === true || meta?.isSubagent === true || agyMeta?.isSubagent === true) {
+    return true
+  }
+  return false
+}
+
 function extractAcpContentText(content) {
   if (!content) return ''
   if (typeof content === 'string') return content
@@ -261,6 +304,7 @@ export class AntigravityProvider {
     this.protocol = 'acp/jsonrpc-2.0'
     this.binaryOverride = config.binary || process.env.UAW_AGY_BIN || ''
     this.appDataDir = config.appDataDir || process.env.UAW_AGY_APP_DATA_DIR || ''
+    this.localSessionDbPath = config.localSessionDbPath || ''
     this.resolvedLocalAppDataDir = ''
     this.hostApi = null
 
@@ -480,19 +524,61 @@ export class AntigravityProvider {
     }
   }
 
-  async _readLocalSessionsFast({ workspacePaths = null } = {}) {
-    const dbPath = join(homedir(), '.gemini', 'antigravity', 'conversation_summaries.db')
-    if (!existsSync(dbPath)) return null
+  async _readLocalSessionsFast({ workspacePaths = null, dbPath = '' } = {}) {
+    const resolvedDbPath =
+      dbPath || this.localSessionDbPath || join(homedir(), '.gemini', 'antigravity', 'conversation_summaries.db')
+    if (!existsSync(resolvedDbPath)) return null
     let db = null
     try {
       const { DatabaseSync } = await import('node:sqlite')
-      db = new DatabaseSync(dbPath, { readOnly: true })
+      db = new DatabaseSync(resolvedDbPath, { readOnly: true })
+      const colInfo = db.prepare('PRAGMA table_info(conversation_summaries)').all()
+      const cols = new Set(colInfo.map((c) => String(c?.name || '').toLowerCase()))
+      const hasParentsTable = Boolean(
+        db
+          .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_parents' LIMIT 1")
+          .get(),
+      )
+
+      const selectCols = [
+        'conversation_id',
+        'title',
+        'substr(preview, 1, 260) AS preview',
+        'last_modified_time',
+        'workspace_uris',
+      ]
+      if (cols.has('status')) selectCols.push('status')
+      if (cols.has('app_data_dir')) selectCols.push('app_data_dir')
+
+      const whereClauses = []
+      if (cols.has('app_data_dir')) {
+        whereClauses.push("(app_data_dir = 'antigravity' OR app_data_dir = '' OR app_data_dir IS NULL)")
+      }
+      // Exclude Antigravity subagents and swarm workers (mirroring native `agy acp` session/list)
+      if (cols.has('parent_conversation_id')) {
+        selectCols.push('parent_conversation_id')
+        whereClauses.push("(parent_conversation_id IS NULL OR TRIM(parent_conversation_id) = '')")
+      }
+      if (cols.has('nesting_depth')) {
+        selectCols.push('nesting_depth')
+        whereClauses.push('(nesting_depth IS NULL OR nesting_depth <= 0)')
+      }
+      if (cols.has('agent_name')) {
+        selectCols.push('agent_name')
+        whereClauses.push("(agent_name IS NULL OR TRIM(agent_name) = '')")
+      }
+      if (hasParentsTable) {
+        whereClauses.push(
+          'NOT EXISTS (SELECT 1 FROM conversation_parents cp WHERE cp.conversation_id = conversation_summaries.conversation_id)',
+        )
+      }
+
+      const whereSql = whereClauses.length ? `WHERE ${whereClauses.join(' AND ')}` : ''
       const rows = db
         .prepare(`
-          SELECT conversation_id, title, substr(preview, 1, 260) AS preview,
-                 last_modified_time, workspace_uris, status, app_data_dir
+          SELECT ${selectCols.join(', ')}
           FROM conversation_summaries
-          WHERE (app_data_dir = 'antigravity' OR app_data_dir = '' OR app_data_dir IS NULL)
+          ${whereSql}
           ORDER BY last_modified_time DESC
           LIMIT 400
         `)
@@ -504,6 +590,7 @@ export class AntigravityProvider {
       const home = homedir().replace(/\/+$/, '')
       const out = []
       for (const r of rows) {
+        if (isAntigravitySubagentSession(r)) continue
         let cwd = ''
         if (r.workspace_uris) {
           try {
@@ -1311,6 +1398,7 @@ export class AntigravityProvider {
       const batch = Array.isArray(res?.sessions) ? res.sessions : []
       for (const s of batch) {
         if (!s?.sessionId || seen.has(s.sessionId)) continue
+        if (isAntigravitySubagentSession(s)) continue
         seen.add(s.sessionId)
         rows.push(s)
       }
@@ -1345,7 +1433,8 @@ export class AntigravityProvider {
 
   async createSession({ targetId = 'local', cwd, model, effort, mode, permissionProfile } = {}) {
     const conn = await this._ensureConnection(targetId)
-    const effectiveCwd = cwd || process.cwd()
+    const isLocal = !conn.target || conn.target.kind === 'local'
+    const effectiveCwd = cwd || (isLocal ? process.cwd() : conn.target?.remoteCwd || '.')
     const mcpServers = this._localMcpServers(targetId)
     const res = await conn.rpc.request('session/new', {
       cwd: effectiveCwd,
@@ -1430,7 +1519,8 @@ export class AntigravityProvider {
       }
     }
 
-    const effectiveCwd = cwd || existing?.cwd || cachedMeta?.cwd || homedir()
+    const isLocal = !conn.target || conn.target.kind === 'local'
+    const effectiveCwd = cwd || existing?.cwd || cachedMeta?.cwd || (isLocal ? homedir() : conn.target?.remoteCwd || '.')
     const effectiveTitle =
       (existing?.title && existing.title !== 'Antigravity 会话' ? existing.title : '') ||
       cachedMeta?.title ||

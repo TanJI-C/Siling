@@ -1658,15 +1658,19 @@
 }
 
 .mail-spinner {
+  box-sizing: border-box;
+  flex: none;
   width: 14px;
   height: 14px;
   border-radius: 999px;
   border: 2px solid var(--dsw-alias-border-l2, rgba(15, 17, 21, 0.18));
   border-top-color: var(--dsw-alias-state-business-primary, #2563eb);
   display: inline-block;
+  transform-origin: 50% 50%;
   animation: mail-spin 0.75s linear infinite;
 }
 @keyframes mail-spin {
+  from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
 }
 @keyframes mail-pulse {
