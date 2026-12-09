@@ -3,8 +3,8 @@ import test from 'node:test'
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { registerJournal } from '../workspace/journal-host.mjs'
-import { PromptRegistry } from '../workspace/prompts.mjs'
+import { registerJournal } from '../workspace/notes/journal-host.mjs'
+import { PromptRegistry } from '../workspace/library/prompts.mjs'
 import {
   applyDualTrackEnergyAttribution,
   buildActiveSegmentsFromSilenceLog,
@@ -12,9 +12,9 @@ import {
   mergeDualTrackUtterances,
   parseWavHeader,
   remapTrimmedTimeMs,
-} from '../workspace/meeting-asr.mjs'
-import { MeetingAudioStorage, parseDiskutilPlistUuid } from '../workspace/meeting-storage.mjs'
-import { formatTranscriptMarkdown, registerMeeting } from '../workspace/meeting.mjs'
+} from '../workspace/capture/meeting-asr.mjs'
+import { MeetingAudioStorage, parseDiskutilPlistUuid } from '../workspace/capture/meeting-storage.mjs'
+import { formatTranscriptMarkdown, registerMeeting } from '../workspace/capture/meeting.mjs'
 
 /**
  * Generate a valid 16kHz mono PCM16 WAV file with sine tone in activeRanges `[[startSec, endSec, amp], ...]`.

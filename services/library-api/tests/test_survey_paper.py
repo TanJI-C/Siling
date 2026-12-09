@@ -11,7 +11,7 @@ from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 MODULE_PATH = (
-    REPO_ROOT / "apps" / "workspace" / "workspace" / "survey_paper.py"
+    REPO_ROOT / "apps" / "workspace" / "workspace" / "library" / "survey_paper.py"
 )
 SPEC = importlib.util.spec_from_file_location("survey_paper", MODULE_PATH)
 assert SPEC and SPEC.loader

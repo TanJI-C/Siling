@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { parsePreview } from '../paper-index/index.mjs'
-import { filterCards, parseQuery, quoteFilter } from '../workspace/catalog-query.mjs'
+import { filterCards, parseQuery, quoteFilter } from '../workspace/library/catalog-query.mjs'
 
 const card = {
   id: '1',
@@ -79,7 +79,7 @@ test('older TL;DR and numbered insight formats surface their actual takeaways', 
 })
 
 test('catalog Agent rankings stay within the conversation and allow an empty result', async () => {
-  const { registerCatalogSearch } = await import('../workspace/catalog-agent.mjs')
+  const { registerCatalogSearch } = await import('../workspace/library/catalog-agent.mjs')
   const a = 'siling-search-' + crypto.randomUUID(),
     b = 'siling-search-' + crypto.randomUUID(),
     c = 'siling-search-' + crypto.randomUUID()
@@ -156,7 +156,7 @@ test('structured search engine cleans junk summaries, strips question tags, and 
     prepareSearchCatalog,
     resolveStrategy,
     runStructuredSearch,
-  } = await import('../workspace/catalog-search-engine.mjs')
+  } = await import('../workspace/library/catalog-search-engine.mjs')
 
   const noisyCard = {
     id: 'aaaaaaaaaaaaaaaaaaaaaaaa',
@@ -266,7 +266,7 @@ test('structured search engine cleans junk summaries, strips question tags, and 
 })
 
 test('registerCatalogSearch runs direct ctx.llm search with telemetry, lazy follow-up chat context, cancel, and hierarchical tools', async () => {
-  const { registerCatalogSearch } = await import('../workspace/catalog-agent.mjs')
+  const { registerCatalogSearch } = await import('../workspace/library/catalog-agent.mjs')
   const chatDirect = 'siling-search-' + crypto.randomUUID()
   const chatCancel = 'siling-search-' + crypto.randomUUID()
   let route, tool, promptCtx

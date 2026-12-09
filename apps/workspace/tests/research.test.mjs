@@ -10,8 +10,8 @@ import {
   registerResearch,
   resolvePaperSession,
   sessionFor,
-} from '../workspace/research.mjs'
-import { hash } from '../workspace/paper-catalog.mjs'
+} from '../workspace/library/research.mjs'
+import { hash } from '../workspace/library/paper-catalog.mjs'
 
 test('paper actions fence canceled runs, concurrent edits and evidence paths', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'paper-workspace-'))

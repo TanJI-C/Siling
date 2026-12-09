@@ -5,15 +5,15 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { parseLocalPathReferences } from '../workspace/clip-files.mjs'
+import { parseLocalPathReferences } from '../workspace/capture/clip-files.mjs'
 import {
   convertBoxTablesInText,
   extractClipContent,
   htmlToMarkdown,
-} from '../workspace/clip-markdown.mjs'
-import { registerClip } from '../workspace/clip.mjs'
-import { Journal } from '../workspace/journal.mjs'
-import { PromptRegistry } from '../workspace/prompts.mjs'
+} from '../workspace/capture/clip-markdown.mjs'
+import { registerClip } from '../workspace/capture/clip.mjs'
+import { Journal } from '../workspace/notes/journal.mjs'
+import { PromptRegistry } from '../workspace/library/prompts.mjs'
 
 const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url))
 

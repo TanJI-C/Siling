@@ -4,7 +4,7 @@ import { createServer } from 'node:http'
 import { mkdtemp, mkdir, writeFile, symlink, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { registerNews, newsCommand } from '../workspace/news.mjs'
+import { registerNews, newsCommand } from '../workspace/library/news.mjs'
 
 test('news merges archived and local dates, reads editions, and preserves independent markers', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'siling-news-'))

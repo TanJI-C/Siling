@@ -3,8 +3,8 @@ import test from 'node:test'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { mkdir, mkdtemp, realpath, readFile, writeFile, symlink, rm } from 'node:fs/promises'
-import { Journal } from '../workspace/journal.mjs'
-import { registerJournal } from '../workspace/journal-host.mjs'
+import { Journal } from '../workspace/notes/journal.mjs'
+import { registerJournal } from '../workspace/notes/journal-host.mjs'
 
 async function fixture(t) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'siling-journal-')))

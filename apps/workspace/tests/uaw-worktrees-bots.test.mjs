@@ -30,7 +30,7 @@ import {
 import {
   buildSessionSubtopicForest,
   groupProjectSessionsByWorktree,
-} from '../workspace/uaw-project-tree.mjs'
+} from '../workspace/agents/uaw-project-tree.mjs'
 
 function makeMockProvider(id = 'mock-agent') {
   const sessions = new Map()

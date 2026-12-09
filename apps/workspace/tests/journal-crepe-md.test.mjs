@@ -8,7 +8,7 @@ import {
   resolveJournalLink,
   WIKI_IMAGE_PREFIX,
   WIKI_LINK_PREFIX,
-} from '../workspace/journal-crepe-md.mjs'
+} from '../workspace/notes/journal-crepe-md.mjs'
 
 test('mdToCrepe and crepeToMd round-trip Obsidian wikilinks and wiki-images cleanly', () => {
   const input = [

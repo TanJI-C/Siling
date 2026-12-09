@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { library } from './library-root.mjs'
 import { PaperIndex } from '../paper-index/index.mjs'
-import { Workspace } from '../workspace/state.mjs'
-import { readNote, saveNote } from '../workspace/notes.mjs'
+import { Workspace } from '../workspace/shell/state.mjs'
+import { readNote, saveNote } from '../workspace/notes/notes.mjs'
 import { apply } from '../workspace/index.mjs'
 
 const structured =

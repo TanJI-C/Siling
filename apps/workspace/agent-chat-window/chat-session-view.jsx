@@ -14,10 +14,10 @@ import {
   prefetchUawBootstrap,
   subscribeUawStream,
   uawRpc,
-} from '../workspace/uaw-api.mjs'
-import { UawComposer } from '../workspace/uaw-composer.jsx'
-import { CloseIcon, ExternalLinkIcon, PlusIcon, RuntimeMark, SettingsGearIcon } from '../workspace/uaw-icons.jsx'
-import { UawTimeline } from '../workspace/uaw-timeline.jsx'
+} from '../workspace/agents/uaw-api.mjs'
+import { UawComposer } from '../workspace/agents/uaw-composer.jsx'
+import { CloseIcon, ExternalLinkIcon, PlusIcon, RuntimeMark, SettingsGearIcon } from '../workspace/agents/uaw-icons.jsx'
+import { UawTimeline } from '../workspace/agents/uaw-timeline.jsx'
 import {
   formatWorkspaceOriginBadge,
   readSharedDetailMode,

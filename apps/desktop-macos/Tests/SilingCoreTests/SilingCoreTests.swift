@@ -174,7 +174,7 @@ runTest("DshClient exchanges loopback token cookie, posts rich HTML clip to real
     // Locate workspace clip.mjs relative to this test file
     let thisFile = URL(fileURLWithPath: #filePath)
     let repoRoot = thisFile.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    let clipModuleURL = repoRoot.appendingPathComponent("apps/workspace/workspace/clip.mjs")
+    let clipModuleURL = repoRoot.appendingPathComponent("apps/workspace/workspace/capture/clip.mjs")
     check(FileManager.default.fileExists(atPath: clipModuleURL.path), "clip.mjs not found at \(clipModuleURL.path)")
 
     // Spin up a real loopback Node server wrapping registerClip with DSH-identical 303 Set-Cookie auth

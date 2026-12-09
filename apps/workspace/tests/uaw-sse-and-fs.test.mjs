@@ -30,9 +30,9 @@ import {
   extractSessionPlan,
   formatReviewCommentPrompt,
   formatTerminalQuotePrompt,
-} from '../workspace/uaw-inspector-helpers.mjs'
+} from '../workspace/agents/uaw-inspector-helpers.mjs'
 import { shellQuote } from '../agent-hub/jsonrpc.mjs'
-import { parseFileLocation } from '../workspace/uaw-api.mjs'
+import { parseFileLocation } from '../workspace/agents/uaw-api.mjs'
 
 const worktreeRoot = fileURLToPath(new URL('../../..', import.meta.url))
 
@@ -217,8 +217,8 @@ import {
   UNGROUPED_KEY,
   watermarkRows,
   workspaceSectionKey,
-} from '../workspace/uaw-project-tree.mjs'
-import { segmentTurnItems, summarizeProcessRun } from '../workspace/uaw-timeline-groups.mjs'
+} from '../workspace/agents/uaw-project-tree.mjs'
+import { segmentTurnItems, summarizeProcessRun } from '../workspace/agents/uaw-timeline-groups.mjs'
 
 test('uaw-timeline-groups folds consecutive tool calls per verbosity mode', () => {
   const items = [

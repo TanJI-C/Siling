@@ -15,12 +15,12 @@ import {
   expandCalendarWindow,
   looksComplexForAI,
   parseQuickCapture,
-} from '../workspace/personal-parser.mjs'
-import { PersonalStore, registerPersonal } from '../workspace/personal.mjs'
-import { PromptRegistry } from '../workspace/prompts.mjs'
+} from '../workspace/personal/personal-parser.mjs'
+import { PersonalStore, registerPersonal } from '../workspace/personal/personal.mjs'
+import { PromptRegistry } from '../workspace/library/prompts.mjs'
 
 const execFileAsync = promisify(execFile)
-const CLI_PATH = fileURLToPath(new URL('../workspace/personal-cli.mjs', import.meta.url))
+const CLI_PATH = fileURLToPath(new URL('../workspace/personal/personal-cli.mjs', import.meta.url))
 
 test('parseQuickCapture classifies commitments, waiting items, events, subscriptions, and life expiry accurately', () => {
   const today = '2026-12-06' // Sunday

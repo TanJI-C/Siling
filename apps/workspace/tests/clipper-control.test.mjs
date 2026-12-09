@@ -10,7 +10,7 @@ import {
   readBundleSourceFingerprint,
   registerClipperControl,
   sanitizeClipperPatch,
-} from '../workspace/clipper-control.mjs'
+} from '../workspace/shell/clipper-control.mjs'
 import { AgentDesktopNotifier } from '../agent-hub/desktop-bridge.mjs'
 
 async function startMockBridge(handlers = {}) {

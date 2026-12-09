@@ -5,8 +5,8 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { PaperIndex } from '../paper-index/index.mjs'
-import { Research, registerResearch, sessionFor } from '../workspace/research.mjs'
-import { hash } from '../workspace/paper-catalog.mjs'
+import { Research, registerResearch, sessionFor } from '../workspace/library/research.mjs'
+import { hash } from '../workspace/library/paper-catalog.mjs'
 import {
   findBestBlockForSelection,
   findMatchingBlocks,
@@ -14,14 +14,14 @@ import {
   formatCitationHref,
   normalizePdfSelection,
   parseCitationHref,
-} from '../workspace/pdf-match.mjs'
+} from '../workspace/library/pdf-match.mjs'
 import {
   deriveDownloadUrl,
   getPdfBboxIndex,
   resolvePdfjsAsset,
   savePdfBytesForPaper,
   scanLocalPdfs,
-} from '../workspace/pdf-binding.mjs'
+} from '../workspace/library/pdf-binding.mjs'
 
 function makeSamplePdf(outputPath) {
   execFileSync('python3', [

@@ -4,17 +4,17 @@ import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PaperIndex } from '../paper-index/index.mjs'
-import { Research } from '../workspace/research.mjs'
-import { Journal } from '../workspace/journal.mjs'
-import { PromptRegistry } from '../workspace/prompts.mjs'
-import { hash } from '../workspace/paper-catalog.mjs'
+import { Research } from '../workspace/library/research.mjs'
+import { Journal } from '../workspace/notes/journal.mjs'
+import { PromptRegistry } from '../workspace/library/prompts.mjs'
+import { hash } from '../workspace/library/paper-catalog.mjs'
 import {
   extractPapersFromMarkdown,
   mergeAndEnrichPapers,
   registerSurvey,
   resolvePaperUrls,
   surveySessionFor,
-} from '../workspace/survey.mjs'
+} from '../workspace/library/survey.mjs'
 
 test('extractPapersFromMarkdown parses academic URLs, bare arXiv IDs, tables, and deduplicates cleanly', () => {
   const md = `---

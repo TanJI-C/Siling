@@ -33,7 +33,7 @@ import {
   buildProjectTree,
   QUICK_CHAT_KEY,
   workspaceSectionKey,
-} from '../workspace/uaw-project-tree.mjs'
+} from '../workspace/agents/uaw-project-tree.mjs'
 
 function makeMockDshCtx() {
   const listeners = new Map()

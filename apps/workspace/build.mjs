@@ -1,5 +1,5 @@
 import { build } from 'esbuild'
-import { readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 
 const rootDir = fileURLToPath(new URL('.', import.meta.url))
@@ -32,15 +32,15 @@ const cssEntry = [
   "@import 'fullcalendar/skeleton.css';",
   "@import 'fullcalendar/themes/breezy/theme.css';",
   "@import 'fullcalendar/themes/breezy/palettes/indigo.css';",
-  "@import './workspace/style.css';",
-  "@import './workspace/uaw.css';",
-  "@import './workspace/uaw-composer-v2.css';",
-  "@import './workspace/uaw-sidebar-v2.css';",
-  "@import './workspace/uaw-inspector-v2.css';",
-  "@import './workspace/uaw-worktree-bots.css';",
-  "@import './workspace/mail.css';",
+  "@import './workspace/shell/style.css';",
+  "@import './workspace/agents/uaw.css';",
+  "@import './workspace/agents/uaw-composer-v2.css';",
+  "@import './workspace/agents/uaw-sidebar-v2.css';",
+  "@import './workspace/agents/uaw-inspector-v2.css';",
+  "@import './workspace/agents/uaw-worktree-bots.css';",
+  "@import './workspace/mail/mail.css';",
   "@import './agent-chat-window/agent-chat-window.css';",
-  "@import './workspace/siling-theme.css';",
+  "@import './workspace/shell/siling-theme.css';",
 ].join('\n')
 
 const [cssResult, result] = await Promise.all([
@@ -58,7 +58,7 @@ const [cssResult, result] = await Promise.all([
     plugins: [katexWoff2Only],
   }),
   build({
-    entryPoints: ['workspace/client.jsx'],
+    entryPoints: ['workspace/shell/client.jsx'],
     absWorkingDir: rootDir,
     bundle: true,
     platform: 'browser',
@@ -87,4 +87,6 @@ const output =
   webkitCompatPrelude +
   result.outputFiles[0].text +
   '\nreturn module.exports;}});\n'
-await writeFile(new URL('./workspace/client.js', import.meta.url), output)
+const outDir = new URL('./workspace/dist/', import.meta.url)
+await mkdir(outDir, { recursive: true })
+await writeFile(new URL('./client.js', outDir), output)

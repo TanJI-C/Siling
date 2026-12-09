@@ -61,7 +61,7 @@ export function apply(ctx) {
   async function ensureWork() {
     if (workInstance) return workInstance
     if (!workPromise) {
-      workPromise = import('./state.mjs').then(({ Workspace }) => {
+      workPromise = import('./shell/state.mjs').then(({ Workspace }) => {
         workInstance = new Workspace(papers, undefined, viewsDir)
         return workInstance
       })
@@ -87,7 +87,7 @@ export function apply(ctx) {
 
   const ensurePrompts = () =>
     once('prompts', async () => {
-      const { PromptRegistry, registerPrompts } = await import('./prompts.mjs')
+      const { PromptRegistry, registerPrompts } = await import('./library/prompts.mjs')
       const prompts = new PromptRegistry(papers.root)
       await prompts.loadOverrides().catch(() => {})
       registerPrompts(proxyCtx, prompts, scope)
@@ -96,13 +96,13 @@ export function apply(ctx) {
 
   const ensureEmbodied = () =>
     once('journal', async () => {
-      const [prompts, { registerJournal }] = await Promise.all([ensurePrompts(), import('./journal-host.mjs')])
+      const [prompts, { registerJournal }] = await Promise.all([ensurePrompts(), import('./notes/journal-host.mjs')])
       return registerJournal(proxyCtx, papers, belongs, scope, { prompts })
     })
 
   const ensureNotes = () =>
     once('notes', async () => {
-      const [prompts, { registerJournal }] = await Promise.all([ensurePrompts(), import('./journal-host.mjs')])
+      const [prompts, { registerJournal }] = await Promise.all([ensurePrompts(), import('./notes/journal-host.mjs')])
       return registerJournal(proxyCtx, papers, belongs, scope, {
         folder: '普通笔记',
         label: '普通笔记',
@@ -124,7 +124,7 @@ export function apply(ctx) {
         ensurePrompts(),
         ensureEmbodied(),
         ensureNotes(),
-        import('./clip.mjs'),
+        import('./capture/clip.mjs'),
       ])
       const mod = registerClip(proxyCtx, papers, belongs, scope, {
         prompts,
@@ -136,7 +136,7 @@ export function apply(ctx) {
 
   const ensureClipperControl = () =>
     once('clipperControl', async () => {
-      const { registerClipperControl } = await import('./clipper-control.mjs')
+      const { registerClipperControl } = await import('./shell/clipper-control.mjs')
       return registerClipperControl(proxyCtx, papers)
     })
 
@@ -146,7 +146,7 @@ export function apply(ctx) {
         ensurePrompts(),
         ensureEmbodied(),
         ensureNotes(),
-        import('./meeting.mjs'),
+        import('./capture/meeting.mjs'),
       ])
       const mod = registerMeeting(proxyCtx, papers, belongs, scope, {
         prompts,
@@ -158,7 +158,7 @@ export function apply(ctx) {
 
   const ensurePersonal = () =>
     once('personal', async () => {
-      const [prompts, { registerPersonal }] = await Promise.all([ensurePrompts(), import('./personal.mjs')])
+      const [prompts, { registerPersonal }] = await Promise.all([ensurePrompts(), import('./personal/personal.mjs')])
       return registerPersonal(proxyCtx, papers, belongs, scope, { prompts })
     })
 
@@ -168,7 +168,7 @@ export function apply(ctx) {
         ensurePrompts(),
         ensureEmbodied(),
         ensureNotes(),
-        import('./news.mjs'),
+        import('./library/news.mjs'),
       ])
       return registerNews(proxyCtx, papers, belongs, scope, prompts, {
         journals: { journal, notes },
@@ -177,7 +177,7 @@ export function apply(ctx) {
 
   const ensureResearch = () =>
     once('research', async () => {
-      const [prompts, { registerResearch }] = await Promise.all([ensurePrompts(), import('./research.mjs')])
+      const [prompts, { registerResearch }] = await Promise.all([ensurePrompts(), import('./library/research.mjs')])
       return registerResearch(proxyCtx, papers, belongs, scope, prompts)
     })
 
@@ -188,7 +188,7 @@ export function apply(ctx) {
         ensureResearch(),
         ensureEmbodied(),
         ensureNotes(),
-        import('./survey.mjs'),
+        import('./library/survey.mjs'),
       ])
       return registerSurvey(proxyCtx, papers, belongs, scope, prompts, {
         work,
@@ -198,14 +198,14 @@ export function apply(ctx) {
 
   const ensureQueue = () =>
     once('queue', async () => {
-      const [prompts, mod] = await Promise.all([ensurePrompts(), import('./queue.mjs')])
+      const [prompts, mod] = await Promise.all([ensurePrompts(), import('./library/queue.mjs')])
       const api = mod.registerQueue(proxyCtx, papers, belongs, prompts)
       return { ...mod, ...(api || {}) }
     })
 
   const ensureLibraryBridge = () =>
     once('libraryBridge', async () => {
-      const { createLibraryWorkspaceAdapter } = await import('./library-bridge.mjs')
+      const { createLibraryWorkspaceAdapter } = await import('./library/library-bridge.mjs')
       const adapter = createLibraryWorkspaceAdapter({
         papers,
         ensurePrompts,
@@ -365,7 +365,7 @@ export function apply(ctx) {
     })
 
     // Replace actionSpecs lazily once library-bridge loads (or immediately via non-blocking import)
-    void import('./library-bridge.mjs')
+    void import('./library/library-bridge.mjs')
       .then(({ LIBRARY_ACTION_SPECS }) => {
         const reg = hubCtx.agentHub.workspaceAdapters?.get('library')
         if (reg && reg.getContext === lazyLibraryGetContext) {

@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { library as source } from './library-root.mjs'
-import { queueCommand, registerQueue } from '../workspace/queue.mjs'
+import { queueCommand, registerQueue } from '../workspace/library/queue.mjs'
 
 async function setup(t) {
   const temp = await mkdtemp(join(tmpdir(), 'reading-queue-')),

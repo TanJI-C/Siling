@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { JournalBuffer } from '../workspace/journal-buffer.mjs'
+import { JournalBuffer } from '../workspace/notes/journal-buffer.mjs'
 const initial = { id: 'daily.md', body: 'original', revision: 'r0' }
 function memory() {
   const values = new Map()

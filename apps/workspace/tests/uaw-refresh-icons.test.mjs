@@ -41,7 +41,7 @@ function extractIconBody(src, name) {
 }
 
 test('RefreshIcon is centered on (12, 12), stays inside 24x24 viewBox, and points clockwise', () => {
-  const iconsSrc = fs.readFileSync(path.join(WS_DIR, 'uaw-icons.jsx'), 'utf8')
+  const iconsSrc = fs.readFileSync(path.join(WS_DIR, 'agents/uaw-icons.jsx'), 'utf8')
   const refreshBody = extractIconBody(iconsSrc, 'RefreshIcon')
 
   assert.doesNotMatch(refreshBody, /M20 11a8 8 0 1 0 2 5\.3/, 'broken off-center RefreshIcon path must be removed')
@@ -70,10 +70,10 @@ test('RefreshIcon is centered on (12, 12), stays inside 24x24 viewBox, and point
 })
 
 test('all spinning SVG selectors, project sync visibility, and crimson primary spinner contrast are defined', () => {
-  const uawCss = fs.readFileSync(path.join(WS_DIR, 'uaw.css'), 'utf8')
-  const inspectorCss = fs.readFileSync(path.join(WS_DIR, 'uaw-inspector-v2.css'), 'utf8')
-  const mailCss = fs.readFileSync(path.join(WS_DIR, 'mail.css'), 'utf8')
-  const themeCss = fs.readFileSync(path.join(WS_DIR, 'siling-theme.css'), 'utf8')
+  const uawCss = fs.readFileSync(path.join(WS_DIR, 'agents/uaw.css'), 'utf8')
+  const inspectorCss = fs.readFileSync(path.join(WS_DIR, 'agents/uaw-inspector-v2.css'), 'utf8')
+  const mailCss = fs.readFileSync(path.join(WS_DIR, 'mail/mail.css'), 'utf8')
+  const themeCss = fs.readFileSync(path.join(WS_DIR, 'shell/siling-theme.css'), 'utf8')
 
   for (const selector of [
     '.uaw-ghost-icon.is-spinning svg',
@@ -97,10 +97,10 @@ test('all spinning SVG selectors, project sync visibility, and crimson primary s
 })
 
 test('refresh buttons across Bot Studio, Git, Inspector, and Desktop Assistant wire spinning states', () => {
-  const botStudio = fs.readFileSync(path.join(WS_DIR, 'uaw-bot-studio.jsx'), 'utf8')
-  const gitGraph = fs.readFileSync(path.join(WS_DIR, 'uaw-git-graph.jsx'), 'utf8')
-  const inspector = fs.readFileSync(path.join(WS_DIR, 'uaw-inspector.jsx'), 'utf8')
-  const settingsPanels = fs.readFileSync(path.join(WS_DIR, 'unified-settings-panels.jsx'), 'utf8')
+  const botStudio = fs.readFileSync(path.join(WS_DIR, 'agents/uaw-bot-studio.jsx'), 'utf8')
+  const gitGraph = fs.readFileSync(path.join(WS_DIR, 'agents/uaw-git-graph.jsx'), 'utf8')
+  const inspector = fs.readFileSync(path.join(WS_DIR, 'agents/uaw-inspector.jsx'), 'utf8')
+  const settingsPanels = fs.readFileSync(path.join(WS_DIR, 'shell/unified-settings-panels.jsx'), 'utf8')
 
   assert.match(
     botStudio,
@@ -121,7 +121,7 @@ test('refresh buttons across Bot Studio, Git, Inspector, and Desktop Assistant w
 })
 
 test('built client.js bundles the centered RefreshIcon and unified spin rules', () => {
-  const clientJs = fs.readFileSync(path.join(WS_DIR, 'client.js'), 'utf8')
+  const clientJs = fs.readFileSync(path.join(WS_DIR, 'dist/client.js'), 'utf8')
   assert.ok(clientJs.includes('M21 12a9 9 0 1 1-3-6.71L21 8'), 'built client.js must contain fixed RefreshIcon path')
   assert.ok(!clientJs.includes('M20 11a8 8 0 1 0 2 5.3'), 'built client.js must not contain broken RefreshIcon path')
   assert.ok(clientJs.includes('svg.is-spinning'), 'built client.js must bundle svg.is-spinning rule')

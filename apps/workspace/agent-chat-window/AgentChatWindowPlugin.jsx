@@ -19,8 +19,8 @@ import {
   prefetchUawBootstrap,
   subscribeUawStream,
   uawRpc,
-} from '../workspace/uaw-api.mjs'
-import { FlatListIcon } from '../workspace/uaw-icons.jsx'
+} from '../workspace/agents/uaw-api.mjs'
+import { FlatListIcon } from '../workspace/agents/uaw-icons.jsx'
 import { ChatSessionView } from './chat-session-view.jsx'
 import {
   normalizeQuickAction,

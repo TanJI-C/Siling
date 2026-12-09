@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { library } from './library-root.mjs'
-import { addDays, todayInShanghai } from '../workspace/personal-parser.mjs'
+import { addDays, todayInShanghai } from '../workspace/personal/personal-parser.mjs'
 
 const pluginDir = fileURLToPath(new URL('..', import.meta.url))
 const worktreeRoot = fileURLToPath(new URL('../../..', import.meta.url))

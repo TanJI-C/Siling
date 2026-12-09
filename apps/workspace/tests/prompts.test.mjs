@@ -4,14 +4,14 @@ import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PaperIndex } from '../paper-index/index.mjs'
-import { PromptRegistry, registerPrompts } from '../workspace/prompts.mjs'
-import { Research, registerResearch } from '../workspace/research.mjs'
-import { registerJournal } from '../workspace/journal-host.mjs'
-import { registerQueue } from '../workspace/queue.mjs'
-import { registerNews } from '../workspace/news.mjs'
-import { registerSurvey, surveySessionFor } from '../workspace/survey.mjs'
-import { prepareSearchCatalog, runStructuredSearch } from '../workspace/catalog-search-engine.mjs'
-import { hash } from '../workspace/paper-catalog.mjs'
+import { PromptRegistry, registerPrompts } from '../workspace/library/prompts.mjs'
+import { Research, registerResearch } from '../workspace/library/research.mjs'
+import { registerJournal } from '../workspace/notes/journal-host.mjs'
+import { registerQueue } from '../workspace/library/queue.mjs'
+import { registerNews } from '../workspace/library/news.mjs'
+import { registerSurvey, surveySessionFor } from '../workspace/library/survey.mjs'
+import { prepareSearchCatalog, runStructuredSearch } from '../workspace/library/catalog-search-engine.mjs'
+import { hash } from '../workspace/library/paper-catalog.mjs'
 
 async function createPromptFixture(t) {
   const base = await realpath(await mkdtemp(join(tmpdir(), 'siling-prompts-')))

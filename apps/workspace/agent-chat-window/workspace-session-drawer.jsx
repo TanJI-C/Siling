@@ -18,7 +18,7 @@ import {
   RestoreIcon,
   RuntimeMark,
   SearchIcon,
-} from '../workspace/uaw-icons.jsx'
+} from '../workspace/agents/uaw-icons.jsx'
 import { formatWorkspaceOriginBadge } from './contract.mjs'
 
 function formatCompactRelativeTime(iso) {
