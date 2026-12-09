@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { identity } from './paper-catalog.mjs'
+import { resolveCodeRoot, resolveDocsDir } from '../siling-paths.mjs'
 
 const _require = createRequire(import.meta.url)
 let _lockfile = null
@@ -1234,7 +1235,7 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
       (typeof args.surveyId === 'string' && args.surveyId.trim()) ||
       (isSurveySession(sid) ? sid.slice('siling-survey-'.length) : '')
     if (args.op === 'skill') {
-      const docsDir = join(papers.root, 'docs')
+      const docsDir = resolveDocsDir(papers.root, resolveCodeRoot(import.meta.url))
       const [guide, metadataSpec] = await Promise.all([
         readFile(join(docsDir, 'RESEARCH_SURVEY_GUIDE.md'), 'utf8').catch(() => ''),
         readFile(join(docsDir, 'NOTE_METADATA_SPEC.md'), 'utf8').catch(() => ''),

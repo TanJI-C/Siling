@@ -106,9 +106,9 @@ public enum PetCatalog {
         // Only fall back to workspaceCheckout when running unbundled (avoids touching ~/Documents
         // from an installed ~/Applications/.app bundle, which can trigger a blocking macOS TCC prompt).
         if !hasBundledPetsDir, let checkout = workspaceCheckout, !checkout.isEmpty {
-            let devPets = URL(fileURLWithPath: checkout, isDirectory: true)
-                .appendingPathComponent("code/mac-clipper/Resources/pets", isDirectory: true)
-            roots.append((devPets, .bundled))
+            let checkoutURL = URL(fileURLWithPath: checkout, isDirectory: true)
+            roots.append((checkoutURL.appendingPathComponent("apps/desktop-macos/Resources/pets", isDirectory: true), .bundled))
+            roots.append((checkoutURL.appendingPathComponent("code/mac-clipper/Resources/pets", isDirectory: true), .bundled))
         }
         return roots
     }

@@ -66,11 +66,16 @@ export async function readEnvFile(filePath) {
   return out
 }
 
+import { resolveCodeRoot } from '../siling-paths.mjs'
+
 /**
  * Resolve effective Doubao credentials: UI config override > process.env > .env file.
  */
 export async function resolveDoubaoCredentials(libraryRoot, savedConfig = {}) {
-  const dotenv = await readEnvFile(join(libraryRoot, '.env'))
+  const codeRoot = resolveCodeRoot(import.meta.url)
+  const homeEnv = await readEnvFile(join(libraryRoot, '.env'))
+  const codeEnv = codeRoot && codeRoot !== libraryRoot ? await readEnvFile(join(codeRoot, '.env')) : {}
+  const dotenv = { ...codeEnv, ...homeEnv }
   const doubao = savedConfig?.doubao || {}
   const pick = (uiVal, ...envKeys) => {
     if (typeof uiVal === 'string' && uiVal.trim()) return uiVal.trim()

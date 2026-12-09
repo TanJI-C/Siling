@@ -430,6 +430,19 @@ class ReadingQueue:
         if not paper_id and inferred:
             fields["paper_ids"] = [inferred]
 
+        def _backend_pythonpath() -> str:
+            candidates = [self.root / "services/library-api", self.root / "code"]
+            code_root_env = os.environ.get("SILING_CODE_ROOT", "").strip()
+            if code_root_env:
+                base = Path(code_root_env).expanduser().resolve()
+                candidates.extend([base / "services/library-api", base / "code"])
+            for parent in Path(__file__).resolve().parents:
+                candidates.extend([parent / "services/library-api", parent / "code"])
+            for cand in candidates:
+                if (cand / "backend").is_dir():
+                    return str(cand)
+            return str(self.root / "code")
+
         # Commit the note before changing a checkbox. A retry can replay the CLI receipt.
         def create():
             request = "dsh-paper-" + digest_text(json.dumps(fields, sort_keys=True))
@@ -450,7 +463,7 @@ class ReadingQueue:
                     request,
                 ],
                 cwd=self.root,
-                env={**os.environ, "PYTHONPATH": str(self.root / "code")},
+                env={**os.environ, "PYTHONPATH": _backend_pythonpath(), "SILING_HOME": str(self.root)},
                 input=json.dumps(fields),
                 capture_output=True,
                 check=False,

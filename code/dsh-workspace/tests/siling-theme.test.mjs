@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { resolveBrandAssetsDir } from '../siling-paths.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
@@ -10,7 +11,7 @@ const REPO_ROOT = path.resolve(ROOT, '../..')
 
 test('Siling crimson theme uses the exact #E02424 brand logo red and overrides core DSH blue tokens', () => {
   const themeCss = fs.readFileSync(path.join(ROOT, 'workspace/siling-theme.css'), 'utf8')
-  const logoSvg = fs.readFileSync(path.join(REPO_ROOT, 'code/mac-clipper/Assets/brand/siling-app-icon-dark.svg'), 'utf8')
+  const logoSvg = fs.readFileSync(path.join(resolveBrandAssetsDir(REPO_ROOT), 'siling-app-icon-dark.svg'), 'utf8')
   assert.match(logoSvg, /#E02424/i, 'brand SVG should define #E02424')
   assert.match(themeCss, /--siling-crimson:\s*#E02424;/i, 'theme CSS should define exact --siling-crimson: #E02424')
   assert.match(themeCss, /--dsw-alias-state-business-primary:\s*#E02424;/i, 'light mode should override DSH business primary token')

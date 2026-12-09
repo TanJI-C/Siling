@@ -230,14 +230,10 @@ class MemoryService:
     def _sync_document_memory(self) -> str | None:
         """Mirror auditable SQLite state into a human-editable Markdown file."""
         try:
+            from backend.config import LibraryConfig
             from .document_memory import DocumentMemory
 
-            path = Path(
-                os.getenv(
-                    "SILING_MEMORY_PATH",
-                    str(Path(__file__).resolve().parents[3] / "data" / "user" / "memory.md"),
-                )
-            )
+            path = LibraryConfig.from_environment().memory_path
             accepted = [
                 item.to_dict()
                 for item in self.store.list_memory_items(

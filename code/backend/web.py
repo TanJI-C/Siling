@@ -34,11 +34,12 @@ from backend.core import (
     to_jsonable,
     utc_now,
 )
+from backend.config import LibraryConfig, resolve_siling_home
 from backend.documents.context import build_paper_context
 
 
-ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_DB_PATH = ROOT / "data" / "runtime" / "siling.db"
+ROOT = resolve_siling_home()
+DEFAULT_DB_PATH = LibraryConfig.from_environment().db_path
 MAX_BODY_BYTES = 2 * 1024 * 1024
 MAX_PAGE_SIZE = 100
 WEB_STATE_VERSION = 1
@@ -296,9 +297,7 @@ def _construct_service(factory: Callable[..., Any], dependencies: WebDependencie
 
 
 def _construct_memory(factory: Callable[..., Any], dependencies: WebDependencies) -> Any:
-    path = dependencies.memory_path or os.getenv(
-        "SILING_MEMORY_PATH", ROOT / "data" / "user" / "memory.md"
-    )
+    path = dependencies.memory_path or LibraryConfig.from_environment().memory_path
     try:
         signature = inspect.signature(factory)
     except (TypeError, ValueError):
@@ -471,7 +470,7 @@ class LibraryWebApp:
             if path.parent.name == "runtime":
                 return path.parent.parent / "output"
             return path.parent
-        return ROOT / "data" / "output"
+        return resolve_siling_home() / "data" / "output"
 
     def _resolve_web_state_path(self) -> Path:
         configured = self.dependencies.web_state_path
@@ -4500,18 +4499,23 @@ def create_server(
     """Create a server suitable for embedding or ``python -m backend.web``."""
     owns_store = False
     if dependencies is None:
-        actual_db_path = db_path or os.getenv("SILING_DB", DEFAULT_DB_PATH)
-        store = _ThreadLocalSQLiteStore(actual_db_path)
-        from backend.config import LibraryConfig
         from backend.scheduler import WorkerScheduler
 
-        runtime_config = LibraryConfig.from_environment(ROOT)
+        runtime_config = LibraryConfig.from_environment(
+            Path(root).expanduser().resolve() if root is not None else None
+        )
+        actual_db_path = db_path or runtime_config.db_path
+        store = _ThreadLocalSQLiteStore(actual_db_path)
         scheduler = WorkerScheduler(
             actual_db_path,
-            project_root=ROOT,
+            project_root=runtime_config.root,
             config=runtime_config,
         )
-        dependencies = WebDependencies(store=store, scheduler=scheduler)
+        dependencies = WebDependencies(
+            store=store,
+            scheduler=scheduler,
+            memory_path=runtime_config.memory_path,
+        )
         owns_store = store is not None
     elif dependencies.store is not None and not isinstance(
         dependencies.store, _ThreadLocalSQLiteStore
@@ -4526,7 +4530,7 @@ def create_server(
 def serve(
     host: str = "127.0.0.1",
     port: int = 8787,
-    db_path: str | Path | None = DEFAULT_DB_PATH,
+    db_path: str | Path | None = None,
     root: str | Path | None = None,
     *,
     announce: bool = False,

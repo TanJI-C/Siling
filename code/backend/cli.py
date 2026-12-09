@@ -9,7 +9,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
-from backend.config import LibraryConfig
+from backend.config import LibraryConfig, resolve_siling_home
 from backend.core import env_bool
 from backend.evolution.engine import EvolutionEngine
 from backend.evolution.memory import MemoryService
@@ -19,8 +19,8 @@ from backend.sources.arxiv import ArxivConfig, ArxivSource, configured_sources
 from backend.worker import _preference_context, run_once, serve_forever
 
 
-ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_DB = ROOT / "data" / "runtime" / "siling.db"
+ROOT = resolve_siling_home()
+DEFAULT_DB = LibraryConfig.from_environment().db_path
 _T = TypeVar("_T")
 
 
@@ -43,7 +43,7 @@ def _add_limit(parser: argparse.ArgumentParser, default: int) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Local research library backend")
-    parser.add_argument("--db", type=Path, default=DEFAULT_DB)
+    parser.add_argument("--db", type=Path, default=None)
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("init-db")
@@ -306,7 +306,7 @@ def _run_memory(store: SQLiteStore, args: argparse.Namespace) -> Any:
 
 def _run_worker(args: argparse.Namespace) -> None:
     sources = () if args.no_arxiv else _arxiv_sources(args)
-    config = _worker_config_overrides(LibraryConfig.from_environment(ROOT), args)
+    config = _worker_config_overrides(LibraryConfig.from_environment(), args)
     common_kwargs = {
         "sources": sources,
         "auto_download": config.auto_download and not args.no_download,
@@ -325,28 +325,30 @@ def _run_worker(args: argparse.Namespace) -> None:
 
 def main() -> None:
     args = build_parser().parse_args()
+    runtime_config = LibraryConfig.from_environment()
+    if args.db is None:
+        args.db = runtime_config.db_path
     cmd = args.command
     if cmd == "notes":
         from backend.notes.cli import run as run_notes
 
-        run_notes(args, ROOT, DEFAULT_DB)
+        run_notes(args, runtime_config.root, runtime_config.db_path)
         return
     if cmd == "web":
         from backend.web import serve
 
-        config = LibraryConfig.from_environment(ROOT)
         serve(
-            host=args.host or config.web_host,
-            port=args.port or config.web_port,
+            host=args.host or runtime_config.web_host,
+            port=args.port or runtime_config.web_port,
             db_path=args.db,
+            root=runtime_config.root,
         )
         return
     if cmd == "worker":
         _run_worker(args)
         return
     if cmd == "config":
-        config = LibraryConfig.from_environment(ROOT)
-        _emit_json({"mineru": config.mineru_public_dict()})
+        _emit_json({"mineru": runtime_config.mineru_public_dict()})
         return
     if cmd == "init-db":
         _with_store(args.db, lambda _store: None)
@@ -355,11 +357,10 @@ def main() -> None:
     if cmd in {"daily-input", "archive-report"}:
         from backend.codex_workflow import archive_report, export_daily_input
 
-        config = LibraryConfig.from_environment(ROOT)
         result = _with_store(
             args.db,
             lambda store: (
-                export_daily_input(store, config, args.date, args.output)
+                export_daily_input(store, runtime_config, args.date, args.output)
                 if cmd == "daily-input"
                 else archive_report(store, args.date, args.file, args.paper_id, args.status)
             ),
@@ -424,11 +425,10 @@ def main() -> None:
     if cmd in {"process", "cleanup"}:
         from backend.documents.service import DocumentService
 
-        config = LibraryConfig.from_environment(ROOT)
-        retention_days = (args.retention_days or config.retention_days) if cmd == "cleanup" else config.retention_days
+        retention_days = (args.retention_days or runtime_config.retention_days) if cmd == "cleanup" else runtime_config.retention_days
 
         def run_document(store: SQLiteStore) -> Any:
-            service = DocumentService(store, root=config.root, retention_days=retention_days)
+            service = DocumentService(store, root=runtime_config.root, retention_days=retention_days)
             if cmd == "cleanup":
                 return service.cleanup_expired()
             paper = store.get_paper(args.paper_id)

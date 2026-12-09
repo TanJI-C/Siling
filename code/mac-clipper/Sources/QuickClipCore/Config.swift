@@ -115,16 +115,75 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
             .appendingPathComponent(".siling.json")
     }
 
+    private static func hasExactDirEntry(_ name: String, in parent: URL) -> Bool {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: parent.path),
+              entries.contains(name) else {
+            return false
+        }
+        var isDir: ObjCBool = false
+        return fm.fileExists(atPath: parent.appendingPathComponent(name).path, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    private static func launchScriptPath(in checkout: URL) -> URL? {
+        let fm = FileManager.default
+        for rel in ["apps/workspace/launch.py", "code/dsh-workspace/launch.py"] {
+            let candidate = checkout.appendingPathComponent(rel)
+            if fm.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    private static func resolveSilingHome(for checkout: URL) -> URL {
+        let fm = FileManager.default
+        if let envHome = ProcessInfo.processInfo.environment["SILING_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envHome.isEmpty {
+            return URL(fileURLWithPath: envHome).standardizedFileURL
+        }
+        let dataContainer = checkout.appendingPathComponent("Data", isDirectory: true)
+        if hasExactDirEntry("Data", in: checkout) && (
+            fm.fileExists(atPath: dataContainer.appendingPathComponent("data").path) ||
+            fm.fileExists(atPath: dataContainer.appendingPathComponent("papers").path) ||
+            fm.fileExists(atPath: dataContainer.appendingPathComponent("具身学习日志").path) ||
+            fm.fileExists(atPath: dataContainer.appendingPathComponent("普通笔记").path)
+        ) {
+            return dataContainer.standardizedFileURL
+        }
+        if fm.fileExists(atPath: checkout.appendingPathComponent("papers").path) ||
+           fm.fileExists(atPath: checkout.appendingPathComponent("data/runtime/siling.db").path) ||
+           (fm.fileExists(atPath: checkout.appendingPathComponent("code/backend").path) &&
+            !fm.fileExists(atPath: checkout.appendingPathComponent("services/library-api").path)) {
+            return checkout.standardizedFileURL
+        }
+        return dataContainer.standardizedFileURL
+    }
+
     public var isLinkedWorktree: Bool {
-        URL(fileURLWithPath: workspaceCheckout).standardizedFileURL.path !=
-            URL(fileURLWithPath: libraryRoot).standardizedFileURL.path
+        let fm = FileManager.default
+        let checkoutURL = URL(fileURLWithPath: workspaceCheckout).standardizedFileURL
+        let gitEntry = checkoutURL.appendingPathComponent(".git")
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: gitEntry.path, isDirectory: &isDir) {
+            if isDir.boolValue {
+                return false
+            }
+            if let content = try? String(contentsOf: gitEntry, encoding: .utf8),
+               content.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("gitdir:") {
+                return true
+            }
+        }
+        let libPath = URL(fileURLWithPath: libraryRoot).standardizedFileURL.path
+        let dataPath = checkoutURL.appendingPathComponent("Data").standardizedFileURL.path
+        return checkoutURL.path != libPath && libPath != dataPath
     }
 
     public var runtimeDirectory: URL {
-        let base = URL(fileURLWithPath: workspaceCheckout)
+        let libBase = URL(fileURLWithPath: libraryRoot)
             .appendingPathComponent("data/runtime", isDirectory: true)
         let dirName = isLinkedWorktree ? "dsh-worktree-\(port)" : "dsh-siling"
-        return base.appendingPathComponent(dirName, isDirectory: true)
+        return libBase.appendingPathComponent(dirName, isDirectory: true)
     }
 
     public var webLogURL: URL {
@@ -136,8 +195,9 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
     }
 
     public var launchScriptURL: URL {
-        URL(fileURLWithPath: workspaceCheckout)
-            .appendingPathComponent("code/dsh-workspace/launch.py")
+        let checkoutURL = URL(fileURLWithPath: workspaceCheckout)
+        return Self.launchScriptPath(in: checkoutURL)
+            ?? checkoutURL.appendingPathComponent("apps/workspace/launch.py")
     }
 
     public var offlineQueueURL: URL {
@@ -360,8 +420,7 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
 
         var foundCheckout: URL?
         for _ in 0..<10 {
-            let candidate = cursor.appendingPathComponent("code/dsh-workspace/launch.py")
-            if fm.fileExists(atPath: candidate.path) {
+            if launchScriptPath(in: cursor) != nil {
                 foundCheckout = cursor
                 break
             }
@@ -373,30 +432,39 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         if foundCheckout == nil, let info = bundleInfo {
             if let fallbackCheckout = info["SilingDefaultCheckout"] as? String,
                !fallbackCheckout.isEmpty,
-               fm.fileExists(atPath: URL(fileURLWithPath: fallbackCheckout).appendingPathComponent("code/dsh-workspace/launch.py").path) {
-                let fallbackLib = (info["SilingDefaultRoot"] as? String).flatMap { path in
-                    !path.isEmpty && fm.fileExists(atPath: URL(fileURLWithPath: path).appendingPathComponent("code/backend").path)
-                        ? path
-                        : nil
+               launchScriptPath(in: URL(fileURLWithPath: fallbackCheckout)) != nil {
+                let checkoutURL = URL(fileURLWithPath: fallbackCheckout).standardizedFileURL
+                if let fallbackLib = info["SilingDefaultRoot"] as? String,
+                   !fallbackLib.isEmpty {
+                    let libURL = URL(fileURLWithPath: fallbackLib).standardizedFileURL
+                    if fm.fileExists(atPath: libURL.appendingPathComponent("data").path) ||
+                       fm.fileExists(atPath: libURL.appendingPathComponent("papers").path) ||
+                       fm.fileExists(atPath: libURL.appendingPathComponent("services/library-api").path) ||
+                       fm.fileExists(atPath: libURL.appendingPathComponent("code/backend").path) {
+                        return (checkoutURL.path, libURL.path)
+                    }
                 }
-                if let fallbackLib {
-                    return (
-                        URL(fileURLWithPath: fallbackCheckout).standardizedFileURL.path,
-                        URL(fileURLWithPath: fallbackLib).standardizedFileURL.path
-                    )
-                }
-                foundCheckout = URL(fileURLWithPath: fallbackCheckout)
+                foundCheckout = checkoutURL
             } else if let fallbackLib = info["SilingDefaultRoot"] as? String,
-                      !fallbackLib.isEmpty,
-                      fm.fileExists(atPath: URL(fileURLWithPath: fallbackLib).appendingPathComponent("code/backend").path) {
-                let libPath = URL(fileURLWithPath: fallbackLib).standardizedFileURL.path
-                return (libPath, libPath)
+                      !fallbackLib.isEmpty {
+                let libURL = URL(fileURLWithPath: fallbackLib).standardizedFileURL
+                if fm.fileExists(atPath: libURL.appendingPathComponent("services/library-api").path) ||
+                   fm.fileExists(atPath: libURL.appendingPathComponent("code/backend").path) {
+                    return (libURL.path, resolveSilingHome(for: libURL).path)
+                }
             }
         }
 
         let checkoutURL = foundCheckout ?? URL(fileURLWithPath: fm.currentDirectoryPath)
         let checkout = checkoutURL.standardizedFileURL.path
 
+        if hasExactDirEntry("Data", in: checkoutURL) {
+            let dataContainer = checkoutURL.appendingPathComponent("Data", isDirectory: true)
+            if fm.fileExists(atPath: dataContainer.appendingPathComponent("data").path) ||
+               fm.fileExists(atPath: dataContainer.appendingPathComponent("papers").path) {
+                return (checkout, dataContainer.standardizedFileURL.path)
+            }
+        }
         if fm.fileExists(atPath: checkoutURL.appendingPathComponent("papers").path) {
             return (checkout, checkout)
         }
@@ -408,12 +476,14 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
             let parts = gitDirURL.pathComponents
             if let idx = parts.lastIndex(of: ".git"), idx > 0 {
                 let mainPath = NSString.path(withComponents: Array(parts[0..<idx]))
-                if fm.fileExists(atPath: URL(fileURLWithPath: mainPath).appendingPathComponent("code/backend").path) {
-                    return (checkout, mainPath)
+                let mainURL = URL(fileURLWithPath: mainPath)
+                if fm.fileExists(atPath: mainURL.appendingPathComponent("services/library-api").path) ||
+                   fm.fileExists(atPath: mainURL.appendingPathComponent("code/backend").path) {
+                    return (checkout, resolveSilingHome(for: mainURL).path)
                 }
             }
         }
-        return (checkout, checkout)
+        return (checkout, resolveSilingHome(for: checkoutURL).path)
     }
 
     public static func parseLatestLoginURL(from logText: String, port: Int) -> URL? {

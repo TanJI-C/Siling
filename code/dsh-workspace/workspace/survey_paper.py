@@ -229,6 +229,20 @@ def _download_pdf_bytes(target_url: str, inbox_dir: Path, timeout: float = 45.0,
                 tmp_path.unlink(missing_ok=True)
 
 
+def _resolve_backend_pythonpath(root: Path) -> str:
+    candidates = [root / "services/library-api", root / "code"]
+    code_root_env = os.environ.get("SILING_CODE_ROOT", "").strip()
+    if code_root_env:
+        base = Path(code_root_env).expanduser().resolve()
+        candidates.extend([base / "services/library-api", base / "code"])
+    for parent in Path(__file__).resolve().parents:
+        candidates.extend([parent / "services/library-api", parent / "code"])
+    for cand in candidates:
+        if (cand / "backend").is_dir():
+            return str(cand)
+    return str(root / "code")
+
+
 def _run_backend_cli(root: Path, db_path: Path, cli_args: list[str], timeout: float = 90.0) -> tuple[bool, dict | str]:
     cmd = [
         sys.executable,
@@ -238,7 +252,7 @@ def _run_backend_cli(root: Path, db_path: Path, cli_args: list[str], timeout: fl
         str(db_path),
         *cli_args,
     ]
-    env = {**os.environ, "PYTHONPATH": str(root / "code")}
+    env = {**os.environ, "PYTHONPATH": _resolve_backend_pythonpath(root), "SILING_HOME": str(root)}
     try:
         proc = subprocess.run(
             cmd,

@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { isLinkedGitWorktree, resolveCodeRoot } from '../siling-paths.mjs'
 
 const execFileAsync = promisify(execFile)
 
@@ -254,7 +255,7 @@ export function sanitizeClipperPatch(raw = {}) {
 export class DesktopAssistantController {
   constructor(libraryRoot, options = {}) {
     this.libraryRoot = resolve(libraryRoot)
-    const defaultCheckout = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
+    const defaultCheckout = resolveCodeRoot(import.meta.url)
     this.checkoutRoot = resolve(options.checkoutRoot || defaultCheckout)
     this.platform = options.platform || process.platform
     this.homeDir = resolve(options.homeDir || homedir())
@@ -271,14 +272,14 @@ export class DesktopAssistantController {
   }
 
   get isLinkedWorktree() {
-    return this.checkoutRoot !== this.libraryRoot
+    return isLinkedGitWorktree(this.checkoutRoot, this.libraryRoot)
   }
 
   normalizeWorkspaceCheckout(rawCheckout) {
     if (!rawCheckout || typeof rawCheckout !== 'string') return this.checkoutRoot
     const normalized = resolve(rawCheckout)
     // Self-heal legacy bug where defaultCheckout resolved to <libraryRoot>/code instead of <libraryRoot>.
-    if (normalized === join(this.libraryRoot, 'code')) {
+    if (normalized === join(this.libraryRoot, 'code') || normalized === join(this.checkoutRoot, 'code')) {
       return this.checkoutRoot
     }
     return rawCheckout
@@ -286,7 +287,9 @@ export class DesktopAssistantController {
 
   async findClipperDir() {
     const candidates = [
+      join(this.checkoutRoot, 'apps/desktop-macos'),
       join(this.checkoutRoot, 'code/mac-clipper'),
+      join(this.libraryRoot, 'apps/desktop-macos'),
       join(this.libraryRoot, 'code/mac-clipper'),
     ]
     for (const candidate of candidates) {
@@ -305,14 +308,17 @@ export class DesktopAssistantController {
     const systemSiling = isRealHome ? ['/Applications/Siling.app'] : []
     const candidates = this.isLinkedWorktree
       ? [
+          join(this.checkoutRoot, 'apps/desktop-macos/build/Siling.app'),
           join(this.checkoutRoot, 'code/mac-clipper/build/Siling.app'),
           ...systemSiling,
           join(this.homeDir, 'Applications/Siling.app'),
+          join(this.libraryRoot, 'apps/desktop-macos/build/Siling.app'),
           join(this.libraryRoot, 'code/mac-clipper/build/Siling.app'),
         ]
       : [
           ...systemSiling,
           join(this.homeDir, 'Applications/Siling.app'),
+          join(this.checkoutRoot, 'apps/desktop-macos/build/Siling.app'),
           join(this.checkoutRoot, 'code/mac-clipper/build/Siling.app'),
         ]
     const existing = []
@@ -333,7 +339,9 @@ export class DesktopAssistantController {
 
   async findBuildScript() {
     const candidates = [
+      join(this.checkoutRoot, 'apps/desktop-macos/build_app.sh'),
       join(this.checkoutRoot, 'code/mac-clipper/build_app.sh'),
+      join(this.libraryRoot, 'apps/desktop-macos/build_app.sh'),
       join(this.libraryRoot, 'code/mac-clipper/build_app.sh'),
     ]
     for (const candidate of candidates) {

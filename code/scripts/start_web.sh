@@ -3,7 +3,16 @@
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd)
-PROJECT_ROOT=$(CDPATH= cd "$SCRIPT_DIR/../.." && pwd)
+if [ -d "$SCRIPT_DIR/../services/library-api/backend" ]; then
+    PROJECT_ROOT=$(CDPATH= cd "$SCRIPT_DIR/.." && pwd)
+    BACKEND_PYTHONPATH="$PROJECT_ROOT/services/library-api"
+elif [ -d "$SCRIPT_DIR/../../services/library-api/backend" ]; then
+    PROJECT_ROOT=$(CDPATH= cd "$SCRIPT_DIR/../.." && pwd)
+    BACKEND_PYTHONPATH="$PROJECT_ROOT/services/library-api"
+else
+    PROJECT_ROOT=$(CDPATH= cd "$SCRIPT_DIR/../.." && pwd)
+    BACKEND_PYTHONPATH="$PROJECT_ROOT/code"
+fi
 
 usage() {
     printf '%s\n' "用法: sh code/scripts/start_web.sh [host] [port]"
@@ -34,10 +43,11 @@ if command -v curl >/dev/null 2>&1 \
     exit 0
 fi
 
+export SILING_CODE_ROOT="${SILING_CODE_ROOT:-$PROJECT_ROOT}"
 if [ -n "${PYTHONPATH:-}" ]; then
-    export PYTHONPATH="$PROJECT_ROOT/code:$PYTHONPATH"
+    export PYTHONPATH="$BACKEND_PYTHONPATH:$PYTHONPATH"
 else
-    export PYTHONPATH="$PROJECT_ROOT/code"
+    export PYTHONPATH="$BACKEND_PYTHONPATH"
 fi
 
 cd "$PROJECT_ROOT"

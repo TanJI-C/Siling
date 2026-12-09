@@ -19,13 +19,26 @@ import sys
 import time
 import uuid
 
-CODE_DIR = Path(__file__).resolve().parents[1]
-if str(CODE_DIR) not in sys.path:
-    sys.path.insert(0, str(CODE_DIR))
+def _bootstrap_backend_path() -> Path:
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        for candidate in (parent / "services" / "library-api", parent / "code"):
+            if (candidate / "backend").is_dir():
+                if str(candidate) not in sys.path:
+                    sys.path.insert(0, str(candidate))
+                return parent
+    fallback = here.parents[1]
+    if str(fallback) not in sys.path:
+        sys.path.insert(0, str(fallback))
+    return here.parents[2]
 
+
+REPO_ROOT = _bootstrap_backend_path()
+
+from backend.config import resolve_siling_home
 from backend.core import atomic_write_json
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = resolve_siling_home(REPO_ROOT)
 SCOPES = ("data/tmp", "data/output/codex")
 
 
@@ -255,12 +268,16 @@ def run(root: Path, config: dict, apply: bool = False) -> dict:
 
 
 def main() -> int:
+    siling_home = resolve_siling_home(REPO_ROOT)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=ROOT / "data/runtime/storage-offload.json")
+    parser.add_argument("--root", type=Path, default=siling_home)
+    parser.add_argument("--config", type=Path, default=None)
     parser.add_argument("--apply", action="store_true", help="Copy, verify, link, then release local duplicates")
     args = parser.parse_args()
+    root = args.root.expanduser().resolve()
+    config_path = args.config or (root / "data/runtime/storage-offload.json")
     try:
-        result = run(ROOT, json.loads(args.config.read_text()), args.apply)
+        result = run(root, json.loads(config_path.read_text()), args.apply)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         result = {"status": "error", "error": str(error)}
     print(json.dumps(result, ensure_ascii=False, indent=2))

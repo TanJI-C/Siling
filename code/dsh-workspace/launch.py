@@ -20,14 +20,92 @@ PLUGIN = Path(__file__).resolve().parent
 CHECKOUT = PLUGIN.parents[1]
 
 
+def _has_exact_dir_entry(parent: Path, name: str) -> bool:
+    try:
+        return name in os.listdir(parent) and (parent / name).is_dir()
+    except OSError:
+        return False
+
+
+def _git_main_checkout(checkout: Path) -> Path:
+    try:
+        common = subprocess.check_output(
+            ["git", "-C", str(checkout), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        return Path(common).parent
+    except (OSError, subprocess.SubprocessError):
+        return checkout
+
+
+def is_linked_worktree(checkout: Path) -> bool:
+    git_entry = checkout / ".git"
+    if git_entry.is_file():
+        try:
+            return git_entry.read_text(encoding="utf-8", errors="ignore").lstrip().startswith("gitdir:")
+        except OSError:
+            return False
+    return False
+
+
+def find_backend_pythonpath(checkout: Path, fallback_root: Path | None = None) -> Path:
+    candidates = [checkout / "services/library-api", checkout / "code"]
+    if fallback_root and fallback_root != checkout:
+        candidates.extend([fallback_root / "services/library-api", fallback_root / "code"])
+    for cand in candidates:
+        if (cand / "backend").is_dir():
+            return cand
+    return checkout / "services/library-api" if (checkout / "services/library-api").is_dir() else checkout / "code"
+
+
+def find_desktop_dir(checkout: Path, fallback_root: Path | None = None) -> Path:
+    candidates = [checkout / "apps/desktop-macos", checkout / "code/mac-clipper"]
+    if fallback_root and fallback_root != checkout:
+        candidates.extend([fallback_root / "apps/desktop-macos", fallback_root / "code/mac-clipper"])
+    for cand in candidates:
+        if (cand / "Sources").is_dir() or (cand / "build_app.sh").is_file():
+            return cand
+    return candidates[0]
+
+
+def find_dsh_dir(checkout: Path, fallback_root: Path | None = None) -> Path:
+    main_checkout = _git_main_checkout(checkout)
+    roots = [checkout]
+    if main_checkout not in roots:
+        roots.append(main_checkout)
+    if fallback_root and fallback_root not in roots:
+        roots.append(fallback_root)
+    for base in roots:
+        for rel in ("vendor/deepseek-harness", "code/deepseek-harness"):
+            cand = base / rel
+            if (cand / "apps/cli").is_dir():
+                return cand
+    return checkout / "vendor/deepseek-harness"
+
+
+def siling_home_root(checkout: Path = CHECKOUT) -> Path:
+    for key in ("SILING_HOME", "SILING_LIBRARY_ROOT"):
+        raw = os.environ.get(key, "").strip()
+        if raw:
+            return Path(raw).expanduser().resolve()
+    main_checkout = _git_main_checkout(checkout)
+    for base in (checkout, main_checkout):
+        data_container = base / "Data"
+        if _has_exact_dir_entry(base, "Data") and (
+            (data_container / "data").is_dir()
+            or (data_container / "papers").is_dir()
+            or (data_container / "具身学习日志").is_dir()
+            or (data_container / "普通笔记").is_dir()
+        ):
+            return data_container.resolve()
+        if (base / "papers").is_dir() or (base / "data/runtime/siling.db").is_file():
+            return base.resolve()
+    return (main_checkout / "Data").resolve()
+
+
 def library_root():
-    if (CHECKOUT / "code/backend").is_dir() and (CHECKOUT / "papers").is_dir():
-        return CHECKOUT
-    common = subprocess.check_output(
-        ["git", "-C", str(CHECKOUT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-        text=True,
-    ).strip()
-    return Path(common).parent
+    return siling_home_root(CHECKOUT)
 
 
 
@@ -191,7 +269,7 @@ def stop_clipper_instance(bridge_state):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--library", type=Path, help="Library corpus and API source")
+    parser.add_argument("--library", "--siling-home", dest="library", type=Path, help="SILING_HOME corpus and data root")
     parser.add_argument("--dsh", type=Path, help="Built deepseek-harness checkout")
     parser.add_argument("--port", type=int)
     parser.add_argument("--restart", action="store_true", help="Stop the existing DSH web process on this port before launching")
@@ -201,26 +279,22 @@ def main():
     parser.add_argument("--no-clipper", action="store_true", help="Do not launch the macOS Quick Clip menu bar helper")
     parser.add_argument("--no-memory-opt", action="store_true", help="Launch legacy pnpm/tsx mode without memory optimizations")
     args = parser.parse_args()
-    library = (args.library or library_root()).resolve()
-    if not (library / "code/backend").is_dir():
-        raise SystemExit("Select the Library checkout with code/backend using --library.")
-    linked = CHECKOUT != library
+    library = (args.library or siling_home_root(CHECKOUT)).expanduser().resolve()
+    backend_pythonpath = find_backend_pythonpath(CHECKOUT, library)
+    if not (backend_pythonpath / "backend").is_dir():
+        raise SystemExit(f"Backend package not found under {CHECKOUT}/services/library-api or {CHECKOUT}/code.")
+    linked = is_linked_worktree(CHECKOUT)
     args.port = args.port or (3082 if linked else 3081)
     if args.dsh:
-        args.dsh = args.dsh.resolve()
+        args.dsh = args.dsh.expanduser().resolve()
     else:
-        candidate = library / "code" / "deepseek-harness"
-        if not (candidate / "apps/cli").is_dir():
-            common = subprocess.check_output(
-                ["git", "-C", str(CHECKOUT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                text=True,
-            ).strip()
-            candidate = Path(common).parent / "code" / "deepseek-harness"
-        args.dsh = candidate.resolve()
-    runtime = CHECKOUT / "data/runtime" / (f"dsh-worktree-{args.port}" if linked else "dsh-siling")
+        args.dsh = find_dsh_dir(CHECKOUT, library).resolve()
+    runtime = library / "data/runtime" / (f"dsh-worktree-{args.port}" if linked else "dsh-siling")
     runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
     log = runtime / f"web-{args.port}.log"
     env = os.environ.copy()
+    env["SILING_HOME"] = str(library)
+    env["SILING_CODE_ROOT"] = str(CHECKOUT)
     # Prefer the local toolchain provisioned for the source checkout when available.
     cache = Path.home() / ".cache/dsh-build-tools"
     bins = [
@@ -233,7 +307,7 @@ def main():
     if not healthy(api + "/api/health"):
         backend_log = runtime / "siling-api.log"
         api_proc = start([sys.executable, "-u", "-m", "backend.cli", "web", "--host", "127.0.0.1", "--port", "8787"],
-                         library, {**env, "PYTHONPATH": str(library/"code")}, backend_log)
+                         CHECKOUT, {**env, "PYTHONPATH": str(backend_pythonpath)}, backend_log)
         wait_for(lambda: healthy(api + "/api/health"), api_proc, "Siling API", backend_log)
     pid_file = runtime / f"web-{args.port}.pid"
     if args.restart and pid_file.exists():
@@ -358,11 +432,9 @@ def main():
         if auto_launch is not False or prefer_native_window:
             system_siling = Path("/Applications/Siling.app")
             user_siling = Path.home() / "Applications" / "Siling.app"
-            checkout_siling = CHECKOUT / "code/mac-clipper/build/Siling.app"
-            library_siling = library / "code/mac-clipper/build/Siling.app"
-            clipper_dir = CHECKOUT / "code/mac-clipper"
-            if not clipper_dir.is_dir():
-                clipper_dir = library / "code/mac-clipper"
+            clipper_dir = find_desktop_dir(CHECKOUT, library)
+            checkout_siling = clipper_dir / "build/Siling.app"
+            library_siling = find_desktop_dir(library) / "build/Siling.app"
             build_script = clipper_dir / "build_app.sh"
             expected_fp = compute_clipper_source_fingerprint(clipper_dir)
             bridge_state = probe_clipper_bridge(library)

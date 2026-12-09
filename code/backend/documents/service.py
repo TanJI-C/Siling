@@ -10,6 +10,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+from backend.config import resolve_siling_home
 from backend.contracts import DownloadResult, DocumentChunk, DocumentSection, ParsedDocument
 from backend.core import (
     atomic_write_bytes,
@@ -57,7 +58,7 @@ class DocumentService:
     def __init__(
         self,
         store: SQLiteStore,
-        root: str | Path = Path.cwd(),
+        root: str | Path | None = None,
         retention_days: int | float = 7,
         *,
         downloader: Downloader | None = None,
@@ -66,7 +67,11 @@ class DocumentService:
         if retention_days < 0:
             raise ValueError("retention_days must be non-negative")
         self.store = store
-        self.root = Path(root).expanduser().resolve()
+        self.root = (
+            Path(root).expanduser().resolve()
+            if root is not None
+            else resolve_siling_home()
+        )
         # A zero-day setting would make a freshly downloaded PDF eligible for
         # deletion in the same run. Keep one day as the minimum safety window.
         self.retention_days = max(float(retention_days), 1.0)

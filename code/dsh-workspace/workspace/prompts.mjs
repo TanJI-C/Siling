@@ -4,6 +4,7 @@ import { lstat, mkdir, readdir, readFile, realpath, rename, stat, unlink, writeF
 import { homedir } from 'node:os'
 import { createRequire } from 'node:module'
 import { dirname, extname, join, relative, sep } from 'node:path'
+import { resolveCodeRoot, resolveDocsDir, resolveSkillsDir } from '../siling-paths.mjs'
 
 const _require = createRequire(import.meta.url)
 let _yamlMod = null
@@ -1060,10 +1061,12 @@ function resolveOverrideForCanonical(overrides, canonicalId) {
 }
 
 export class PromptRegistry {
-  constructor(root, { codexSkillsDir } = {}) {
+  constructor(root, { codexSkillsDir, codeRoot } = {}) {
     this.root = root
+    this.codeRoot = codeRoot || resolveCodeRoot(import.meta.url)
     this.storePath = join(root, 'data/user/prompts/overrides.json')
-    this.repoSkillsDir = join(root, 'skills')
+    this.repoSkillsDir = resolveSkillsDir(root, this.codeRoot)
+    this.docsBaseRoot = resolveDocsDir(root, this.codeRoot) === join(root, 'docs') ? root : this.codeRoot
     this.codexSkillsDir = codexSkillsDir === undefined ? join(homedir(), '.codex/skills') : codexSkillsDir
     this.cache = null
     this.cacheStamp = ''
@@ -1249,7 +1252,7 @@ export class PromptRegistry {
           origin,
           isSymlink: isLink,
           codexLinked: origin === 'codex',
-          path: origin === 'repo' ? toPosix(relative(this.root, resolved)) : resolved,
+          path: origin === 'repo' ? toPosix(relative(this.docsBaseRoot, resolved)) : resolved,
           absolutePath: resolved,
           codexPath: origin === 'codex' ? full : '',
           files,
@@ -1273,8 +1276,8 @@ export class PromptRegistry {
     if (kind === 'spec') {
       const doc = SPEC_DOCUMENTS.find((d) => d.id === filePath || d.path === filePath)
       if (!doc) throw Error('未登记的规范文件')
-      const resolved = await realpath(join(this.root, doc.path))
-      const rootReal = await realpath(this.root)
+      const resolved = await realpath(join(this.docsBaseRoot, doc.path))
+      const rootReal = await realpath(this.docsBaseRoot)
       if (!inside(resolved, rootReal)) throw Error('规范文件路径无效')
       const content = await readFile(resolved, 'utf8')
       return { title: doc.name, path: doc.path, content }
@@ -1336,7 +1339,7 @@ export class PromptRegistry {
     )
     const specs = await Promise.all(
       SPEC_DOCUMENTS.map(async (doc) => {
-        const exists = await stat(join(this.root, doc.path))
+        const exists = await stat(join(this.docsBaseRoot, doc.path))
           .then((s) => s.isFile())
           .catch(() => false)
         return { ...doc, exists }

@@ -10,7 +10,76 @@ from pathlib import Path
 from backend.core import env_bool, env_float, env_int
 
 
-ROOT = Path(__file__).resolve().parents[2]
+def find_code_root(start: str | Path | None = None) -> Path:
+    """Locate the Siling code repository root in both Plan B and legacy layouts."""
+    env_code_root = os.getenv("SILING_CODE_ROOT", "").strip()
+    if env_code_root:
+        return Path(env_code_root).expanduser().resolve()
+    anchor = Path(start).resolve() if start is not None else Path(__file__).resolve()
+    if anchor.is_file():
+        anchor = anchor.parent
+    for candidate in (anchor, *anchor.parents):
+        if (candidate / "services" / "library-api" / "backend").is_dir():
+            return candidate
+        if (candidate / "apps" / "workspace").is_dir():
+            return candidate
+        if (candidate / "code" / "backend").is_dir():
+            return candidate
+    # Fallback for layouts nested under code/backend or services/library-api/backend.
+    parents = Path(__file__).resolve().parents
+    return parents[3] if len(parents) > 3 and parents[2].name == "services" else parents[2]
+
+
+def _has_exact_dir_entry(parent: Path, name: str) -> bool:
+    """Case-exact directory check safe on case-insensitive macOS APFS."""
+    try:
+        return name in os.listdir(parent) and (parent / name).is_dir()
+    except OSError:
+        return False
+
+
+def resolve_siling_home(code_root: str | Path | None = None) -> Path:
+    """Resolve SILING_HOME (personal data & runtime root), supporting dual layouts.
+
+    Resolution order:
+    1. Explicit ``SILING_HOME`` environment variable.
+    2. Explicit ``SILING_LIBRARY_ROOT`` compatibility alias.
+    3. ``<code_root>/Data`` when populated (case-exact ``Data`` containing ``data/`` or ``papers/``).
+    4. Legacy in-place ``<code_root>`` when ``papers/`` or ``data/runtime/siling.db`` exists.
+    5. Default ``<code_root>/Data`` for fresh checkouts.
+    """
+    for key in ("SILING_HOME", "SILING_LIBRARY_ROOT"):
+        raw = os.getenv(key, "").strip()
+        if raw:
+            return Path(raw).expanduser().resolve()
+    repo = Path(code_root).expanduser().resolve() if code_root is not None else find_code_root()
+    data_container = repo / "Data"
+    if _has_exact_dir_entry(repo, "Data") and (
+        (data_container / "data").is_dir()
+        or (data_container / "papers").is_dir()
+        or (data_container / "具身学习日志").is_dir()
+        or (data_container / "普通笔记").is_dir()
+    ):
+        return data_container
+    if (repo / "papers").is_dir() or (repo / "data" / "runtime" / "siling.db").is_file():
+        return repo
+    return data_container
+
+
+def resolve_data_dir(
+    siling_home: str | Path | None = None,
+    code_root: str | Path | None = None,
+) -> Path:
+    """Resolve the application data directory (``<SILING_HOME>/data`` unless overridden)."""
+    explicit = os.getenv("SILING_DATA_DIR", "").strip()
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    home = Path(siling_home).expanduser().resolve() if siling_home is not None else resolve_siling_home(code_root)
+    return home / "data"
+
+
+CODE_ROOT = find_code_root()
+ROOT = resolve_siling_home(CODE_ROOT)
 _ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 DEFAULT_DOCUMENT_PARSER = "default"
 DEFAULT_MINERU_BACKEND = "pipeline"
@@ -51,18 +120,36 @@ def parse_env_file(path: str | Path) -> dict[str, str]:
 
 
 def load_local_env(path: str | Path | None = None) -> Path | None:
-    """Load simple KEY=VALUE settings from the project-local .env file.
+    """Load simple KEY=VALUE settings from local .env files.
 
-    Existing process environment values win, so deployment-specific settings
-    can still be supplied by the shell or process manager.
+    Existing process environment values win. When ``path`` is omitted, loads
+    ``<SILING_HOME>/.env`` first (if distinct) and then ``<CODE_ROOT>/.env``.
     """
-    env_path = Path(path) if path is not None else ROOT / ".env"
-    entries = _read_env_entries(env_path)
-    if entries is None:
-        return None
-    for key, value in entries.items():
-        os.environ.setdefault(key, value)
-    return env_path
+    if path is not None:
+        env_path = Path(path)
+        entries = _read_env_entries(env_path)
+        if entries is None:
+            return None
+        for key, value in entries.items():
+            os.environ.setdefault(key, value)
+        return env_path
+
+    candidates: list[Path] = []
+    home_env = resolve_siling_home() / ".env"
+    code_env = find_code_root() / ".env"
+    candidates.append(home_env)
+    if code_env != home_env:
+        candidates.append(code_env)
+    loaded: Path | None = None
+    for candidate in candidates:
+        entries = _read_env_entries(candidate)
+        if entries is None:
+            continue
+        for key, value in entries.items():
+            os.environ.setdefault(key, value)
+        if loaded is None:
+            loaded = candidate
+    return loaded
 
 
 load_local_env()
@@ -129,6 +216,7 @@ class LibraryConfig:
     root: Path = ROOT
     db_path: Path = ROOT / "data" / "runtime" / "siling.db"
     data_dir: Path = ROOT / "data"
+    code_root: Path = CODE_ROOT
     retention_days: int = 7
     arxiv_lookback_days: float | None = 3.0
     auto_download: bool = True
@@ -178,9 +266,22 @@ class LibraryConfig:
         }
 
     @classmethod
-    def from_environment(cls, root: Path | None = None) -> "LibraryConfig":
-        project_root = root or ROOT
-        load_local_env(project_root / ".env")
+    def from_environment(
+        cls,
+        root: Path | None = None,
+        code_root: Path | None = None,
+    ) -> "LibraryConfig":
+        resolved_code_root = (
+            Path(code_root).expanduser().resolve() if code_root is not None else find_code_root()
+        )
+        if root is not None:
+            project_root = Path(root).expanduser().resolve()
+            load_local_env(project_root / ".env")
+            if resolved_code_root != project_root:
+                load_local_env(resolved_code_root / ".env")
+        else:
+            load_local_env()
+            project_root = resolve_siling_home(resolved_code_root)
         data_dir = Path(os.getenv("SILING_DATA_DIR", str(project_root / "data")))
         daily_window_days = _int("SILING_DAILY_WINDOW_DAYS", 3, 1, 30)
         daily_run_hour = _int("SILING_DAILY_RUN_HOUR", 5, 0, 23)
@@ -208,6 +309,7 @@ class LibraryConfig:
             root=project_root,
             db_path=Path(os.getenv("SILING_DB", str(data_dir / "runtime" / "siling.db"))),
             data_dir=data_dir,
+            code_root=resolved_code_root,
             retention_days=_int("SILING_ARXIV_RETENTION_DAYS", 7, 1, 3650),
             arxiv_lookback_days=arxiv_lookback,
             auto_download=_bool("SILING_AUTO_DOWNLOAD", True),

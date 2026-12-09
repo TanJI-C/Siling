@@ -848,19 +848,20 @@ runTest("RecorderBridgeServer handles POST /mail/notify with token auth") {
 }
 
 runTest("DockDropParser parses Antigravity @[path:L72-L86] links, file URLs, IDE URIs, and merges line ranges") {
+    let sampleSwiftPath = "/Users/tanji/Projects/Siling/apps/desktop-macos/Sources/SilingCore/ClipboardSnapshot.swift"
     let existingPaths: Set<String> = [
-        "/Users/tanji/Documents/Document/Work/Research/Library/code/mac-clipper/Sources/QuickClipCore/ClipboardSnapshot.swift",
+        sampleSwiftPath,
         "/Users/tanji/Documents/My Paper.pdf",
         "/Users/tanji/notes/demo.md",
     ]
     let exists: (String) -> Bool = { existingPaths.contains($0) }
 
     // 1. Exact Antigravity link format with line range
-    let agLink = "@[/Users/tanji/Documents/Document/Work/Research/Library/code/mac-clipper/Sources/QuickClipCore/ClipboardSnapshot.swift:L72-L86]"
+    let agLink = "@[\(sampleSwiftPath):L72-L86]"
     let agRes = DockDropParser.parse(fileURLs: [], text: agLink, homeDirectory: "/Users/tanji", fileExists: exists)
     if case .files(let refs) = agRes {
         check(refs.count == 1, "expected 1 Antigravity file ref")
-        check(refs[0].path == "/Users/tanji/Documents/Document/Work/Research/Library/code/mac-clipper/Sources/QuickClipCore/ClipboardSnapshot.swift", "path mismatch")
+        check(refs[0].path == sampleSwiftPath, "path mismatch")
         check(refs[0].lineStart == 72 && refs[0].lineEnd == 86, "expected L72-L86, got \(String(describing: refs[0].lineStart))-\(String(describing: refs[0].lineEnd))")
         check(refs[0].shortLabel == "ClipboardSnapshot.swift (L72-L86)", "shortLabel mismatch: \(refs[0].shortLabel)")
         check(DockDropParser.previewSummary(for: agRes) == "松手剪藏：ClipboardSnapshot.swift (L72-L86)", "preview summary mismatch")
@@ -869,7 +870,7 @@ runTest("DockDropParser parses Antigravity @[path:L72-L86] links, file URLs, IDE
     }
 
     // 2. Merges line range from Antigravity text when pasteboard ALSO carries a bare fileURL
-    let bareURL = URL(fileURLWithPath: "/Users/tanji/Documents/Document/Work/Research/Library/code/mac-clipper/Sources/QuickClipCore/ClipboardSnapshot.swift")
+    let bareURL = URL(fileURLWithPath: sampleSwiftPath)
     let merged = DockDropParser.parse(fileURLs: [bareURL], text: agLink, homeDirectory: "/Users/tanji", fileExists: exists)
     if case .files(let refs) = merged {
         check(refs.count == 1 && refs[0].lineStart == 72 && refs[0].lineEnd == 86, "merged fileURL must retain line range")
@@ -1260,6 +1261,29 @@ runTest("ClipperConfig persists pet preferences and RecorderBridgeServer routes 
     check(sema.wait(timeout: .now() + 3) == .success, "POST /agent/status timed out")
     check(statusCode == 200, "expected 200 from /agent/status, got \(statusCode)")
     check(receivedState == "waiting" && receivedLabel == "Codex 待审批", "agent status payload mismatch")
+}
+
+runTest("detectPaths supports Plan B Monorepo with separated Data/ directory without treating it as a worktree") {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("siling-planb-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let repo = tmp.appendingPathComponent("Siling")
+    let dataDir = repo.appendingPathComponent("Data")
+    try FileManager.default.createDirectory(at: repo.appendingPathComponent(".git"), withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: repo.appendingPathComponent("apps/workspace"), withIntermediateDirectories: true)
+    try "#!/usr/bin/env python3\n".write(to: repo.appendingPathComponent("apps/workspace/launch.py"), atomically: true, encoding: .utf8)
+    try FileManager.default.createDirectory(at: repo.appendingPathComponent("services/library-api/backend"), withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: dataDir.appendingPathComponent("data/runtime"), withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: dataDir.appendingPathComponent("papers"), withIntermediateDirectories: true)
+
+    let detected = ClipperConfig.detectPaths(from: repo.appendingPathComponent("apps/desktop-macos/build").path, bundleInfo: [:])
+    check(detected.checkout == repo.standardizedFileURL.path, "expected checkout \(repo.path), got \(detected.checkout)")
+    check(detected.library == dataDir.standardizedFileURL.path, "expected library \(dataDir.path), got \(detected.library)")
+
+    let cfg = ClipperConfig(workspaceCheckout: detected.checkout, libraryRoot: detected.library, port: 3081)
+    check(!cfg.isLinkedWorktree, "separated Data/ in main checkout must NOT be treated as a linked worktree")
+    check(cfg.launchScriptURL.path == repo.appendingPathComponent("apps/workspace/launch.py").standardizedFileURL.path, "expected apps/workspace/launch.py")
+    check(cfg.runtimeDirectory.path == dataDir.appendingPathComponent("data/runtime/dsh-siling").standardizedFileURL.path, "runtimeDirectory should live under SILING_HOME/data/runtime/dsh-siling")
 }
 
 print("Swift QuickClipCore tests: \(passed) passed, \(failed) failed")

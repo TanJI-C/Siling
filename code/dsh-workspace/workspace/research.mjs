@@ -5,6 +5,7 @@ import { homedir } from 'node:os'
 import { createRequire } from 'node:module'
 import { Readable } from 'node:stream'
 import { registerCatalogSearch } from './catalog-agent.mjs'
+import { resolveCodeRoot, resolveDocsDir, resolveSkillsDir } from '../siling-paths.mjs'
 
 const _require = createRequire(import.meta.url)
 let _lockfile = null
@@ -218,10 +219,11 @@ export class Research {
   }
   async skill(kind) {
     if (!Object.hasOwn(actions, kind)) throw Error('未知研究动作')
-    const docsDir = join(this.root, 'docs')
+    const codeRoot = resolveCodeRoot(import.meta.url)
+    const docsDir = resolveDocsDir(this.root, codeRoot)
     const readDoc = (file) => readFile(join(docsDir, file), 'utf8').catch(() => '')
     const bases = [
-      join(this.root, 'skills'),
+      resolveSkillsDir(this.root, codeRoot),
       ...(this.prompts?.codexSkillsDir ? [this.prompts.codexSkillsDir] : []),
     ]
     const loadSkillDir = async (name) => {

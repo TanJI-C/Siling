@@ -13,6 +13,7 @@ import { createServer } from 'node:http'
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { resolveBrowserExtDir, resolveCodeRoot } from '../siling-paths.mjs'
 
 const DEFAULT_COMPANION_PORT = 3084
 const MAX_BODY_BYTES = 16 * 1024 * 1024
@@ -38,7 +39,7 @@ function sanitizeOpenTabs(rawTabs) {
 }
 
 const DEFAULT_MCP_SCRIPT_PATH = fileURLToPath(new URL('./cross-agent-mcp.mjs', import.meta.url))
-const DEFAULT_EXTENSION_DIR_PATH = fileURLToPath(new URL('../chatgpt-companion-ext', import.meta.url))
+const DEFAULT_EXTENSION_DIR_PATH = resolveBrowserExtDir(resolveCodeRoot(import.meta.url))
 
 function isAllowedOrigin(origin = '') {
   if (!origin || typeof origin !== 'string') return false

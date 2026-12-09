@@ -374,13 +374,11 @@ test('registerClip saves and appends to real backend.cli research-notes in isola
 })
 
 test('parseLocalPathReferences recognizes Antigravity @[path:L72-L86], file://, IDE URIs, and preserves prose', () => {
-  const ag = '@[/Users/tanji/Documents/Document/Work/Research/Library/code/mac-clipper/Sources/QuickClipCore/ClipboardSnapshot.swift:L72-L86]'
+  const sampleSwift = join(REPO_ROOT, 'code/mac-clipper/Sources/QuickClipCore/ClipboardSnapshot.swift')
+  const ag = `@[${sampleSwift}:L72-L86]`
   const refs = parseLocalPathReferences(ag, '/Users/tanji')
   assert.equal(refs.length, 1)
-  assert.equal(
-    refs[0].path,
-    '/Users/tanji/Documents/Document/Work/Research/Library/code/mac-clipper/Sources/QuickClipCore/ClipboardSnapshot.swift',
-  )
+  assert.equal(refs[0].path, sampleSwift)
   assert.equal(refs[0].lineStart, 72)
   assert.equal(refs[0].lineEnd, 86)
 

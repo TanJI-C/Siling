@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from backend.config import resolve_siling_home
 from backend.core import atomic_write_text, json_dumps, utc_now
 from backend.db_schema import NOTES_SCHEMA, ensure_schema
 from backend.evolution.store import SQLiteStore
@@ -84,10 +85,14 @@ def _link(label: str, target: str | Path) -> str:
 
 
 class NotesService:
-    def __init__(self, store: SQLiteStore, notes_dir: str | Path):
+    def __init__(self, store: SQLiteStore, notes_dir: str | Path, library_root: str | Path | None = None):
         self.store = store
         self.connection = store.connection
-        self.library_root = Path(__file__).resolve().parents[3]
+        self.library_root = (
+            Path(library_root).expanduser().resolve()
+            if library_root is not None
+            else resolve_siling_home()
+        )
         self.notes_dir = Path(notes_dir).expanduser().resolve()
         self.views = self.notes_dir / "views"
         ensure_schema(self.connection, NOTES_SCHEMA, commit=False)

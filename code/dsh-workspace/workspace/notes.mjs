@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
 import { join } from 'node:path'
+import { resolveCodeRoot, resolvePythonPath } from '../siling-paths.mjs'
 
 export function notesCli(root, args, storage, payload) {
   const command = [
@@ -10,13 +11,14 @@ export function notesCli(root, args, storage, payload) {
     ...(storage.notesDir ? ['--notes-dir', storage.notesDir] : []),
     ...args,
   ]
+  const pythonPath = resolvePythonPath(root, resolveCodeRoot(import.meta.url))
   return new Promise((resolve, reject) => {
     const child = execFile(
       'python3',
       command,
       {
         cwd: root,
-        env: { ...process.env, PYTHONPATH: join(root, 'code') },
+        env: { ...process.env, PYTHONPATH: pythonPath, SILING_HOME: root },
         timeout: 30000,
         maxBuffer: 8 * 1024 * 1024,
       },

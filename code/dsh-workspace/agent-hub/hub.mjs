@@ -14,8 +14,12 @@ import { createServer as createHttpServer } from 'node:http'
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { resolveCodeRoot } from '../siling-paths.mjs'
+
+const BRIDGE_CLI_ABS = fileURLToPath(new URL('./workspace-bridge-cli.mjs', import.meta.url))
+const BRIDGE_CLI_REL = relative(resolveCodeRoot(import.meta.url), BRIDGE_CLI_ABS) || BRIDGE_CLI_ABS
 import {
   inferWorkspaceOrigin,
   makeSessionKey,
@@ -2189,7 +2193,7 @@ export class AgentHub {
         if (this.bridgeFile) {
           invokeLines.push(
             `2) 备用本地桥接 CLI（仅当 MCP 不可用时使用，长 Markdown 正文请优先用 --stdin 避免引号转义问题）：\n` +
-              `UAW_BRIDGE_FILE="${this.bridgeFile}" node code/dsh-workspace/agent-hub/workspace-bridge-cli.mjs ${origin.workspace} <action> --session "${bridgeSession}" --stdin <<'JSON'\n{ ... }\nJSON`,
+              `UAW_BRIDGE_FILE="${this.bridgeFile}" node ${BRIDGE_CLI_REL} ${origin.workspace} <action> --session "${bridgeSession}" --stdin <<'JSON'\n{ ... }\nJSON`,
           )
         }
       } else {
@@ -2200,7 +2204,7 @@ export class AgentHub {
         if (this.bridgeFile) {
           invokeLines.push(
             `2) 或执行本地桥接 CLI（长 Markdown 正文请优先用 --stdin 避免引号转义问题）：\n` +
-              `UAW_BRIDGE_FILE="${this.bridgeFile}" node code/dsh-workspace/agent-hub/workspace-bridge-cli.mjs ${origin.workspace} <action> --session "${bridgeSession}" --stdin <<'JSON'\n{ ... }\nJSON`,
+              `UAW_BRIDGE_FILE="${this.bridgeFile}" node ${BRIDGE_CLI_REL} ${origin.workspace} <action> --session "${bridgeSession}" --stdin <<'JSON'\n{ ... }\nJSON`,
           )
         }
       }

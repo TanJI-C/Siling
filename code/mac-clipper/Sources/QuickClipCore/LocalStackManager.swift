@@ -235,7 +235,9 @@ public enum LocalStackManager {
 
         let loginEnv = hydrateLoginEnvironment()
         let py = resolvePythonExecutable(env: loginEnv)
-        let subEnv = buildSubprocessEnvironment(base: loginEnv, pythonExecutable: py)
+        var subEnv = buildSubprocessEnvironment(base: loginEnv, pythonExecutable: py)
+        subEnv["SILING_HOME"] = config.libraryRoot
+        subEnv["SILING_CODE_ROOT"] = config.workspaceCheckout
 
         var args = [
             script.path,

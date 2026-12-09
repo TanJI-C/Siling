@@ -5,17 +5,30 @@ import hashlib
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-CODE_ROOT = ROOT / "code"
-if str(CODE_ROOT) not in sys.path:
-    sys.path.insert(0, str(CODE_ROOT))
+def _bootstrap_backend_path() -> Path:
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        for candidate in (parent / "services" / "library-api", parent / "code"):
+            if (candidate / "backend").is_dir():
+                if str(candidate) not in sys.path:
+                    sys.path.insert(0, str(candidate))
+                return parent
+    fallback = here.parents[1]
+    if str(fallback) not in sys.path:
+        sys.path.insert(0, str(fallback))
+    return here.parents[2]
 
-from backend.evolution.models import PaperRecord
-from backend.evolution.store import SQLiteStore
+
+REPO_ROOT = _bootstrap_backend_path()
+
+from backend.config import LibraryConfig, resolve_siling_home  # noqa: E402
+from backend.evolution.models import PaperRecord  # noqa: E402
+from backend.evolution.store import SQLiteStore  # noqa: E402
 
 
-DEFAULT_DB = ROOT / "data" / "runtime" / "siling.db"
-SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", "data", "code", "docs", "skills"}
+ROOT = resolve_siling_home(REPO_ROOT)
+DEFAULT_DB = LibraryConfig.from_environment(root=ROOT, code_root=REPO_ROOT).db_path
+SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", "apps", "assets", "data", "code", "docs", "scripts", "services", "skills", "vendor", "node_modules"}
 TAG_RULES = {
     "query": "query optimization",
     "optimizer": "query optimization",

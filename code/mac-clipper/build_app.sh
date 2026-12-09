@@ -21,14 +21,25 @@ if [[ "${SILING_CLIPPER_NO_INSTALL:-0}" == "1" ]]; then
 fi
 
 CHECKOUT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-SILING_ROOT="$CHECKOUT_ROOT"
+MAIN_REPO_ROOT="$CHECKOUT_ROOT"
 if command -v git >/dev/null 2>&1; then
   GIT_COMMON="$(git -C "$CHECKOUT_ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
   if [[ -n "$GIT_COMMON" ]]; then
     CANDIDATE_ROOT="$(dirname "$GIT_COMMON")"
-    if [[ -d "$CANDIDATE_ROOT/code/backend" ]]; then
-      SILING_ROOT="$CANDIDATE_ROOT"
+    if [[ -d "$CANDIDATE_ROOT/services/library-api/backend" || -d "$CANDIDATE_ROOT/code/backend" ]]; then
+      MAIN_REPO_ROOT="$CANDIDATE_ROOT"
     fi
+  fi
+fi
+
+SILING_ROOT="${SILING_HOME:-}"
+if [[ -z "$SILING_ROOT" ]]; then
+  if [[ -d "$MAIN_REPO_ROOT/Data/data" || -d "$MAIN_REPO_ROOT/Data/papers" ]]; then
+    SILING_ROOT="$MAIN_REPO_ROOT/Data"
+  elif [[ -d "$MAIN_REPO_ROOT/papers" || -f "$MAIN_REPO_ROOT/data/runtime/siling.db" ]]; then
+    SILING_ROOT="$MAIN_REPO_ROOT"
+  else
+    SILING_ROOT="$MAIN_REPO_ROOT/Data"
   fi
 fi
 
@@ -226,12 +237,6 @@ else
 fi
 
 ICON_GEN_SRC="$SCRIPT_DIR/Sources/IconGenerator/generate_icon.swift"
-if [[ ! -f "$ICON_GEN_SRC" ]]; then
-  ICON_GEN_SRC="$CHECKOUT_ROOT/code/dsh-workspace/macos-launcher/Sources/generate_icon.swift"
-fi
-if [[ ! -f "$ICON_GEN_SRC" ]]; then
-  ICON_GEN_SRC="$SILING_ROOT/code/dsh-workspace/macos-launcher/Sources/generate_icon.swift"
-fi
 if [[ -f "$ICON_GEN_SRC" ]] && command -v iconutil >/dev/null 2>&1; then
   echo "==> Generating AppIcon.icns for native Mac window..."
   ICON_GEN_BIN="$OBJ_DIR/generate_icon"
@@ -348,10 +353,12 @@ if [[ "$INSTALL_CANONICAL" == "1" ]]; then
         case "$wt_line" in
           "worktree "*)
             wt_path="${wt_line#worktree }"
-            wt_app="$wt_path/code/mac-clipper/build/${APP_NAME}.app"
-            if [[ "$wt_app" != "$INSTALL_APP" ]]; then
-              "$LSREGISTER" -u "$wt_app" >/dev/null 2>&1 || true
-            fi
+            for wt_rel in "apps/desktop-macos/build/${APP_NAME}.app" "code/mac-clipper/build/${APP_NAME}.app"; do
+              wt_app="$wt_path/$wt_rel"
+              if [[ "$wt_app" != "$INSTALL_APP" ]]; then
+                "$LSREGISTER" -u "$wt_app" >/dev/null 2>&1 || true
+              fi
+            done
             ;;
         esac
       done < <(git -C "$CHECKOUT_ROOT" worktree list --porcelain 2>/dev/null || true)
