@@ -1,24 +1,27 @@
-# Library Workspace for DeepSeek Harness
+# Siling Workspace（多 Agent 工作台与多域融合工作区）
+
+`apps/workspace/` 是 **Siling** 的主 Web 工作台与 Cordis 宿主插件集合，以 **「Agent 工作台」为主底座**，向下接入多种原生 Agent 运行时，向上统一承载 **Library（科研与知识）**、**个人管家（Personal Manager）** 与 **邮件（Mail）** 等领域工作区。
 
 ## 使用
 
-在 macOS 上可直接双击 `/Applications/Library Workspace.app`（由 `./macos-launcher/build_launcher_app.sh` 构建并安装到应用目录；平时双击一键启动 Library API 8787、DSH 工作台 3081、默认浏览器与桌面悬浮助手 `Siling.app`，按住 `Option (⌥)` 双击可弹出控制面板进行重启或停止全部服务），也可以打开同目录的 `启动 Siling.command` 或运行 `python3 launch.py`。启动器复用或启动本机 Library API（8787），从项目内已构建的 `code/deepseek-harness` 子模块启动专用 Web 实例（3081），并用 DSH 生成的入口打开默认浏览器。重开时使用同一启动器。DSH 源码在其他位置时，传入 `--dsh /path/to/deepseek-harness`。
+在 macOS 上推荐使用原生独立桌面应用 **`/Applications/Siling.app`**（由 `apps/desktop-macos/build_app.sh` 构建安装，双击自动托管本地 `Library API (8787)` 与 `Siling Workspace (3081)`）；也可以在仓库根目录运行 `python3 apps/workspace/launch.py`、双击同目录的 `启动 Siling.command`，或使用可选的轻量启动器 `/Applications/Library Workspace.app`（由 `./macos-launcher/build_launcher_app.sh` 构建，按住 `Option (⌥)` 双击可弹出重启/停止控制面板）。启动器复用或拉起本机 Library API（8787），从项目内已构建的 `vendor/deepseek-harness/` 子模块启动专用 Web 实例（主工作区默认 `3081`，Git linked worktree 默认 `3082`），并打开桌面窗口或默认浏览器。DSH 源码在其他位置时，传入 `--dsh /path/to/deepseek-harness`。完成工作台代码改动后，可执行 `npm run update:notify` 发送快速更新信号，让浏览器与桌面端顶栏右上角出现「快速更新」按钮（详见 [skills/workspace-update/SKILL.md](../../skills/workspace-update/SKILL.md)）。
 
-顶部导航栏左侧以 **「Agent 工作台」为主底座**，后接 **「Library / 个人管家 / 邮件」** 等扩展工作区（唯一权威架构规范见 [AGENT_BASE_WORKSPACE_SPEC.md](../../docs/AGENT_BASE_WORKSPACE_SPEC.md)），支持一键互切并自动记住上次打开的工作区（跨刷新与新标签页生效，也支持 `?workspace=agents|library|personal|mail` 直达）。所有工作区顶部导航栏最右侧统一放置 **⚙ 工作台设置** 入口，原地弹出同一套全局统一设置中心（`外观与偏好`、`桌面悬浮助手` 一站式控制 macOS `Siling`、`运行时与额度`、`同步与能力`、`协作与扩展`、`连接与诊断` + 按当前工作区动态呈现的专属设置页，并保留直达原生 DSH 模型与快捷键设置的入口）。原「普通对话」已融入 `Agent 工作台` 的内置 `DSH` 运行时（`agent-plugins/dsh/index.mjs`，与 `Codex CLI`、`Antigravity CLI` 并列作为 `agent-hub` 标准插件）。所有扩展工作区（Library、个人管家、邮件）统一挂载可复用的 **`agent-chat-window/` 浮窗插件**：共享同一套窗口样式、最小化、右侧自动吸附停靠、自由拖动缩放与运行时/模型/推理强度/权限模式配置，各工作区仅声明专属快捷按钮与上下文；在任一扩展工作区调用 Agent Chat 产生的会话都会自动归入 `Agent 工作台` 的 Library 项目下并以来源徽章区分，并支持一键跳转到 `Agent 工作台` 查看完整 Inspector 或跨 Agent 交接（Handoff）。
+顶部导航栏左侧以 **「Agent 工作台」为主底座**，后接 **「Library / 个人管家 / 邮件」** 等扩展工作区（唯一权威架构规范见 [AGENT_BASE_WORKSPACE_SPEC.md](../../docs/AGENT_BASE_WORKSPACE_SPEC.md)），支持一键互切并自动记住上次打开的工作区（跨刷新与新标签页生效，也支持 `?workspace=agents|library|personal|mail` 直达）。所有工作区顶部导航栏最右侧统一放置 **快速更新按钮（有发布信号时出现）** 与 **⚙ 工作台设置** 入口，原地弹出同一套全局统一设置中心（`外观与偏好`、`桌面悬浮助手` 一站式控制 macOS `Siling.app`、`远程连接` 二维码配对、`运行时与额度`、`同步与能力`、`协作与扩展`、`连接与诊断` + 按当前工作区动态呈现的专属设置页，并保留直达原生 DSH 模型与快捷键设置的入口）。原「普通对话」已融入 `Agent 工作台` 的内置 `DSH` 运行时（`agent-plugins/dsh/index.mjs`，与 `Codex CLI`、`Antigravity CLI`、`ChatGPT 网页` 并列作为 `agent-hub` 标准插件）。所有扩展工作区（Library、个人管家、邮件）统一挂载可复用的 **`agent-chat-window/` 浮窗插件**：共享同一套窗口样式、最小化、右侧自动吸附停靠、自由拖动缩放与运行时/模型/推理强度/权限模式配置，各工作区仅声明专属快捷按钮与上下文；在任一扩展工作区调用 Agent Chat 产生的会话都会自动带 `workspaceOrigin` 归入 `Agent 工作台` 侧栏对应的工作区与功能分组，并支持一键跳转到 `Agent 工作台` 查看完整 Inspector 或跨 Agent 交接（Handoff）。
 
 ## Unified Agent Workspace（统一多 Agent 工作台）
 
-「Agent 工作台」是独立的顶层工作区，将多个原生 Agent 产品作为独立的 Cordis 插件接入同一个前端入口（设计文档与 ADR 见 [UNIFIED_AGENT_WORKSPACE_DESIGN.md](../../docs/UNIFIED_AGENT_WORKSPACE_DESIGN.md)）：
+「Agent 工作台」是 Siling 的默认顶层主工作区，将多个原生 Agent 产品作为独立的 Cordis 插件接入同一个前端入口（设计文档与 ADR 见 [UNIFIED_AGENT_WORKSPACE_DESIGN.md](../../docs/UNIFIED_AGENT_WORKSPACE_DESIGN.md)）：
 
-- **插件化架构（零侵入 `code/deepseek-harness` 子模块）**：
-  - `agent-hub/`（`unified-agent-hub` 插件）通过 Cordis `ctx.provide('agentHub', hub)` 提供统一服务、`GET /api/uaw.events`（实时 SSE）、`POST /api/uaw.rpc`、`POST /api/uaw.upload`、`GET /api/uaw.asset` 路由以及跨运行时 `WorkspaceAdapter` + `workspace-bridge-cli.mjs` 桥接。
+- **插件化架构（零侵入 `vendor/deepseek-harness/` 子模块）**：
+  - `agent-hub/`（`unified-agent-hub` 插件）通过 Cordis `ctx.provide('agentHub', hub)` 提供统一服务、`GET /api/uaw.events`（实时 SSE）、`POST /api/uaw.rpc`、`POST /api/uaw.upload`、`GET /api/uaw.asset` 路由、本地/远程 PTY 终端管理（`terminal-pty.mjs`）、Git Worktree 生命周期管理（`worktrees.mjs`）、Persistent Bots 引擎（`bots.mjs`）、跨 Agent 自动挂载 MCP（`cross-agent-mcp.mjs`）以及跨运行时 `WorkspaceAdapter` + `workspace-bridge-cli.mjs` 桥接。
   - `agent-plugins/dsh/`（`unified-agent-dsh` 插件）将 DeepSeek Harness 内置原生 Agent 封装为标准 Runtime 插件，直接复用全部 Library / 个人管家 / 邮件内置工具与上下文，并与 UAW 共用同一套模型/推理强度/沙箱/Plan 模式配置。
-  - `agent-chat-window/`（可复用 Agent Chat 浮窗插件）为 Library、个人管家、邮件及未来工作区提供统一的悬浮/吸附停靠/最小化/移动缩放窗口、工作区范围会话抽屉、声明式快捷按钮栏以及嵌入式 UAW 对话引擎。
+  - `agent-chat-window/`（可复用 Agent Chat 浮窗插件）为 Library、个人管家、邮件及未来工作区提供统一的悬浮/吸附停靠/最小化/移动缩放窗口、左侧附着会话子窗口、声明式快捷按钮栏以及嵌入式 UAW 对话引擎。
   - `agent-plugins/codex/`（`unified-agent-codex` 插件）对接原生 `codex app-server` JSON-RPC 2.0（自动发现 `PATH` / VS Code 扩展 / ChatGPT.app 中的 `codex`），保留原生 `~/.codex` 认证、订阅配额与重置窗口、模型与 Reasoning Effort、审批/沙箱配置、全部历史线程及运行中 `turn/steer`。
   - `agent-plugins/antigravity/`（`unified-agent-antigravity` 插件）对接原生 `agy acp --stdio`（ACP JSON-RPC 2.0）与 `agy usage --json`，保留 Google 账号/订阅层级、多模型组实时配额、`model`/`thought_level`/`mode` 双向同步、原生 Slash 命令、图片附件及交互式权限审批。
+  - `agent-plugins/chatgpt-web/`（`unified-agent-chatgpt-web` 插件）通过 `apps/browser-extension/` 伴随扩展实现与已登录 `chatgpt.com` 的纯本地回环双向 DOM 桥接，支持流式对话、模型/推理档位同步与跨 Agent Prompt 咨询。
   - 未来接入新的 Agent 运行时，只需新建一个 `export const inject = ['agentHub']` 的 Cordis 插件并实现 `agent-hub/contract.mjs` 契约，无需修改核心枢纽或前端。
-- **统一会话管理与显式跨 Agent 迁移**：左侧栏聚合全部已接入 Agent 的运行时卡片、剩余额度条与历史会话，支持按 Agent/状态筛选、按时间/Agent/目录分组、置顶、重命名、归档与原生 Fork；严格区分「新建会话时切换默认 Agent」与「保留原会话不变、将上下文与血缘链接交接到目标 Agent 的新会话（Session Handoff）」。
-- **高质量交互与远程服务器 CLI**：支持流式 Markdown、KaTeX 公式、语法高亮代码块、用户消息一键复制与内联编辑重新发送（支持 Codex 原生 `thread/revert` 原地回退重发与其他运行时无损分支继承重发）、Agent 回复一键复制与按轮次开启分支会话（支持 Codex 原生 `thread/fork(lastTurnId)` 与通用上下文继承分支，并在侧栏树与顶栏保留血缘链接）、点击 `file:line` / `file://` 芯片在右侧检视器直接定位源码行、终端输出与彩色文件 Diff 卡片、交互式审批与问答、Git Worktree 一键开新会话，以及通过 OpenSSH 隧道（Codex + Antigravity）或 Codex 原生 WebSocket 接入远程服务器 CLI。
+- **统一会话管理、项目树与显式跨 Agent 迁移**：左侧栏采用工作区优先双层分组（`Agent 工作台` 按本地/远程 SSH 项目目录与 Git Worktree 组织；`Library / 个人管家 / 邮件` 按功能模块组织；`随心聊` 独立分组），聚合全部运行时卡片、剩余额度条与历史会话，支持筛选、置顶、重命名、归档与原生 Fork；严格区分「新建会话时切换默认 Agent」与「保留原会话不变、将上下文与血缘链接交接到目标 Agent 的新会话（Session Handoff）」。
+- **工程检视器、交互终端、Bots 与自动化**：支持流式 Markdown、KaTeX 公式、语法高亮代码块、用户消息内联编辑重发与按轮次分支、点击 `file:line` / `file://` 在右侧检视器定位源码行；右侧 Inspector 集成 **Git Changes / 多泳道 SVG Git Graph / Worktrees 生命周期管理** 与 **真 PTY 交互式终端**（支持本地 `$SHELL` 与远程 SSH 终端，及一键 `@terminal` 发给 Agent）；内建 **Persistent Bots 工作室**（`SOUL.md` / `MEMORY.md` / 工作项 Items / 哈希锚定记忆整理 / 定时计划）、**统一多 Agent 定时自动化中心**、**跨 Agent Prompt 优化咨询** 以及通过 OpenSSH 隧道（读取 `~/.ssh/config` 主机预设并浏览远端目录）或 Codex 原生 WebSocket 接入远程服务器 CLI。
 
 验证命令：
 
@@ -77,7 +80,7 @@ Host 的 `POST /api/siling.journal` 与 `GET /api/siling.journal-asset` 服务�
 
 「随手剪藏」是一个**可随时开启/关闭的可选功能**（工作台顶栏提供「剪藏: 开 / 关」切换，浮窗内 `⚙` 面板也支持启停和配置），用于在和 Codex、Antigravity、Claude Code、网页 ChatGPT 交流时跨端收集多个片段并总结或补充为长期笔记：
 
-- **轻量 Swift 原生菜单栏助手（`code/mac-clipper/`）**：运行 `./build_app.sh` 构建后，由 `launch.py` 随工作台自动拉起并绑定对应 `dsh` 进程与端口（**关闭 DeepSeek Harness 后自动退出**，不留常驻孤儿进程；传 `--no-clipper` 可跳过）。支持 **`⌥C`** 静默收集划词（不抢焦点，角落 HUD 轻提示，需辅助功能权限）、**`⌥X`** 零权限唤出默认浏览器中的完整 Web 工作台并直达「随手剪藏」页（自动复用已有标签页，不重复开新 Tab；授权后亦支持 `⌘X×2`）以及 **`⌥V`** 零权限直接收集当前剪贴板。
+- **轻量 Swift 原生桌面助手（`apps/desktop-macos/` · `Siling.app`）**：运行 `./build_app.sh` 构建后，由 `launch.py` 随工作台自动拉起并绑定对应 `dsh` 进程与端口（**关闭 DeepSeek Harness 后自动退出**，不留常驻孤儿进程；传 `--no-clipper` 可跳过）。支持 **`⌥C`** 静默收集划词（不抢焦点，角落 HUD 轻提示，需辅助功能权限）、**`⌥X`** 零权限唤出工作台并直达「随手剪藏」页（自动复用已有标签页，不重复开新 Tab；授权后亦支持 `⌘X×2`）以及 **`⌥V`** 零权限直接收集当前剪贴板。
 - **高保真 Markdown 保留**：自动识别来源 App——浏览器与 WebView（ChatGPT / Antigravity / Codex）读取剪贴板 `public.html` 并转换为标准 GFM Markdown（保留表格、代码语言标记、列表、链接，提取 KaTeX `<annotation>` 公式并剥离代码块 `Copy code` 按钮噪声）；终端（Claude Code / Ghostty / iTerm2 等）跳过伪染色 HTML，并将 Unicode 框线表自动转为 GFM 表格。
 - **可切换落点与可选 Agent**：片段暂存在本地 `data/runtime/clips/` 收集篮中，可随时切换目标笔记库（`普通笔记` / `具身学习日志` / `研究笔记库` / `Agent 自动推荐`）以及开启或关闭窗口内的 DSH Agent 对话（通过 `siling_clip` 工具检索旧笔记、读原文并提交新建/追加 Diff 草稿供审阅确认；关闭 Agent 时仍可一键直接保存）。
 
@@ -87,7 +90,7 @@ Host 的 `POST /api/siling.clip`、上下文 `siling:clip`、工具 `siling_clip
 
 在「Library 工作台」顶部打开「会议语音」，支持从双轨静默录音、会中打标记、双引擎转写到 DSH Agent 整理与审阅归档的完整闭环：
 
-- **可拖动桌面悬浮栏（集成在 `code/mac-clipper/`）**：随工作台自动拉起的可折叠/可拖动非抢焦悬浮栏，同时集成**会议录音**（双轨系统+麦 / 仅麦 / 仅系统、暂停/继续、双轨实时电平、随手打时间标记）与**片段划取**（一键收划词、收剪贴板、直达工作台），无需新增录音快捷键；系统音频基于 macOS 14.2+ Core Audio Process Tap 免虚拟声卡抓取。
+- **可拖动桌面悬浮栏（集成在 `apps/desktop-macos/`）**：随工作台自动拉起的可折叠/可拖动非抢焦悬浮栏，同时集成**会议录音**（双轨系统+麦 / 仅麦 / 仅系统、暂停/继续、双轨实时电平、随手打时间标记）与**片段划取**（一键收划词、收剪贴板、直达工作台），无需新增录音快捷键；系统音频基于 macOS 14.2+ Core Audio Process Tap 免虚拟声卡抓取。
 - **双引擎转写（`workspace/meeting-asr.mjs`）**：同时支持**豆包语音识别 API（火山引擎 `volc.bigasr.auc_turbo` 录音文件极速版）**与**本地离线开源模型**（自动检测本机 `whisper` / `mlx-whisper` / `whisper-cli` 与自定义命令）。默认采用**1× 省费单次转写 + 本地双轨声学能量归属（区分我/对方）**，并可在上传前自动裁剪 >3 秒长静音且无损还原原始录音时间戳；支持切换引擎重新转写而不丢失原录音。
 - **移动硬盘优先归档与自动迁移（`workspace/meeting-storage.mjs`）**：复用 `data/runtime/storage-offload.json` 的卷挂载与 `VolumeUUID` 校验——插入移动硬盘（如 `PSSD`）时录音默认直接归档至外置盘 `<destination>/data/audio-archive/meetings/`；未插盘时先暂存本机 `data/runtime/meetings/`，后续插盘自动（或一键）SHA-256 校验迁移并释放本机空间。`逐字稿.md` 与会议纪要 Markdown 始终保存在本机笔记库，断盘不影响阅读与检索。
 - **DSH Agent 整理与 Diff 审阅**：右侧「会议助手」通过 `siling_meeting` 分页读取带时间戳逐字稿与会中标记、检索历史笔记，按 `docs/NOTE_METADATA_SPEC.md`（`type: meeting`）与可编辑 Prompt 槽位 `meeting.minutes` 生成待审阅草稿；确认保存时同步将 `逐字稿.md` 归档至 `<目标库>/attachments/<日期 标题>/` 并写入相对链接。
@@ -107,13 +110,13 @@ Host 的 `POST /api/siling.meeting`、`POST /api/siling.meeting-upload`、`GET /
 
 Host 的 `POST /api/siling.survey` 与 Agent 工具 `siling_survey` 服务深度调研工作台。
 
-## 个人管理工作区（Personal Manager）
+## 个人管家工作区（Personal Manager）
 
-与「Library 工作台」共用同一套 DSH 底座（等高 44px 顶栏三向切换器 `普通对话 | Library | 个人管理`、跨工作区持久化且会话严格隔离的右下角统一 Agent Chat、Prompt 管理中心与本地数据规范），完整设计依据与竞品拆解见 [docs/PERSONAL_MANAGER_DESIGN.md](../../docs/PERSONAL_MANAGER_DESIGN.md)：
+与「Agent 工作台」「Library」「邮件」共用同一套 Siling 底座（等高 44px 顶栏四向切换器 `Agent 工作台 | Library | 个人管家 | 邮件`、跨工作区持久化且会话严格隔离的共享 `AgentChatWindow`、Prompt 管理中心与本地数据规范），完整设计依据见 [docs/PERSONAL_MANAGER_DESIGN.md](../../docs/PERSONAL_MANAGER_DESIGN.md)：
 
-- **统一右下角「个人管家」Agent Chat**：遵循全站单一 Agent Chat 交互原则，不另设顶部随手记栏或重复入口；切换 `Library ↔ 个人管理 ↔ 普通对话` 时保留右下角聊天窗口的打开/悬浮/停靠状态与尺寸，同时自动切换工作区专属预设按钮（「✦ 随手记/拆解」「✦ 晨间规划」「✦ 晚间收尾」「✦ 整理收件箱」「✦ 贴账单录入」「✦ 订阅体检」「✦ 防偏航体检」）并严格隔离各自会话抽屉。
-- **四个克制视角**：「今日」（今日日程 + 建议 ≤3 项的今日聚焦 + 1-click 精力记录 + 承诺与等待雷达 + 近期续费）、「事项与承诺」（收件箱/待办/日程/我欠谁/谁欠我/周期生活事务，支持手动「＋ 新增事项」与周期完成自动滚动下期）、「订阅与生活」（多币种折算月/年固定支出、即将续费预警、一键推进下周期、待取消标记与 AI 贴账单录入）、「目标与防偏航」（近 7 天主线专注度与杂事占比、停滞天数、7 天精力节律点阵，以及只读联动 Library 近期笔记活跃度）。
-- **AI 提案人工门禁**：Host 的 `POST /api/siling.personal`、上下文 `siling:personal`、工具 `personal_manager`（支持 `snapshot` / `search` / `capture` / `propose`）与可编辑 Prompt 槽位 `personal.chat` 服务该工作区；批量整理、账单录入、规划与防偏航调整均以勾选提案卡片呈现，确认后原子写入 `data/user/personal-manager/state.json`（并同步投影可读概览 `data/user/personal-manager/overview.md`）。同源 CLI 见 `workspace/personal-cli.mjs`，专职 Skill 见 `skills/personal-manager/SKILL.md`。
+- **统一共享「个人管家」Agent Chat**：遵循全站单一 Agent Chat 交互原则，不另设顶部随手记栏或重复入口；切换工作区时保留浮窗/停靠状态与尺寸，同时自动切换工作区专属预设按钮（「✦ 随手记/拆解」「✦ 晨间规划」「✦ 晚间收尾」「✦ 整理收件箱」「✦ 贴账单录入」「✦ 订阅体检」「✦ 防偏航体检」）并严格隔离各自会话抽屉。
+- **五个克制视角**：「今日」（状态条、1-click 精力打卡、固定左右分栏的交互式 FullCalendar v7 今日日程 + 今日聚焦/承诺等待/近期续费）、「日程日历」（日/周/月/列表全宽交互日历、图层筛选、重复日程预览、冲突提示与可拖拽 Time-blocking 待排期托盘）、「事项与承诺」（收件箱/待办/日程/我欠谁/谁欠我/周期生活事务，支持手动「＋ 新增事项」与周期完成自动滚动下期）、「订阅与生活」（多币种折算月/年固定支出、即将续费预警、一键推进下周期、待取消标记与 AI 贴账单录入）、「目标与防偏航」（近 7 天主线专注度与杂事占比、停滞天数、7 天精力节律点阵，以及只读联动 Library 近期笔记活跃度）。
+- **AI 提案人工门禁**：Host 的 `POST /api/siling.personal`、上下文 `siling:personal`、工具 `personal_manager`（支持 `snapshot` / `search` / `calendar` / `schedule` / `capture` / `propose`）与可编辑 Prompt 槽位 `personal.chat` 服务该工作区；批量整理、账单录入、规划与防偏航调整均以勾选提案卡片呈现，确认后原子写入 `data/user/personal-manager/state.json`（并同步投影可读概览 `data/user/personal-manager/overview.md`）。同源 CLI 见 `workspace/personal/personal-cli.mjs`，专职 Skill 见 `skills/personal-manager/SKILL.md`。
 
 ## Prompt 与 Skill 管理
 
@@ -153,7 +156,7 @@ Host 工具 `library_reading_queue` 的 `list` 提供当前清单与会话附件
 | papers/ 的手工分类和 PDF、data/catalog/ 的库存 | 作为语料和盘点资料。档案页的篇数只统计有可索引阅读笔记的论文。 |
 | data/output/readings/ 的 reading.md 和 context.json | 用真实标题、问题、出处与版本组织候选。历史笔记只提取原有章节中的摘录。 |
 | `PAPER_NOTE_GUIDE.md` 的 Metadata、First Impression 与正文 | 以标题、检索摘要、标签、问题和首层字段筛选，选中后才加载完整 Markdown。对比单元格保留缺项。 |
-| code/backend/ 的检索、处理及分析服务，data/processed/ 的本地正文 | 已实现的 paper context API 提供 paper_id、chunk_id 和可用页码。索引缺失时核对归档明确登记的本地原文并返回文件行号。 |
+| `services/library-api/backend/` 的检索、处理及分析服务，`data/processed/` 的本地正文 | 已实现的 paper context API 提供 paper_id、chunk_id 和可用页码。索引缺失时核对归档明确登记的本地原文并返回文件行号。 |
 | research-notes 的 CLI、data/user/notes/views/ 和历史版本 | CLI 管理笔记、历史、幂等写入及阅读副本。插件保存源文件引用和关联论文。 |
 | 每日日志、专题笔记、会议材料、日报与 skills/ | 日志按日追踪经历，专题笔记综合多个来源，日报表现某一天的推荐。只有符合阅读模板的专题笔记参加论文召回。 |
 
@@ -185,7 +188,7 @@ Host 工具 `library_reading_queue` 的 `list` 提供当前清单与会话附件
 | Agent → GUI | 工具可以检索、阅读、展示对比、查原文、生成或修订草稿。操作先在 Host 落定，浏览器按修订号刷新；未变化时只返回状态标识。 |
 | 人 → Library | 新建或修订由审阅界面确认。notes CLI 的 request_id 用于重试，更新带预期笔记版本，发生版本冲突时草稿仍然可读。 |
 
-DSH 的原生扩展说明见 [Web Client](../deepseek-harness/docs/subsystems/web-client.md)、[Slots](../deepseek-harness/docs/subsystems/slots.md) 与 [Conversation Factory](../deepseek-harness/packages/client/ui-conversation/README.md)。
+DSH 的原生扩展说明见 [Web Client](../../vendor/deepseek-harness/docs/subsystems/web-client.md)、[Slots](../../vendor/deepseek-harness/docs/subsystems/slots.md) 与 [Conversation Factory](../../vendor/deepseek-harness/packages/client/ui-conversation/README.md)。
 
 ## 运行、验证与边界
 

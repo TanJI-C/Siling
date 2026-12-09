@@ -11,7 +11,7 @@ description: "前端页面、工作台、标准 UI 组件、交互功能和视�
 
 读取 [FRONTEND_ENGINEERING_GUIDE.md](../../docs/FRONTEND_ENGINEERING_GUIDE.md)。若 Skill 由符号链接安装，先解析真实路径，定位同仓库 `docs/`。该文档是工程规范的单一权威来源；本 Skill 只规定执行顺序与门禁。
 
-涉及 `code/dsh-workspace/` 顶栏、工作区切换或共享 Agent Chat 浮窗，同时读取 [AGENT_BASE_WORKSPACE_SPEC.md](../../docs/AGENT_BASE_WORKSPACE_SPEC.md)。
+涉及 `apps/workspace/` 顶栏、工作区切换或共享 Agent Chat 浮窗，同时读取 [AGENT_BASE_WORKSPACE_SPEC.md](../../docs/AGENT_BASE_WORKSPACE_SPEC.md)。
 
 ## 执行流程
 

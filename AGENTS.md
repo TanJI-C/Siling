@@ -1,6 +1,6 @@
 # AGENTS.md
 
-This repository (**Siling**) is a local research library and personal assistant. Work from the repository root; keep software code in `apps/`, `services/`, `vendor/`, `assets/`, and `scripts/`, and keep personal corpus, notes, and generated runtime data under `Data/` (gitignored; configurable via `SILING_HOME`, with automatic fallback to legacy root paths prior to physical cutover).
+This repository (**Siling**) is a local-first multi-agent workspace, native desktop assistant, and personal knowledge/productivity platform (centered on **Agent 工作台** with **Library**, **个人管家**, **邮件**, native macOS `Siling.app`, and browser companion). Work from the repository root; keep software code in `apps/`, `services/`, `vendor/`, `assets/`, and `scripts/`, and keep personal corpus, notes, and generated runtime data under `Data/` (gitignored; configurable via `SILING_HOME`, with automatic fallback to legacy root paths prior to physical cutover).
 
 ## Evidence and trust
 
@@ -25,6 +25,7 @@ Read only the relevant authority, following its references as needed:
 - Research note CRUD: `skills/research-notes/SKILL.md`. All newly generated Markdown notes follow `docs/NOTE_METADATA_SPEC.md`.
 - Source conversion and meeting notes: `skills/source-to-markdown/SKILL.md`.
 - Personal management: `skills/personal-manager/SKILL.md`.
+- Workspace quick-update publish and restart: `skills/workspace-update/SKILL.md` (auto-run upon completing a user's `apps/workspace/` code request).
 - Reading queue: `Data/papers/待读/待读清单.md` (legacy: `papers/待读/待读清单.md`); follow its grouping rules and mark an existing row complete rather than removing it.
 
 ## Development only
@@ -32,3 +33,5 @@ Read only the relevant authority, following its references as needed:
 Before editing, inspect `git status --short --branch` and relevant `git diff`. For cross-module changes read `README.md`, `docs/ARCHITECTURE.md`, `docs/INTERFACES.md`, `docs/DIRECTORY_STRUCTURE.md` and the relevant workspace specification. Prefer existing boundaries; update code, tests and interface docs together. Frontends must not access SQLite directly; preserve page/section/chunk provenance. Do not edit the upstream submodule `vendor/deepseek-harness/`.
 
 From the root, set `PYTHONPATH=services/library-api`; discover commands with `python3 -m backend.cli --help`. Test changes with focused tests and the relevant full suite (backend: `python3 -m unittest discover -s services/library-api/tests -p 'test_*.py'`; workspace: `cd apps/workspace && npm run build && npm test`; desktop: `cd apps/desktop-macos && bash test_core.sh`); for workspace changes follow `docs/AGENT_BASE_WORKSPACE_SPEC.md`. Review final diff/status.
+
+After fully completing and verifying a user's code request (once edits, tests, and final diff/status review are done), proactively publish an update following `skills/workspace-update/SKILL.md` whenever the changes are within its `apps/workspace/` scope—without waiting for a separate publish prompt. Run this as the final step (not during intermediate edits or routine builds) and do not modify `apps/workspace/` or run a plain `npm run build` afterward; continue to follow the skill's safe-restart and scope rules (for changes outside `apps/workspace/`, such as `services/library-api/` or `apps/desktop-macos/`, report the required restart/rebuild instead).

@@ -35,7 +35,7 @@ retrieval_questions:
 
 ## 1. Executive Summary
 
-**Unified Agent Workspace (UAW)** is an independent, full-bleed workspace hosted inside DeepSeek Harness (`code/dsh-workspace`) that gives users a single, high-craft frontend entry point to operate, switch between, and manage multiple native Agent runtimes—starting with **Codex CLI** and **Antigravity CLI**, and designed for zero-core-change addition of future runtimes (e.g., Claude Code, Gemini CLI, OpenCode) as standalone Cordis plugins.
+**Unified Agent Workspace (UAW)** is the primary full-bleed workspace base of **Siling** (hosted inside DeepSeek Harness under `apps/workspace/`) that gives users a single, high-craft frontend entry point to operate, switch between, and manage multiple native Agent runtimes—including **DSH Built-in**, **Codex CLI**, **Antigravity CLI**, and **ChatGPT Web**—and is designed for zero-core-change addition of future runtimes (e.g., Claude Code, Gemini CLI, OpenCode) as standalone Cordis plugins. For the subsequent Agent-Base platform refactor (workspace switcher, reusable `agent-chat-window`, and cross-runtime workspace bridge), see [AGENT_BASE_WORKSPACE_SPEC.md](AGENT_BASE_WORKSPACE_SPEC.md).
 
 Core invariants:
 
@@ -49,15 +49,15 @@ Core invariants:
 
 ## 2. Architecture Review & Key Decisions (ADRs)
 
-### ADR-001: Keep `code/deepseek-harness` Submodule Unpatched; Introduce `ctx.agentHub` as a Peer Cordis Service
+### ADR-001: Keep `vendor/deepseek-harness` Submodule Unpatched; Introduce `ctx.agentHub` as a Peer Cordis Service
 
-- **Context**: DeepSeek Harness (`dsh-v0.2.3-alpha.3`) separates `dsh-agent` (`ctx.agents`) from `dsh-agent-loop`. However, `ctx.agents` assumes a single `AgentFactory` per Host owning DSH-persisted `SessionEvent` logs and local `ctx.llm` / `ctx.tools` dispatch. Meanwhile, `code/deepseek-harness` is a tracked upstream git submodule that Library intentionally keeps unpatched (`code/dsh-workspace/README.md`).
+- **Context**: DeepSeek Harness (`dsh-v0.2.3-alpha.3`) separates `dsh-agent` (`ctx.agents`) from `dsh-agent-loop`. However, `ctx.agents` assumes a single `AgentFactory` per Host owning DSH-persisted `SessionEvent` logs and local `ctx.llm` / `ctx.tools` dispatch. Meanwhile, `vendor/deepseek-harness` is a tracked upstream git submodule that Siling intentionally keeps unpatched (`apps/workspace/README.md`).
 - **Options Considered**:
   1. *Replace `dsh-agent-loop` with a routing `AgentFactory`*: Would force native Codex/Antigravity threads into DSH's `SessionEvent` schema, collide with DSH's ordinary chat & Library Research Assistant sessions, require translating every native config/quota/approval surface through DSH's narrower `ctx.agents` types, and risk tight coupling to upstream DSH internals.
   2. *Wrap `subagent-codex` / `subagent-acp`*: Those official packages are designed for one-shot, unattended delegation (`permissionMode: never` or auto-reject) under a parent DSH LLM turn—incompatible with interactive top-level multi-turn sessions.
-  3. **Chosen — Peer Cordis Service (`ctx.agentHub`) + Independent Workspace Slot**: Register `unified-agent-hub` as a first-class Cordis service (`ctx.provide('agentHub', hub)`) loaded alongside `siling-paper-index` and `siling-workspace` in the DSH overlay patch. Agent plugins (`unified-agent-codex`, `unified-agent-antigravity`) inject `agentHub` and register providers with reversible `ctx.effect()` teardown.
+  3. **Chosen — Peer Cordis Service (`ctx.agentHub`) + Independent Workspace Slot**: Register `unified-agent-hub` as a first-class Cordis service (`ctx.provide('agentHub', hub)`) loaded alongside `siling-paper-index`, `siling-mail-hub`, and `siling-workspace` in the DSH overlay patch. Agent plugins (`unified-agent-dsh`, `unified-agent-codex`, `unified-agent-antigravity`, `unified-agent-chatgpt-web`) inject `agentHub` and register providers with reversible `ctx.effect()` teardown.
 - **Consequences**:
-  - Zero patches to `code/deepseek-harness` submodule.
+  - Zero patches to `vendor/deepseek-harness` submodule.
   - Ordinary DSH Chat and Library Workspace remain 100% isolated and unaffected.
   - Real Cordis DI, service lifecycle, owner-only HTTP auth (`ctx.connection.fetch.register`), and DSH theme tokens (`--dsw-*`) are fully reused.
 
@@ -78,7 +78,7 @@ Verified directly against installed binaries on macOS arm64 (`codex-cli 0.174.0-
 
 ### ADR-003: Host-to-Client Real-Time Transport via Native DSH SSE (`text/event-stream`)
 
-- **Context**: `code/deepseek-harness/packages/host/webserver/src/index.ts` explicitly skips gzip buffering for `text/event-stream` responses and flushes status/headers before the first body chunk.
+- **Context**: `vendor/deepseek-harness/packages/host/webserver/src/index.ts` explicitly skips gzip buffering for `text/event-stream` responses and flushes status/headers before the first body chunk.
 - **Decision**: Expose:
   - `GET /api/uaw.events` — Authenticated owner-only SSE stream with monotonic `seq` IDs, `Last-Event-ID` / ring-buffer replay on reconnect, and 15s keepalive comments.
   - `POST /api/uaw.rpc` — Authenticated owner-only JSON RPC dispatcher for all workspace commands (`bootstrap`, `providers.status`, `providers.quota`, `sessions.*`, `turns.*`, `approvals.respond`, `userInput.respond`, `config.*`, `files.*`, `git.*`, `targets.*`, `handoff.create`).
@@ -112,33 +112,32 @@ Each provider receives a `TargetSpec`:
 
 ## 3. Plugin & Module Layout
 
-All code lives cleanly inside `code/dsh-workspace/` in the worktree (zero changes to `code/deepseek-harness`):
+All code lives cleanly inside `apps/workspace/` (zero changes to `vendor/deepseek-harness/`):
 
 ```text
-code/dsh-workspace/
+apps/workspace/
 ├── agent-hub/                        # Core Cordis plugin: 'unified-agent-hub' -> ctx.agentHub
 │   ├── index.mjs                     # Cordis apply(ctx, config), HTTP/SSE/Upload routes
 │   ├── contract.mjs                  # RuntimeProvider contract, capability schema, normalized types
 │   ├── jsonrpc.mjs                   # Reusable NDJSON JSON-RPC 2.0 stdio/WS transport + SSH spawner
 │   ├── hub.mjs                       # AgentHub registry, session aggregation, event bus, handoff engine
 │   ├── store.mjs                     # Persistent UAW overlay store (pins, aliases, targets, lineage)
-│   └── workspace-fs.mjs              # Safe file read/search, upload staging, Git branch & worktree inspector
+│   ├── workspace-fs.mjs              # Safe file read/search, upload staging, Git diff/graph inspector
+│   ├── worktrees.mjs                 # Git Worktree lifecycle manager (.worktreeinclude / uaw.yaml)
+│   ├── terminal-pty.mjs              # Interactive local & remote SSH PTY terminal manager
+│   ├── bots.mjs                      # Persistent Bots home, Markdown memory engine & scheduler
+│   ├── cross-agent-mcp.mjs           # Auto-mounted stdio MCP bridge (workspace tools + consult)
+│   ├── companion-server.mjs          # Local Bearer-authenticated bridge for browser extension & MCP
+│   └── workspace-bridge-cli.mjs      # Loopback fallback CLI for cross-runtime workspace actions
 ├── agent-plugins/
-│   ├── codex/
-│   │   └── index.mjs                 # Cordis plugin: 'unified-agent-codex' (codex app-server adapter)
-│   └── antigravity/
-│       └── index.mjs                 # Cordis plugin: 'unified-agent-antigravity' (agy acp + usage adapter)
+│   ├── dsh/index.mjs                 # Cordis plugin: 'unified-agent-dsh' (built-in DSH runtime)
+│   ├── codex/index.mjs               # Cordis plugin: 'unified-agent-codex' (codex app-server adapter)
+│   ├── antigravity/index.mjs         # Cordis plugin: 'unified-agent-antigravity' (agy acp + usage adapter)
+│   └── chatgpt-web/index.mjs         # Cordis plugin: 'unified-agent-chatgpt-web' (Chrome DOM bridge)
+├── agent-chat-window/                # Reusable floating/docked Agent Chat plugin for extra workspaces
 ├── workspace/
-│   ├── client.jsx                    # Registers 'unified-agent-workspace' panel + WorkspaceSwitcher entry
-│   ├── workbench.jsx                 # Adds 'Agent 工作台' to top-bar WorkspaceSwitcher
-│   ├── uaw-workspace.jsx             # Top-level Unified Agent Workspace shell & SSE state sync
-│   ├── uaw-sidebar.jsx               # Unified multi-agent sidebar (runtime cards, filters, grouped sessions)
-│   ├── uaw-timeline.jsx              # High-craft message/reasoning/tool/terminal/diff/plan/approval renderer
-│   ├── uaw-composer.jsx              # Target-aware composer (@files, /commands, attachments, steer/stop)
-│   ├── uaw-inspector.jsx             # Right drawer (Runtime & Quota, File/Diff preview, Git/Worktrees, Diagnostics)
-│   ├── uaw-modals.jsx                # Cross-agent Handoff modal & Remote Target manager modal
-│   ├── uaw-markdown.jsx              # Enhanced Markdown + KaTeX + syntax highlight + clickable file:line links
-│   └── uaw.css                       # Dedicated UAW styles inheriting DSH --dsw-* light/dark tokens
+│   ├── shell/                        # client.jsx, workbench.jsx, unified-settings-*, workspace-update-*, quick-chat-view.jsx
+│   └── agents/                       # uaw-workspace, sidebar, timeline, composer, inspector, terminal, git-graph, bot-studio, automation-view, consult-modal
 └── tests/
     ├── uaw-hub.test.mjs              # Unit tests: contract, hub aggregation, handoff, store, SSE, mock provider
     ├── uaw-codex.test.mjs            # Real Codex app-server integration & protocol normalization tests
