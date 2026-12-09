@@ -14,6 +14,8 @@ test('Siling crimson theme uses the exact #E02424 brand logo red and overrides c
   assert.match(logoSvg, /#E02424/i, 'brand SVG should define #E02424')
   assert.match(themeCss, /--siling-crimson:\s*#E02424;/i, 'theme CSS should define exact --siling-crimson: #E02424')
   assert.match(themeCss, /--dsw-alias-state-business-primary:\s*#E02424;/i, 'light mode should override DSH business primary token')
+  assert.match(themeCss, /body:not\(\[data-ds-dark-theme\]\)/, 'light mode DSH tokens must not leak into dark theme')
+  assert.match(themeCss, /body\[data-ds-dark-theme\][\s\S]*--dsw-specific-bubble:\s*#2e2022;/i, 'dark mode must define a dark crimson-charcoal user message bubble')
   assert.match(themeCss, /body\[data-ds-dark-theme\][\s\S]*--dsw-alias-state-business-primary:\s*#F04444;/i, 'dark mode should override DSH business primary token')
   assert.match(themeCss, /--dsw-alias-link:/, 'theme CSS should override DSH link token')
   assert.match(themeCss, /\.uaw-code-loc[\s\S]*\.uaw-file-link/, 'main chat file/code chips should use Siling crimson')

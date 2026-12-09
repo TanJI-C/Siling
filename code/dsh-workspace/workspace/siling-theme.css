@@ -46,9 +46,9 @@ body[data-ds-dark-theme] {
   --siling-mark-red: #4176E6;
 }
 
-/* Core DSH Token Override — Light Mode (beats `html[data-platform='darwin'] body`) */
-html:not([data-siling-accent='blue']) body,
-html[data-platform='darwin']:not([data-siling-accent='blue']) body {
+/* Core DSH Token Override — Light Mode (strictly scoped away from dark theme) */
+html:not([data-siling-accent='blue']) body:not([data-ds-dark-theme]),
+html[data-platform='darwin']:not([data-siling-accent='blue']) body:not([data-ds-dark-theme]) {
   accent-color: #E02424;
 
   --dsw-static-deepseek-50: #fef2f2;
@@ -108,6 +108,9 @@ html[data-platform='darwin']:not([data-siling-accent='blue']) body[data-ds-dark-
   --dsw-alias-chart-messages: #F04444;
   --dsw-alias-label-deep-diving: #F87171;
   --dsw-alias-label-deep-diving-shimmer: #FCA5A5;
+  --dsw-specific-bubble: #2e2022;
+  --dsw-specific-bubble-highlight: #3f282b;
+  --dsw-specific-sidebar-nav-item-active-accent: rgba(224, 36, 36, 0.16);
   --dsw-specific-sidebar-right-flash: #E02424;
 }
 
@@ -151,7 +154,15 @@ html:not([data-siling-accent='blue']) .lw-root {
   --lw-tint: var(--siling-crimson-soft);
 }
 
-/* ── 3.1 Main Chat Markdown Rendering: File/Code Pills & Links ── */
+/* ── 3.1 Main Chat Markdown Rendering: User Bubble, File/Code Pills & Links ── */
+html:not([data-siling-accent='blue']) .uaw-msg-bubble {
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--siling-crimson) 18%, transparent);
+}
+
+html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-msg-bubble {
+  box-shadow: inset 0 0 0 0.5px rgba(240, 68, 68, 0.24);
+}
+
 html:not([data-siling-accent='blue']) .uaw-code-loc,
 html:not([data-siling-accent='blue']) .uaw-file-link {
   background: var(--siling-crimson-soft);
