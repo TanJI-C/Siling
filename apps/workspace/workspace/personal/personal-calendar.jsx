@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createImeCompositionTracker, isImeComposingEvent } from '../shell/ime-guard.mjs'
 import { Calendar } from 'fullcalendar'
 import dayGridPlugin from 'fullcalendar/daygrid'
 import timeGridPlugin from 'fullcalendar/timegrid'
@@ -180,6 +181,9 @@ function EventEditorModal({
   const [form, setForm] = useState(draft)
   const [localError, setLocalError] = useState('')
   const titleRef = useRef(null)
+  const imeRef = useRef(null)
+  if (!imeRef.current) imeRef.current = createImeCompositionTracker()
+  const ime = imeRef.current
   const isEdit = Boolean(draft?.id)
 
   useEffect(() => {
@@ -202,7 +206,7 @@ function EventEditorModal({
 
   useEffect(() => {
     const onKeyDown = (e) => {
-      if (e.key === 'Escape' && !e.isComposing) {
+      if (e.key === 'Escape' && !isImeComposingEvent(e)) {
         e.preventDefault()
         onClose()
       }
@@ -375,8 +379,11 @@ function EventEditorModal({
         <form
           className="pmw-cal-modal-form"
           onSubmit={handleSubmit}
+          onCompositionStart={ime.onCompositionStart}
+          onCompositionUpdate={ime.onCompositionUpdate}
+          onCompositionEnd={ime.onCompositionEnd}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && (e.nativeEvent?.isComposing || e.isComposing)) {
+            if (e.key === 'Enter' && ime.shouldIgnoreKeyDown(e)) {
               e.preventDefault()
             }
           }}
@@ -407,11 +414,7 @@ function EventEditorModal({
                 placeholder="如：和王老师讨论实验 / 牙医复诊 / 深度写作时间块"
                 value={form.title}
                 onChange={(e) => setForm({ ...form, title: e.target.value })}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && (e.nativeEvent?.isComposing || e.isComposing)) {
-                    e.preventDefault()
-                  }
-                }}
+                onBlur={ime.reset}
               />
             </label>
 
@@ -632,7 +635,7 @@ function SubscriptionDetailModal({ sub, onClose, onJumpSubs }) {
     const prevFocus = document.activeElement
     const raf = requestAnimationFrame(() => primaryBtnRef.current?.focus())
     const onKeyDown = (e) => {
-      if (e.key === 'Escape' && !e.isComposing) {
+      if (e.key === 'Escape' && !isImeComposingEvent(e)) {
         e.preventDefault()
         onClose()
       }

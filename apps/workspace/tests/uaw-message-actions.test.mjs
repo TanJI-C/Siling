@@ -306,7 +306,7 @@ test('Native mid-turn fork & in-place edit-resend (Codex-class capabilities)', a
   }
 })
 
-test('Context-prefix mid-turn branch and non-destructive edit-resend (Antigravity-class capabilities)', async () => {
+test('Context-prefix mid-turn branch and in-session edit-resend (Antigravity-class capabilities)', async () => {
   const temp = await mkdtemp(join(tmpdir(), 'uaw-msg-agy-'))
   const hub = new AgentHub({ defaultCwd: temp, dataDir: join(temp, 'uaw'), enableScheduler: false })
   await hub.init()
@@ -373,35 +373,34 @@ test('Context-prefix mid-turn branch and non-destructive edit-resend (Antigravit
     await hub.sendPrompt(midBranch.sessionKey, { text: 'Second branch follow-up' })
     assert.equal(agyLike._sentPrompts.at(-1).input.text, 'Second branch follow-up')
 
-    // 3. Edit & Resend at Turn 1 -> non-destructive branch carrying Turn 0 as inherited context + immediate edited send
+    // 3. Edit & Resend at Turn 1 -> normal resend directly in current session (no new branch created)
     const editMid = await hub.editAndResendTurn(s.sessionKey, {
       turnId: loaded.turns[1].id,
       text: 'Beta revised',
     })
-    assert.equal(editMid.mode, 'branch_and_send')
-    assert.notEqual(editMid.sessionKey, s.sessionKey)
-    assert.equal(editMid.session.parentSessionKey, s.sessionKey)
-    assert.equal(editMid.session.branchedFrom.reason, 'edit_resend')
-    assert.equal(editMid.session.branchedFrom.mode, 'context_prefix')
-    assert.equal(editMid.session.inheritedTurns.length, 1)
-    assert.equal(editMid.session.inheritedTurns[0].items[0].text, 'Alpha prompt')
-    assert.equal(editMid.session.turns.length, 1)
-    assert.equal(editMid.session.turns[0].items[0].text, 'Beta revised')
-    assert.ok(agyLike._sentPrompts.at(-1).input.text.includes('Alpha prompt'))
-    assert.ok(!agyLike._sentPrompts.at(-1).input.text.includes('Gamma prompt'))
+    assert.equal(editMid.mode, 'resend_in_place')
+    assert.equal(editMid.sessionKey, s.sessionKey)
+    assert.equal(editMid.session.parentSessionKey || null, null)
+    assert.equal(editMid.session.branchedFrom || null, null)
+    assert.equal(editMid.session.turns.length, 4)
+    assert.equal(editMid.session.turns[3].items[0].text, 'Beta revised')
+    assert.equal(agyLike._sentPrompts.at(-1).input.text, 'Beta revised')
+    assert.equal(agyLike._sentPrompts.at(-1).input.displayText, 'Beta revised')
+    assert.ok(!agyLike._sentPrompts.at(-1).input.text.includes(BRANCH_CONTEXT_START))
 
-    // 4. Edit & Resend at Turn 0 -> fresh branch with zero inherited context prefix
+    // 4. Edit & Resend at Turn 0 -> also normal resend directly in current session
     const editFirst = await hub.editAndResendTurn(s.sessionKey, {
       turnIndex: 0,
       text: 'Alpha revised from scratch',
     })
-    assert.equal(editFirst.mode, 'branch_and_send')
-    assert.equal(editFirst.session.branchedFrom.mode, 'fresh_branch')
-    assert.equal(editFirst.session.inheritedTurns.length, 0)
+    assert.equal(editFirst.mode, 'resend_in_place')
+    assert.equal(editFirst.sessionKey, s.sessionKey)
+    assert.equal(editFirst.session.turns.length, 5)
+    assert.equal(editFirst.session.turns[4].items[0].text, 'Alpha revised from scratch')
     assert.equal(agyLike._sentPrompts.at(-1).input.text, 'Alpha revised from scratch')
 
-    // Original session still completely intact!
-    assert.equal((await hub.loadSession(s.sessionKey)).turns.length, 3)
+    // Original session kept all prior turns plus the two normal resends
+    assert.equal((await hub.loadSession(s.sessionKey)).turns.length, 5)
   } finally {
     unsub()
     dispose()
@@ -410,7 +409,7 @@ test('Context-prefix mid-turn branch and non-destructive edit-resend (Antigravit
   }
 })
 
-test('Revert failure degrades cleanly to fork_and_send and guards reject running/readOnly/empty actions', async () => {
+test('Revert failure degrades cleanly to resend_in_place and guards reject running/readOnly/empty actions', async () => {
   const temp = await mkdtemp(join(tmpdir(), 'uaw-msg-guard-'))
   const hub = new AgentHub({ defaultCwd: temp, dataDir: join(temp, 'uaw'), enableScheduler: false })
   await hub.init()
@@ -433,13 +432,14 @@ test('Revert failure degrades cleanly to fork_and_send and guards reject running
     await hub.sendPrompt(s.sessionKey, { text: 'One' })
     await hub.sendPrompt(s.sessionKey, { text: 'Two' })
 
-    // Revert fails -> cleanly falls back to native fork before Turn 1 + send
+    // Revert fails -> cleanly falls back to normal resend in current session (no new branch)
     const res = await hub.editAndResendTurn(s.sessionKey, { turnIndex: 1, text: 'Two revised' })
-    assert.equal(res.mode, 'fork_and_send')
-    assert.notEqual(res.sessionKey, s.sessionKey)
-    assert.equal(res.session.turns.length, 2)
+    assert.equal(res.mode, 'resend_in_place')
+    assert.equal(res.sessionKey, s.sessionKey)
+    assert.equal(res.session.turns.length, 3)
     assert.equal(res.session.turns[0].items[0].text, 'One')
-    assert.equal(res.session.turns[1].items[0].text, 'Two revised')
+    assert.equal(res.session.turns[1].items[0].text, 'Two')
+    assert.equal(res.session.turns[2].items[0].text, 'Two revised')
 
     // Empty message rejected
     await assert.rejects(() => hub.editAndResendTurn(s.sessionKey, { turnIndex: 0, text: '   ' }), /不能为空/)

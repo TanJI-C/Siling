@@ -104,20 +104,82 @@ function extractReasoningFromBlocks(blocks) {
   return parts.join('\n')
 }
 
+export function buildDshImageAssetUrl(attachment) {
+  if (!attachment || typeof attachment !== 'object') return ''
+  const attachmentId = String(attachment.attachmentId || '').trim()
+  const mediaType = String(attachment.mediaType || '').trim()
+  const bytes = Number(attachment.bytes)
+  const width = Number(attachment.width)
+  const height = Number(attachment.height)
+  if (
+    !/^sha256:[a-f0-9]{64}$/.test(attachmentId) ||
+    !/^image\/(png|jpeg|webp|gif)$/.test(mediaType) ||
+    !Number.isInteger(bytes) ||
+    bytes <= 0 ||
+    !Number.isInteger(width) ||
+    width <= 0 ||
+    !Number.isInteger(height) ||
+    height <= 0
+  ) {
+    return ''
+  }
+  const params = new URLSearchParams({
+    source: 'dsh',
+    attachmentId,
+    mediaType,
+    bytes: String(bytes),
+    width: String(width),
+    height: String(height),
+  })
+  if (attachment.name) params.set('name', String(attachment.name))
+  return `api/uaw.asset?${params.toString()}`
+}
+
+function normalizeDshImageMime(att) {
+  let mime = String(att?.mimeType || att?.mediaType || '').split(';')[0].trim().toLowerCase()
+  if (mime === 'image/jpg') mime = 'image/jpeg'
+  if (!mime && (att?.isImage || att?.kind === 'image')) {
+    const ref = String(att?.name || att?.path || '').toLowerCase()
+    if (ref.endsWith('.png')) mime = 'image/png'
+    else if (ref.endsWith('.jpg') || ref.endsWith('.jpeg')) mime = 'image/jpeg'
+    else if (ref.endsWith('.webp')) mime = 'image/webp'
+    else if (ref.endsWith('.gif')) mime = 'image/gif'
+  }
+  return mime
+}
+
 function extractAttachmentsFromBlocks(blocks) {
   if (!Array.isArray(blocks)) return []
   const out = []
   for (const b of blocks) {
     if (!b || typeof b !== 'object') continue
     if (b.type === 'image' && b.attachment) {
+      const assetUrl = buildDshImageAssetUrl(b.attachment)
       out.push({
+        ...(b.attachment.attachmentId ? { id: String(b.attachment.attachmentId) } : {}),
         kind: 'image',
+        isImage: true,
         name: b.attachment.name || 'image',
         mimeType: b.attachment.mediaType || 'image/png',
+        ...(typeof b.attachment.bytes === 'number' ? { size: b.attachment.bytes } : {}),
+        ...(typeof b.attachment.width === 'number' ? { width: b.attachment.width } : {}),
+        ...(typeof b.attachment.height === 'number' ? { height: b.attachment.height } : {}),
+        ...(assetUrl ? { assetUrl } : {}),
+      })
+    } else if (b.type === 'image' && typeof b.data === 'string' && b.data) {
+      const mime = String(b.mediaType || b.mimeType || 'image/png').trim() || 'image/png'
+      out.push({
+        kind: 'image',
+        isImage: true,
+        name: b.name || 'image',
+        mimeType: mime,
+        dataUrl: b.data.startsWith('data:') ? b.data : `data:${mime};base64,${b.data}`,
       })
     } else if (b.type === 'file' && b.attachment) {
       out.push({
+        ...(b.attachment.attachmentId ? { id: String(b.attachment.attachmentId) } : {}),
         kind: 'file',
+        isImage: false,
         name: b.attachment.name || b.attachment.path || 'file',
         path: b.attachment.path || '',
       })
@@ -1369,8 +1431,8 @@ export class DshProvider {
     }
     for (const att of Array.isArray(attachments) ? attachments : []) {
       if (!att) continue
-      const mime = String(att.mimeType || '')
-      if (mime.startsWith('image/') && att.path) {
+      const mime = normalizeDshImageMime(att)
+      if (/^image\/(png|jpeg|webp|gif)$/.test(mime) && att.path) {
         try {
           const buf = await readFile(att.path)
           content.push({

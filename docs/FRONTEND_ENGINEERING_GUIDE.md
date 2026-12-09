@@ -32,13 +32,13 @@ retrieval_keywords:
   - Source First
   - Feature Completeness
   - Application-level Benchmark
-  - dsh-workspace
+  - siling-workspace
   - "--dsw-*"
 retrieval_questions:
   - "Agent 开发前端页面或标准 UI 组件时，应该先参考哪些开源标杆与规范？"
   - "如何阅读真实开源源码并提取完整的组件能力、布局原则和用户工作流？"
   - "如何用组件契约、状态覆盖和真实用户路径验收替代口头强调不要偷懒？"
-  - "本仓库 dsh-workspace 与 code/frontend 的样式 Token、已有共享组件、z-index 分层和浏览器视觉验收命令是什么？"
+  - "本仓库 apps/workspace（Siling Workspace）的样式 Token、已有共享组件、z-index 分层和浏览器视觉验收命令是什么？"
 ---
 
 # 前端布局与标准组件开发规范（Frontend Engineering Guide）
@@ -217,26 +217,26 @@ retrieval_questions:
 
 ---
 
-## 四、本仓库专属落地约束（Library / DSH Workspace）
+## 四、本仓库专属落地约束（Siling Workspace）
 
-本仓库存在两套前端，修改前确认目标范围并核对当前代码与脚本；若仓库约定演进，同步更新本节而非另起规则：
+本仓库的主前端为 `apps/workspace/`（由 `Siling.app` 原生 `WKWebView` 与本地浏览器共同承载；旧静态兼容前端 `code/frontend/` 已退役，`services/library-api/` 现仅提供公开 JSON HTTP API 与 CLI）。修改前确认目标范围并核对当前代码与脚本；若仓库约定演进，同步更新本节而非另起规则：
 
-### 4.1 主工作台前端：`code/dsh-workspace/`
+### 4.1 主工作台前端：`apps/workspace/`
 
-- **技术栈与构建**：React JSX（`react` / `react-dom` 由 DeepSeek Harness 宿主提供为 external）+ 语义化 CSS，通过 `cd code/dsh-workspace && npm run build`（`build.mjs` / `esbuild`）打包到 `workspace/client.js`。**严禁侵入修改 `code/deepseek-harness/` 子模块**（见 [UNIFIED_AGENT_WORKSPACE_DESIGN.md](UNIFIED_AGENT_WORKSPACE_DESIGN.md) 与 [AGENT_BASE_WORKSPACE_SPEC.md](AGENT_BASE_WORKSPACE_SPEC.md)）。
+- **技术栈与构建**：React JSX（`react` / `react-dom` 由 DeepSeek Harness 宿主提供为 external）+ 语义化 CSS，通过 `cd apps/workspace && npm run build`（`build.mjs` / `esbuild`）打包到 `workspace/dist/client.js`（完成代码需求后按 `skills/workspace-update/SKILL.md` 执行 `npm run update:notify` 写入 `workspace/dist/update.js`）。**严禁侵入修改 `vendor/deepseek-harness/` 子模块**（见 [UNIFIED_AGENT_WORKSPACE_DESIGN.md](UNIFIED_AGENT_WORKSPACE_DESIGN.md) 与 [AGENT_BASE_WORKSPACE_SPEC.md](AGENT_BASE_WORKSPACE_SPEC.md)）。
 - **必须优先复用的仓库已有组件（禁止另起炉灶）**：
-  - **跨工作区 Agent Chat 浮窗**：`code/dsh-workspace/agent-chat-window/`（`AgentChatWindowPlugin`、`WindowFrame`、`ChatSessionView`、`QuickActionsBar`、`WorkspaceSessionDrawer`）——所有扩展工作区必须接入该插件，严禁自建浮窗/停靠/Composer/Picker（见 `docs/AGENT_BASE_WORKSPACE_SPEC.md` §4.1）。
-  - **基础交互原语**：`uaw-menu-select.jsx`（下拉菜单/选择器）、`uaw-context-menu.jsx`（右键菜单）、`uaw-model-effort.jsx`（模型/推理强度/权限选择器）、`uaw-composer.jsx` & `uaw-timeline.jsx`（对话输入与时间线）、`uaw-icons.jsx`（统一图标）、`uaw-markdown.jsx` / `markdown.jsx`（Markdown + KaTeX 渲染）。
-  - **专业视图组件**：`journal-editor.jsx`（基于 `@milkdown/crepe` + `@codemirror/*`）、`pdf-reader.jsx`（基于 `pdfjs-dist`）、`mail-reader.jsx`（基于 `DOMPurify` + `<iframe sandbox>`）。
-- **已安装可直接复用的开源依赖**（见 `code/dsh-workspace/package.json`）：`@milkdown/crepe`、`@codemirror/{view,state,commands,language,lang-markdown}`、`pdfjs-dist`、`katex`、`markdown-it`、`dompurify`、`diff`。
-- **顶栏与壳子契约**：顶栏统一高度 `44px`（`.lw-top` / `.mail-topbar` 等对齐），主壳保持 `height: 100%; min-height: 0; overflow: hidden;`。
+  - **跨工作区 Agent Chat 浮窗**：`apps/workspace/agent-chat-window/`（`AgentChatWindowPlugin`、`WindowFrame`、`ChatSessionView`、`QuickActionsBar`、`WorkspaceSessionDrawer`）——所有扩展工作区必须接入该插件，严禁自建浮窗/停靠/Composer/Picker（见 `docs/AGENT_BASE_WORKSPACE_SPEC.md` §4.1）。
+  - **基础交互原语**：`workspace/agents/uaw-menu-select.jsx`（下拉菜单/选择器）、`uaw-context-menu.jsx`（右键菜单）、`uaw-model-effort.jsx`（模型/推理强度/权限选择器）、`uaw-composer.jsx` & `uaw-timeline.jsx`（对话输入与时间线）、`uaw-icons.jsx`（统一图标）、`uaw-markdown.jsx` / `workspace/shell/markdown.jsx`（Markdown + KaTeX 渲染）、`workspace/shell/ime-guard.mjs`（IME 组合态保护）。
+  - **专业视图组件**：`workspace/notes/journal-editor.jsx`（基于 `@milkdown/crepe` + `@codemirror/*`）、`workspace/library/pdf-reader.jsx`（基于 `pdfjs-dist`）、`workspace/mail/mail-reader.jsx`（基于 `DOMPurify` + `<iframe sandbox>`）、`workspace/personal/personal-calendar.jsx`（基于 `fullcalendar`）。
+- **已安装可直接复用的开源依赖**（见 `apps/workspace/package.json`）：`@milkdown/crepe`、`@codemirror/{view,state,commands,language,lang-markdown}`、`fullcalendar`、`pdfjs-dist`、`katex`、`markdown-it`、`dompurify`、`diff`。
+- **顶栏与壳子契约**：顶栏统一高度 `44px`（`Agent 工作台 | Library | 个人管家 | 邮件`，`.lw-top` / `.mail-topbar` 等对齐），主壳保持 `height: 100%; min-height: 0; overflow: hidden;`。
 - **DeepSeek Harness `--dsw-*` 语义 Token 速查**（经仓库 CSS 源码核验，变动时同步更新；适配浅色与 `body[data-ds-dark-theme]` 深色模式）：
   - 背景面：`--dsw-alias-bg-base`、`--dsw-alias-bg-layer-1`、`--dsw-alias-bg-layer-2`、`--dsw-alias-bg-primary`、`--dsw-specific-sidebar-fill`、`--dsw-specific-input-major`、`--dsw-specific-selector`、`--dsw-alias-markdown-code-block`
   - 文本色：`--dsw-alias-label-primary`、`--dsw-alias-label-secondary`、`--dsw-alias-label-tertiary`、`--dsw-alias-label-caption`、`--dsw-alias-label-primary-foreground`
   - 边框：`--dsw-alias-border-l1`、`--dsw-alias-border-l2`、`--dsw-alias-border-l3`、`--dsw-alias-border-l4`、`--dsw-alias-border-subtle`
   - 交互与语义态：`--dsw-alias-interactive-bg-hover`、`--dsw-alias-interactive-bg-active`、`--dsw-alias-brand-primary`、`--dsw-alias-link`、`--dsw-alias-state-business-primary`、`--dsw-alias-state-business-tertiary`、`--dsw-alias-state-warn-primary`、`--dsw-alias-state-error-primary`、`--dsw-alias-label-error`
   - 圆角与字体：`--dsw-radius-sm`、`--dsw-font-family`
-  - Library 局部派生变量（`.lw-root`）：`--lw-space: 4px`、`--lw-radius`、`--lw-rule`、`--lw-muted`、`--lw-accent`、`--lw-control-size: 32px`、`--lw-reading-measure: 78ch`。
+  - Siling 工作区局部派生变量（`.lw-root`）：`--lw-space: 4px`、`--lw-radius`、`--lw-rule`、`--lw-muted`、`--lw-accent`、`--lw-control-size: 32px`、`--lw-reading-measure: 78ch`。
 - **`z-index` 现行分层区间**：
   - `1–25`：面板内吸顶头、子工具栏、局部悬浮操作条
   - `56–62`：共享 `AgentChatWindow` 停靠分割线（`56`）、窗口（`60`）、附属抽屉/缩放柄（`61`）、吸附预览（`62`）
@@ -244,10 +244,9 @@ retrieval_questions:
   - `110–140`：顶层弹出菜单与右键上下文菜单（`uaw-sidebar-v2.css`）
   - 说明：`@milkdown/crepe` 内部浮层（最高 `999`）与 `pdfjs-dist`（`100000+`）属于第三方组件内部层叠上下文，需用 `isolation: isolate` 隔离，勿拉高全局 `z-index`。
 
-### 4.2 静态兼容前端：`code/frontend/`
+### 4.2 Library API 后端边界：`services/library-api/`
 
-- **技术栈**：原生 HTML / CSS / JS（无打包器），由 `PYTHONPATH=code python3 -m backend.cli web --host 127.0.0.1 --port 8787` 提供服务。**前端不得直连 SQLite**，一律走 `code/backend/web.py` 公开 JSON API。
-- **样式复用**：严格复用 `code/frontend/styles.css` 中 `:root` 定义的 Token（`--ink`、`--muted`、`--soft-muted`、`--line`、`--line-strong`、`--surface`、`--surface-soft`、`--surface-raised`、`--surface-selected`、`--accent`、`--accent-dark`、`--accent-soft`、`--warning`、`--danger`、`--success`、`--shadow`）以及 `.site-header`、`min(1420px, calc(100% - 28px))` 的 `.page-shell` 双栏布局骨架。
+- `services/library-api/` 由 `PYTHONPATH=services/library-api python3 -m backend.cli web --host 127.0.0.1 --port 8787` 提供公开 JSON API（不再内置独立静态前端）。**任何前端均不得直连 SQLite**，一律走 `services/library-api/backend/web.py` 或公开 CLI。
 
 ---
 
@@ -269,19 +268,19 @@ retrieval_questions:
 
 ### 5.2 构建与自动化测试
 
-- **`code/dsh-workspace/`**：
+- **`apps/workspace/`**：
   ```bash
-  cd code/dsh-workspace
+  cd apps/workspace
   npm run build
   npm test
   ```
-  按改动范围运行对应 Playwright 真实浏览器测试（复用 `code/deepseek-harness/apps/web` 中的 Playwright Chromium）：
+  按改动范围运行对应 Playwright 真实浏览器测试（复用 `vendor/deepseek-harness/apps/web` 中的 Playwright Chromium）：
   - Agent 工作台：`node tests/uaw-browser.mjs`（支持 `--shots <dir>` 保存验收截图）
   - 邮件工作台：`node tests/mail-browser.mjs`
   - Library / 日志 / 个人管家 / 资讯 / 待读 / PDF：`node tests/browser-smoke.mjs --research | --journal | --personal | --news | --queue | --pdf`
-- **`code/frontend/`**（及联动后端改动）：
+- **`services/library-api/`**（联动后端改动）：
   ```bash
-  PYTHONPATH=code python3 -m unittest discover -s code/tests -p 'test_*.py'
+  PYTHONPATH=services/library-api python3 -m unittest discover -s services/library-api/tests -p 'test_*.py'
   ```
 
 新增或修复的关键行为应补针对性回归测试（必要时加浏览器可见性/焦点/溢出/请求断言）。记录真实命令与结果，区分新引入失败、已有失败与未运行项。

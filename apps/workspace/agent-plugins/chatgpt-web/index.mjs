@@ -66,11 +66,13 @@ function normalizeMessages(rawMessages = []) {
     const m = rawMessages[i]
     if (!m || typeof m !== 'object') continue
     const text = String(m.text ?? m.content ?? '').trim()
-    if (!text) continue
+    const attachments = Array.isArray(m.attachments) ? m.attachments : []
+    if (!text && attachments.length === 0) continue
     out.push({
       id: String(m.id || `msg-${i + 1}`),
       role: normalizeRole(m.role || m.author || 'assistant'),
       text,
+      ...(attachments.length > 0 ? { attachments } : {}),
       createdAt: m.createdAt || null,
     })
   }
@@ -111,7 +113,8 @@ function buildTurnsFromMessages(messages = []) {
 
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i]
-    if (!msg?.text) continue
+    const attachments = Array.isArray(msg?.attachments) ? msg.attachments : []
+    if (!msg?.text && attachments.length === 0) continue
     if (msg.role === 'user') {
       flush()
       turnIdx += 1
@@ -124,7 +127,8 @@ function buildTurnsFromMessages(messages = []) {
           {
             id: msg.id || `cgpt-u-${i + 1}`,
             type: 'user_message',
-            text: msg.text,
+            text: msg.text || '',
+            ...(attachments.length > 0 ? { attachments } : {}),
             createdAt: msg.createdAt || null,
           },
         ],
@@ -789,8 +793,15 @@ export class ChatGptWebProvider {
       this.hostApi?.emitSessionEvent?.('local', convId, ev)
     }
 
+    const safeAttachments = Array.isArray(input.attachments) ? input.attachments : []
     if (!Array.isArray(rec.messages)) rec.messages = []
-    rec.messages.push({ id: userItemId, role: 'user', text: promptText, createdAt: now })
+    rec.messages.push({
+      id: userItemId,
+      role: 'user',
+      text: promptText,
+      ...(safeAttachments.length > 0 ? { attachments: safeAttachments } : {}),
+      createdAt: now,
+    })
     rec.updatedAt = now
     const titleChanged = !rec.title || rec.title === '新 ChatGPT 网页对话'
     if (titleChanged) {
@@ -806,7 +817,7 @@ export class ChatGptWebProvider {
           id: userItemId,
           type: 'user_message',
           text: promptText,
-          attachments: Array.isArray(input.attachments) ? input.attachments : [],
+          attachments: safeAttachments,
           createdAt: now,
         },
       ],

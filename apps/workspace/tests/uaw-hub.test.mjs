@@ -8,7 +8,13 @@ import { CompanionServer } from '../agent-hub/companion-server.mjs'
 import { makeSessionKey, parseSessionKey, validateProvider } from '../agent-hub/contract.mjs'
 import { ChatGptWebProvider } from '../agent-plugins/chatgpt-web/index.mjs'
 import { CodexProvider, normalizeCodexItem } from '../agent-plugins/codex/index.mjs'
-import { AntigravityProvider, isAntigravitySubagentSession } from '../agent-plugins/antigravity/index.mjs'
+import {
+  AntigravityProvider,
+  extractAskQuestionPayload,
+  findUnansweredAskQuestion,
+  formatAntigravityQuestionReply,
+  isAntigravitySubagentSession,
+} from '../agent-plugins/antigravity/index.mjs'
 
 function createMockProvider(id, overrides = {}) {
   const sessions = new Map()
@@ -1331,6 +1337,238 @@ test('AntigravityProvider filters subagents and swarm workers in local DB fast p
       'ACP fallback must exclude any session carrying subagent metadata',
     )
   } finally {
+    await rm(temp, { recursive: true, force: true })
+  }
+})
+
+test('AntigravityProvider ask_question registers interactive user_input, restores on reload, and submits formatted next-turn reply', async () => {
+  const sampleAsk = {
+    sessionUpdate: 'tool_call',
+    toolCallId: 'call_ask_1',
+    name: 'ask_question',
+    title: 'Run ask_question',
+    kind: 'other',
+    status: 'pending',
+    rawInput: {
+      questions: [
+        {
+          question: '你希望按哪种范围清理？',
+          is_multi_select: false,
+          options: [
+            '(Recommended) 用独立临时工作区清理并强推',
+            '只清理远程，不动本地分支',
+          ],
+        },
+        {
+          question: '要包含哪些额外检查？',
+          is_multi_select: true,
+          options: ['检查邮箱', '检查路径', '补充 LICENSE'],
+        },
+      ],
+    },
+  }
+
+  // 1. Unit helpers
+  const extracted = extractAskQuestionPayload(sampleAsk)
+  assert.ok(extracted)
+  assert.equal(extracted.toolCallId, 'call_ask_1')
+  assert.equal(extracted.questions.length, 2)
+  assert.equal(extracted.questions[0].multiSelect, false)
+  assert.equal(extracted.questions[0].options[0].recommended, true)
+  assert.equal(extracted.questions[0].options[0].label, '用独立临时工作区清理并强推')
+  assert.equal(extracted.questions[0].options[0].index, 1)
+  assert.equal(extracted.questions[1].multiSelect, true)
+
+  const replyText = formatAntigravityQuestionReply(extracted.questions, {
+    q1: '用独立临时工作区清理并强推',
+    q2: ['检查邮箱', '补充 LICENSE'],
+  })
+  assert.match(replyText, /1\. 你希望按哪种范围清理？/)
+  assert.match(replyText, /\[1\] 用独立临时工作区清理并强推/)
+  assert.match(replyText, /2\. 要包含哪些额外检查？/)
+  assert.match(replyText, /\[1\] 检查邮箱；\[3\] 补充 LICENSE/)
+
+  assert.ok(
+    findUnansweredAskQuestion([
+      {
+        id: 't1',
+        items: [
+          { id: 'u1', type: 'user_message', text: '清理仓库' },
+          { id: 'call_ask_1', type: 'tool_call', name: 'ask_question', title: 'Run ask_question', status: 'failed', arguments: sampleAsk.rawInput },
+        ],
+      },
+    ]),
+  )
+  assert.equal(
+    findUnansweredAskQuestion([
+      {
+        id: 't1',
+        items: [
+          { id: 'u1', type: 'user_message', text: '清理仓库' },
+          { id: 'call_ask_1', type: 'tool_call', name: 'ask_question', title: 'Run ask_question', status: 'failed', arguments: sampleAsk.rawInput },
+        ],
+      },
+      {
+        id: 't2',
+        items: [
+          { id: 'u2', type: 'user_message', text: '选 1' },
+          { id: 'a2', type: 'assistant_message', text: '好的，开始执行。' },
+        ],
+      },
+    ]),
+    null,
+  )
+
+  // 2. End-to-end hub + provider flow (live ask_question -> respondUserInput -> reload restore -> dismiss)
+  const temp = await mkdtemp(join(tmpdir(), 'uaw-agy-ask-'))
+  const hub = new AgentHub({ defaultCwd: temp, dataDir: join(temp, 'uaw'), autoWarmup: false })
+  await hub.init()
+  const agy = new AntigravityProvider({ appDataDir: 'mock-ask-dir', idleTimeoutMs: 0 })
+  const dispose = hub.registerProvider(agy)
+  const sentPrompts = []
+  let promptTurnCount = 0
+
+  try {
+    assert.equal(agy.capabilities.userInputRequests, true)
+    agy.connections.set('local', {
+      targetId: 'local',
+      target: { id: 'local', kind: 'local' },
+      ready: true,
+      loadedSessions: new Set(['sess-ask-1']),
+      lastActivityAt: Date.now(),
+      rpc: {
+        closed: false,
+        async request(method, params) {
+          if (method === 'session/load') {
+            agy._handleNotification('local', 'session/update', {
+              sessionId: params.sessionId,
+              update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '开始清理' } },
+            })
+            agy._handleNotification('local', 'session/update', {
+              sessionId: params.sessionId,
+              update: { ...sampleAsk, toolCallId: 'call_ask_reload', status: 'failed' },
+            })
+            return { sessionId: params.sessionId, configOptions: [] }
+          }
+          if (method === 'session/prompt') {
+            promptTurnCount += 1
+            const txt = (params.prompt || []).map((b) => b.text || '').join('\n')
+            sentPrompts.push(txt)
+            if (promptTurnCount === 1) {
+              agy._handleNotification('local', 'session/update', {
+                sessionId: params.sessionId,
+                update: { ...sampleAsk, status: 'in_progress' },
+              })
+              agy._handleNotification('local', 'session/update', {
+                sessionId: params.sessionId,
+                update: { ...sampleAsk, sessionUpdate: 'tool_call_update', status: 'pending' },
+              })
+              agy._handleNotification('local', 'session/update', {
+                sessionId: params.sessionId,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  content: { type: 'text', text: '\n你希望按哪种范围清理？\n- [1] (Recommended) 用独立临时工作区清理并强推\n' },
+                },
+              })
+            } else {
+              agy._handleNotification('local', 'session/update', {
+                sessionId: params.sessionId,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  content: { type: 'text', text: '收到你的选择，已开始执行。' },
+                },
+              })
+            }
+            return { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 } }
+          }
+          return {}
+        },
+      },
+    })
+    agy.sessions.set('local:sess-ask-1', {
+      cwd: temp,
+      title: '清理仓库',
+      activeTurnId: null,
+      replayCollector: null,
+      commands: [],
+      config: null,
+      turns: [],
+    })
+
+    const sessionKey = 'antigravity:local:sess-ask-1'
+    // Seed liveSessions so initial sendPrompt goes straight to the live turn
+    hub._setLiveSession(sessionKey, {
+      sessionKey,
+      providerId: 'antigravity',
+      targetId: 'local',
+      nativeSessionId: 'sess-ask-1',
+      title: '清理仓库',
+      cwd: temp,
+      status: 'idle',
+      turns: [],
+    })
+    const reqPromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for interaction.requested')), 5000)
+      const unsub = hub.subscribe((ev) => {
+        if (
+          ev.type === 'interaction.requested' &&
+          ev.payload?.request?.sessionKey === sessionKey &&
+          ev.payload?.request?.requestId === 'agy-q-local-call_ask_1'
+        ) {
+          clearTimeout(timer)
+          unsub()
+          resolve(ev.payload.request)
+        }
+      })
+    })
+
+    await hub.sendPrompt(sessionKey, { text: '帮我清理仓库' })
+    const pendingReq = await reqPromise
+    assert.equal(pendingReq.kind, 'user_input')
+    assert.equal(pendingReq.nextTurnReply, true)
+    assert.equal(pendingReq.questions.length, 2)
+    assert.equal(hub.pendingRequests.has(pendingReq.requestId), true)
+    assert.equal(hub.activeRuns.has(sessionKey), false, 'Turn-boundary ask_question must not keep a fake activeRun')
+
+    // Answer via respondUserInput -> resolves request and sends formatted next-turn prompt
+    const secondTurnDone = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for answer turn.completed')), 5000)
+      const unsub = hub.subscribe((ev) => {
+        if (
+          ev.type === 'session.event' &&
+          ev.payload?.sessionKey === sessionKey &&
+          ev.payload?.event?.type === 'turn.completed'
+        ) {
+          clearTimeout(timer)
+          unsub()
+          resolve(ev.payload.event)
+        }
+      })
+    })
+    await hub.respondUserInput(pendingReq.requestId, {
+      q1: '用独立临时工作区清理并强推',
+      q2: ['检查邮箱', '补充 LICENSE'],
+    })
+    await secondTurnDone
+    assert.equal(hub.pendingRequests.has(pendingReq.requestId), false)
+    assert.equal(sentPrompts.length, 2)
+    assert.match(sentPrompts[1], /\[1\] 用独立临时工作区清理并强推/)
+    assert.match(sentPrompts[1], /\[1\] 检查邮箱；\[3\] 补充 LICENSE/)
+
+    // Reloading a session that ends with an unanswered ask_question restores pendingRequests
+    const reloaded = await hub.loadSession(sessionKey)
+    assert.equal(reloaded.status, 'waiting_input')
+    assert.equal(reloaded.pendingRequests.length, 1)
+    const restoredReqId = reloaded.pendingRequests[0].requestId
+
+    // Dismissing hides the card and prevents re-showing the same toolCallId on next reload
+    await hub.respondUserInput(restoredReqId, { __dismissed: true })
+    assert.equal(hub.pendingRequests.has(restoredReqId), false)
+    const reloadedAfterDismiss = await hub.loadSession(sessionKey)
+    assert.equal(reloadedAfterDismiss.pendingRequests.length, 0)
+  } finally {
+    dispose()
+    await hub.dispose()
     await rm(temp, { recursive: true, force: true })
   }
 })

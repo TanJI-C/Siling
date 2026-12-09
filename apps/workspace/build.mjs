@@ -1,8 +1,43 @@
 import { build } from 'esbuild'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { readFile, readdir } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { resolveCodeRoot } from './siling-paths.mjs'
+import { activateRelease, clientPath, readRelease, stagedPath, writeRelease } from './workspace-release.mjs'
 
 const rootDir = fileURLToPath(new URL('.', import.meta.url))
+
+function resolveExtraNodePaths() {
+  const codeRoot = resolveCodeRoot(import.meta.url)
+  const roots = [codeRoot]
+  try {
+    const gitEntry = join(codeRoot, '.git')
+    if (statSync(gitEntry).isFile()) {
+      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync(gitEntry, 'utf8'))
+      if (m && m[1]) {
+        const gitDir = resolve(codeRoot, m[1].trim())
+        const marker = join('.git', 'worktrees')
+        const idx = gitDir.indexOf(marker)
+        if (idx > 0) roots.push(resolve(gitDir.slice(0, idx)))
+      }
+    }
+  } catch {}
+  const paths = []
+  for (const r of roots) {
+    for (const rel of [
+      'vendor/deepseek-harness/node_modules/.pnpm/node_modules',
+      'vendor/deepseek-harness/node_modules',
+    ]) {
+      const full = join(r, rel)
+      if (existsSync(full) && !paths.includes(full)) paths.push(full)
+    }
+  }
+  return paths
+}
+
+const extraNodePaths = resolveExtraNodePaths()
 const katexWoff2Only = {
   name: 'katex-woff2-only',
   setup(b) {
@@ -32,6 +67,7 @@ const cssEntry = [
   "@import 'fullcalendar/skeleton.css';",
   "@import 'fullcalendar/themes/breezy/theme.css';",
   "@import 'fullcalendar/themes/breezy/palettes/indigo.css';",
+  "@import '@xterm/xterm/css/xterm.css';",
   "@import './workspace/shell/style.css';",
   "@import './workspace/agents/uaw.css';",
   "@import './workspace/agents/uaw-composer-v2.css';",
@@ -43,7 +79,28 @@ const cssEntry = [
   "@import './workspace/shell/siling-theme.css';",
 ].join('\n')
 
-const [cssResult, result] = await Promise.all([
+// Follow the same host entry points as launch.py, including lazy imports and
+// shared modules. A browser-only edit can then keep the running host and PTYs.
+async function hostFingerprint() {
+  const providers = await readdir(join(rootDir, 'agent-plugins'), { withFileTypes: true })
+  const entries = providers
+    .filter((dir) => dir.isDirectory() && existsSync(join(rootDir, `agent-plugins/${dir.name}/index.mjs`)))
+    .map((dir) => `agent-plugins/${dir.name}/index.mjs`)
+  const graph = await build({
+    absWorkingDir: rootDir,
+    entryPoints: ['workspace/index.mjs', 'agent-hub/index.mjs', 'paper-index/index.mjs', 'mail-hub/index.mjs', 'runtime-loader.mjs', ...entries],
+    bundle: true, packages: 'external', platform: 'node', format: 'esm',
+    outdir: 'out', write: false, metafile: true,
+  })
+  const inputs = [...Object.keys(graph.metafile.inputs), 'launch.py', 'build-runtime-cache.mjs', 'package.json', 'package-lock.json', 'workspace/package.json', 'paper-index/package.json'].sort()
+  const hash = createHash('sha256')
+  for (const file of inputs) {
+    hash.update(file).update('\0').update(await readFile(join(rootDir, file))).update('\0')
+  }
+  return hash.digest('hex')
+}
+
+const [cssResult, result, host] = await Promise.all([
   build({
     stdin: {
       contents: cssEntry,
@@ -54,6 +111,7 @@ const [cssResult, result] = await Promise.all([
     bundle: true,
     write: false,
     minify: true,
+    nodePaths: extraNodePaths,
     loader: { '.woff2': 'dataurl' },
     plugins: [katexWoff2Only],
   }),
@@ -64,6 +122,7 @@ const [cssResult, result] = await Promise.all([
     platform: 'browser',
     format: 'cjs',
     external: ['react', 'react-dom'],
+    nodePaths: extraNodePaths,
     define: {
       __VUE_OPTIONS_API__: 'false',
       __VUE_PROD_DEVTOOLS__: 'false',
@@ -74,6 +133,7 @@ const [cssResult, result] = await Promise.all([
     target: 'es2022',
     legalComments: 'none',
   }),
+  hostFingerprint(),
 ])
 const css = cssResult.outputFiles[0].text
 // Compatibility shim for macOS WKWebView / Safari < 18.4 where ES2025 global `Iterator`
@@ -87,6 +147,14 @@ const output =
   webkitCompatPrelude +
   result.outputFiles[0].text +
   '\nreturn module.exports;}});\n'
-const outDir = new URL('./workspace/dist/', import.meta.url)
-await mkdir(outDir, { recursive: true })
-await writeFile(new URL('./client.js', outDir), output)
+const announce = process.argv.includes('--notify-update')
+const verify = process.argv.find((arg) => arg.startsWith('--verify-update='))?.slice('--verify-update='.length)
+const version = await writeRelease(stagedPath, output, host, { announce, verify })
+if (!announce) activateRelease(stagedPath, clientPath, version)
+if (announce) {
+  const live = readRelease(clientPath)
+  const needsRestart = !live || live.host !== host
+  console.log(
+    `已发布工作台更新信号 · ${version.slice(0, 12)}（${needsRestart ? '含服务端改动，点击将自动重启工作台' : '仅前端改动，点击将快速热更新'}）`,
+  )
+}

@@ -136,9 +136,15 @@ export function normalizeCodexItem(item) {
       for (const b of blocks) {
         if (b?.type === 'text' && typeof b.text === 'string') textParts.push(b.text)
         else if (b?.type === 'localImage' && b.path) {
-          attachments.push({ kind: 'image', isImage: true, path: b.path, name: b.path.split('/').pop() })
+          attachments.push({ kind: 'image', isImage: true, path: b.path, name: b.path.split(/[\\/]/).pop() || 'image' })
         } else if (b?.type === 'image' && b.url) {
-          attachments.push({ kind: 'image', isImage: true, url: b.url, name: 'image' })
+          attachments.push({
+            kind: 'image',
+            isImage: true,
+            url: b.url,
+            name: b.name || 'image',
+            ...(String(b.url).startsWith('data:image/') ? { dataUrl: b.url } : {}),
+          })
         } else if (b?.type === 'mention' && b.path) {
           attachments.push({ kind: 'file', path: b.path, name: b.name || b.path })
         }

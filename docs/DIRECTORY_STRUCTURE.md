@@ -1,6 +1,6 @@
 # Directory Structure
 
-Siling separates the **software monorepo** from **personal corpus, notes, and local runtime data** (`Data/`, ignored by Git and configurable via `SILING_HOME`). Paper and note subdirectories retain their existing names and manual curation.
+**Siling** is a local-first multi-agent workspace, native macOS desktop assistant, and personal knowledge/productivity platform (covering **Agent 工作台**, **Library**, **个人管家**, and **邮件**). It separates the **software monorepo** (`CODE_ROOT`) from **personal corpus, notes, and local runtime data** (`Data/`, ignored by Git and configurable via `SILING_HOME`). Paper and note subdirectories retain their existing names and manual curation.
 
 ```text
 Siling/
@@ -11,23 +11,25 @@ Siling/
 │   │   ├── Sources/IconGenerator/    # Vector AppIcon.icns generator
 │   │   ├── Resources/pets/           # Bundled Codex V2 desktop pets
 │   │   └── Tests/SilingCoreTests/    # Swift core tests (`bash test_core.sh`)
-│   ├── workspace/                    # Unified Agent Base + Library / Personal / Mail web UI & Cordis hubs
-│   │   ├── agent-hub/                # AgentHub core service, SSE/RPC, bots, automations, MCP bridge
+│   ├── workspace/                    # Siling Workspace: Agent Base + Library / Personal / Mail UI & Cordis hubs
+│   │   ├── agent-hub/                # AgentHub core service, SSE/RPC, bots, automations, PTY terminal, worktrees, MCP bridge
 │   │   ├── agent-plugins/            # Runtime plugins: dsh, codex, antigravity, chatgpt-web
 │   │   ├── agent-chat-window/        # Reusable floating/docked Agent Chat window plugin
 │   │   ├── mail-hub/                 # Local-first IMAP/SMTP/FTS5 mail hub
 │   │   ├── paper-index/              # Markdown & paper-note catalog indexer
 │   │   ├── workspace/                # Siling Cordis workspace plugin
 │   │   │   ├── index.mjs             # Host entry point
-│   │   │   ├── shell/                # App shell, topbar, unified settings, theme, desktop control
-│   │   │   ├── agents/               # Agent 工作台 (UAW sidebar, inspector, composer, timeline, bots)
+│   │   │   ├── shell/                # App shell, topbar, unified settings, quick-update, Quick Chat, theme, desktop control
+│   │   │   ├── agents/               # Agent 工作台 (UAW sidebar, inspector, terminal, git graph, composer, timeline, bots, automations)
 │   │   │   ├── library/              # Library workspace (catalog, PDF, queue, news, survey, prompts)
 │   │   │   ├── notes/                # 具身学习日志 & 普通笔记 & notes CLI bridge
 │   │   │   ├── capture/              # 随手剪藏 & 会议语音
 │   │   │   ├── personal/             # 个人管家 & 日历 & CLI
 │   │   │   ├── mail/                 # 邮件工作区 UI
-│   │   │   └── dist/                 # Generated esbuild bundle (`client.js`, gitignored)
+│   │   │   └── dist/                 # Generated esbuild bundles (`client.js`, `update.js`, gitignored)
+│   │   ├── macos-launcher/           # Optional lightweight macOS launcher wrapper
 │   │   ├── siling-paths.mjs          # Shared CODE_ROOT / SILING_HOME resolver
+│   │   ├── workspace-release.mjs     # Signal-driven quick-update release/hash helper
 │   │   ├── launch.py                 # Unified local launcher
 │   │   └── tests/                    # Node unit & browser E2E tests (`npm test`)
 │   └── browser-extension/            # Chrome MV3 ChatGPT Companion extension

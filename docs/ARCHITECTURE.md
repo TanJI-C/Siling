@@ -1,6 +1,44 @@
-# Backend Architecture
+# Siling Architecture
 
-## Codex-first daily operation
+**Siling** is a local-first **Multi-Agent Workspace, Native Desktop Assistant, and Personal Knowledge & Productivity Platform**. What began as a local research library (`services/library-api/`) is now one domain subsystem inside a broader, Agent-centered local platform.
+
+## System Topology
+
+Siling separates software code (`CODE_ROOT`) from personal data and runtime state (`Data/` / `SILING_HOME`) and composes five cooperating modules without patching the upstream `vendor/deepseek-harness/` submodule:
+
+1. **Primary Workspace Base & Cordis Host (`apps/workspace/`, default port `3081`, worktrees `3082`)**
+   - **`agent-hub/` (`unified-agent-hub`)**: Peer Cordis service (`ctx.agentHub`) exposing authenticated SSE (`/api/uaw.events`), RPC (`/api/uaw.rpc`), attachment staging, overlay metadata (`$DSH_HOME/uaw/store.json`), Git Worktree lifecycle manager (`worktrees.mjs`), interactive local/SSH PTY terminals (`terminal-pty.mjs`), Persistent Bots & memory/schedule engine (`bots.mjs`), cross-agent consultation, auto-mounted MCP (`cross-agent-mcp.mjs`), and the cross-runtime `WorkspaceAdapter` + loopback bridge (`workspace-bridge-cli.mjs`).
+   - **`agent-plugins/`**: Pluggable runtime adapters (`dsh`, `codex`, `antigravity`, `chatgpt-web`) that preserve native authentication, quotas, model/effort/mode settings, interactive approvals, and native histories.
+   - **`agent-chat-window/`**: Reusable floating/docked Agent Chat plugin mounted across all domain workspaces so every workspace shares one window chrome, 6-band layout, runtime/model/permission state, and `workspaceOrigin` session provenance.
+   - **`mail-hub/` (`siling-mail-hub`)**: Local-first IMAP/SMTP/SQLite FTS5 mail service with macOS Keychain credential storage, IMAP IDLE sync, and double-sanitized sandboxed HTML rendering.
+   - **`paper-index/`**: In-memory Markdown and paper-note catalog indexer over local notes and reading archives.
+   - **`workspace/`**: Frontend and host views for the four top-level workspaces — **Agent 工作台** (`agents/`, primary base), **Library** (`library/`, `notes/`, `capture/`), **个人管家** (`personal/`), and **邮件** (`mail/`) — unified under `shell/` (44px topbar, unified settings center, signal-driven quick-update host/button, and Quick Chat view).
+   - Detailed workspace topology and contracts live in [AGENT_BASE_WORKSPACE_SPEC.md](AGENT_BASE_WORKSPACE_SPEC.md) and [UNIFIED_AGENT_WORKSPACE_DESIGN.md](UNIFIED_AGENT_WORKSPACE_DESIGN.md).
+
+2. **Native macOS Desktop App (`apps/desktop-macos/`, `Siling.app`)**
+   - Standalone Swift + `WKWebView` app hosting the workspace with a merged 44px titlebar, native preferences (`⌘,`), login auto-launch, backend process supervision (`Library API` + `DSH Host`), and WebKit memory sleep.
+   - Integrates the Codex V2 transparent desktop pet, frosted floating dock, dual-track meeting recorder (macOS Core Audio Process Tap), cross-app quick clipper & drag-and-drop collector, standalone always-on-top Quick Chat（「随心聊」, `⌥S`), and new-mail lightweight notifications over a local authenticated loopback bridge (`RecorderBridgeServer`).
+
+3. **Browser Companion Extension (`apps/browser-extension/`)**
+   - Chrome MV3 extension providing local loopback DOM bridging to an already logged-in `chatgpt.com` tab for bidirectional chat, model/effort sync, cross-agent prompt consultation, and thread sync (zero `cookies` permission, never bypasses login or anti-bot checks).
+
+4. **Library API & Headless Research Backend (`services/library-api/`, default port `8787`)**
+   - Python service and CLI (`PYTHONPATH=services/library-api python3 -m backend.cli`) owning paper metadata, ingestion, PDF/Markdown parsing, hybrid search, deterministic preference evolution, auditable memory proposals, chat-first research notes (`backend/notes/`), and scheduled arXiv ingestion.
+
+5. **Personal Data & Runtime Boundary (`Data/` / `SILING_HOME`)**
+   - Authoritative local state is split clearly by domain and never mixed across stores:
+     - `Data/data/runtime/siling.db`: Library papers, feedback audit, preference profiles, memory proposals/items, document chunks/indexes, and `research_notes` (accessed exclusively via `services/library-api/` public CLI/HTTP API; frontends never read SQLite directly).
+     - `Data/papers/`, `Data/具身学习日志/`, `Data/普通笔记/`: User-owned PDFs and Markdown notes (YAML frontmatter per [NOTE_METADATA_SPEC.md](NOTE_METADATA_SPEC.md)).
+     - `Data/data/user/personal-manager/state.json`: Authoritative Personal Manager state (atomic `0o600` writes + Markdown `overview.md` projection).
+     - `Data/data/runtime/mail/` & macOS Keychain: Local Mail FTS5 store and encrypted account credentials.
+     - `Data/data/runtime/dsh-siling/` (and worktree equivalents): DSH home, UAW overlay store (`uaw/store.json`), bot homes, uploads, and logs.
+   - **Human Confirmation Gate**: Across every domain and every Agent runtime, destructive or external-impact mutations (note revisions, memory acceptance, batch personal planning/schedule changes, email send/delete or triage) require explicit user review/confirmation.
+
+---
+
+## Library API Backend Architecture (`services/library-api/`)
+
+### Codex-first daily operation
 
 Chat-first note maintenance is implemented separately in `services/library-api/backend/notes/`.
 `NotesService` receives the existing `SQLiteStore` connection and owns only
@@ -48,7 +86,7 @@ The backend deliberately separates these concerns:
     existing worker at local `05:00` and exposes an asynchronous manual trigger
     for the daily reading page; it does not create a second paper-state store.
 
-The paper-reading modal is implemented in the static frontend and uses the
+The paper-reading workbench is primarily served in `apps/workspace/workspace/library/` (with the Python service providing the HTTP JSON API and CLI) and uses the
 paper detail, document, workspace, glossary, context, annotation, and analysis
 interfaces. A unified persistent `research-library.paper-reader.v1` repository
 and model-facing retrieval tool remain proposed; the current workspace and
@@ -60,7 +98,7 @@ This is a ranking, retrieval, and memory layer, not a claim that the system
 understands a paper correctly. Parsed content and model-generated analyses keep
 source locations, model metadata, and status separately from profile state.
 
-## Memory evolution path
+### Memory evolution path
 
 ```text
 arXiv Atom API (cat:cs.DB, submitted-date window)
@@ -111,7 +149,7 @@ research insights. The analysis prompt also receives notes, marks, highlights,
 prior insight labels, feedback, and scoped structured preferences. These
 inputs personalize output but are never cited as source facts.
 
-## 论文阅读弹窗边界
+### 论文阅读弹窗边界
 
 The reader has two distinct layers:
 
@@ -150,7 +188,7 @@ The `paper_retrieve` tool can cite only local document locations returned by its
 response. A model cannot create a page number, section ID, chunk ID, or source
 key.
 
-## 阅读弹窗 artifact 生命周期
+### 阅读弹窗 artifact 生命周期
 
 The current cleanup path removes expired unprotected arXiv PDFs and derived
 document/index rows, resources, glossary rows, and workspace state, while

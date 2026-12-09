@@ -14,6 +14,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createImeCompositionTracker, isImeComposingEvent } from '../shell/ime-guard.mjs'
 import { formatRelativeTime, uawRpc } from './uaw-api.mjs'
 import { formatReviewCommentPrompt } from './uaw-inspector-helpers.mjs'
 import {
@@ -546,6 +547,7 @@ function UnifiedDiffDrawer({
             value={commentText}
             onChange={(e) => setCommentText(e.target.value)}
             onKeyDown={(e) => {
+              if (isImeComposingEvent(e)) return
               if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                 e.preventDefault()
                 handleSubmitComment()
@@ -824,6 +826,9 @@ export function UawGitPanel({
   const [diffCache, setDiffCache] = useState({}) // key -> { loading, diff, truncated, error }
   const [editingWtPath, setEditingWtPath] = useState('')
   const [wtCommentDraft, setWtCommentDraft] = useState('')
+  const wtCommentImeRef = useRef(null)
+  if (!wtCommentImeRef.current) wtCommentImeRef.current = createImeCompositionTracker()
+  const wtCommentIme = wtCommentImeRef.current
 
   // Interactive Git lifecycle state (stage/unstage/discard/commit/branch)
   const [gitBusyKey, setGitBusyKey] = useState('')
@@ -1264,6 +1269,7 @@ export function UawGitPanel({
                   disabled={Boolean(gitBusyKey)}
                   onChange={(e) => setCommitMessage(e.target.value)}
                   onKeyDown={(e) => {
+                    if (isImeComposingEvent(e)) return
                     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && stagedFiles.length > 0 && commitMessage.trim()) {
                       e.preventDefault()
                       void handleCommit()
@@ -2025,8 +2031,15 @@ export function UawGitPanel({
                               placeholder="写一句当前进度 Checkpoint 备注…"
                               value={wtCommentDraft}
                               onChange={(e) => setWtCommentDraft(e.target.value)}
-                              onBlur={() => void saveComment()}
+                              onCompositionStart={wtCommentIme.onCompositionStart}
+                              onCompositionUpdate={wtCommentIme.onCompositionUpdate}
+                              onCompositionEnd={wtCommentIme.onCompositionEnd}
+                              onBlur={() => {
+                                wtCommentIme.reset()
+                                void saveComment()
+                              }}
                               onKeyDown={(e) => {
+                                if (wtCommentIme.shouldIgnoreKeyDown(e)) return
                                 if (e.key === 'Enter') {
                                   e.preventDefault()
                                   void saveComment()

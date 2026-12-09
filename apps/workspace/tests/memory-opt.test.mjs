@@ -402,3 +402,24 @@ test('workspace plugin: registers all lazy routes at boot and mounts features on
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('build-runtime-cache: transformed ClientModuleRegistry supports rebuilt() without throwing on lazy bundle getter', async () => {
+  const fp = join(DSH_DIR, 'packages/client/modules/lib/index.js')
+  const src = readFileSync(fp, 'utf8')
+  const tmpCache = mkdtempSync(join(tmpdir(), 'dsh-client-modules-rebuilt-'))
+  try {
+    const res = applyLosslessTransforms(fp, src, tmpCache)
+    assert.equal(res.transformed, true)
+    assert.ok(res.code.includes('get bundle() { return readFileSync(clientPath); }, set bundle(_) {},'))
+    assert.equal(res.code.includes('record.bundle = bundle;'), false, 'rebuilt() must not assign read-only lazy bundle')
+
+    // Also verify runtime-loader.mjs and build-runtime-cache.mjs share the same CACHE_VERSION
+    const loaderSrc = readFileSync(join(PLUGIN_DIR, 'runtime-loader.mjs'), 'utf8')
+    const cacheSrc = readFileSync(join(PLUGIN_DIR, 'build-runtime-cache.mjs'), 'utf8')
+    const loaderVer = /CACHE_VERSION\s*=\s*'([^']+)'/.exec(loaderSrc)?.[1]
+    const cacheVer = /CACHE_VERSION\s*=\s*'([^']+)'/.exec(cacheSrc)?.[1]
+    assert.ok(loaderVer && cacheVer && loaderVer === cacheVer, `CACHE_VERSION mismatch: ${loaderVer} vs ${cacheVer}`)
+  } finally {
+    rmSync(tmpCache, { recursive: true, force: true })
+  }
+})

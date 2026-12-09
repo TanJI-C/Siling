@@ -11,7 +11,7 @@ import { Markdown } from '../shell/markdown.jsx'
 import { AgentConversation, PrimaryConversation, useAgentPage } from '../shell/agent-workspace.jsx'
 import { CatalogIcon, Library, useCatalogSearch } from './catalog-view.jsx'
 import { stages } from './catalog-query.mjs'
-import { WorkspaceFrame, DocumentDialog, WorkspaceSwitcher, WorkspaceSettingsButton } from '../shell/workbench.jsx'
+import { WorkspaceFrame, DocumentDialog, WorkspaceSwitcher, WorkspaceToolbarActions } from '../shell/workbench.jsx'
 import { PdfBindDialog, PdfReader } from './pdf-reader.jsx'
 import { parseCitationHref } from './pdf-match.mjs'
 import { subscribeWorkspaceUpdates } from '../agents/uaw-api.mjs'
@@ -2395,7 +2395,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
           </button>
           <button className="rd-import" aria-label="导入论文" title="导入论文" disabled={!folder} onClick={() => selectAgent('add')}><span aria-hidden="true">＋</span><span>导入论文</span></button>
           <PromptPin id="queue.add" label="导入待读" />
-          <WorkspaceSettingsButton workspace="library" />
+          <WorkspaceToolbarActions workspace="library" />
         </div>
       </header>
       <WorkspaceFrame className="rd-shell">

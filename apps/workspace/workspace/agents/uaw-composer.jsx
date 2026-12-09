@@ -11,6 +11,7 @@
  */
 
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { createImeCompositionTracker, isImeComposingEvent } from '../shell/ime-guard.mjs'
 import { uawRpc, uawUploadFile } from './uaw-api.mjs'
 import { compactOptionLabel } from './uaw-menu-select.jsx'
 import { ModelEffortPicker, WebModelEffortPicker } from './uaw-model-effort.jsx'
@@ -152,6 +153,7 @@ export function PermissionPicker({
       }
     }
     const onKey = (e) => {
+      if (isImeComposingEvent(e)) return
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
@@ -477,6 +479,7 @@ export function UawComposer({
   onSteer,
   onInterrupt,
   disabled = false,
+  allowReplyWhileWaiting = false,
   placeholder = '',
   inputRef = null,
 }) {
@@ -497,11 +500,14 @@ export function UawComposer({
   const textareaRef = useRef(null)
   const fileInputRef = useRef(null)
   const plusWrapRef = useRef(null)
+  const imeRef = useRef(null)
+  if (!imeRef.current) imeRef.current = createImeCompositionTracker()
+  const ime = imeRef.current
 
   const isRunning =
     session?.status === 'running' ||
     session?.status === 'waiting_approval' ||
-    session?.status === 'waiting_input'
+    (session?.status === 'waiting_input' && !allowReplyWhileWaiting)
   const caps = providerMeta?.capabilities || {}
   const isChatGptWeb =
     (session?.providerId || providerMeta?.id) === 'chatgpt-web' ||
@@ -636,7 +642,7 @@ export function UawComposer({
 
   const submit = async (asSteer = false) => {
     const text = (draftText || '').trim()
-    if ((!text && attachments.length === 0 && references.length === 0) || sending || disabled || (isChatGptWeb && webConfigBusy)) return
+    if ((!text && attachments.length === 0 && references.length === 0) || sending || uploading || disabled || (isChatGptWeb && webConfigBusy)) return
     setSending(true)
     setUploadError('')
     try {
@@ -656,6 +662,8 @@ export function UawComposer({
   }
 
   const handleKeyDown = (e) => {
+    if (ime.shouldIgnoreKeyDown(e)) return
+
     if (atQuery !== null && atItems.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault()
@@ -700,7 +708,7 @@ export function UawComposer({
       }
     }
 
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+    if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
       if (isRunning && caps.steerWhileRunning) {
         void submit(true)
@@ -824,12 +832,23 @@ export function UawComposer({
                 : `描述你想要构建的内容，/ 调用指令，@ 引用文件`)
         }
         onChange={(e) => handleTextChange(e.target.value)}
+        onCompositionStart={ime.onCompositionStart}
+        onCompositionUpdate={ime.onCompositionUpdate}
+        onCompositionEnd={ime.onCompositionEnd}
+        onBlur={ime.reset}
         onKeyDown={handleKeyDown}
         onPaste={(e) => {
-          const files = [...(e.clipboardData?.files || [])]
-          if (files.length > 0) {
+          const directFiles = [...(e.clipboardData?.files || [])]
+          const itemFiles =
+            directFiles.length > 0
+              ? directFiles
+              : [...(e.clipboardData?.items || [])]
+                  .filter((item) => item?.kind === 'file')
+                  .map((item) => item.getAsFile?.())
+                  .filter(Boolean)
+          if (itemFiles.length > 0) {
             e.preventDefault()
-            void handleUploadFiles(files)
+            void handleUploadFiles(itemFiles)
           }
         }}
       />
@@ -1047,7 +1066,7 @@ export function UawComposer({
             <button
               type="button"
               className="uaw-steer-btn"
-              disabled={sending}
+              disabled={sending || uploading}
               title="在不中断当前执行的情况下发送补充引导 (Steer)"
               onClick={() => void submit(true)}
             >
@@ -1073,7 +1092,7 @@ export function UawComposer({
               data-uaw-send
               aria-label="发送消息"
               title="发送 (Enter)"
-              disabled={disabled || sending || isRunning || (isChatGptWeb && webConfigBusy) || !hasContent}
+              disabled={disabled || sending || uploading || isRunning || (isChatGptWeb && webConfigBusy) || !hasContent}
               onClick={() => void submit(false)}
             >
               <ArrowUpIcon size={16} />

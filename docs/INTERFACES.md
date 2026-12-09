@@ -1,6 +1,8 @@
 # Cross-module Interfaces
 
-The project keeps SQLite as the local source of truth. Modules communicate through
+This document specifies the implemented and proposed interfaces for **Siling's Library API backend** (`services/library-api/`) and its **Library / Notes / Survey / Prompts workspace bridges**. For Siling's primary multi-agent workspace base (`AgentHub` SSE/RPC, runtime plugins, `AgentChatWindow`, cross-runtime MCP/loopback bridges, unified settings, and quick-update), see [AGENT_BASE_WORKSPACE_SPEC.md](AGENT_BASE_WORKSPACE_SPEC.md) and [UNIFIED_AGENT_WORKSPACE_DESIGN.md](UNIFIED_AGENT_WORKSPACE_DESIGN.md); for Personal Manager contracts, see [PERSONAL_MANAGER_DESIGN.md](PERSONAL_MANAGER_DESIGN.md).
+
+The Library subsystem keeps SQLite as its local source of truth. Modules communicate through
 small Python contracts in `services/library-api/backend/contracts.py` and the HTTP API in
 `services/library-api/backend/web.py`; UI code does not read SQLite directly.
 
@@ -703,7 +705,7 @@ assets are served via `GET /api/siling.pdfjs-asset`. The DSH tool
 `siling_research` uses the same Research service for paper sessions. Published
 Agent results are structured proposals. The review endpoint writes approved notes
 through the public notes CLI and marks the associated Markdown queue rows after a
-successful paper-note save. See the [workspace interface and acceptance report](../code/dsh-workspace/RESEARCH-WORKSPACE.md).
+successful paper-note save. See the [workspace interface and acceptance report](../apps/workspace/RESEARCH-WORKSPACE.md).
 
 For journal chat, `POST /api/siling.journal` with `op: "context"` accepts the
 workspace binding in `session`, journal session in `chat`, current Markdown
@@ -800,7 +802,7 @@ Search snapshots are kept in Host memory; native conversation history is
 retained by DSH when opened.
 
 `POST /api/siling.prompts` serves the Library Prompt & Skill management page
-(`code/dsh-workspace/workspace/prompts.mjs`, `prompt-visuals.jsx`,
+(`apps/workspace/workspace/library/prompts.mjs`, `prompt-visuals.jsx`,
 `prompt-inspector.jsx`, and `prompts-view.jsx`) with the Library workspace
 session scope. `op: "list"` returns the 20 live editable workspace prompt
 slots (including `paper.deep` shared with Chat 论文导读, `paper.chatExplain`,
@@ -833,7 +835,7 @@ template + `NOTE_METADATA_SPEC.md` for `note`/`comparisonNote`, returning
 `SYNTHESIS_NOTE_TEMPLATE` for `comparisonNote`).
 
 `POST /api/siling.survey` serves the Research Landscape & Open Problems Survey
-workspace (`code/dsh-workspace/workspace/survey.mjs`, `survey_paper.py`, and
+workspace (`apps/workspace/workspace/library/survey.mjs`, `survey_paper.py`, and
 `survey-view.jsx`). Survey reports persist under `data/user/surveys/<id>/`
 (`meta.json` + `report.md`, soft-deleted into `data/user/surveys/.trash/`) with
 per-survey persistent DSH sessions (`siling-survey-<id>`), context

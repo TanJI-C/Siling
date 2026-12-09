@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { getDocument, PDFWorker, TextLayer } from 'pdfjs-dist'
 import { DocumentDialog } from '../shell/workbench.jsx'
+import { createImeCompositionTracker } from '../shell/ime-guard.mjs'
 import {
   findBestBlockForSelection,
   findMatchingBlocks,
@@ -709,6 +710,9 @@ export function PdfReader({
   const [searchHits, setSearchHits] = useState([]) // [{ page, b, bbox, text }]
   const [searchCursor, setSearchCursor] = useState(0)
   const searchInputRef = useRef(null)
+  const searchImeRef = useRef(null)
+  if (!searchImeRef.current) searchImeRef.current = createImeCompositionTracker()
+  const searchIme = searchImeRef.current
 
   // Active citation state
   const [activeCite, setActiveCite] = useState(null)
@@ -1173,7 +1177,12 @@ export function PdfReader({
             placeholder={pdfIndex?.pages?.length ? '输入关键词检索整篇 PDF…' : '正在准备 PDF 文本索引…'}
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
+            onCompositionStart={searchIme.onCompositionStart}
+            onCompositionUpdate={searchIme.onCompositionUpdate}
+            onCompositionEnd={searchIme.onCompositionEnd}
+            onBlur={searchIme.reset}
             onKeyDown={(e) => {
+              if (searchIme.shouldIgnoreKeyDown(e)) return
               if (e.key === 'Enter') {
                 e.preventDefault()
                 jumpSearch(e.shiftKey ? -1 : 1)

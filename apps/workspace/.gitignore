@@ -1,3 +1,4 @@
 node_modules
 workspace/client.js
 workspace/dist/
+macos-launcher/build/

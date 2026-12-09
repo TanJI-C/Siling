@@ -90,17 +90,29 @@ export const ChatSessionView = forwardRef(function ChatSessionView(
     [providers, runnableProviders, effectiveProviderId],
   )
 
+  const [localPendingRequests, setLocalPendingRequests] = useState([])
   const sessionPendingRequests = useMemo(() => {
     const key = session?.sessionKey || sessionKey
     if (!key) return []
-    return (Array.isArray(pendingRequests) ? pendingRequests : []).filter((r) => r.sessionKey === key)
-  }, [pendingRequests, session?.sessionKey, sessionKey])
+    const byId = new Map()
+    for (const r of Array.isArray(pendingRequests) ? pendingRequests : []) {
+      if (r?.sessionKey === key && r.requestId) byId.set(r.requestId, r)
+    }
+    for (const r of localPendingRequests) {
+      if (r?.sessionKey === key && r.requestId) byId.set(r.requestId, r)
+    }
+    return [...byId.values()]
+  }, [pendingRequests, localPendingRequests, session?.sessionKey, sessionKey])
 
+  const hasOnlyNextTurnInput =
+    sessionPendingRequests.length > 0 &&
+    sessionPendingRequests.every((r) => r.nextTurnReply) &&
+    session?.status !== 'running'
   const isRunning =
     session?.status === 'running' ||
     session?.status === 'waiting_approval' ||
-    session?.status === 'waiting_input' ||
-    sessionPendingRequests.length > 0
+    (session?.status === 'waiting_input' && !hasOnlyNextTurnInput) ||
+    (sessionPendingRequests.length > 0 && !hasOnlyNextTurnInput)
 
   useEffect(() => {
     onRunningChange?.(isRunning)
@@ -126,11 +138,13 @@ export const ChatSessionView = forwardRef(function ChatSessionView(
     setError('')
     if (!sessionKey) {
       setSession(null)
+      setLocalPendingRequests([])
       setLoading(false)
       return undefined
     }
     if (sessionRef.current?.sessionKey && sessionRef.current.sessionKey !== sessionKey) {
       setSession(null)
+      setLocalPendingRequests([])
     }
     setLoading(true)
     uawRpc('sessions.load', { sessionKey, cwd, optional: !isExistingSession })
@@ -138,12 +152,14 @@ export const ChatSessionView = forwardRef(function ChatSessionView(
         if (!alive) return
         if (!detail || detail.exists === false) {
           setSession(null)
+          setLocalPendingRequests([])
           if (isExistingSession) {
             setError('无法加载所选会话，请确认对应运行时已连接')
           }
           return
         }
         setSession(detail)
+        setLocalPendingRequests(Array.isArray(detail?.pendingRequests) ? detail.pendingRequests : [])
         if (detail?.config) {
           applyConfigSnapshot(detail.config, detail, detail.providerId || effectiveProviderId)
         }
@@ -218,6 +234,16 @@ export const ChatSessionView = forwardRef(function ChatSessionView(
             (!payload.sessionKey && payload.providerId === effectiveProviderId)
           ) {
             applyConfigSnapshot(payload.config)
+          }
+        } else if (type === 'interaction.requested' && payload?.request?.sessionKey === curKey) {
+          const req = payload.request
+          const nextStatus = req.kind === 'user_input' ? 'waiting_input' : 'waiting_approval'
+          setLocalPendingRequests((prev) => [...prev.filter((r) => r.requestId !== req.requestId), req])
+          setSession((prev) => (prev ? { ...prev, status: nextStatus } : prev))
+        } else if (type === 'interaction.resolved' && payload?.requestId) {
+          setLocalPendingRequests((prev) => prev.filter((r) => r.requestId !== payload.requestId))
+          if (payload.sessionKey === curKey && payload.nextStatus) {
+            setSession((prev) => (prev ? { ...prev, status: payload.nextStatus } : prev))
           }
         } else if (type === 'session.updated' && payload?.sessionKey === curKey && payload.patch) {
           setSession((prev) => (prev ? { ...prev, ...payload.patch } : prev))
@@ -563,6 +589,7 @@ export const ChatSessionView = forwardRef(function ChatSessionView(
           onPermissionChange={(patch) => void handleConfigPatch(patch)}
           draftText={draft}
           onDraftChange={setDraft}
+          allowReplyWhileWaiting={hasOnlyNextTurnInput}
           onSend={sendMessage}
           onSteer={handleSteer}
           onInterrupt={handleInterrupt}

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Workspace Update · 工作台快速更新"
+  short_description: "构建并发送司灵工作台快速更新信号，或按需执行首次/手动重启，让导航栏右上角出现「快速更新」按钮"
+  default_prompt: "Use $workspace-update to publish a Siling Workspace quick-update signal (or perform a first-time restart if the running server predates the update endpoint) and report the release version and mode."

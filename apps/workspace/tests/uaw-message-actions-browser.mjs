@@ -3,7 +3,7 @@
  * 1. User message Copy (exact clipboard content + copied visual state)
  * 2. User message Edit & Resend:
  *    - Native in-place revert & resend (Codex-class `turnRevert: true`)
- *    - Non-destructive branch & context-prefix resend (Antigravity-class `turnRevert: false`)
+ *    - Normal in-session resend (Antigravity-class `turnRevert: false`, no new branch)
  * 3. Agent reply Copy (raw Markdown source clipboard verification)
  * 4. Agent reply Branch:
  *    - Native mid-turn fork (`sessionForkAtTurn: true`) + lineage banner + sidebar tree + jump back
@@ -340,22 +340,22 @@ try {
   if (shotsDir) await page.screenshot({ path: join(shotsDir, '05-antigravity-context-branch.png') })
   console.log('✓ Antigravity mid-turn context-prefix branch + clean follow-up verified!')
 
-  // Jump back to original Antigravity session & test Edit & Resend on Turn 1
+  // Jump back to original Antigravity session & test Edit & Resend on Turn 1 (normal resend in current session)
   await page.locator('[data-uaw-jump-parent]').click()
   await page.waitForFunction(() => document.querySelectorAll('.uaw-turn:not(.is-inherited)').length === 2)
   const agyTurn1 = page.locator('.uaw-turn').nth(1)
   await agyTurn1.locator('.uaw-msg-user [data-uaw-msg-action="edit"]').click()
-  assert.match(await page.locator('.uaw-msg-edit-hint').innerText(), /保留原会话，从本轮前开启新分支并重发/)
+  assert.match(await page.locator('.uaw-msg-edit-hint').innerText(), /将在当前会话中作为新消息重新发送/)
   await page.locator('[data-uaw-edit-input]').fill('第二轮 Antigravity 编辑重发')
   await page.locator('[data-uaw-edit-submit]').click()
-  await page.locator('[data-uaw-branch-banner]').waitFor({ timeout: 10_000 })
   await page.waitForFunction(
     () =>
-      document.querySelectorAll('.uaw-turn.is-inherited').length === 1 &&
-      document.querySelector('.uaw-turn:not(.is-inherited) .uaw-user-text')?.textContent?.includes('第二轮 Antigravity 编辑重发'),
+      !document.querySelector('[data-uaw-branch-banner]') &&
+      document.querySelectorAll('.uaw-turn:not(.is-inherited)').length === 3 &&
+      document.querySelectorAll('.uaw-turn:not(.is-inherited) .uaw-user-text')[2]?.textContent?.includes('第二轮 Antigravity 编辑重发'),
   )
-  if (shotsDir) await page.screenshot({ path: join(shotsDir, '06-antigravity-edit-resend-branch.png') })
-  console.log('✓ Antigravity non-destructive edit & resend verified!')
+  if (shotsDir) await page.screenshot({ path: join(shotsDir, '06-antigravity-edit-resend-in-session.png') })
+  console.log('✓ Antigravity in-session edit & resend verified!')
 
   assert.equal(pageErrors.length, 0, `Unexpected page errors: ${pageErrors.join('; ')}`)
   console.log('ALL UAW MESSAGE ACTIONS E2E BROWSER CHECKS PASSED!')

@@ -7,10 +7,10 @@ import { AgentWorkspace, libraryChatKind } from './agent-workspace.jsx'
 import { PromptInspectorProvider } from '../library/prompt-inspector.jsx'
 import {
   WorkspaceIcon,
-  WorkspaceSettingsButton,
   WorkspaceSwitcher,
   openWorkspaceSettings,
 } from './workbench.jsx'
+import { WorkspaceUpdateButton } from './workspace-update.jsx'
 import { UnifiedSettingsHost } from './unified-settings-host.jsx'
 import { UnifiedAgentWorkspace } from '../agents/uaw-workspace.jsx'
 import { prefetchUawBootstrap } from '../agents/uaw-api.mjs'
@@ -510,6 +510,14 @@ export function apply(ctx) {
             compact
           />
         )
+      },
+    ),
+  )
+  ctx.slots.inject('conversation.session.header.utilities', () =>
+    ctx.slots.register(
+      { name: 'conversation.session.header.utilities', id: 'siling-workspace-update', order: -10 },
+      function OrdinaryWorkspaceUpdate() {
+        return <WorkspaceUpdateButton />
       },
     ),
   )

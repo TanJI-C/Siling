@@ -15,7 +15,7 @@
 - Host API: `POST /api/siling.personal`（含 `calendar` 范围查询与 `scheduleEvent` 结构化排期）
 - Agent Context: `siling:personal`（附带今日日程及未来 14 天日历与冲突提醒）
 - Agent Tool: `personal_manager`（`snapshot` / `search` / `calendar` / `schedule` / `capture` / `propose`）
-- CLI: `code/dsh-workspace/workspace/personal-cli.mjs`（含 `calendar` / `schedule`）
+- CLI: `apps/workspace/workspace/personal/personal-cli.mjs`（含 `calendar` / `schedule`）
 - 权威状态：`data/user/personal-manager/state.json`（Git 忽略、原子替换、0600）；尽力投影 `overview.md`。
 - 单条 `capture` / `schedule` 仅追加，多条/改期/修改/删除/规划走人工确认 Proposal；不静默删除或覆盖，不触碰 SQLite 或 `papers/`。
 

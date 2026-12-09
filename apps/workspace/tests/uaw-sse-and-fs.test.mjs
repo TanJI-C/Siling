@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, writeFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -929,4 +929,85 @@ test('uaw-inspector-helpers extract commands, plans, artifacts, and format revie
   assert.match(termText, /\$ npm test/)
   assert.match(termText, /exit 1/)
   assert.match(termText, /AssertionError/)
+})
+
+test('remote server source badge is rendered after the project name in sidebar, cleanup modal, and hero picker', async () => {
+  const agentsDir = resolve(dirname(fileURLToPath(import.meta.url)), '../workspace/agents')
+  const [sidebarSrc, workspaceSrc, sidebarCss] = await Promise.all([
+    readFile(join(agentsDir, 'uaw-sidebar.jsx'), 'utf8'),
+    readFile(join(agentsDir, 'uaw-workspace.jsx'), 'utf8'),
+    readFile(join(agentsDir, 'uaw-sidebar-v2.css'), 'utf8'),
+  ])
+
+  const projectLabelMatch = sidebarSrc.match(
+    /<span className="uaw-project-label">[\s\S]*?<\/span>\s*\n\s*<span className="uaw-project-resting">/,
+  )
+  assert.ok(projectLabelMatch, 'expected .uaw-project-label block in uaw-sidebar.jsx')
+  const labelBlock = projectLabelMatch[0]
+  const nameIdx = labelBlock.indexOf('className="uaw-project-name"')
+  const pillIdx = labelBlock.indexOf('className="uaw-project-host-pill"')
+  assert.ok(nameIdx >= 0 && pillIdx >= 0, 'expected both .uaw-project-name and .uaw-project-host-pill')
+  assert.ok(nameIdx < pillIdx, 'remote server host pill must appear after project name in sidebar')
+
+  const cleanupMatches = [...sidebarSrc.matchAll(/<div className="uaw-cleanup-row-head">[\s\S]*?<\/div>/g)]
+  assert.equal(cleanupMatches.length, 2, 'expected active and hidden cleanup row headers')
+  for (const m of cleanupMatches) {
+    assert.match(m[0], /w\.isRemote && w\.projectName \? w\.projectName : w\.label/)
+    assert.match(m[0], /className="uaw-ws-badge is-info">\{w\.targetName \|\| '远程'\}/)
+    assert.ok(
+      m[0].indexOf('uaw-cleanup-row-name') < m[0].indexOf('uaw-ws-badge is-info'),
+      'cleanup row should place server badge after project name',
+    )
+  }
+
+  const heroTriggerMatch = workspaceSrc.match(
+    /data-uaw-picker="workspace"[\s\S]*?<ChevronDownIcon/,
+  )
+  assert.ok(heroTriggerMatch, 'expected hero workspace trigger in uaw-workspace.jsx')
+  assert.ok(
+    heroTriggerMatch[0].indexOf('className="uaw-trigger-trunc"') <
+      heroTriggerMatch[0].indexOf('className="uaw-project-host-pill"'),
+    'hero workspace trigger should place server pill after workspace name',
+  )
+
+  const pillCssMatch = sidebarCss.match(/\.uaw-project-host-pill\s*\{[\s\S]*?\}/)
+  assert.ok(pillCssMatch, 'expected .uaw-project-host-pill CSS rule')
+  assert.doesNotMatch(pillCssMatch[0], /margin-right:/, 'trailing host pill should rely on flex gap without extra margin-right')
+  assert.match(pillCssMatch[0], /display:\s*inline-block;/, 'host pill should use inline-block so text-overflow ellipsis applies')
+})
+
+test('sidebar workspace sections use thin bordered fieldset-legend layout with leftmost title', async () => {
+  const agentsDir = resolve(dirname(fileURLToPath(import.meta.url)), '../workspace/agents')
+  const [sidebarSrc, sidebarCss] = await Promise.all([
+    readFile(join(agentsDir, 'uaw-sidebar.jsx'), 'utf8'),
+    readFile(join(agentsDir, 'uaw-sidebar-v2.css'), 'utf8'),
+  ])
+
+  const legendMatch = sidebarSrc.match(
+    /<span className="uaw-ws-section-legend">[\s\S]*?<\/span>\s*\n\s*<span className="uaw-ws-section-trail">/,
+  )
+  assert.ok(legendMatch, 'expected .uaw-ws-section-legend followed by .uaw-ws-section-trail in uaw-sidebar.jsx')
+  const legendBlock = legendMatch[0]
+  const nameIdx = legendBlock.indexOf('className="uaw-ws-section-name"')
+  const chevIdx = legendBlock.indexOf('className="uaw-ws-section-chev"')
+  assert.ok(nameIdx >= 0 && chevIdx >= 0, 'expected both .uaw-ws-section-name and .uaw-ws-section-chev in legend')
+  assert.ok(nameIdx < chevIdx, 'workspace label should appear first so its indentation stays leftmost')
+  assert.doesNotMatch(legendBlock, /uaw-ws-section-icon/, 'workspace legend should not render a heavy leading icon box')
+
+  const sectionCssMatch = sidebarCss.match(/\.uaw-ws-section\s*\{[\s\S]*?\}/)
+  assert.ok(sectionCssMatch, 'expected .uaw-ws-section CSS rule')
+  assert.match(sectionCssMatch[0], /border:\s*1px solid/, 'workspace section should render a thin 1px outline border')
+  assert.match(sectionCssMatch[0], /border-radius:/, 'workspace section outline should be rounded')
+
+  const expandedHeadMatch = sidebarCss.match(/\.uaw-ws-section-head\.is-expanded\s*\{[\s\S]*?\}/)
+  assert.ok(expandedHeadMatch, 'expected .uaw-ws-section-head.is-expanded CSS rule')
+  assert.match(expandedHeadMatch[0], /margin:\s*-[0-9.]+px/, 'expanded workspace header should straddle the top border')
+
+  const expandedLegendMatch = sidebarCss.match(/\.uaw-ws-section-head\.is-expanded\s+\.uaw-ws-section-legend\s*\{[\s\S]*?\}/)
+  assert.ok(expandedLegendMatch, 'expected expanded legend border-mask rule')
+  assert.match(expandedLegendMatch[0], /background:\s*var\(--dsw-specific-sidebar-fill/, 'expanded legend should mask the top border with sidebar fill')
+
+  const bodyCssMatch = sidebarCss.match(/\.uaw-ws-section-body\s*\{[\s\S]*?\}/)
+  assert.ok(bodyCssMatch, 'expected .uaw-ws-section-body CSS rule')
+  assert.match(bodyCssMatch[0], /padding-left:\s*0;/, 'workspace section body should not add extra left padding inside the bordered frame')
 })

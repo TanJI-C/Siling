@@ -216,6 +216,28 @@ html:not([data-siling-accent='blue']) .lw-ws-switch .lw-ws-option:focus-visible 
   outline-color: var(--siling-crimson);
 }
 
+html:not([data-siling-accent='blue']) .siling-update-button:not(.is-error),
+html:not([data-siling-accent='blue']) .lw-top .rd-tools .siling-update-button:not(.is-error),
+html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .siling-update-button:not(.is-error),
+html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .lw-top .rd-tools .siling-update-button:not(.is-error) {
+  background: var(--siling-crimson-soft);
+  border-color: var(--siling-crimson-border);
+  color: var(--siling-crimson-text);
+}
+
+html:not([data-siling-accent='blue']) .siling-update-button:not(.is-error):hover:not(:disabled),
+html:not([data-siling-accent='blue']) .lw-top .rd-tools .siling-update-button:not(.is-error):hover:not(:disabled),
+html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .siling-update-button:not(.is-error):hover:not(:disabled),
+html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .lw-top .rd-tools .siling-update-button:not(.is-error):hover:not(:disabled) {
+  background: var(--siling-crimson-soft-strong);
+  border-color: var(--siling-crimson);
+  color: var(--siling-crimson-text-strong);
+}
+
+html:not([data-siling-accent='blue']) .siling-update-button:focus-visible {
+  outline-color: var(--siling-crimson);
+}
+
 /* ── 3.3 Agent Hero Empty State: Crimson-Tinted Badge + 45° Ling Diamond Dot ── */
 html:not([data-siling-accent='blue']) .uaw-hero-badge {
   gap: 6px;
@@ -448,12 +470,27 @@ html:not([data-siling-accent='blue']) .uaw-side-automation-btn.is-active::before
   pointer-events: none;
 }
 
-html:not([data-siling-accent='blue']) .uaw-ws-section-icon.is-agents,
-html:not([data-siling-accent='blue']) .uaw-ws-section-icon.is-library,
-html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-ws-section-icon.is-agents,
-html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-ws-section-icon.is-library {
-  background: var(--siling-crimson-soft);
-  color: var(--siling-crimson-text);
+html:not([data-siling-accent='blue']) .uaw-ws-section.has-current {
+  border-color: color-mix(in srgb, var(--siling-crimson) 26%, var(--dsw-alias-border-l2, rgba(15, 23, 42, 0.14)));
+}
+
+html:not([data-siling-accent='blue']) .uaw-ws-section.has-current.is-expanded:has(> .uaw-ws-section-head:hover),
+html:not([data-siling-accent='blue']) .uaw-ws-section.has-current:not(.is-expanded):hover {
+  border-color: color-mix(in srgb, var(--siling-crimson) 42%, var(--dsw-alias-border-l2, rgba(15, 23, 42, 0.14)));
+}
+
+html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-ws-section.has-current {
+  border-color: color-mix(in srgb, var(--siling-crimson) 30%, rgba(255, 255, 255, 0.15));
+}
+
+html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-ws-section.has-current.is-expanded:has(> .uaw-ws-section-head:hover),
+html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-ws-section.has-current:not(.is-expanded):hover {
+  border-color: color-mix(in srgb, var(--siling-crimson) 46%, rgba(255, 255, 255, 0.18));
+}
+
+html:not([data-siling-accent='blue']) .uaw-ws-section.is-context-open,
+html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-ws-section.is-context-open {
+  border-color: var(--siling-crimson-border);
 }
 
 html:not([data-siling-accent='blue']) .uaw-hero-agent-pill.is-active {

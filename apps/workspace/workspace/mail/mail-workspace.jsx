@@ -12,7 +12,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AgentChatWindow } from '../../agent-chat-window/index.mjs'
 import { subscribeWorkspaceUpdates, uawRpc } from '../agents/uaw-api.mjs'
-import { WorkspaceSwitcher, WorkspaceSettingsButton, openWorkspaceSettings } from '../shell/workbench.jsx'
+import { WorkspaceSwitcher, WorkspaceToolbarActions, openWorkspaceSettings } from '../shell/workbench.jsx'
 import { AccountModal, ExportNoteModal } from './mail-modals.jsx'
 import { MailComposer, MailThreadReader } from './mail-reader.jsx'
 import {
@@ -995,7 +995,7 @@ export function MailWorkspace({
           >
             ✦ AI 助手
           </button>
-          <WorkspaceSettingsButton workspace="mail" className="uaw-ghost-icon" />
+          <WorkspaceToolbarActions workspace="mail" className="uaw-ghost-icon" />
         </div>
       </header>
 

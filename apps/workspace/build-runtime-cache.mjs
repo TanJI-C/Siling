@@ -54,7 +54,7 @@ import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
 
-export const CACHE_VERSION = 'v8'
+export const CACHE_VERSION = 'v9'
 const SCRIPT_PATH = fileURLToPath(import.meta.url)
 const SCRIPT_DIR = dirname(SCRIPT_PATH)
 const _require = createRequire(import.meta.url)
@@ -613,7 +613,15 @@ export function applyLosslessTransforms(filePath, source, cacheDir) {
     let out = source
     out = out.replace(
       'bundle: this.readClientBundle(packageName, clientPath, () => readFileSync(clientPath)),',
-      'get bundle() { return readFileSync(clientPath); },',
+      'get bundle() { return readFileSync(clientPath); }, set bundle(_) {},',
+    )
+    out = out.replace(
+      'const bundle = readFileSync(record.meta.clientPath);\n\t\trecord.baseline = baseline;',
+      'record.baseline = baseline;',
+    )
+    out = out.replace(
+      '\n\t\trecord.bundle = bundle;\n\t\tthis.composed = this.compose();',
+      '\n\t\tthis.composed = this.compose();',
     )
     out = out.replace('bundle: record.bundle', 'get bundle() { return record.bundle; }')
     out = out.replace(

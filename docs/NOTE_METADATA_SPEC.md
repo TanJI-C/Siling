@@ -84,10 +84,10 @@ retrieval_questions: []   # 2–6 个该文档能直接回答的自然语言检�
 
 ## 4. 与仓库现有系统的映射契约
 
-1. **论文阅读工作台（`code/dsh-workspace/paper-index/index.mjs`）**：
+1. **论文阅读工作台（`apps/workspace/paper-index/index.mjs`）**：
    - 从文件开头 YAML 读取 `type`、`title`、`short_title`、`title_aliases`、`paper_id`、`paper_url`、`authors`、`year`、`venue`、`topics`、`tags`、`methods`、`tasks`、`benchmarks`、`method_families`、`research_problems`、`comparison_axes`、`contribution_types`、`entities`、`related_papers`、`related_notes`、`sources`、`retrieval_summary`、`retrieval_keywords`、`retrieval_questions`。
    - 论文精读结构校验见 PAPER_NOTE_GUIDE.md。
-2. **学习日志工作台（`code/dsh-workspace/workspace/journal-metadata.mjs` & `journal.mjs`）**：
+2. **学习日志与普通笔记工作台（`apps/workspace/workspace/notes/journal-metadata.mjs` & `journal.mjs`）**：
    - 写入并检索上述同一组规范键名（`type`、`title`、`retrieval_summary`、`retrieval_keywords`、`tags`、`topics`、`research_problems`、`entities`、`retrieval_questions` + `meta_*`），读取时向后兼容历史别名（`summary`、`keywords`、`questions`），更新时自动收敛为规范键名并保留其余自定义 Frontmatter 字段。
-3. **研究笔记库 CLI（`code/backend/notes/cli.py`）**：
+3. **研究笔记库 CLI（`services/library-api/backend/notes/cli.py`）**：
    - `notes import-markdown` 自动解析文件开头的统一 YAML Frontmatter，将 `title`、`retrieval_summary`（兼容 `summary`）、`tags`、`topics`、`paper_id`、`type` 同步填充到结构化记录字段，同时保留原始 Markdown 正文（含 Frontmatter）以兼容工作台预览与历史追溯。
