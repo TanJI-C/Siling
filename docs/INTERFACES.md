@@ -700,8 +700,10 @@ intercept locally in the workspace to scroll and highlight exact bounding boxes
 and TextLayer spans. `op: "context"` also accepts PDF `page`, `selectionPage`,
 `selectionBlock`, monotonic `contextVersion`, and up to 24 pinned `excerpts`
 (4,000 chars each, 16,000 total). Registered local PDF/image assets are served
-by `GET /api/siling.paper-asset`, and local `pdfjs-dist` worker/CMap/font/WASM
-assets are served via `GET /api/siling.pdfjs-asset`. The DSH tool
+by `GET`/`HEAD /api/siling.paper-asset` (with `Content-Length`, `ETag`/`304`,
+and `Accept-Ranges: bytes` / `206` byte-range support), and local `pdfjs-dist`
+legacy worker and CMap/font/WASM assets are served via
+`GET /api/siling.pdfjs-asset`. The DSH tool
 `siling_research` uses the same Research service for paper sessions. Published
 Agent results are structured proposals. The review endpoint writes approved notes
 through the public notes CLI and marks the associated Markdown queue rows after a
@@ -743,12 +745,13 @@ title is the single title surface. `POST /api/siling.journal` also supports:
   canonical keys on write, while unrelated frontmatter keys are preserved and the
   body editor stays free of raw YAML) with `meta_generator: "manual"` and
   `meta_source_hash`.
-- `op: "generateMeta"` with `id` and optional `force`: generates structured
-  retrieval metadata from the current note body via DSH `ctx.llm` (falling back
-  to project `.env` `SILING_LLM_*` and, on manual requests without existing
-  LLM metadata, deterministic local extraction marked `local-fallback`). Saving
-  a note body (`op: "save"`) also schedules a debounced background auto-refresh
-  using `bodyRevision` so frontmatter updates never trigger body edit conflicts.
+- `op: "generateMeta"` with `id` and optional `force`: manually generates
+  structured retrieval metadata from the current note body via DSH `ctx.llm`
+  (falling back to project `.env` `SILING_LLM_*` and, on manual requests without
+  existing LLM metadata, deterministic local extraction marked
+  `local-fallback`). Saving, creating, or renaming a note body does not
+  automatically schedule LLM metadata generation; metadata updates are triggered
+  strictly on explicit `generateMeta`, `batchMeta`, or `saveMeta` requests.
 - `op: "cancelMeta"` with `id`: aborts any in-flight or queued metadata
   generation for that document without falling back or writing partial results,
   returning `{id, canceled, metaJob}`.
@@ -756,6 +759,12 @@ title is the single title surface. `POST /api/siling.journal` also supports:
   runs or cancels background metadata generation across journal notes; `view`
   reports `metaJob`, `metaBatch`, and `metaStats`, and journal search indexes
   both metadata fields and body text.
+- `op: "reveal"` with optional `id`: validates that the Markdown note path stays
+  confined within the space root (rejecting traversal, non-group paths, and
+  symlink escapes), then opens its enclosing local directory in the OS file
+  manager (macOS Finder `/usr/bin/open -R <file>` for existing notes to select
+  the file inside its folder, or `/usr/bin/open <dir>` falling back to the
+  existing group or space root directory for unsaved notes; Linux `xdg-open`).
 
 The same journal engine is registered a second time for general notes stored
 under `普通笔记/` (`每日日志/`, `专题笔记/`, `外部资料/`, `attachments/`,
@@ -854,3 +863,76 @@ matrices), Library synthesis note archival (`exportNote` via `notes` CLI), and
 topic note export (`exportJournal` into `具身学习日志/专题笔记/` or
 `普通笔记/专题笔记/`). The authoritative framework lives in
 `docs/RESEARCH_SURVEY_GUIDE.md`.
+
+### Desktop Assistant Bridge (`/api/siling.clipper` <-> `RecorderBridgeServer`)
+
+`apps/workspace/workspace/shell/clipper-control.mjs` syncs `~/.siling.json` and live
+state with the native macOS `Siling.app` loopback bridge (`RecorderBridgeServer`,
+authenticated via `X-Recorder-Token` written to `data/runtime/meetings/recorder-bridge.json`):
+
+- Status (`GET /assistant/status`) exposes native runtime state including `dockVisible`,
+  `panelVisible`, `launcherVisible`, `clipboardHistoryCount`, `indexedAppCount`,
+  `screenshotHotkeysEnabled`, `screenshotAutoDetectElements`, `pinnedImagesCount`,
+  `screenRecordingTrusted`, `petRestReminderRemainingSeconds`, `petRestBreakActive`,
+  `petRestBreakRemainingSeconds`, `recordingState`,
+  `agentState`, `accessibilityTrusted`, `apiRunning`, `apiPort`, `dshRunning`, `dshPort`,
+  `loginItemTarget`, `launcherLogPath`, and active config.
+- Live config patch (`POST /assistant/config`) accepts sanitized toggles for dock/pet
+  (including `petRestReminderEnabled`, `petRestReminderIntervalMinutes` clamped `1..240`
+  default `45`, `petRestReminderStyle` in `gentle|tsundere|random` default `random`,
+  `petRestReminderMode` in `bubble|aggressive` default `bubble`,
+  `petRestBreakDurationMinutes` clamped `1..60` default `5`, and `petRestAggressiveAction`
+  default `"auto"` or any pet action ID),
+  workspace port (`port` in `3081|3082`), lifecycle, clip hotkeys (`hotkeysEnabled`),
+  visual screenshot/pin settings (`screenshotHotkeysEnabled`,
+  `screenshotAutoDetectElements`), and native Quick Launcher / Clipboard History settings
+  (`launcherEnabled`, `launcherAnchorMode` in `auto|center|dock`,
+  `clipboardHistoryEnabled`, `clipboardHistoryMaxItems` clamped `20..1000`,
+  `clipboardHistoryRetentionDays` clamped `1..365`, `clipboardAutoPaste`).
+- Live actions (`POST /assistant/action`) support workspace/panel/unified-settings control
+  (`openNativeSettings` now routes into unified 「Siling 设置」 inside the main workspace
+  window), pet reactions (including `rest-reminder`, `rest-reminder-tsundere`,
+  `rest-reminder-preview`, `rest-reminder-aggressive-preview`, `rest-reminder-dismiss`,
+  `rest-reminder-drawer`, `rest-reminder-reset`, and
+  `rest-reminder-snooze`), service/permission/diagnostics lifecycle (`restartServices`,
+  `stopServices`, `openLog`, `resetAccessibility`, `revealApp`), visual screenshot/pin
+  triggers (`startScreenshot`, `pinClipboard`, `closeAllPins`,
+  `openScreenRecordingSettings`), rich Quick Chat invocation (`openQuickChat` carrying
+  optional `attach`, `contextKind`, `html`, `text`, `pageUrl`, `windowTitle`,
+  `sourceApp`, `imageDataBase64`, `imageName`, `imageMimeType`), and Quick Launcher
+  triggers (`openLauncher`, `openClipboardHistory`, `clearClipboardHistory`). Clipboard
+  history persists locally under `Data/data/runtime/clipboard/` (`0o600`), skips
+  concealed/transient pasteboard markers, and uses `ClipboardTransientGuard` to stay
+  deduplicated from `SelectionCapturer`. Temporary screenshots staged for Quick Clip live
+  under `Data/data/runtime/screenshots/` (`0o600`, auto-pruned).
+- Quick Clip interactive bucket routing (`/api/siling.clip`): `op: "add"` accepts optional
+  `basketId` + `fallbackToActive` and returns `item`, `basketId`, `basketTitle`,
+  `activeBasketId`, and `baskets[]` summaries; `op: "moveItem"` accepts optional `itemIds[]`
+  and `activateTarget: true` (moving newly clipped items to an existing or `createNew` named
+  basket and persisting it as the new `activeBasketId` / last-used bucket for subsequent
+  `⌥C` / `⌥V` clips when the user takes no action on the toast); `op: "selectBasket"` also
+  emits `clip.selectBasket` workspace update notifications.
+
+### Web Upstream Companion Bridge (`CompanionServer` `/companion/web/*` & `/api/siling.quick-chat-stage`)
+
+`apps/workspace/agent-hub/companion-server.mjs` (`127.0.0.1:3084`, strict Bearer Token auth,
+loopback + `chrome-extension://*` CORS) delegates full-web upstream endpoints to
+`apps/workspace/workspace/capture/web-upstream.mjs` registered lazily on `AgentHub`:
+
+- `POST /companion/web/lookup`: Read-only local lookup across `PaperCatalog`, Library API
+  paper markers (best-effort short timeout), `普通笔记`, `具身学习日志`, and `深度调研`
+  matching canonical URLs, arXiv IDs, DOIs, or GitHub `owner/repo` slugs. Returns
+  `summaryBadge`, `matches[]` (each with `#workspace=library&...` deep-link `openHash`),
+  `canIngestPaper`, and `alreadyInLibrary`.
+- `POST /companion/web/clip`: Appends extracted webpage HTML/text/URL/title directly into
+  `随手剪藏` (`store.add` with `force: true`) and optionally focuses Siling's clip view.
+- `POST /companion/web/quick-chat`: Dispatches webpage context directly to native
+  `Siling.app` via `POST /assistant/action` (`action: "openQuickChat"`). When the desktop
+  app is offline, stages a one-time short-lived context token retrieved by browser Quick
+  Chat via `GET /api/siling.quick-chat-stage?id=<token>`.
+- `POST /companion/web/ingest-paper`: Downloads verified `%PDF-` via `survey_paper.py`
+  (`papers/inbox/<sha256>.pdf`), invokes `backend.cli ingest` & `process`, adds/updates
+  `papers/待读/待读清单.md` via `queue.py`, and invalidates `PaperCatalog`. Falls back
+  gracefully to queuing the link with a warning when direct PDF download is unavailable.
+- `POST /companion/web/open`: Routes a Library/workspace deep-link `#workspace=...` to
+  native `Siling.app` (`openWorkspace`) or returns `mode: "web"` for browser tab opening.

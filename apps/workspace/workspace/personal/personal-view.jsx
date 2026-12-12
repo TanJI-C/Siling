@@ -3,7 +3,7 @@ import { subscribeWorkspaceUpdates, uawRpc } from '../agents/uaw-api.mjs'
 import { AgentConversation, PrimaryConversation, useAgentPage } from '../shell/agent-workspace.jsx'
 import { createImeCompositionTracker } from '../shell/ime-guard.mjs'
 import { PromptInspectBanner, PromptPin, usePromptInspector } from '../library/prompt-inspector.jsx'
-import { SearchField, WorkspaceFrame, WorkspaceToolbarActions, WorkspaceSwitcher } from '../shell/workbench.jsx'
+import { SearchField, WorkspaceFrame, WorkspaceToolbarActions, WorkspaceSwitcher, openWorkspaceSettings } from '../shell/workbench.jsx'
 import {
   computeEventSpan,
   CURRENCY_SYMBOLS,
@@ -730,7 +730,6 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
   const [calendarFocus, setCalendarFocus] = useState(null)
   const [agentCalendarNotice, setAgentCalendarNotice] = useState(null)
   const [showSubAdd, setShowSubAdd] = useState(false)
-  const [showFxEdit, setShowFxEdit] = useState(false)
   const [subDraft, setSubDraft] = useState({
     name: '',
     amount: '',
@@ -1606,35 +1605,13 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
                         {showSubAdd ? '收起表单' : '＋ 新增订阅'}
                       </button>
                     </div>
-                    <button type="button" onClick={() => setShowFxEdit((v) => !v)}>
+                    <button
+                      type="button"
+                      onClick={() => openWorkspaceSettings({ workspace: 'personal', tab: 'ws-personal', section: 'fx' })}
+                    >
                       汇率设置
                     </button>
                   </div>
-
-                  {showFxEdit && (
-                    <div className="pmw-card pmw-inline-editor">
-                      <div className="pmw-edit-grid">
-                        {Object.entries(data.settings.fxRates || {}).map(([code, rate]) => (
-                          <label key={code}>
-                            1 {code} = ? CNY
-                            <input
-                              type="number"
-                              step="0.01"
-                              defaultValue={rate}
-                              onBlur={(e) => {
-                                const val = Number(e.target.value)
-                                if (val > 0 && val !== rate) {
-                                  void runOp('updateSettings', {
-                                    settings: { fxRates: { [code]: val } },
-                                  })
-                                }
-                              }}
-                            />
-                          </label>
-                        ))}
-                      </div>
-                    </div>
-                  )}
 
                   {showSubAdd && (
                     <form

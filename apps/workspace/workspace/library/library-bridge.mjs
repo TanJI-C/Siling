@@ -79,7 +79,7 @@ export const LIBRARY_ACTION_SPECS = Object.freeze([
     module: 'notes',
     mutating: true,
     humanGated: false,
-    description: '在普通笔记中直接新建一篇 Markdown 笔记并自动排期提取元信息',
+    description: '在普通笔记中直接新建一篇 Markdown 笔记',
     params: '{ group?: "每日日志"|"专题笔记"|"外部资料", title, body }',
   },
 
@@ -111,7 +111,7 @@ export const LIBRARY_ACTION_SPECS = Object.freeze([
     module: 'journal',
     mutating: true,
     humanGated: false,
-    description: '在具身学习日志中直接新建一篇 Markdown 笔记并自动排期提取元信息',
+    description: '在具身学习日志中直接新建一篇 Markdown 笔记',
     params: '{ group?: "每日日志"|"专题笔记"|"外部资料", title, body }',
   },
 

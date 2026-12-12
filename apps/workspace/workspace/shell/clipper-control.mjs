@@ -31,6 +31,20 @@ export const DEFAULT_CLIPPER_CONFIG = Object.freeze({
   petRoamEnabled: false,
   petEdgeSnapEnabled: true,
   petIdleActionsEnabled: true,
+  petRestReminderEnabled: true,
+  petRestReminderIntervalMinutes: 45,
+  petRestReminderStyle: 'random',
+  petRestReminderMode: 'bubble',
+  petRestBreakDurationMinutes: 5,
+  petRestAggressiveAction: 'auto',
+  launcherEnabled: true,
+  launcherAnchorMode: 'auto',
+  clipboardHistoryEnabled: true,
+  clipboardHistoryMaxItems: 200,
+  clipboardHistoryRetentionDays: 30,
+  clipboardAutoPaste: true,
+  screenshotHotkeysEnabled: true,
+  screenshotAutoDetectElements: true,
 })
 
 const ALLOWED_ACTIONS = new Set([
@@ -40,8 +54,19 @@ const ALLOWED_ACTIONS = new Set([
   'openNativeSettings',
   'restartServices',
   'stopServices',
+  'openLog',
+  'resetAccessibility',
+  'revealApp',
   'openPanel',
   'closePanel',
+  'openLauncher',
+  'openClipboardHistory',
+  'clearClipboardHistory',
+  'startScreenshot',
+  'pinClipboard',
+  'closeAllPins',
+  'openQuickChat',
+  'openScreenRecordingSettings',
   'openAccessibilitySettings',
   'openAudioSettings',
   'testMailNotice',
@@ -50,9 +75,32 @@ const ALLOWED_ACTIONS = new Set([
   'openPetsFolder',
 ])
 
+const ALLOWED_PORTS = new Set([3081, 3082])
+
 const ALLOWED_OPEN_MODES = new Set(['native', 'web', 'panel'])
 
 const ALLOWED_PET_SIZES = new Set(['small', 'medium', 'large'])
+
+const ALLOWED_PET_REST_STYLES = new Set(['gentle', 'tsundere', 'random'])
+
+const ALLOWED_PET_REST_MODES = new Set(['bubble', 'aggressive'])
+
+function normalizePetRestMode(raw) {
+  if (typeof raw !== 'string') return ''
+  const clean = raw.trim().toLowerCase()
+  if (['aggressive', 'center', 'popup', 'strict'].includes(clean)) return 'aggressive'
+  if (['bubble', 'subtle', 'gentle'].includes(clean)) return 'bubble'
+  return ''
+}
+
+function normalizePetRestAggressiveAction(raw) {
+  if (typeof raw !== 'string') return ''
+  const clean = raw.trim().toLowerCase()
+  if (!clean || clean === 'auto' || clean === 'style' || clean === 'default') return 'auto'
+  return clean.slice(0, 64)
+}
+
+const ALLOWED_LAUNCHER_ANCHOR_MODES = new Set(['auto', 'center', 'dock'])
 
 async function pathExists(p) {
   if (!p) return false
@@ -236,6 +284,10 @@ export async function readBundleSourceFingerprint(appPath, execFileImpl = execFi
 export function sanitizeClipperPatch(raw = {}) {
   const src = raw && typeof raw === 'object' ? raw : {}
   const out = {}
+  if (typeof src.port === 'number' && Number.isFinite(src.port)) {
+    const p = Math.round(src.port)
+    if (ALLOWED_PORTS.has(p)) out.port = p
+  }
   if (typeof src.showFloatingDock === 'boolean') out.showFloatingDock = src.showFloatingDock
   if (typeof src.hotkeysEnabled === 'boolean') out.hotkeysEnabled = src.hotkeysEnabled
   if (ALLOWED_OPEN_MODES.has(src.openMode)) out.openMode = src.openMode
@@ -288,6 +340,50 @@ export function sanitizeClipperPatch(raw = {}) {
   }
   if (typeof src.petIdleActionsEnabled === 'boolean') {
     out.petIdleActionsEnabled = src.petIdleActionsEnabled
+  }
+  if (typeof src.petRestReminderEnabled === 'boolean') {
+    out.petRestReminderEnabled = src.petRestReminderEnabled
+  }
+  if (typeof src.petRestReminderIntervalMinutes === 'number' && Number.isFinite(src.petRestReminderIntervalMinutes)) {
+    out.petRestReminderIntervalMinutes = Math.min(240, Math.max(1, Math.round(src.petRestReminderIntervalMinutes)))
+  }
+  if (typeof src.petRestReminderStyle === 'string') {
+    const cleanStyle = src.petRestReminderStyle.trim().toLowerCase()
+    if (ALLOWED_PET_REST_STYLES.has(cleanStyle)) out.petRestReminderStyle = cleanStyle
+  }
+  if (typeof src.petRestReminderMode === 'string') {
+    const cleanMode = normalizePetRestMode(src.petRestReminderMode)
+    if (ALLOWED_PET_REST_MODES.has(cleanMode)) out.petRestReminderMode = cleanMode
+  }
+  if (typeof src.petRestBreakDurationMinutes === 'number' && Number.isFinite(src.petRestBreakDurationMinutes)) {
+    out.petRestBreakDurationMinutes = Math.min(60, Math.max(1, Math.round(src.petRestBreakDurationMinutes)))
+  }
+  if (typeof src.petRestAggressiveAction === 'string') {
+    out.petRestAggressiveAction = normalizePetRestAggressiveAction(src.petRestAggressiveAction)
+  }
+  if (typeof src.launcherEnabled === 'boolean') {
+    out.launcherEnabled = src.launcherEnabled
+  }
+  if (typeof src.launcherAnchorMode === 'string' && ALLOWED_LAUNCHER_ANCHOR_MODES.has(src.launcherAnchorMode)) {
+    out.launcherAnchorMode = src.launcherAnchorMode
+  }
+  if (typeof src.clipboardHistoryEnabled === 'boolean') {
+    out.clipboardHistoryEnabled = src.clipboardHistoryEnabled
+  }
+  if (typeof src.clipboardHistoryMaxItems === 'number' && Number.isFinite(src.clipboardHistoryMaxItems)) {
+    out.clipboardHistoryMaxItems = Math.min(1000, Math.max(20, Math.round(src.clipboardHistoryMaxItems)))
+  }
+  if (typeof src.clipboardHistoryRetentionDays === 'number' && Number.isFinite(src.clipboardHistoryRetentionDays)) {
+    out.clipboardHistoryRetentionDays = Math.min(365, Math.max(1, Math.round(src.clipboardHistoryRetentionDays)))
+  }
+  if (typeof src.clipboardAutoPaste === 'boolean') {
+    out.clipboardAutoPaste = src.clipboardAutoPaste
+  }
+  if (typeof src.screenshotHotkeysEnabled === 'boolean') {
+    out.screenshotHotkeysEnabled = src.screenshotHotkeysEnabled
+  }
+  if (typeof src.screenshotAutoDetectElements === 'boolean') {
+    out.screenshotAutoDetectElements = src.screenshotAutoDetectElements
   }
   return out
 }
@@ -428,6 +524,27 @@ export class DesktopAssistantController {
       petRoamEnabled: typeof raw.petRoamEnabled === 'boolean' ? raw.petRoamEnabled : false,
       petEdgeSnapEnabled: typeof raw.petEdgeSnapEnabled === 'boolean' ? raw.petEdgeSnapEnabled : true,
       petIdleActionsEnabled: typeof raw.petIdleActionsEnabled === 'boolean' ? raw.petIdleActionsEnabled : true,
+      petRestReminderEnabled: typeof raw.petRestReminderEnabled === 'boolean' ? raw.petRestReminderEnabled : true,
+      petRestReminderIntervalMinutes:
+        typeof raw.petRestReminderIntervalMinutes === 'number' && Number.isFinite(raw.petRestReminderIntervalMinutes)
+          ? Math.min(240, Math.max(1, Math.round(raw.petRestReminderIntervalMinutes)))
+          : 45,
+      petRestReminderStyle:
+        typeof raw.petRestReminderStyle === 'string' && ALLOWED_PET_REST_STYLES.has(raw.petRestReminderStyle.trim().toLowerCase())
+          ? raw.petRestReminderStyle.trim().toLowerCase()
+          : 'random',
+      petRestReminderMode:
+        ALLOWED_PET_REST_MODES.has(normalizePetRestMode(raw.petRestReminderMode))
+          ? normalizePetRestMode(raw.petRestReminderMode)
+          : 'bubble',
+      petRestBreakDurationMinutes:
+        typeof raw.petRestBreakDurationMinutes === 'number' && Number.isFinite(raw.petRestBreakDurationMinutes)
+          ? Math.min(60, Math.max(1, Math.round(raw.petRestBreakDurationMinutes)))
+          : 5,
+      petRestAggressiveAction:
+        typeof raw.petRestAggressiveAction === 'string'
+          ? normalizePetRestAggressiveAction(raw.petRestAggressiveAction)
+          : 'auto',
     }
   }
 
@@ -439,7 +556,12 @@ export class DesktopAssistantController {
       ...clean,
       workspaceCheckout: this.normalizeWorkspaceCheckout(current.workspaceCheckout),
       libraryRoot: current.libraryRoot || this.libraryRoot,
-      port: Number(current.port) > 0 ? Number(current.port) : this.dshPort,
+      port:
+        typeof clean.port === 'number' && ALLOWED_PORTS.has(clean.port)
+          ? clean.port
+          : Number(current.port) > 0
+            ? Number(current.port)
+            : this.dshPort,
     }
     await atomicWriteJson(this.configFile, next)
     return next
@@ -619,6 +741,60 @@ export class DesktopAssistantController {
         bridge.supportsLiveControl && typeof live?.petIdleActionsEnabled === 'boolean'
           ? live.petIdleActionsEnabled
           : saved.petIdleActionsEnabled,
+      petRestReminderEnabled:
+        bridge.supportsLiveControl && typeof live?.petRestReminderEnabled === 'boolean'
+          ? live.petRestReminderEnabled
+          : saved.petRestReminderEnabled,
+      petRestReminderIntervalMinutes:
+        bridge.supportsLiveControl &&
+        typeof live?.petRestReminderIntervalMinutes === 'number' &&
+        Number.isFinite(live.petRestReminderIntervalMinutes)
+          ? Math.min(240, Math.max(1, Math.round(live.petRestReminderIntervalMinutes)))
+          : saved.petRestReminderIntervalMinutes,
+      petRestReminderStyle:
+        bridge.supportsLiveControl &&
+        typeof live?.petRestReminderStyle === 'string' &&
+        ALLOWED_PET_REST_STYLES.has(live.petRestReminderStyle.trim().toLowerCase())
+          ? live.petRestReminderStyle.trim().toLowerCase()
+          : saved.petRestReminderStyle,
+      petRestReminderMode:
+        bridge.supportsLiveControl && ALLOWED_PET_REST_MODES.has(normalizePetRestMode(live?.petRestReminderMode))
+          ? normalizePetRestMode(live.petRestReminderMode)
+          : saved.petRestReminderMode,
+      petRestBreakDurationMinutes:
+        bridge.supportsLiveControl &&
+        typeof live?.petRestBreakDurationMinutes === 'number' &&
+        Number.isFinite(live.petRestBreakDurationMinutes)
+          ? Math.min(60, Math.max(1, Math.round(live.petRestBreakDurationMinutes)))
+          : saved.petRestBreakDurationMinutes,
+      petRestAggressiveAction:
+        bridge.supportsLiveControl && typeof live?.petRestAggressiveAction === 'string'
+          ? normalizePetRestAggressiveAction(live.petRestAggressiveAction)
+          : saved.petRestAggressiveAction,
+      launcherEnabled:
+        bridge.supportsLiveControl && typeof live?.launcherEnabled === 'boolean'
+          ? live.launcherEnabled
+          : saved.launcherEnabled,
+      launcherAnchorMode:
+        bridge.supportsLiveControl && ALLOWED_LAUNCHER_ANCHOR_MODES.has(live?.launcherAnchorMode)
+          ? live.launcherAnchorMode
+          : saved.launcherAnchorMode,
+      clipboardHistoryEnabled:
+        bridge.supportsLiveControl && typeof live?.clipboardHistoryEnabled === 'boolean'
+          ? live.clipboardHistoryEnabled
+          : saved.clipboardHistoryEnabled,
+      clipboardHistoryMaxItems:
+        bridge.supportsLiveControl && typeof live?.clipboardHistoryMaxItems === 'number'
+          ? live.clipboardHistoryMaxItems
+          : saved.clipboardHistoryMaxItems,
+      clipboardHistoryRetentionDays:
+        bridge.supportsLiveControl && typeof live?.clipboardHistoryRetentionDays === 'number'
+          ? live.clipboardHistoryRetentionDays
+          : saved.clipboardHistoryRetentionDays,
+      clipboardAutoPaste:
+        bridge.supportsLiveControl && typeof live?.clipboardAutoPaste === 'boolean'
+          ? live.clipboardAutoPaste
+          : saved.clipboardAutoPaste,
     }
 
     const availablePets =
@@ -653,13 +829,33 @@ export class DesktopAssistantController {
       pid: bridge.running ? Number(live?.pid || bridge.info?.pid || 0) || null : null,
       bundlePath: live?.bundlePath || appPath || '',
       port: Number(live?.port || saved.port || this.dshPort),
-      dshPort: this.dshPort,
+      dshPort: Number(live?.dshPort || this.dshPort),
+      apiPort: Number(live?.apiPort || 8787),
+      apiRunning: typeof live?.apiRunning === 'boolean' ? live.apiRunning : null,
+      dshRunning: typeof live?.dshRunning === 'boolean' ? live.dshRunning : true,
+      loginItemTarget: typeof live?.loginItemTarget === 'string' ? live.loginItemTarget : '',
+      launcherLogPath:
+        typeof live?.launcherLogPath === 'string' && live.launcherLogPath
+          ? live.launcherLogPath
+          : join(this.homeDir, 'Library/Logs/Siling/backend-launcher.log'),
       dockVisible: bridge.running
         ? bridge.supportsLiveControl
           ? Boolean(live?.dockVisible)
           : Boolean(saved.showFloatingDock)
         : false,
       panelVisible: Boolean(live?.panelVisible),
+      launcherVisible: Boolean(live?.launcherVisible),
+      clipboardHistoryCount: Number(live?.clipboardHistoryCount) || 0,
+      indexedAppCount: Number(live?.indexedAppCount) || 0,
+      petRestReminderRemainingSeconds:
+        typeof live?.petRestReminderRemainingSeconds === 'number' && Number.isFinite(live.petRestReminderRemainingSeconds)
+          ? Math.max(0, Math.round(live.petRestReminderRemainingSeconds))
+          : null,
+      petRestBreakActive: Boolean(live?.petRestBreakActive),
+      petRestBreakRemainingSeconds:
+        typeof live?.petRestBreakRemainingSeconds === 'number' && Number.isFinite(live.petRestBreakRemainingSeconds)
+          ? Math.max(0, Math.round(live.petRestBreakRemainingSeconds))
+          : null,
       workspaceWindowVisible: Boolean(live?.workspaceWindowVisible),
       accessibilityTrusted:
         typeof live?.accessibilityTrusted === 'boolean' ? live.accessibilityTrusted : null,
@@ -841,11 +1037,31 @@ export class DesktopAssistantController {
       await this.execFileImpl('/usr/bin/open', [petsDir], { timeout: 5000 })
       return this.status()
     }
+    if (action === 'openLog' && (!current.running || !current.supportsLiveControl)) {
+      const logFile = join(this.homeDir, 'Library/Logs/Siling/backend-launcher.log')
+      const target = (await pathExists(logFile)) ? logFile : dirname(logFile)
+      await mkdir(dirname(logFile), { recursive: true })
+      await this.execFileImpl('/usr/bin/open', [target], { timeout: 5000 })
+      return this.status()
+    }
+    if (action === 'revealApp' && (!current.running || !current.supportsLiveControl)) {
+      const appPath = await this.findAppBundle()
+      if (!appPath) throw new Error('尚未检测到已安装的 Siling.app')
+      await this.execFileImpl('/usr/bin/open', ['-R', appPath], { timeout: 5000 })
+      return this.status()
+    }
     if (action === 'refreshPets' && (!current.running || !current.supportsLiveControl)) {
       return this.status()
     }
 
-    if ((action === 'openPanel' || action === 'openWorkspace' || action === 'openNativeSettings') && !current.running) {
+    if (
+      (action === 'openPanel' ||
+        action === 'openWorkspace' ||
+        action === 'openNativeSettings' ||
+        action === 'openLauncher' ||
+        action === 'openClipboardHistory') &&
+      !current.running
+    ) {
       await this.start()
       current = await this.probeBridge()
     }

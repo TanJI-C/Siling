@@ -70,7 +70,8 @@ const isPersonalWorkspaceRequest = () => {
 const isLibraryWorkspaceRequest = () => {
   try {
     const params = new URLSearchParams(window.location.search)
-    return params.get('workspace') === 'library' || window.location.hash === '#workspace=library'
+    const h = String(window.location.hash || '')
+    return params.get('workspace') === 'library' || h === '#workspace=library' || h.startsWith('#workspace=library&')
   } catch {
     return false
   }
@@ -187,7 +188,8 @@ export function apply(ctx) {
         (curHash === '#section=clip' ||
           curHash === '#library-clip' ||
           curHash === '#section=meeting' ||
-          curHash === '#library-meeting')
+          curHash === '#library-meeting' ||
+          curHash.startsWith('#workspace=library&'))
       )
         return
       if (url.searchParams.has('workspace')) {

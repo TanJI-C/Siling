@@ -17,6 +17,13 @@ final class AppSettingsWindowController: NSObject, NSWindowDelegate {
         let onOpenAudioSettings: () -> Void
         let onRevealApp: () -> Void
         let onOpenLog: () -> Void
+        let getClipboardCount: () -> Int
+        let onOpenLauncher: () -> Void
+        let onOpenClipboardHistory: () -> Void
+        let onClearClipboardHistory: () -> Int
+        let onPreviewRestReminder: () -> Void
+        let onPreviewAggressiveRestReminder: () -> Void
+        let getAvailablePetActions: () -> [(id: String, label: String)]
     }
 
     private let callbacks: Callbacks
@@ -49,11 +56,55 @@ final class AppSettingsWindowController: NSObject, NSWindowDelegate {
     private let petRoamSwitch = NSSwitch()
     private let petEdgeSnapSwitch = NSSwitch()
     private let petIdleActionsSwitch = NSSwitch()
+    private let petRestReminderSwitch = NSSwitch()
+    private let petRestIntervalSegment = NSSegmentedControl(
+        labels: ["15分", "30分", "45分", "60分", "90分"],
+        trackingMode: .selectOne,
+        target: nil,
+        action: nil
+    )
+    private let petRestIntervalField = NSTextField(string: "45")
+    private let petRestIntervalStepper = NSStepper()
+    private let petRestStyleSegment = NSSegmentedControl(
+        labels: ["傲娇督促", "温柔端茶", "随机轮换"],
+        trackingMode: .selectOne,
+        target: nil,
+        action: nil
+    )
+    private let petRestModeSegment = NSSegmentedControl(
+        labels: ["轻量气泡", "居中督促"],
+        trackingMode: .selectOne,
+        target: nil,
+        action: nil
+    )
+    private let petRestBreakField = NSTextField(string: "5")
+    private let petRestBreakStepper = NSStepper()
+    private let petRestActionPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let petRestPreviewBtn = NSButton(title: "立即试看", target: nil, action: nil)
+    private let petRestAggressivePreviewBtn = NSButton(title: "试看居中弹窗", target: nil, action: nil)
     private let hotkeysSwitch = NSSwitch()
     private let mailNotifySwitch = NSSwitch()
     private let alwaysOnTopSwitch = NSSwitch()
 
-    // Tab 3: Services & Permissions
+    // Tab 3: Quick Launcher & Clipboard History
+    private let launcherEnabledSwitch = NSSwitch()
+    private let clipboardHistorySwitch = NSSwitch()
+    private let clipboardAutoPasteSwitch = NSSwitch()
+    private let launcherAnchorSegment = NSSegmentedControl(
+        labels: ["智能（热键居中 / 悬浮栏贴边）", "始终屏幕居中", "贴近悬浮伙伴"],
+        trackingMode: .selectOne,
+        target: nil,
+        action: nil
+    )
+    private let clipboardMaxSegment = NSSegmentedControl(
+        labels: ["100 条", "200 条", "500 条"],
+        trackingMode: .selectOne,
+        target: nil,
+        action: nil
+    )
+    private let clipboardStatsLabel = NSTextField(labelWithString: "—")
+
+    // Tab 4: Services & Permissions
     private let apiStatusLabel = NSTextField(labelWithString: "检测中…")
     private let dshStatusLabel = NSTextField(labelWithString: "检测中…")
     private let axStatusLabel = NSTextField(labelWithString: "检测中…")
@@ -68,7 +119,7 @@ final class AppSettingsWindowController: NSObject, NSWindowDelegate {
 
     init(callbacks: Callbacks) {
         self.callbacks = callbacks
-        let rect = NSRect(x: 0, y: 0, width: 580, height: 560)
+        let rect = NSRect(x: 0, y: 0, width: 610, height: 745)
         self.window = NSWindow(
             contentRect: rect,
             styleMask: [.titled, .closable, .miniaturizable],
@@ -126,9 +177,57 @@ final class AppSettingsWindowController: NSObject, NSWindowDelegate {
         petEdgeSnapSwitch.isEnabled = cfg.petEnabled
         petIdleActionsSwitch.state = cfg.petIdleActionsEnabled ? .on : .off
         petIdleActionsSwitch.isEnabled = cfg.petEnabled
+        petRestReminderSwitch.state = cfg.petRestReminderEnabled ? .on : .off
+        petRestReminderSwitch.isEnabled = cfg.petEnabled
+        let restControlsEnabled = cfg.petEnabled && cfg.petRestReminderEnabled
+        let restPresets = [15, 30, 45, 60, 90]
+        if let presetIdx = restPresets.firstIndex(of: cfg.petRestReminderIntervalMinutes) {
+            petRestIntervalSegment.selectedSegment = presetIdx
+        } else {
+            petRestIntervalSegment.selectedSegment = -1
+        }
+        petRestIntervalSegment.isEnabled = restControlsEnabled
+        petRestIntervalField.stringValue = "\(cfg.petRestReminderIntervalMinutes)"
+        petRestIntervalField.isEnabled = restControlsEnabled
+        petRestIntervalStepper.integerValue = cfg.petRestReminderIntervalMinutes
+        petRestIntervalStepper.isEnabled = restControlsEnabled
+        switch cfg.petRestReminderStyle {
+        case "tsundere": petRestStyleSegment.selectedSegment = 0
+        case "gentle": petRestStyleSegment.selectedSegment = 1
+        default: petRestStyleSegment.selectedSegment = 2
+        }
+        petRestStyleSegment.isEnabled = restControlsEnabled
+        petRestModeSegment.selectedSegment = (cfg.petRestReminderMode == "aggressive") ? 1 : 0
+        petRestModeSegment.isEnabled = restControlsEnabled
+        petRestBreakField.stringValue = "\(cfg.petRestBreakDurationMinutes)"
+        petRestBreakField.isEnabled = restControlsEnabled
+        petRestBreakStepper.integerValue = cfg.petRestBreakDurationMinutes
+        petRestBreakStepper.isEnabled = restControlsEnabled
+        rebuildRestActionPopup(selectedId: cfg.petRestAggressiveAction)
+        petRestActionPopup.isEnabled = restControlsEnabled
+        petRestPreviewBtn.isEnabled = cfg.petEnabled
+        petRestAggressivePreviewBtn.isEnabled = cfg.petEnabled
         hotkeysSwitch.state = cfg.hotkeysEnabled ? .on : .off
         mailNotifySwitch.state = cfg.mailNotificationsEnabled ? .on : .off
         alwaysOnTopSwitch.state = cfg.alwaysOnTop ? .on : .off
+
+        launcherEnabledSwitch.state = cfg.launcherEnabled ? .on : .off
+        clipboardHistorySwitch.state = cfg.clipboardHistoryEnabled ? .on : .off
+        clipboardAutoPasteSwitch.state = cfg.clipboardAutoPaste ? .on : .off
+        clipboardAutoPasteSwitch.isEnabled = cfg.clipboardHistoryEnabled
+        switch cfg.launcherAnchorMode {
+        case "center": launcherAnchorSegment.selectedSegment = 1
+        case "dock": launcherAnchorSegment.selectedSegment = 2
+        default: launcherAnchorSegment.selectedSegment = 0
+        }
+        if cfg.clipboardHistoryMaxItems <= 120 {
+            clipboardMaxSegment.selectedSegment = 0
+        } else if cfg.clipboardHistoryMaxItems <= 300 {
+            clipboardMaxSegment.selectedSegment = 1
+        } else {
+            clipboardMaxSegment.selectedSegment = 2
+        }
+        clipboardStatsLabel.stringValue = "当前已记录 \(callbacks.getClipboardCount()) 条（自动忽略密码管理器敏感内容，保留 \(cfg.clipboardHistoryRetentionDays) 天）"
     }
 
     func refreshServiceStatus() {
@@ -193,6 +292,11 @@ final class AppSettingsWindowController: NSObject, NSWindowDelegate {
         tab2.label = "悬浮伙伴与快捷键"
         tab2.view = buildPartnerTab()
         tabView.addTabViewItem(tab2)
+
+        let tabLauncher = NSTabViewItem(identifier: "launcher")
+        tabLauncher.label = "快捷启动与剪贴板"
+        tabLauncher.view = buildLauncherTab()
+        tabView.addTabViewItem(tabLauncher)
 
         let tab3 = NSTabViewItem(identifier: "services")
         tab3.label = "后台服务与权限"
@@ -392,6 +496,17 @@ final class AppSettingsWindowController: NSObject, NSWindowDelegate {
             toggle: petIdleActionsSwitch
         ), to: stack)
 
+        addFullWidth(makeSwitchRow(
+            title: "定时提醒休息（傲娇督促 / 温柔端茶）",
+            subtitle: "可在悬浮窗随时设置倒计时；离开电脑超过 5 分钟或系统休眠唤醒后自动重置计时。",
+            toggle: petRestReminderSwitch
+        ), to: stack)
+
+        addFullWidth(makeRestIntervalRow(), to: stack)
+        addFullWidth(makeRestStyleRow(), to: stack)
+        addFullWidth(makeRestModeAndBreakRow(), to: stack)
+        addFullWidth(makeRestActionRow(), to: stack)
+
         addFullWidth(makeSeparator(), to: stack)
 
         addFullWidth(makeSwitchRow(
@@ -411,6 +526,298 @@ final class AppSettingsWindowController: NSObject, NSWindowDelegate {
             subtitle: "使用独立轻量剪藏浮窗时保持在普通窗口上方并可跨全屏显示。",
             toggle: alwaysOnTopSwitch
         ), to: stack)
+
+        return container
+    }
+
+    private func makeRestIntervalRow() -> NSView {
+        let row = NSView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+
+        let label = NSTextField(labelWithString: "提醒间隔")
+        label.font = .systemFont(ofSize: 12.5, weight: .medium)
+        label.textColor = .secondaryLabelColor
+        label.translatesAutoresizingMaskIntoConstraints = false
+
+        petRestIntervalSegment.translatesAutoresizingMaskIntoConstraints = false
+        petRestIntervalSegment.segmentStyle = .rounded
+        petRestIntervalSegment.controlSize = .small
+
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .none
+        formatter.allowsFloats = false
+        formatter.minimum = NSNumber(value: ClipperConfig.minPetRestReminderIntervalMinutes)
+        formatter.maximum = NSNumber(value: ClipperConfig.maxPetRestReminderIntervalMinutes)
+        petRestIntervalField.formatter = formatter
+        petRestIntervalField.alignment = .right
+        petRestIntervalField.controlSize = .small
+        petRestIntervalField.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        petRestIntervalField.bezelStyle = .roundedBezel
+        (petRestIntervalField.cell as? NSTextFieldCell)?.sendsActionOnEndEditing = true
+        petRestIntervalField.translatesAutoresizingMaskIntoConstraints = false
+
+        petRestIntervalStepper.minValue = Double(ClipperConfig.minPetRestReminderIntervalMinutes)
+        petRestIntervalStepper.maxValue = Double(ClipperConfig.maxPetRestReminderIntervalMinutes)
+        petRestIntervalStepper.increment = 5
+        petRestIntervalStepper.valueWraps = false
+        petRestIntervalStepper.controlSize = .small
+        petRestIntervalStepper.translatesAutoresizingMaskIntoConstraints = false
+
+        let unitLabel = NSTextField(labelWithString: "分钟")
+        unitLabel.font = .systemFont(ofSize: 12)
+        unitLabel.textColor = .secondaryLabelColor
+        unitLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        petRestPreviewBtn.bezelStyle = .rounded
+        petRestPreviewBtn.controlSize = .small
+        petRestPreviewBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        row.addSubview(label)
+        row.addSubview(petRestIntervalSegment)
+        row.addSubview(petRestIntervalField)
+        row.addSubview(petRestIntervalStepper)
+        row.addSubview(unitLabel)
+
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+            label.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+
+            petRestIntervalSegment.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: 10),
+            petRestIntervalSegment.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+
+            petRestIntervalField.leadingAnchor.constraint(equalTo: petRestIntervalSegment.trailingAnchor, constant: 10),
+            petRestIntervalField.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            petRestIntervalField.widthAnchor.constraint(equalToConstant: 46),
+
+            petRestIntervalStepper.leadingAnchor.constraint(equalTo: petRestIntervalField.trailingAnchor, constant: 2),
+            petRestIntervalStepper.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+
+            unitLabel.leadingAnchor.constraint(equalTo: petRestIntervalStepper.trailingAnchor, constant: 4),
+            unitLabel.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+
+            row.heightAnchor.constraint(equalToConstant: 26),
+        ])
+        return row
+    }
+
+    private func makeRestStyleRow() -> NSView {
+        let row = NSView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+
+        let label = NSTextField(labelWithString: "提醒风格")
+        label.font = .systemFont(ofSize: 12.5, weight: .medium)
+        label.textColor = .secondaryLabelColor
+        label.translatesAutoresizingMaskIntoConstraints = false
+
+        petRestStyleSegment.translatesAutoresizingMaskIntoConstraints = false
+        petRestStyleSegment.segmentStyle = .rounded
+        petRestStyleSegment.controlSize = .small
+
+        petRestPreviewBtn.bezelStyle = .rounded
+        petRestPreviewBtn.controlSize = .small
+        petRestPreviewBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        row.addSubview(label)
+        row.addSubview(petRestStyleSegment)
+        row.addSubview(petRestPreviewBtn)
+
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+            label.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+
+            petRestStyleSegment.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: 10),
+            petRestStyleSegment.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+
+            petRestPreviewBtn.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+            petRestPreviewBtn.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+
+            row.heightAnchor.constraint(equalToConstant: 26),
+        ])
+        return row
+    }
+
+    private func makeRestModeAndBreakRow() -> NSView {
+        let row = NSView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+
+        let label = NSTextField(labelWithString: "提醒模式")
+        label.font = .systemFont(ofSize: 12.5, weight: .medium)
+        label.textColor = .secondaryLabelColor
+        label.translatesAutoresizingMaskIntoConstraints = false
+
+        petRestModeSegment.translatesAutoresizingMaskIntoConstraints = false
+        petRestModeSegment.segmentStyle = .rounded
+        petRestModeSegment.controlSize = .small
+
+        let breakLabel = NSTextField(labelWithString: "休息时长")
+        breakLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
+        breakLabel.textColor = .secondaryLabelColor
+        breakLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .none
+        formatter.allowsFloats = false
+        formatter.minimum = NSNumber(value: ClipperConfig.minPetRestBreakDurationMinutes)
+        formatter.maximum = NSNumber(value: ClipperConfig.maxPetRestBreakDurationMinutes)
+        petRestBreakField.formatter = formatter
+        petRestBreakField.alignment = .right
+        petRestBreakField.controlSize = .small
+        petRestBreakField.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        petRestBreakField.bezelStyle = .roundedBezel
+        (petRestBreakField.cell as? NSTextFieldCell)?.sendsActionOnEndEditing = true
+        petRestBreakField.translatesAutoresizingMaskIntoConstraints = false
+
+        petRestBreakStepper.minValue = Double(ClipperConfig.minPetRestBreakDurationMinutes)
+        petRestBreakStepper.maxValue = Double(ClipperConfig.maxPetRestBreakDurationMinutes)
+        petRestBreakStepper.increment = 1
+        petRestBreakStepper.valueWraps = false
+        petRestBreakStepper.controlSize = .small
+        petRestBreakStepper.translatesAutoresizingMaskIntoConstraints = false
+
+        let unitLabel = NSTextField(labelWithString: "分钟")
+        unitLabel.font = .systemFont(ofSize: 12)
+        unitLabel.textColor = .secondaryLabelColor
+        unitLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        row.addSubview(label)
+        row.addSubview(petRestModeSegment)
+        row.addSubview(breakLabel)
+        row.addSubview(petRestBreakField)
+        row.addSubview(petRestBreakStepper)
+        row.addSubview(unitLabel)
+
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+            label.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+
+            petRestModeSegment.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: 10),
+            petRestModeSegment.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+
+            breakLabel.leadingAnchor.constraint(equalTo: petRestModeSegment.trailingAnchor, constant: 18),
+            breakLabel.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+
+            petRestBreakField.leadingAnchor.constraint(equalTo: breakLabel.trailingAnchor, constant: 8),
+            petRestBreakField.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            petRestBreakField.widthAnchor.constraint(equalToConstant: 42),
+
+            petRestBreakStepper.leadingAnchor.constraint(equalTo: petRestBreakField.trailingAnchor, constant: 2),
+            petRestBreakStepper.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+
+            unitLabel.leadingAnchor.constraint(equalTo: petRestBreakStepper.trailingAnchor, constant: 4),
+            unitLabel.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+
+            row.heightAnchor.constraint(equalToConstant: 26),
+        ])
+        return row
+    }
+
+    private func makeRestActionRow() -> NSView {
+        let row = NSView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+
+        let label = NSTextField(labelWithString: "居中动作")
+        label.font = .systemFont(ofSize: 12.5, weight: .medium)
+        label.textColor = .secondaryLabelColor
+        label.translatesAutoresizingMaskIntoConstraints = false
+
+        petRestActionPopup.controlSize = .small
+        petRestActionPopup.translatesAutoresizingMaskIntoConstraints = false
+
+        petRestAggressivePreviewBtn.bezelStyle = .rounded
+        petRestAggressivePreviewBtn.controlSize = .small
+        petRestAggressivePreviewBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        row.addSubview(label)
+        row.addSubview(petRestActionPopup)
+        row.addSubview(petRestAggressivePreviewBtn)
+
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+            label.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+
+            petRestActionPopup.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: 10),
+            petRestActionPopup.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            petRestActionPopup.widthAnchor.constraint(greaterThanOrEqualToConstant: 210),
+
+            petRestAggressivePreviewBtn.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+            petRestAggressivePreviewBtn.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+
+            row.heightAnchor.constraint(equalToConstant: 26),
+        ])
+        return row
+    }
+
+    private func rebuildRestActionPopup(selectedId: String) {
+        let normalized = ClipperConfig.normalizeRestAggressiveAction(selectedId)
+        petRestActionPopup.removeAllItems()
+        let autoItem = NSMenuItem(title: "跟随提醒风格（傲娇 / 温柔 / 随机）", action: nil, keyEquivalent: "")
+        autoItem.representedObject = ClipperConfig.defaultPetRestAggressiveAction
+        petRestActionPopup.menu?.addItem(autoItem)
+
+        var selectedItem: NSMenuItem = autoItem
+        for opt in callbacks.getAvailablePetActions() {
+            let item = NSMenuItem(title: opt.label, action: nil, keyEquivalent: "")
+            item.representedObject = opt.id
+            petRestActionPopup.menu?.addItem(item)
+            if opt.id.lowercased() == normalized {
+                selectedItem = item
+            }
+        }
+        petRestActionPopup.select(selectedItem)
+    }
+
+    private func buildLauncherTab() -> NSView {
+        let (container, stack) = makeStackContainer()
+
+        addFullWidth(makeSwitchRow(
+            title: "启用快捷启动器与全局热键（⌥Space 检索 / ⌥A 剪贴板历史）",
+            subtitle: "原生毫秒级浮窗：支持应用检索（中英文与拼音首字母）、Spotlight 本地文件检索、剪贴板历史与 Siling 快捷联动，无需等待后端启动。",
+            toggle: launcherEnabledSwitch
+        ), to: stack)
+
+        addFullWidth(makeSegmentedRow(
+            title: "启动面板呼出位置",
+            subtitle: "默认热键呼出时在屏幕中上方居中，点击悬浮栏/桌宠按钮时贴近悬浮伙伴展开。",
+            control: launcherAnchorSegment
+        ), to: stack)
+
+        addFullWidth(makeSeparator(), to: stack)
+
+        addFullWidth(makeSwitchRow(
+            title: "开启后台剪贴板历史记录（文本 / 链接 / 图片 / 文件）",
+            subtitle: "自动跳过 1Password / 钥匙串等密码管理器的隐藏标记内容，并与划词剪藏（⌥C / ⌥S）去重避免污染历史。",
+            toggle: clipboardHistorySwitch
+        ), to: stack)
+
+        addFullWidth(makeSwitchRow(
+            title: "在剪贴板历史按回车自动粘贴回原应用",
+            subtitle: "自动将焦点归还上一个窗口并粘贴（需辅助功能权限；未授权时自动降级为复制回剪贴板）。支持 ⇧↩ 纯文本、⌘↩ 入剪藏、⌥↩ 问随心聊。",
+            toggle: clipboardAutoPasteSwitch
+        ), to: stack)
+
+        addFullWidth(makeSegmentedRow(
+            title: "剪贴板历史最大保留条数（置顶条目永不自动清理）",
+            subtitle: "历史记录加密权限（0o600）存储在 Siling Data/data/runtime/clipboard/。",
+            control: clipboardMaxSegment
+        ), to: stack)
+
+        clipboardStatsLabel.font = .systemFont(ofSize: 11.5)
+        clipboardStatsLabel.textColor = .secondaryLabelColor
+        addFullWidth(clipboardStatsLabel, to: stack)
+
+        let btnRow = NSStackView()
+        btnRow.orientation = .horizontal
+        btnRow.spacing = 8
+        let openLauncherBtn = NSButton(title: "打开启动面板（⌥Space）", target: self, action: #selector(openLauncherClicked))
+        openLauncherBtn.bezelStyle = .rounded
+        let openClipHistBtn = NSButton(title: "打开剪贴板历史（⌥A）", target: self, action: #selector(openClipboardHistoryClicked))
+        openClipHistBtn.bezelStyle = .rounded
+        let clearClipBtn = NSButton(title: "清空非置顶历史", target: self, action: #selector(clearClipboardHistoryClicked))
+        clearClipBtn.bezelStyle = .rounded
+        btnRow.addArrangedSubview(openLauncherBtn)
+        btnRow.addArrangedSubview(openClipHistBtn)
+        btnRow.addArrangedSubview(clearClipBtn)
+        stack.addArrangedSubview(btnRow)
 
         return container
     }
@@ -529,12 +936,45 @@ final class AppSettingsWindowController: NSObject, NSWindowDelegate {
         petEdgeSnapSwitch.action = #selector(switchChanged(_:))
         petIdleActionsSwitch.target = self
         petIdleActionsSwitch.action = #selector(switchChanged(_:))
+        petRestReminderSwitch.target = self
+        petRestReminderSwitch.action = #selector(switchChanged(_:))
+        petRestIntervalSegment.target = self
+        petRestIntervalSegment.action = #selector(petRestIntervalSegmentChanged)
+        petRestIntervalField.target = self
+        petRestIntervalField.action = #selector(petRestIntervalFieldCommitted)
+        petRestIntervalStepper.target = self
+        petRestIntervalStepper.action = #selector(petRestIntervalStepperChanged)
+        petRestStyleSegment.target = self
+        petRestStyleSegment.action = #selector(petRestStyleSegmentChanged)
+        petRestModeSegment.target = self
+        petRestModeSegment.action = #selector(petRestModeSegmentChanged)
+        petRestBreakField.target = self
+        petRestBreakField.action = #selector(petRestBreakFieldCommitted)
+        petRestBreakStepper.target = self
+        petRestBreakStepper.action = #selector(petRestBreakStepperChanged)
+        petRestActionPopup.target = self
+        petRestActionPopup.action = #selector(petRestActionPopupChanged)
+        petRestPreviewBtn.target = self
+        petRestPreviewBtn.action = #selector(petRestPreviewClicked)
+        petRestAggressivePreviewBtn.target = self
+        petRestAggressivePreviewBtn.action = #selector(petRestAggressivePreviewClicked)
         hotkeysSwitch.target = self
         hotkeysSwitch.action = #selector(switchChanged(_:))
         mailNotifySwitch.target = self
         mailNotifySwitch.action = #selector(switchChanged(_:))
         alwaysOnTopSwitch.target = self
         alwaysOnTopSwitch.action = #selector(switchChanged(_:))
+
+        launcherEnabledSwitch.target = self
+        launcherEnabledSwitch.action = #selector(switchChanged(_:))
+        clipboardHistorySwitch.target = self
+        clipboardHistorySwitch.action = #selector(switchChanged(_:))
+        clipboardAutoPasteSwitch.target = self
+        clipboardAutoPasteSwitch.action = #selector(switchChanged(_:))
+        launcherAnchorSegment.target = self
+        launcherAnchorSegment.action = #selector(launcherAnchorChanged)
+        clipboardMaxSegment.target = self
+        clipboardMaxSegment.action = #selector(clipboardMaxChanged)
 
         restartBtn.target = self
         restartBtn.action = #selector(restartBackendClicked)
@@ -571,12 +1011,20 @@ final class AppSettingsWindowController: NSObject, NSWindowDelegate {
             patch["petEdgeSnapEnabled"] = on
         case petIdleActionsSwitch:
             patch["petIdleActionsEnabled"] = on
+        case petRestReminderSwitch:
+            patch["petRestReminderEnabled"] = on
         case hotkeysSwitch:
             patch["hotkeysEnabled"] = on
         case mailNotifySwitch:
             patch["mailNotificationsEnabled"] = on
         case alwaysOnTopSwitch:
             patch["alwaysOnTop"] = on
+        case launcherEnabledSwitch:
+            patch["launcherEnabled"] = on
+        case clipboardHistorySwitch:
+            patch["clipboardHistoryEnabled"] = on
+        case clipboardAutoPasteSwitch:
+            patch["clipboardAutoPaste"] = on
         default:
             return
         }
@@ -643,4 +1091,99 @@ final class AppSettingsWindowController: NSObject, NSWindowDelegate {
     @objc private func resetAxClicked() { callbacks.onResetAccessibility() }
     @objc private func openAudioClicked() { callbacks.onOpenAudioSettings() }
     @objc private func revealAppClicked() { callbacks.onRevealApp() }
+    @objc private func openLauncherClicked() { callbacks.onOpenLauncher() }
+    @objc private func openClipboardHistoryClicked() { callbacks.onOpenClipboardHistory() }
+
+    @objc private func launcherAnchorChanged() {
+        guard !isSyncingUI else { return }
+        let modes = ["auto", "center", "dock"]
+        let idx = launcherAnchorSegment.selectedSegment
+        guard idx >= 0, idx < modes.count else { return }
+        callbacks.applyPatch(["launcherAnchorMode": modes[idx]])
+        syncFromConfig()
+    }
+
+    @objc private func clipboardMaxChanged() {
+        guard !isSyncingUI else { return }
+        let counts = [100, 200, 500]
+        let idx = clipboardMaxSegment.selectedSegment
+        guard idx >= 0, idx < counts.count else { return }
+        callbacks.applyPatch(["clipboardHistoryMaxItems": counts[idx]])
+        syncFromConfig()
+    }
+
+    @objc private func clearClipboardHistoryClicked() {
+        _ = callbacks.onClearClipboardHistory()
+        syncFromConfig()
+    }
+
+    @objc private func petRestIntervalSegmentChanged() {
+        guard !isSyncingUI else { return }
+        let presets = [15, 30, 45, 60, 90]
+        let idx = petRestIntervalSegment.selectedSegment
+        guard idx >= 0, idx < presets.count else { return }
+        callbacks.applyPatch(["petRestReminderEnabled": true, "petRestReminderIntervalMinutes": presets[idx]])
+        syncFromConfig()
+    }
+
+    @objc private func petRestIntervalFieldCommitted() {
+        guard !isSyncingUI else { return }
+        let raw = petRestIntervalField.integerValue
+        let clamped = ClipperConfig.clampRestReminderIntervalMinutes(raw > 0 ? raw : callbacks.getConfig().petRestReminderIntervalMinutes)
+        callbacks.applyPatch(["petRestReminderEnabled": true, "petRestReminderIntervalMinutes": clamped])
+        syncFromConfig()
+    }
+
+    @objc private func petRestIntervalStepperChanged() {
+        guard !isSyncingUI else { return }
+        let clamped = ClipperConfig.clampRestReminderIntervalMinutes(petRestIntervalStepper.integerValue)
+        callbacks.applyPatch(["petRestReminderEnabled": true, "petRestReminderIntervalMinutes": clamped])
+        syncFromConfig()
+    }
+
+    @objc private func petRestStyleSegmentChanged() {
+        guard !isSyncingUI else { return }
+        let styles = ["tsundere", "gentle", "random"]
+        let idx = petRestStyleSegment.selectedSegment
+        guard idx >= 0, idx < styles.count else { return }
+        callbacks.applyPatch(["petRestReminderStyle": styles[idx]])
+        syncFromConfig()
+    }
+
+    @objc private func petRestPreviewClicked() {
+        callbacks.onPreviewRestReminder()
+    }
+
+    @objc private func petRestModeSegmentChanged() {
+        guard !isSyncingUI else { return }
+        let mode = petRestModeSegment.selectedSegment == 1 ? "aggressive" : "bubble"
+        callbacks.applyPatch(["petRestReminderMode": mode])
+        syncFromConfig()
+    }
+
+    @objc private func petRestBreakFieldCommitted() {
+        guard !isSyncingUI else { return }
+        let raw = petRestBreakField.integerValue
+        let clamped = ClipperConfig.clampRestBreakDurationMinutes(raw > 0 ? raw : callbacks.getConfig().petRestBreakDurationMinutes)
+        callbacks.applyPatch(["petRestBreakDurationMinutes": clamped])
+        syncFromConfig()
+    }
+
+    @objc private func petRestBreakStepperChanged() {
+        guard !isSyncingUI else { return }
+        let clamped = ClipperConfig.clampRestBreakDurationMinutes(petRestBreakStepper.integerValue)
+        callbacks.applyPatch(["petRestBreakDurationMinutes": clamped])
+        syncFromConfig()
+    }
+
+    @objc private func petRestActionPopupChanged() {
+        guard !isSyncingUI else { return }
+        guard let raw = petRestActionPopup.selectedItem?.representedObject as? String else { return }
+        callbacks.applyPatch(["petRestAggressiveAction": ClipperConfig.normalizeRestAggressiveAction(raw)])
+        syncFromConfig()
+    }
+
+    @objc private func petRestAggressivePreviewClicked() {
+        callbacks.onPreviewAggressiveRestReminder()
+    }
 }

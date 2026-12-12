@@ -1,7 +1,7 @@
 {
   "id": "yuezheng-ling",
   "displayName": "乐正绫",
-  "description": "乐正集团大小姐、16 岁高中生兼左撇子吉他手，支持唱跳、释天电吉他、写歌、给粉丝写信与桌面边缘吸附。",
+  "description": "乐正集团大小姐、16 岁高中生兼左撇子吉他手，支持唱跳、释天电吉他、写歌、给粉丝写信、定时休息提醒与桌面边缘吸附。",
   "spriteVersionNumber": 2,
   "spritesheetPath": "spritesheet.webp",
   "extraSpritesheetPath": "extra-actions.webp",
@@ -63,6 +63,24 @@
       "frameDurations": [0.34, 0.32, 0.34, 0.38, 0.50, 0.38],
       "defaultCycles": 4,
       "idleEligible": true
+    },
+    {
+      "id": "rest-reminder",
+      "label": "提醒休息（温柔）",
+      "statusText": "☕ 专注好久啦，喝口水休息一下吧~",
+      "row": 6,
+      "frameDurations": [0.34, 0.38, 0.36, 0.32, 0.38, 0.34],
+      "defaultCycles": 6,
+      "idleEligible": false
+    },
+    {
+      "id": "rest-reminder-tsundere",
+      "label": "提醒休息（傲娇）",
+      "statusText": "💢 喂！盯屏幕这么久还不快去休息！才、才不是担心你呢！",
+      "row": 7,
+      "frameDurations": [0.30, 0.32, 0.34, 0.44, 0.30, 0.32],
+      "defaultCycles": 6,
+      "idleEligible": false
     }
   ]
 }

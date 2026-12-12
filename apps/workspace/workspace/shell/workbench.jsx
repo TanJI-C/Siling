@@ -35,41 +35,11 @@ export function WorkspaceIcon({ kind, size = 14 }) {
   )
 }
 
-export function openDshSettings(ctx) {
-  const catalog = ctx?.get?.('shortcuts')?.catalog?.getSnapshot?.()
-  const entry = catalog?.find((row) => row.id === 'settings.open')
-  const binding = entry?.bindings?.[0]
-  const mac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)
-  if (binding) {
-    const mods = new Set(binding.modifiers || [])
-    window.dispatchEvent(
-      new KeyboardEvent('keydown', {
-        code: binding.code,
-        key: binding.code === 'Comma' ? ',' : binding.code,
-        metaKey: mods.has('meta') || (mac && mods.has('primary')),
-        ctrlKey: mods.has('ctrl') || (!mac && mods.has('primary')),
-        altKey: mods.has('alt'),
-        shiftKey: mods.has('shift'),
-        bubbles: true,
-        cancelable: true,
-      }),
-    )
-    return
-  }
-  window.dispatchEvent(
-    new KeyboardEvent('keydown', {
-      code: 'Comma',
-      key: ',',
-      metaKey: mac,
-      ctrlKey: !mac,
-      altKey: true,
-      bubbles: true,
-      cancelable: true,
-    }),
-  )
+export function openDshSettings(_ctx, section = 'models') {
+  openWorkspaceSettings({ tab: 'dsh-native', section: typeof section === 'string' && section ? section : 'models' })
 }
 
-export function openWorkspaceSettings({ workspace = '', tab = '', section = '' } = {}) {
+export function openWorkspaceSettings({ workspace = '', tab = '', section = '', mailEditor = null } = {}) {
   try {
     window.dispatchEvent(
       new CustomEvent('workspace:open-settings', {
@@ -77,6 +47,7 @@ export function openWorkspaceSettings({ workspace = '', tab = '', section = '' }
           workspace: typeof workspace === 'string' ? workspace : '',
           tab: typeof tab === 'string' ? tab : '',
           section: typeof section === 'string' ? section : '',
+          mailEditor: mailEditor && typeof mailEditor === 'object' ? mailEditor : null,
         },
       }),
     )

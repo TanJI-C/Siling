@@ -193,6 +193,24 @@ export class ClipStore {
     return this.baskets.find((b) => b.chatSessionId === chatSessionId) || null
   }
 
+  _basketTitle(b) {
+    return b.title || b.items[0]?.source?.label || '空收集篮'
+  }
+
+  _basketSummaries() {
+    return this.baskets.map((b) => ({
+      id: b.id,
+      title: this._basketTitle(b),
+      status: b.status,
+      count: b.items.length,
+      target: b.target,
+      group: b.group,
+      updatedAt: b.updatedAt,
+      hasProposal: Boolean(b.proposal),
+      savedCount: b.savedLinks?.length || 0,
+    }))
+  }
+
   snapshot(basketId) {
     const current = basketId ? this.findBasket(basketId) : this.activeBasket()
     return {
@@ -200,17 +218,7 @@ export class ClipStore {
       config: { ...this.config },
       activeBasketId: this.activeBasketId,
       basket: current,
-      baskets: this.baskets.map((b) => ({
-        id: b.id,
-        title: b.title || b.items[0]?.source?.label || '空收集篮',
-        status: b.status,
-        count: b.items.length,
-        target: b.target,
-        group: b.group,
-        updatedAt: b.updatedAt,
-        hasProposal: Boolean(b.proposal),
-        savedCount: b.savedLinks?.length || 0,
-      })),
+      baskets: this._basketSummaries(),
     }
   }
 
@@ -247,13 +255,9 @@ export class ClipStore {
       if (!extracted.markdown.trim()) {
         throw Error('没有可收集的文本内容')
       }
-      let basket = basketId ? this.findBasket(basketId) : this.activeBasket()
-      // If the active basket is archived, automatically create a fresh active basket for incoming clips
-      if (basket.status === 'archived' && !basketId) {
-        basket = createEmptyBasket(this.config)
-        this.baskets.unshift(basket)
-        this.activeBasketId = basket.id
-      }
+      let basket = this._prepareTargetBasketForAppend(basketId, {
+        fallbackToActive: Boolean(payload.fallbackToActive),
+      })
       if (basket.items.length >= MAX_ITEMS_PER_BASKET) {
         throw Error(`当前收集篮已达上限（${MAX_ITEMS_PER_BASKET} 条），请先整理或新建收集篮`)
       }
@@ -276,10 +280,14 @@ export class ClipStore {
       basket.items.push(item)
       basket.updatedAt = item.createdAt
       if (basket.status === 'archived') basket.status = 'active'
+      if (payload.activateTarget) this.activeBasketId = basket.id
       await this._persistState()
       return {
         item,
         basketId: basket.id,
+        basketTitle: this._basketTitle(basket),
+        activeBasketId: this.activeBasketId,
+        baskets: this._basketSummaries(),
         count: basket.items.length,
         label: item.source.label,
         features: item.features,
@@ -289,9 +297,23 @@ export class ClipStore {
     })
   }
 
-  _prepareTargetBasketForAppend(basketId = '') {
-    let basket = basketId ? this.findBasket(basketId) : this.activeBasket()
-    if (basket.status === 'archived' && !basketId) {
+  _prepareTargetBasketForAppend(basketId = '', { fallbackToActive = false } = {}) {
+    let basket
+    let resolvedExplicit = false
+    if (basketId) {
+      const found = this.baskets.find((b) => b.id === basketId)
+      if (found) {
+        basket = found
+        resolvedExplicit = true
+      } else if (fallbackToActive) {
+        basket = this.activeBasket()
+      } else {
+        throw Error('找不到指定的剪藏篮')
+      }
+    } else {
+      basket = this.activeBasket()
+    }
+    if (basket.status === 'archived' && !resolvedExplicit) {
       basket = createEmptyBasket(this.config)
       this.baskets.unshift(basket)
       this.activeBasketId = basket.id
@@ -302,7 +324,9 @@ export class ClipStore {
   addFiles(payload = {}, basketId = '') {
     return this._serialize(async () => {
       await this.ensureLoaded()
-      const basket = this._prepareTargetBasketForAppend(basketId)
+      const basket = this._prepareTargetBasketForAppend(basketId, {
+        fallbackToActive: Boolean(payload.fallbackToActive),
+      })
       const remaining = MAX_ITEMS_PER_BASKET - basket.items.length
       if (remaining <= 0) {
         throw Error(`当前收集篮已达上限（${MAX_ITEMS_PER_BASKET} 条），请先整理或新建收集篮`)
@@ -486,12 +510,25 @@ export class ClipStore {
     })
   }
 
-  moveItem(fromBasketId, toBasketId, itemId, { createNew = false, newTitle = '' } = {}) {
+  moveItem(
+    fromBasketId,
+    toBasketId,
+    itemId,
+    { createNew = false, newTitle = '', activateTarget = false, itemIds = null } = {},
+  ) {
     return this._serialize(async () => {
       await this.ensureLoaded()
       const fromBasket = this.findBasket(fromBasketId)
-      const idx = fromBasket.items.findIndex((x) => x.id === itemId)
-      if (idx < 0) throw Error('找不到要移动的片段')
+      const requestedIds = Array.isArray(itemIds) && itemIds.length > 0
+        ? [...new Set(itemIds.map((id) => String(id || '').trim()).filter(Boolean))]
+        : itemId
+          ? [String(itemId)]
+          : []
+      if (requestedIds.length === 0) throw Error('找不到要移动的片段')
+
+      const idSet = new Set(requestedIds)
+      const matchedItems = fromBasket.items.filter((x) => idSet.has(x.id))
+      if (matchedItems.length === 0) throw Error('找不到要移动的片段')
 
       let toBasket
       if (createNew) {
@@ -511,58 +548,67 @@ export class ClipStore {
         if (!toBasketId) throw Error('请指定目标收集篮')
         toBasket = this.findBasket(toBasketId)
         if (toBasket.id === fromBasket.id) {
+          if (activateTarget && this.activeBasketId !== toBasket.id) {
+            this.activeBasketId = toBasket.id
+            await this._persistState()
+          }
           return {
-            ...this.snapshot(fromBasket.id),
+            ...this.snapshot(activateTarget ? toBasket.id : fromBasket.id),
             unchanged: true,
+            movedCount: 0,
             movedTo: {
               id: toBasket.id,
-              title: toBasket.title || toBasket.items[0]?.source?.label || '收集篮',
+              title: this._basketTitle(toBasket),
               count: toBasket.items.length,
               createdNew: false,
             },
           }
         }
-        if (toBasket.items.length >= MAX_ITEMS_PER_BASKET) {
+        if (toBasket.items.length + matchedItems.length > MAX_ITEMS_PER_BASKET) {
           throw Error(`目标收集篮已达上限（${MAX_ITEMS_PER_BASKET} 条）`)
         }
       }
 
-      const [item] = fromBasket.items.splice(idx, 1)
-      if (item.attachment?.storedPath && typeof item.attachment.storedPath === 'string') {
-        const resolvedStored = resolve(item.attachment.storedPath)
-        const resolvedBase = resolve(this.attachmentsDir)
-        if (resolvedStored.startsWith(resolvedBase + '/')) {
-          const destDir = join(this.attachmentsDir, toBasket.id)
-          const destPath = join(destDir, basename(resolvedStored))
-          if (destPath !== resolvedStored) {
-            try {
-              await mkdir(destDir, { recursive: true })
+      fromBasket.items = fromBasket.items.filter((x) => !idSet.has(x.id))
+      for (const item of matchedItems) {
+        if (item.attachment?.storedPath && typeof item.attachment.storedPath === 'string') {
+          const resolvedStored = resolve(item.attachment.storedPath)
+          const resolvedBase = resolve(this.attachmentsDir)
+          if (resolvedStored.startsWith(resolvedBase + '/')) {
+            const destDir = join(this.attachmentsDir, toBasket.id)
+            const destPath = join(destDir, basename(resolvedStored))
+            if (destPath !== resolvedStored) {
               try {
-                await rename(resolvedStored, destPath)
+                await mkdir(destDir, { recursive: true })
+                try {
+                  await rename(resolvedStored, destPath)
+                } catch {
+                  await copyFile(resolvedStored, destPath)
+                  await unlink(resolvedStored).catch(() => {})
+                }
+                item.attachment.storedPath = destPath
               } catch {
-                await copyFile(resolvedStored, destPath)
-                await unlink(resolvedStored).catch(() => {})
+                // Keep existing path if filesystem move fails
               }
-              item.attachment.storedPath = destPath
-            } catch {
-              // Keep existing path if filesystem move fails
             }
           }
         }
+        toBasket.items.push(item)
       }
 
-      toBasket.items.push(item)
       const ts = nowIso()
       fromBasket.updatedAt = ts
       toBasket.updatedAt = ts
       if (toBasket.status === 'archived') toBasket.status = 'active'
+      if (activateTarget) this.activeBasketId = toBasket.id
       await this._persistState()
 
       return {
-        ...this.snapshot(fromBasket.id),
+        ...this.snapshot(activateTarget ? toBasket.id : fromBasket.id),
+        movedCount: matchedItems.length,
         movedTo: {
           id: toBasket.id,
-          title: toBasket.title || toBasket.items[0]?.source?.label || '收集篮',
+          title: this._basketTitle(toBasket),
           count: toBasket.items.length,
           createdNew: Boolean(createNew),
         },
@@ -854,9 +900,6 @@ export async function commitDestinationNote({
           ? safeBody
           : buildQuickFrontmatter(safeTitle, basket, safeGroup, { topics, tags, summary }) + '\n\n' + safeBody
       const saved = await space.journal.create(safeGroup, safeTitle, initialBody)
-      if (space.metaManager && initialBody.trim().length >= space.metaManager.minAutoChars && chatSessionId) {
-        space.metaManager.scheduleAuto(saved.id, chatSessionId, saved.bodyRevision)
-      }
       return {
         target: effectiveTarget,
         targetLabel,
@@ -879,9 +922,6 @@ export async function commitDestinationNote({
         ? (doc.body ? doc.body.trimEnd() + '\n\n' : '') + safeBody
         : safeBody
     const saved = await space.journal.save(doc.id, rev, nextBody)
-    if (space.metaManager && nextBody.trim().length >= space.metaManager.minAutoChars && chatSessionId) {
-      space.metaManager.scheduleAuto(saved.id, chatSessionId, saved.bodyRevision)
-    }
     return {
       target: effectiveTarget,
       targetLabel,
@@ -1080,6 +1120,8 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
           const moved = await store.moveItem(q.fromBasketId || q.basketId, q.toBasketId || '', q.itemId, {
             createNew: Boolean(q.createNew),
             newTitle: q.newTitle || '',
+            activateTarget: Boolean(q.activateTarget),
+            itemIds: Array.isArray(q.itemIds) ? q.itemIds : null,
           })
           notifyHub('clip.moveItem', moved.movedTo?.id || q.basketId || '')
           return json({ ...moved, root: papers.root })
@@ -1094,7 +1136,9 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
           return json({ ...(await store.newBasket({ archiveCurrent: q.archiveCurrent !== false })), root: papers.root })
         }
         if (q.op === 'selectBasket') {
-          return json({ ...(await store.selectBasket(q.basketId)), root: papers.root })
+          const snap = await store.selectBasket(q.basketId)
+          notifyHub('clip.selectBasket', snap.activeBasketId || q.basketId || '')
+          return json({ ...snap, root: papers.root })
         }
         if (q.op === 'searchNotes') {
           const items = await searchDestinationNotes({

@@ -212,7 +212,6 @@ test('Native Library tools + WorkspaceAdapter + Companion MCP cover Clip, Notes,
 
   const embodied = registerJournal(ctx, papers, belongs, scope, {
     prompts,
-    meta: { autoDelayMs: 60_000 },
   })
   const notes = registerJournal(ctx, papers, belongs, scope, {
     folder: '普通笔记',
@@ -226,7 +225,6 @@ test('Native Library tools + WorkspaceAdapter + Companion MCP cover Clip, Notes,
     chatPromptId: 'notes.chat',
     metaPromptId: 'journal.metadata',
     prompts,
-    meta: { autoDelayMs: 60_000 },
   })
   const clip = registerClip(ctx, papers, belongs, scope, {
     prompts,

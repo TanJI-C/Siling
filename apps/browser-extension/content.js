@@ -11,7 +11,7 @@
 (function initUawChatGptCompanion(root) {
   'use strict'
 
-  const EXTRACTOR_VERSION = '0.4.0'
+  const EXTRACTOR_VERSION = '0.5.0'
   const PILL_HOST_ID = 'uaw-companion-pill-host'
   const STREAM_HARD_TIMEOUT_MS = 170_000
   const STREAM_QUIET_COMPLETE_MS = 1500

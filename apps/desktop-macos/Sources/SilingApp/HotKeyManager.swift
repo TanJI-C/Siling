@@ -9,9 +9,14 @@ enum HotKeyAction {
     case summonWorkbench         // ⌥X（Option + X）或授权后 ⌘X×2：唤出 Web 工作台
     case clipClipboard           // ⌥V（Option + V）：零权限直接收集当前剪贴板
     case quickChatWithSelection  // ⌥S（Option + S）：唤出随心聊并附带当前划词
+    case toggleLauncher          // ⌥Space（Option + Space）：唤出/收起 Siling 快捷启动器
+    case openClipboardHistory    // ⌥A（Option + A）：直达剪贴板历史
+    case captureScreenshot       // F1：低延迟框选截屏（自动识别窗口/UI/视觉区块框）
+    case pinClipboardImage       // F3：从剪贴板最新一条贴图置顶（截屏编辑态按 F3 直接贴出当前选区）
 }
 
-/// Global shortcut manager combining zero-permission Carbon hotkeys (`⌥C`, `⌥X`, `⌥V`, `⌥S`)
+/// Global shortcut manager combining zero-permission Carbon hotkeys
+/// (`F1`, `F3`, `⌥C`, `⌥X`, `⌥V`, `⌥S`, `⌥Space`, `⌥A`)
 /// with optional `⌘X × 2` double-tap detection when Accessibility permission is granted.
 final class HotKeyManager {
     private static let carbonSignature: OSType = 0x4C51434C // 'LQCL'
@@ -19,6 +24,10 @@ final class HotKeyManager {
     private static let carbonOptionXID: UInt32 = 2
     private static let carbonOptionVID: UInt32 = 3
     private static let carbonOptionSID: UInt32 = 4
+    private static let carbonOptionSpaceID: UInt32 = 5
+    private static let carbonOptionAID: UInt32 = 6
+    private static let carbonF1ID: UInt32 = 7
+    private static let carbonF3ID: UInt32 = 8
 
     private let detector: DoubleTapDetector
     private let onAction: (HotKeyAction) -> Void
@@ -29,17 +38,32 @@ final class HotKeyManager {
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var permissionRetryTimer: Timer?
-    private var enabled = false
+    private var clipHotkeysEnabled = false
+    private var launcherHotkeysEnabled = false
+    private var screenshotHotkeysEnabled = false
     private var wasTrusted = false
 
+    private var anyEnabled: Bool { clipHotkeysEnabled || launcherHotkeysEnabled || screenshotHotkeysEnabled }
     var isTapActive: Bool { eventTap != nil }
     var isCarbonActive: Bool { !carbonHotKeyRefs.isEmpty }
 
     var statusDescription: String {
-        if AXIsProcessTrusted() {
-            return isTapActive ? "完整模式（⌥C 收集 · ⌥S 划词随心聊 · ⌥X / ⌘X×2 唤出 · ⌥V 收剪贴板）" : "已授权（⌥C · ⌥S · ⌥X · ⌥V）"
+        guard anyEnabled else { return "已暂停" }
+        var parts: [String] = []
+        if screenshotHotkeysEnabled {
+            parts.append("F1 截屏 · F3 贴图")
         }
-        return "部分受限（⌥S / ⌥X / ⌥V 零权限可用；⌥C / ⌥S 自动划词需辅助功能权限）"
+        if launcherHotkeysEnabled {
+            parts.append("⌥Space 启动器 · ⌥A 剪贴板历史")
+        }
+        if clipHotkeysEnabled {
+            if AXIsProcessTrusted() {
+                parts.append(isTapActive ? "⌥C 划词 · ⌥S 随心聊 · ⌥X / ⌘X×2 工作台 · ⌥V 剪贴板" : "⌥C · ⌥S · ⌥X · ⌥V")
+            } else {
+                parts.append("⌥S / ⌥X / ⌥V 零权限可用（⌥C 划词与自动粘贴需辅助功能）")
+            }
+        }
+        return parts.joined(separator: "；")
     }
 
     init(
@@ -60,21 +84,43 @@ final class HotKeyManager {
         }
     }
 
-    func start() {
-        enabled = true
+    func configure(
+        clipHotkeysEnabled: Bool,
+        launcherHotkeysEnabled: Bool,
+        screenshotHotkeysEnabled: Bool = true
+    ) {
+        self.clipHotkeysEnabled = clipHotkeysEnabled
+        self.launcherHotkeysEnabled = launcherHotkeysEnabled
+        self.screenshotHotkeysEnabled = screenshotHotkeysEnabled
         wasTrusted = AXIsProcessTrusted()
         detector.reset()
         registerCarbonDefaults()
-        let ok = installTapIfPossible()
-        if !ok || !wasTrusted {
-            schedulePermissionRetry()
+        if clipHotkeysEnabled {
+            let ok = installTapIfPossible()
+            if !ok || !wasTrusted {
+                schedulePermissionRetry()
+            }
+        } else {
+            teardownTap()
+            if !launcherHotkeysEnabled && !screenshotHotkeysEnabled {
+                permissionRetryTimer?.invalidate()
+                permissionRetryTimer = nil
+            }
         }
-        onStatusChange?(wasTrusted, statusDescription)
+        onStatusChange?(anyEnabled && (wasTrusted || isCarbonActive), statusDescription)
+    }
+
+    func start() {
+        configure(
+            clipHotkeysEnabled: true,
+            launcherHotkeysEnabled: launcherHotkeysEnabled,
+            screenshotHotkeysEnabled: screenshotHotkeysEnabled
+        )
     }
 
     func ensurePermissionMonitoring() {
         if AXIsProcessTrusted() {
-            if enabled { _ = installTapIfPossible() }
+            if clipHotkeysEnabled { _ = installTapIfPossible() }
             if !wasTrusted {
                 wasTrusted = true
                 onStatusChange?(true, statusDescription)
@@ -88,7 +134,9 @@ final class HotKeyManager {
     }
 
     func stop() {
-        enabled = false
+        clipHotkeysEnabled = false
+        launcherHotkeysEnabled = false
+        screenshotHotkeysEnabled = false
         permissionRetryTimer?.invalidate()
         permissionRetryTimer = nil
         detector.reset()
@@ -130,11 +178,24 @@ final class HotKeyManager {
                 case HotKeyManager.carbonOptionXID: action = .summonWorkbench
                 case HotKeyManager.carbonOptionVID: action = .clipClipboard
                 case HotKeyManager.carbonOptionSID: action = .quickChatWithSelection
+                case HotKeyManager.carbonOptionSpaceID: action = .toggleLauncher
+                case HotKeyManager.carbonOptionAID: action = .openClipboardHistory
+                case HotKeyManager.carbonF1ID: action = .captureScreenshot
+                case HotKeyManager.carbonF3ID: action = .pinClipboardImage
                 default: action = nil
                 }
                 if let action {
                     DispatchQueue.main.async {
-                        if manager.enabled {
+                        let allowed: Bool
+                        switch action {
+                        case .toggleLauncher, .openClipboardHistory:
+                            allowed = manager.launcherHotkeysEnabled
+                        case .captureScreenshot, .pinClipboardImage:
+                            allowed = manager.screenshotHotkeysEnabled
+                        case .clipSelection, .summonWorkbench, .clipClipboard, .quickChatWithSelection:
+                            allowed = manager.clipHotkeysEnabled
+                        }
+                        if allowed {
                             manager.onAction(action)
                         }
                     }
@@ -151,10 +212,20 @@ final class HotKeyManager {
     private func registerCarbonDefaults() {
         unregisterCarbonAll()
         let opt = UInt32(optionKey)
-        registerCarbon(id: Self.carbonOptionCID, keyCode: UInt32(kVK_ANSI_C), modifiers: opt)
-        registerCarbon(id: Self.carbonOptionXID, keyCode: UInt32(kVK_ANSI_X), modifiers: opt)
-        registerCarbon(id: Self.carbonOptionVID, keyCode: UInt32(kVK_ANSI_V), modifiers: opt)
-        registerCarbon(id: Self.carbonOptionSID, keyCode: UInt32(kVK_ANSI_S), modifiers: opt)
+        if clipHotkeysEnabled {
+            registerCarbon(id: Self.carbonOptionCID, keyCode: UInt32(kVK_ANSI_C), modifiers: opt)
+            registerCarbon(id: Self.carbonOptionXID, keyCode: UInt32(kVK_ANSI_X), modifiers: opt)
+            registerCarbon(id: Self.carbonOptionVID, keyCode: UInt32(kVK_ANSI_V), modifiers: opt)
+            registerCarbon(id: Self.carbonOptionSID, keyCode: UInt32(kVK_ANSI_S), modifiers: opt)
+        }
+        if launcherHotkeysEnabled {
+            registerCarbon(id: Self.carbonOptionSpaceID, keyCode: UInt32(kVK_Space), modifiers: opt)
+            registerCarbon(id: Self.carbonOptionAID, keyCode: UInt32(kVK_ANSI_A), modifiers: opt)
+        }
+        if screenshotHotkeysEnabled {
+            registerCarbon(id: Self.carbonF1ID, keyCode: UInt32(kVK_F1), modifiers: 0)
+            registerCarbon(id: Self.carbonF3ID, keyCode: UInt32(kVK_F3), modifiers: 0)
+        }
     }
 
     private func registerCarbon(id: UInt32, keyCode: UInt32, modifiers: UInt32) {
@@ -184,7 +255,7 @@ final class HotKeyManager {
             }
             let trustedNow = AXIsProcessTrusted()
             if trustedNow {
-                let tapReady = self.enabled ? self.installTapIfPossible() : true
+                let tapReady = self.clipHotkeysEnabled ? self.installTapIfPossible() : true
                 if !self.wasTrusted || tapReady {
                     self.wasTrusted = true
                     if tapReady {
@@ -242,12 +313,12 @@ final class HotKeyManager {
 
     private func handleTapEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap, enabled {
+            if let tap = eventTap, clipHotkeysEnabled {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
             return Unmanaged.passUnretained(event)
         }
-        guard type == .keyDown, enabled else {
+        guard type == .keyDown, clipHotkeysEnabled else {
             return Unmanaged.passUnretained(event)
         }
 

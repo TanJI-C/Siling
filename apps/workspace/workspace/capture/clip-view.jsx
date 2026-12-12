@@ -5,6 +5,7 @@ import { createImeCompositionTracker, isImeComposingEvent } from '../shell/ime-g
 import { Markdown } from '../shell/markdown.jsx'
 import { PromptPin } from '../library/prompt-inspector.jsx'
 import { subscribeWorkspaceUpdates } from '../agents/uaw-api.mjs'
+import { openWorkspaceSettings } from '../shell/workbench.jsx'
 
 const CLIP_ITEM_DRAG_MIME = 'application/x-siling-clip-item'
 const PREVIEW_MAX_HEIGHT = 132
@@ -845,7 +846,6 @@ export function ClipView({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
-  const [settingsOpen, setSettingsOpen] = useState(false)
   const [directSaveOpen, setDirectSaveOpen] = useState(false)
   const [manualOpen, setManualOpen] = useState(false)
   const [manualText, setManualText] = useState('')
@@ -1318,9 +1318,8 @@ export function ClipView({
           <PromptPin id="clip.chat" label="随手剪藏 Prompt" />
           <button
             type="button"
-            aria-expanded={settingsOpen}
-            title="功能开关与快捷键设置"
-            onClick={() => setSettingsOpen((v) => !v)}
+            title="在 Siling 设置中管理随手剪藏选项"
+            onClick={() => openWorkspaceSettings({ workspace: 'library', tab: 'ws-library', section: 'clip' })}
           >
             ⚙
           </button>
@@ -1337,64 +1336,6 @@ export function ClipView({
           )}
         </div>
       </header>
-
-      {settingsOpen && config && (
-        <section className="qc-settings" aria-label="随手剪藏可选设置">
-          <div className="qc-settings-grid">
-            <label className="qc-toggle">
-              <input
-                type="checkbox"
-                checked={config.enabled}
-                onChange={(e) => runAction('config', { enabled: e.target.checked })}
-              />
-              <span>
-                <b>启用随手剪藏功能</b>
-                <small>关闭后隐藏工作台顶栏入口并暂停全局快捷键收词</small>
-              </span>
-            </label>
-            <label className="qc-toggle">
-              <input
-                type="checkbox"
-                checked={config.agentEnabled}
-                onChange={(e) => runAction('config', { agentEnabled: e.target.checked })}
-              />
-              <span>
-                <b>内嵌 Agent Chat（DeepSeek Harness）</b>
-                <small>关闭后退化为极简纯收集篮 + 一键直接保存</small>
-              </span>
-            </label>
-            <label className="qc-toggle">
-              <input
-                type="checkbox"
-                checked={config.autoClearAfterSave}
-                onChange={(e) => runAction('config', { autoClearAfterSave: e.target.checked })}
-              />
-              <span>
-                <b>保存后自动归档并开启新篮</b>
-                <small>落盘后保留历史篮子记录，同时切出空白篮准备下一轮</small>
-              </span>
-            </label>
-            <label className="qc-toggle">
-              <input
-                type="checkbox"
-                checked={config.preserveSourceMeta}
-                onChange={(e) => runAction('config', { preserveSourceMeta: e.target.checked })}
-              />
-              <span>
-                <b>自动附带来源 App 与链接元信息</b>
-                <small>在直存笔记中保留来源窗口标题、URL 与收集时间</small>
-              </span>
-            </label>
-          </div>
-          <div className="qc-shortcuts-bar">
-            <span>原生菜单栏快捷键：</span>
-            <kbd>⌥C</kbd> 静默收集划词
-            <kbd>⌥X</kbd> 唤出 Web 工作台
-            <kbd>⌥V</kbd> 零权限收集当前剪贴板
-            <kbd>⌘V</kbd> 窗口内直接粘贴富文本
-          </div>
-        </section>
-      )}
 
       {error && (
         <div className="lw-error qc-banner" role="alert">

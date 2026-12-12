@@ -347,7 +347,11 @@ export function formatIndexedPageText(pageEntry) {
 }
 
 const PDFJS_KINDS = {
-  worker: { dir: 'build', allowed: new Set(['pdf.worker.min.mjs', 'pdf.worker.mjs']), mime: 'application/javascript; charset=utf-8' },
+  worker: {
+    dir: 'legacy/build',
+    allowed: new Set(['pdf.worker.min.mjs', 'pdf.worker.mjs']),
+    mime: 'application/javascript; charset=utf-8',
+  },
   cMapUrl: { dir: 'cmaps', mime: 'application/octet-stream' },
   standardFontDataUrl: { dir: 'standard_fonts', mime: 'application/octet-stream' },
   wasmUrl: { dir: 'wasm', mime: 'application/wasm' },

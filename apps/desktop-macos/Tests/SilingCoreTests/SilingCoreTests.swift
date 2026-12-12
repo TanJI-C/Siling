@@ -1098,19 +1098,24 @@ runTest("PetCatalog discovers bundled 乐正绫 Codex V2 pet, decodes 1536x2288 
         check(lookCell == CGRect(x: 7 * 192, y: 10 * 208, width: 192, height: 208), "unexpected look cell crop rect: \(lookCell)")
     }
 
-    // Extra actions companion atlas (sing-dance, play-guitar, edge-cling-right, edge-cling-left, write-song, write-letter)
+    // Extra actions companion atlas (sing-dance, play-guitar, edge-cling-right, edge-cling-left, write-song, write-letter, rest-reminder, rest-reminder-tsundere)
     check(ling?.supportsEdgeDock == true, "expected bundled 乐正绫 to support edge docking")
-    check(ling?.extraActions.count == 6, "expected 6 extra actions, got \(ling?.extraActions.count ?? 0)")
-    check(ling?.interactiveExtraActions.map(\.id) == ["sing-dance", "play-guitar", "write-song", "write-letter"], "unexpected interactive extra actions")
+    check(ling?.extraActions.count == 8, "expected 8 extra actions, got \(ling?.extraActions.count ?? 0)")
+    check(ling?.interactiveExtraActions.map(\.id) == ["sing-dance", "play-guitar", "write-song", "write-letter", "rest-reminder", "rest-reminder-tsundere"], "unexpected interactive extra actions")
+    check(ling?.idleEligibleExtraActions.map(\.id) == ["sing-dance", "play-guitar", "write-song", "write-letter"], "rest reminders must not trigger as random idle actions")
+    let restAction = ling?.extraAction(id: PetRestReminderScheduler.defaultActionId)
+    check(restAction != nil && restAction?.row == 6 && restAction?.frameCount == 6 && restAction?.idleEligible == false, "invalid rest-reminder extra action definition")
+    let tsundereAction = ling?.extraAction(id: PetRestReminderScheduler.tsundereActionId)
+    check(tsundereAction != nil && tsundereAction?.row == 7 && tsundereAction?.frameCount == 6 && tsundereAction?.idleEligible == false, "invalid rest-reminder-tsundere extra action definition")
     check(ling?.dockAction(for: .right)?.id == "edge-cling-right", "missing edge-cling-right dock action")
     check(ling?.dockAction(for: .left)?.id == "edge-cling-left", "missing edge-cling-left dock action")
     if let extraURL = ling?.extraSpritesheetURL {
         let extraSrc = CGImageSourceCreateWithURL(extraURL as CFURL, nil)
         let extraCG = extraSrc.flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
         check(extraCG != nil, "ImageIO failed to decode bundled extra-actions.webp")
-        check(extraCG?.width == 1536 && extraCG?.height == 1248, "expected 1536x1248 extra atlas, got \(extraCG?.width ?? 0)x\(extraCG?.height ?? 0)")
+        check(extraCG?.width == 1536 && extraCG?.height == 1664, "expected 1536x1664 extra atlas, got \(extraCG?.width ?? 0)x\(extraCG?.height ?? 0)")
         let extraRows = PetSpriteGrid.extraRowCount(imageHeight: extraCG?.height ?? 0, imageWidth: extraCG?.width ?? 0, declaredActions: ling?.extraActions ?? [])
-        check(extraRows == 6, "expected 6 rows for extra atlas, got \(extraRows)")
+        check(extraRows == 8, "expected 8 rows for extra atlas, got \(extraRows)")
     } else {
         check(false, "expected bundled extraSpritesheetURL")
     }
@@ -1388,6 +1393,58 @@ runTest("PetStateController enforces Codex priority hierarchy, timings, gaze fal
     check(jDone.state == .idle, "one-shot jumping must settle back to idle after cycle finishes, got \(jDone.state)")
 }
 
+runTest("PetRestReminderScheduler handles intervals, polite deferral, break inactivity reset, snooze, and reconfig") {
+    var sched = PetRestReminderScheduler(enabled: true, intervalMinutes: 30, inactivityResetSeconds: 300)
+    // First evaluation arms the timer without firing immediately
+    check(sched.evaluate(now: 1000, userIdleSeconds: 5, canTriggerNow: true) == false, "must not fire on initial arm")
+    check(sched.remainingSeconds(now: 1000) == 1800, "expected 1800s remaining right after arm")
+
+    // Re-applying identical settings preserves countdown
+    sched.configure(enabled: true, intervalMinutes: 30, now: 1600)
+    check(sched.remainingSeconds(now: 1600) == 1200, "identical configure must not reset remaining timer")
+
+    // At due time while busy (recording/dragging), defer politely instead of firing
+    check(sched.evaluate(now: 2800, userIdleSeconds: 2, canTriggerNow: false) == false, "must defer when busy")
+    check(sched.isDeferred == true, "expected isDeferred=true")
+    check(sched.remainingSeconds(now: 2805) == 0, "expected 0s remaining while deferred")
+
+    // Once free, fire exactly once and advance nextReminderAt by full interval
+    check(sched.evaluate(now: 2810, userIdleSeconds: 2, canTriggerNow: true) == true, "must fire once free after defer")
+    check(sched.isDeferred == false, "deferred flag should clear after fire")
+    check(sched.reminderCount == 1, "expected reminderCount == 1")
+    check(sched.remainingSeconds(now: 2810) == 1800, "next reminder should be scheduled 30 min after trigger")
+    check(sched.evaluate(now: 2811, userIdleSeconds: 2, canTriggerNow: true) == false, "must not double-fire")
+
+    // Long user absence (>= 300s) resets work session cleanly so user isn't nagged right on return
+    check(sched.evaluate(now: 4500, userIdleSeconds: 320, canTriggerNow: true) == false, "must not fire while user is away")
+    check(sched.evaluate(now: 4520, userIdleSeconds: 1, canTriggerNow: true) == false, "must reset freshly on user return")
+    check(sched.remainingSeconds(now: 4520) == 1800, "expected fresh 1800s interval after genuine break")
+
+    // Snooze schedules a 5-minute reminder; changing interval resets cleanly; disabling clears timer
+    sched.snooze(minutes: 5, now: 4600)
+    check(sched.remainingSeconds(now: 4600) == 300, "expected 300s snooze")
+    check(sched.evaluate(now: 4900, userIdleSeconds: 3, canTriggerNow: true) == true, "snooze should fire at +300s")
+
+    sched.configure(enabled: true, intervalMinutes: 1, now: 5000)
+    // Short 1-min test interval fires even if mouse didn't move for 60s (< 300s inactivity reset)
+    check(sched.evaluate(now: 5060, userIdleSeconds: 60, canTriggerNow: true) == true, "short 1-min interval must fire at 60s")
+
+    sched.configure(enabled: false, intervalMinutes: 45, now: 5100)
+    check(sched.remainingSeconds(now: 5100) == nil, "disabled scheduler must report nil remaining")
+    check(sched.evaluate(now: 99999, userIdleSeconds: 0, canTriggerNow: true) == false, "disabled scheduler must never fire")
+
+    let msg = PetRestReminderScheduler.reminderMessage(intervalMinutes: 45, style: .gentle, sequence: 0)
+    check(msg.contains("45"), "gentle reminder message should include configured interval minutes: \(msg)")
+    let tsunMsg = PetRestReminderScheduler.reminderMessage(intervalMinutes: 25, style: .tsundere, sequence: 0)
+    check(tsunMsg.contains("25") && tsunMsg != msg, "tsundere reminder message should include interval minutes and distinct copy: \(tsunMsg)")
+    check(PetRestReminderStyle.random.resolvedConcrete(sequence: 0) == .tsundere, "random style sequence 0 should start with tsundere")
+    check(PetRestReminderStyle.random.resolvedConcrete(sequence: 1) == .gentle, "random style sequence 1 should alternate to gentle")
+    check(PetRestReminderStyle.tsundere.extraActionId == PetRestReminderScheduler.tsundereActionId, "tsundere action id mismatch")
+    check(PetRestReminderStyle.tsundere.statusTone == .restTsundere && PetStatusTone.restTsundere.isRestReminder, "tsundere tone mismatch")
+    check(PetRestReminderScheduler.formatCountdown(seconds: 65) == "01:05", "countdown MM:SS formatting failed")
+    check(PetRestReminderScheduler.formatCountdown(seconds: 3661) == "1:01:01", "countdown H:MM:SS formatting failed")
+}
+
 runTest("ClipperConfig persists pet preferences and RecorderBridgeServer routes POST /agent/status with auth") {
     let tempDir = FileManager.default.temporaryDirectory
         .appendingPathComponent("quickclip-pet-bridge-\(UUID().uuidString)", isDirectory: true)
@@ -1408,6 +1465,51 @@ runTest("ClipperConfig persists pet preferences and RecorderBridgeServer routes 
     check(decodedLegacy?.petRoamEnabled == false, "legacy config should default petRoamEnabled=false")
     check(decodedLegacy?.petEdgeSnapEnabled == true, "legacy config should default petEdgeSnapEnabled=true")
     check(decodedLegacy?.petIdleActionsEnabled == true, "legacy config should default petIdleActionsEnabled=true")
+    check(decodedLegacy?.petRestReminderEnabled == true, "legacy config should default petRestReminderEnabled=true")
+    check(decodedLegacy?.petRestReminderIntervalMinutes == 45, "legacy config should default petRestReminderIntervalMinutes=45")
+    check(decodedLegacy?.petRestReminderStyle == "random", "legacy config should default petRestReminderStyle=random")
+    check(decodedLegacy?.petRestReminderMode == "bubble", "legacy config should default petRestReminderMode=bubble")
+    check(decodedLegacy?.petRestBreakDurationMinutes == 5, "legacy config should default petRestBreakDurationMinutes=5")
+    check(decodedLegacy?.petRestAggressiveAction == "auto", "legacy config should default petRestAggressiveAction=auto")
+    check(ClipperConfig.clampRestReminderIntervalMinutes(0) == 1, "rest interval min clamp failed")
+    check(ClipperConfig.clampRestReminderIntervalMinutes(999) == 240, "rest interval max clamp failed")
+    check(ClipperConfig.normalizeRestReminderStyle("TSUNDERE") == "tsundere", "rest style normalize failed")
+    check(ClipperConfig.normalizeRestReminderStyle("invalid") == "random", "invalid rest style should default to random")
+    check(ClipperConfig.normalizeRestReminderMode("AGGRESSIVE") == "aggressive", "rest mode normalize failed")
+    check(ClipperConfig.normalizeRestReminderMode("center") == "aggressive", "rest mode center alias failed")
+    check(ClipperConfig.normalizeRestReminderMode("unknown") == "bubble", "invalid rest mode should default to bubble")
+    check(ClipperConfig.clampRestBreakDurationMinutes(0) == 1, "break duration min clamp failed")
+    check(ClipperConfig.clampRestBreakDurationMinutes(180) == 60, "break duration max clamp failed")
+    check(ClipperConfig.normalizeRestAggressiveAction("  PLAY-GUITAR ") == "play-guitar", "aggressive action normalize failed")
+    check(ClipperConfig.normalizeRestAggressiveAction("   ") == "auto", "blank aggressive action should default to auto")
+
+    // Rest reminder persistence & clamping roundtrip
+    var restCfg = ClipperConfig(
+        workspaceCheckout: tempDir.path,
+        libraryRoot: tempDir.path,
+        petRestReminderEnabled: false,
+        petRestReminderIntervalMinutes: 300,
+        petRestReminderStyle: "tsundere",
+        petRestReminderMode: "aggressive",
+        petRestBreakDurationMinutes: 90,
+        petRestAggressiveAction: "SING-DANCE"
+    )
+    check(restCfg.petRestReminderIntervalMinutes == 240, "init should clamp rest interval to 240")
+    check(restCfg.petRestReminderStyle == "tsundere", "init should preserve tsundere style")
+    check(restCfg.petRestReminderMode == "aggressive", "init should preserve aggressive mode")
+    check(restCfg.petRestBreakDurationMinutes == 60, "init should clamp break duration to 60")
+    check(restCfg.petRestAggressiveAction == "sing-dance", "init should normalize aggressive action")
+    restCfg.petRestReminderIntervalMinutes = 25
+    restCfg.petRestBreakDurationMinutes = 7
+    let restURL = tempDir.appendingPathComponent("rest.json")
+    try restCfg.save(to: restURL)
+    let loadedRest = ClipperConfig.loadSavedConfig(from: restURL)
+    check(loadedRest?.petRestReminderEnabled == false, "rest reminder enabled did not roundtrip")
+    check(loadedRest?.petRestReminderIntervalMinutes == 25, "rest reminder interval did not roundtrip")
+    check(loadedRest?.petRestReminderStyle == "tsundere", "rest reminder style did not roundtrip")
+    check(loadedRest?.petRestReminderMode == "aggressive", "rest reminder mode did not roundtrip")
+    check(loadedRest?.petRestBreakDurationMinutes == 7, "rest break duration did not roundtrip")
+    check(loadedRest?.petRestAggressiveAction == "sing-dance", "rest aggressive action did not roundtrip")
 
     var receivedState = ""
     var receivedLabel = ""
@@ -1477,6 +1579,921 @@ runTest("detectPaths supports Plan B Monorepo with separated Data/ directory wit
     check(!cfg.isLinkedWorktree, "separated Data/ in main checkout must NOT be treated as a linked worktree")
     check(cfg.launchScriptURL.path == repo.appendingPathComponent("apps/workspace/launch.py").standardizedFileURL.path, "expected apps/workspace/launch.py")
     check(cfg.runtimeDirectory.path == dataDir.appendingPathComponent("data/runtime/dsh-siling").standardizedFileURL.path, "runtimeDirectory should live under SILING_HOME/data/runtime/dsh-siling")
+}
+
+runTest("FuzzyMatcher ranks exact/prefix/camelCase/Pinyin and multi-token queries accurately") {
+    let py = FuzzyMatcher.pinyinForms(for: "微信")
+    check(py.full == "weixin", "expected weixin, got \(py.full)")
+    check(py.initials == "wx", "expected wx, got \(py.initials)")
+
+    let exact = FuzzyMatcher.score(query: "Safari", primary: "Safari")
+    let prefix = FuzzyMatcher.score(query: "Saf", primary: "Safari")
+    let initials = FuzzyMatcher.score(query: "vsc", primary: "Visual Studio Code")
+    let miss = FuzzyMatcher.score(query: "xyz", primary: "Safari")
+    check(exact != nil && prefix != nil && exact! > prefix!, "exact should outrank prefix")
+    check(initials != nil && initials! > 30, "vsc should match Visual Studio Code")
+    check(miss == nil, "xyz should not match Safari")
+
+    let multi = FuzzyMatcher.score(query: "2026 pdf", primary: "2026_research_report.pdf", secondary: ["~/Documents"])
+    check(multi != nil, "multi-token query should match")
+    let multiMiss = FuzzyMatcher.score(query: "2026 docx", primary: "2026_research_report.pdf")
+    check(multiMiss == nil, "missing token should fail multi-token query")
+}
+
+runTest("FrecencyStore records usage, applies time decay, and persists atomically") {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("siling-frec-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let file = tmp.appendingPathComponent("frecency.json")
+
+    let now = Date()
+    let store = FrecencyStore(fileURL: file)
+    store.recordUse(key: "app:com.apple.Safari", at: now)
+    store.recordUse(key: "app:com.apple.Safari", at: now)
+    store.recordUse(key: "app:com.apple.Notes", at: now.addingTimeInterval(-30 * 86_400))
+
+    let safariScore = store.score(for: "app:com.apple.Safari", at: now)
+    let notesScore = store.score(for: "app:com.apple.Notes", at: now)
+    check(safariScore > notesScore && notesScore > 0, "frequent recent item must outrank stale item")
+
+    let reloaded = FrecencyStore(fileURL: file)
+    check(reloaded.allEntries()["app:com.apple.Safari"]?.count == 2, "frecency persistence mismatch")
+}
+
+runTest("ClipboardHistoryStore captures text/link/image/files, deduplicates, honors privacy markers, and preserves pins") {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("siling-cliphist-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let store = ClipboardHistoryStore(storageDir: tmp, maxItems: 20, retentionDays: 30)
+    let pb = NSPasteboard.withUniqueName()
+    defer { pb.releaseGlobally() }
+
+    // 1. Plain text capture
+    pb.clearContents()
+    pb.setString("Hello Siling Launcher", forType: .string)
+    let t1 = store.capture(from: pb, sourceAppName: "Notes", sourceBundleId: "com.apple.Notes")
+    check(t1?.kind == .text && t1?.plainText == "Hello Siling Launcher", "expected text item")
+
+    // 2. Link capture
+    pb.clearContents()
+    pb.setString("https://arxiv.org/abs/2501.00001", forType: .string)
+    let l1 = store.capture(from: pb, sourceAppName: "Safari", sourceBundleId: "com.apple.Safari")
+    check(l1?.kind == .link && l1?.urlString == "https://arxiv.org/abs/2501.00001", "expected link item")
+
+    // 3. Deduplication bumps existing item instead of duplicating
+    pb.clearContents()
+    pb.setString("Hello Siling Launcher", forType: .string)
+    let t1Dup = store.capture(from: pb, sourceAppName: "Notes", sourceBundleId: "com.apple.Notes")
+    check(t1Dup?.id == t1?.id && store.count == 2, "duplicate text should bump existing item, count=\(store.count)")
+
+    // 4. Privacy filter: ConcealedType must be skipped
+    pb.clearContents()
+    let secretItem = NSPasteboardItem()
+    secretItem.setString("super-secret-password", forType: .string)
+    secretItem.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+    pb.writeObjects([secretItem])
+    check(store.capture(from: pb, sourceAppName: "1Password", sourceBundleId: "com.apple.Safari") == nil, "concealed pasteboard item must be skipped")
+
+    // 5. Privacy filter: excluded bundle ID must be skipped
+    pb.clearContents()
+    pb.setString("keychain-token", forType: .string)
+    check(store.capture(from: pb, sourceAppName: "Passwords", sourceBundleId: "com.apple.Passwords") == nil, "excluded password app must be skipped")
+
+    // 6. Image capture & disk persistence
+    let bmp = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: 8, pixelsHigh: 6,
+        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+    )!
+    let pngData = bmp.representation(using: .png, properties: [:])!
+    pb.clearContents()
+    pb.setData(pngData, forType: .png)
+    let imgItem = store.capture(from: pb, sourceAppName: "Screenshot", sourceBundleId: "com.apple.screencaptureui")
+    check(imgItem?.kind == .image && imgItem?.imageWidth == 8 && imgItem?.imageHeight == 6, "expected 8x6 image item")
+    check(imgItem.flatMap { store.imageURL(for: $0) } != nil, "image file should exist on disk")
+
+    // 7. Pinning preserves item across clear(includePinned: false) and reload
+    if let id = l1?.id {
+        let pinned = store.togglePin(id: id)
+        check(pinned?.isPinned == true, "togglePin should pin item")
+    }
+    let cleared = store.clear(includePinned: false)
+    check(cleared == 2 && store.count == 1, "clear should remove 2 unpinned items and keep 1 pinned, got count=\(store.count)")
+
+    let reloaded = ClipboardHistoryStore(storageDir: tmp, maxItems: 20, retentionDays: 30)
+    check(reloaded.count == 1 && reloaded.allItems().first?.isPinned == true, "pinned item should survive disk reload")
+
+    // 8. ClipboardTransientGuard suppresses cleanly
+    ClipboardTransientGuard.shared.beginSuppression()
+    check(ClipboardTransientGuard.shared.isSuppressed, "guard should be suppressed while active")
+    ClipboardTransientGuard.shared.endSuppression(graceSeconds: 0)
+}
+
+runTest("AppSearchIndex scans bundles and matches localized, English, Pinyin, and frecency") {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("siling-apps-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    func makeFakeApp(name: String, bundleId: String, displayName: String? = nil, backgroundOnly: Bool = false) throws {
+        let contents = tmp.appendingPathComponent("\(name).app/Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        var plist: [String: Any] = [
+            "CFBundleIdentifier": bundleId,
+            "CFBundleName": name,
+        ]
+        if let dn = displayName { plist["CFBundleDisplayName"] = dn }
+        if backgroundOnly { plist["LSBackgroundOnly"] = true }
+        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try data.write(to: contents.appendingPathComponent("Info.plist"))
+    }
+
+    try makeFakeApp(name: "WeChat", bundleId: "com.tencent.xinWeChat")
+    try makeFakeApp(name: "微信助手", bundleId: "com.example.wxhelper")
+    try makeFakeApp(name: "Visual Studio Code", bundleId: "com.microsoft.VSCode")
+    try makeFakeApp(name: "HiddenHelper", bundleId: "com.example.helper", backgroundOnly: true)
+
+    let index = AppSearchIndex(directories: [tmp], explicitApps: [])
+    let scanned = index.scanNow()
+    check(scanned.count == 3, "background-only helper should be skipped, expected 3 apps, got \(scanned.count)")
+
+    let vscHits = index.search(query: "vsc")
+    check(vscHits.first?.bundleId == "com.microsoft.VSCode", "vsc should rank Visual Studio Code first")
+
+    let wxHits = index.search(query: "wxzs")
+    check(wxHits.first?.bundleId == "com.example.wxhelper", "pinyin initials wxzs should match 微信助手")
+
+    let frec = FrecencyStore(fileURL: nil)
+    frec.recordUse(key: "app:com.tencent.xinWeChat")
+    frec.recordUse(key: "app:com.tencent.xinWeChat")
+    let emptyHits = index.search(query: "", frecency: frec)
+    check(emptyHits.first?.bundleId == "com.tencent.xinWeChat", "frecency should bubble most-used app first on empty query")
+}
+
+runTest("FileSearchRanker filters noisy paths and ranks by fuzzy match, Pinyin, and recency") {
+    let now = Date()
+    let home = "/Users/tester"
+    let candidates: [FileSearchResult] = [
+        FileSearchResult(path: "\(home)/Library/Caches/report.pdf", modifiedAt: now),
+        FileSearchResult(path: "\(home)/Projects/app/node_modules/report.js", modifiedAt: now),
+        FileSearchResult(path: "\(home)/Projects/repo/.git/config", modifiedAt: now),
+        FileSearchResult(path: "\(home)/Documents/2026年度报告.pdf", modifiedAt: now.addingTimeInterval(-3600)),
+        FileSearchResult(path: "\(home)/Documents/archive/old_report.pdf", modifiedAt: now.addingTimeInterval(-60 * 86_400)),
+        FileSearchResult(path: "\(home)/Desktop/report.pdf", modifiedAt: now.addingTimeInterval(-60)),
+    ]
+
+    let ranked = FileSearchRanker.rank(candidates: candidates, query: "report", homeDir: home, now: now)
+    check(ranked.count == 2, "noisy cache/node_modules/.git paths must be excluded, got \(ranked.count)")
+    check(ranked.first?.path == "\(home)/Desktop/report.pdf", "exact recent report.pdf should rank first")
+
+    let pinyinRanked = FileSearchRanker.rank(candidates: candidates, query: "ndbg", homeDir: home, now: now)
+    check(pinyinRanked.first?.name == "2026年度报告.pdf", "pinyin initials ndbg should match 2026年度报告.pdf")
+}
+
+runTest("ClipperConfig persists Quick Launcher and Clipboard History settings with legacy fallback") {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("siling-launchercfg-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+    var cfg = ClipperConfig(workspaceCheckout: tmp.path, libraryRoot: tmp.path, port: 3081)
+    cfg.launcherEnabled = false
+    cfg.launcherAnchorMode = "dock"
+    cfg.clipboardHistoryEnabled = true
+    cfg.clipboardHistoryMaxItems = 500
+    cfg.clipboardHistoryRetentionDays = 14
+    cfg.clipboardAutoPaste = false
+
+    let url = tmp.appendingPathComponent("siling.json")
+    try cfg.save(to: url)
+    let loaded = ClipperConfig.loadSavedConfig(from: url)
+    check(loaded == cfg, "launcher config round-trip failed")
+
+    // Legacy JSON without new keys should decode cleanly with defaults
+    let legacy = #"{"workspaceCheckout":"/tmp","libraryRoot":"/tmp","port":3081}"#
+    let legacyURL = tmp.appendingPathComponent("legacy.json")
+    try legacy.write(to: legacyURL, atomically: true, encoding: .utf8)
+    let decodedLegacy = ClipperConfig.loadSavedConfig(from: legacyURL)
+    check(decodedLegacy?.launcherEnabled == true && decodedLegacy?.clipboardHistoryMaxItems == 200 && decodedLegacy?.launcherAnchorMode == "auto", "legacy defaults mismatch")
+    check(decodedLegacy?.screenshotHotkeysEnabled == true && decodedLegacy?.screenshotAutoDetectElements == true, "legacy screenshot defaults mismatch")
+}
+
+runTest("ScreenCoordinateConverter handles AppKit/CG/Retina pixel crop and Vision rects accurately") {
+    let primaryH: CGFloat = 1000
+    let cgPt = ScreenCoordinateConverter.appKitToCGPoint(CGPoint(x: 200, y: 750), primaryScreenHeight: primaryH)
+    check(cgPt == CGPoint(x: 200, y: 250), "expected CG (200,250), got \(cgPt)")
+
+    let appRect = ScreenCoordinateConverter.cgToAppKitRect(CGRect(x: 100, y: 150, width: 300, height: 200), primaryScreenHeight: primaryH)
+    check(appRect == CGRect(x: 100, y: 650, width: 300, height: 200), "unexpected AppKit rect \(appRect)")
+
+    let roundTrip = ScreenCoordinateConverter.appKitToCGRect(appRect, primaryScreenHeight: primaryH)
+    check(roundTrip == CGRect(x: 100, y: 150, width: 300, height: 200), "round-trip CG rect mismatch")
+
+    // Retina 2x display on secondary monitor offset at x = 1440
+    let displayFrame = CGRect(x: 1440, y: 0, width: 1000, height: 800)
+    let selection = CGRect(x: 1540, y: 500, width: 200, height: 100)
+    let crop = ScreenCoordinateConverter.pixelCropRect(
+        selectionAppKitRect: selection,
+        displayAppKitFrame: displayFrame,
+        imagePixelWidth: 2000,
+        imagePixelHeight: 1600
+    )
+    // localX = 100 -> pxX = 200; localTopY = 800 - 600 = 200 -> pxY = 400; width = 400; height = 200
+    check(crop == CGRect(x: 200, y: 400, width: 400, height: 200), "unexpected Retina pixel crop \(String(describing: crop))")
+
+    let visionAppKit = ScreenCoordinateConverter.visionNormalizedRectToAppKit(
+        CGRect(x: 0.1, y: 0.25, width: 0.5, height: 0.5),
+        displayAppKitFrame: displayFrame
+    )
+    check(visionAppKit == CGRect(x: 1540, y: 200, width: 500, height: 400), "unexpected Vision AppKit rect \(visionAppKit)")
+}
+
+runTest("SnapBoxResolver builds deduplicated innermost-to-window hierarchy and cycles depth safely") {
+    let display = CGRect(x: 0, y: 0, width: 1440, height: 900)
+    let pt = CGPoint(x: 300, y: 400)
+    let win = SnapBoxCandidate(rect: CGRect(x: 100, y: 100, width: 800, height: 600), source: .window, ownerName: "Preview", ownerPID: 42)
+    let axSmall = SnapBoxCandidate(rect: CGRect(x: 250, y: 350, width: 160, height: 120), source: .axElement, label: "图表")
+    let axDup = SnapBoxCandidate(rect: CGRect(x: 251, y: 349, width: 161, height: 121), source: .axElement, label: "重复")
+    let visionCard = SnapBoxCandidate(rect: CGRect(x: 200, y: 300, width: 320, height: 240), source: .visionRect, label: "方框")
+    let unrelated = SnapBoxCandidate(rect: CGRect(x: 900, y: 700, width: 120, height: 120), source: .axElement, label: "远处")
+
+    let hierarchy = SnapBoxResolver.buildHierarchy(
+        at: pt,
+        displayFrame: display,
+        windowCandidate: win,
+        axCandidates: [axSmall, axDup, unrelated],
+        visionCandidates: [visionCard]
+    )
+    check(hierarchy.count == 4, "expected [axSmall, visionCard, window, display], got \(hierarchy.count)")
+    check(hierarchy[0].source == .axElement && hierarchy[1].source == .visionRect && hierarchy[2].source == .window, "unexpected hierarchy order")
+    check(SnapBoxResolver.cycledDepthIndex(current: 0, delta: -1, count: 4) == 3, "negative wrap failed")
+    check(SnapBoxResolver.cycledDepthIndex(current: 3, delta: 1, count: 4) == 0, "positive wrap failed")
+}
+
+runTest("PinnedImageGeometry clamps scale/opacity and preserves anchor during zoom") {
+    check(PinnedImageGeometry.clampScale(0.05) == PinnedImageGeometry.minScale, "min scale clamp failed")
+    check(PinnedImageGeometry.clampScale(9.0) == PinnedImageGeometry.maxScale, "max scale clamp failed")
+    check(PinnedImageGeometry.clampOpacity(0.1) == PinnedImageGeometry.minOpacity, "min opacity clamp failed")
+
+    let base = CGSize(width: 200, height: 100)
+    let current = CGRect(x: 400, y: 300, width: 200, height: 100)
+    let zoomed = PinnedImageGeometry.scaledFrame(
+        currentFrame: current,
+        baseSize: base,
+        nextScale: 2.0,
+        anchorPoint: CGPoint(x: 500, y: 350) // exact center
+    )
+    check(zoomed == CGRect(x: 300, y: 250, width: 400, height: 200), "centered 2x zoom frame mismatch: \(zoomed)")
+
+    let vis = CGRect(x: 0, y: 0, width: 1000, height: 800)
+    let placed = PinnedImageGeometry.initialFrameForImageSize(CGSize(width: 2000, height: 1000), near: CGPoint(x: 500, y: 400), in: vis)
+    check(placed.scale < 1.0 && placed.frame.width <= 781 && placed.frame.height <= 625, "oversized image should fit visible frame")
+}
+
+runTest("ScreenshotStaging encodes PNG, samples pixel HEX, and prunes old staged files") {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("siling-shots-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    // Create a solid 4x4 Siling crimson (#E02424) CGImage
+    let cs = CGColorSpaceCreateDeviceRGB()
+    let ctx = CGContext(
+        data: nil,
+        width: 4,
+        height: 4,
+        bitsPerComponent: 8,
+        bytesPerRow: 16,
+        space: cs,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    )!
+    ctx.setFillColor(red: 224.0 / 255.0, green: 36.0 / 255.0, blue: 36.0 / 255.0, alpha: 1.0)
+    ctx.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+    let img = ctx.makeImage()!
+
+    let hex = ScreenshotStaging.sampleHexColor(in: img, pixelX: 2, pixelY: 2)
+    check(hex == "#E02424", "expected #E02424, got \(String(describing: hex))")
+
+    let png = ScreenshotStaging.encodePNG(img)
+    check(png != nil && png!.count > 24, "PNG encoding failed")
+
+    for i in 0..<5 {
+        _ = try ScreenshotStaging.saveStagedPNG(png!, libraryRoot: tmp.path, prefix: "test-\(i)", maxFiles: 3)
+        Thread.sleep(forTimeInterval: 0.01)
+    }
+    let dir = ScreenshotStaging.screenshotsDirectory(libraryRoot: tmp.path)
+    let remaining = (try? FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasSuffix(".png") }) ?? []
+    check(remaining.count == 3, "expected 3 pruned screenshots, got \(remaining.count)")
+}
+
+runTest("ClipBucketPicker prioritizes active buckets, preserves stable pill order, and promotes current or new buckets") {
+    let baskets = [
+        ClipBasketSummary(id: "b-arch-1", title: "旧归档A", status: "archived", count: 4),
+        ClipBasketSummary(id: "b-act-1", title: "VLA论文调研", status: "active", count: 3),
+        ClipBasketSummary(id: "b-act-2", title: "工程重构与性能优化清单", status: "active", count: 2),
+        ClipBasketSummary(id: "b-act-3", title: "会议速记", status: "active", count: 1),
+        ClipBasketSummary(id: "b-arch-2", title: "旧归档B", status: "archived", count: 5),
+        ClipBasketSummary(id: "b-arch-3", title: "旧归档C", status: "archived", count: 2),
+    ]
+
+    let p1 = ClipBucketPicker.partition(baskets: baskets, currentBasketId: "b-act-1", maxInlineCount: 4)
+    check(p1.inline.map(\.id) == ["b-act-1", "b-act-2", "b-act-3", "b-arch-1"], "active baskets should precede archived: \(p1.inline.map(\.id))")
+    check(p1.overflow.map(\.id) == ["b-arch-2", "b-arch-3"], "overflow mismatch: \(p1.overflow.map(\.id))")
+
+    // Switching to another already-inline bucket keeps pill positions completely stable
+    let p2 = ClipBucketPicker.partition(
+        baskets: baskets,
+        currentBasketId: "b-act-3",
+        pinnedOrder: p1.orderedIds,
+        maxInlineCount: 4
+    )
+    check(p2.inline.map(\.id) == p1.inline.map(\.id), "switching inline bucket must not reorder pills")
+
+    // Switching to an overflow bucket promotes it into inline slot without losing others
+    let p3 = ClipBucketPicker.partition(
+        baskets: baskets,
+        currentBasketId: "b-arch-3",
+        pinnedOrder: p1.orderedIds,
+        maxInlineCount: 4
+    )
+    check(p3.inline.contains(where: { $0.id == "b-arch-3" }), "selected overflow bucket must become visible inline")
+    check(p3.inline.count == 4 && p3.overflow.count == 2, "partition sizes mismatch")
+
+    // Creating a brand-new bucket promotes it to the front of inline pills
+    let withNew = [ClipBasketSummary(id: "b-new", title: "新建主题", status: "active", count: 1)] + baskets
+    let p4 = ClipBucketPicker.partition(
+        baskets: withNew,
+        currentBasketId: "b-new",
+        pinnedOrder: p1.orderedIds,
+        maxInlineCount: 4
+    )
+    check(p4.inline.first?.id == "b-new", "newly created bucket should appear first")
+    check(ClipBucketPicker.pillTitle(for: baskets[2], maxChars: 6) == "工程重构与…", "pill truncation failed")
+    check(ClipBucketPicker.resolveBasketTitle(basketId: "b-act-1", explicitTitle: nil, baskets: baskets) == "VLA论文调研", "resolveBasketTitle fallback failed")
+}
+
+runTest("DshClient interactive clip bucket switching remembers last-used bucket across addClip and moveClipItems") {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("siling-bucket-e2e-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let thisFile = URL(fileURLWithPath: #filePath)
+    let repoRoot = thisFile.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let clipModuleURL = repoRoot.appendingPathComponent("apps/workspace/workspace/capture/clip.mjs")
+
+    let serverScript = """
+    import { createServer } from 'node:http'
+    import { registerClip } from '\(clipModuleURL.path)'
+    let clipHandler
+    registerClip(
+      {
+        connection: { fetch: { register: (r) => { if (r.path === '/api/siling.clip') clipHandler = r.fetch } } },
+        systemPrompt: { context() {} },
+        tools: { register() {} },
+      },
+      { root: '\(tempDir.path)' },
+      () => true,
+      (s) => s,
+      { storageDir: '\(tempDir.path)/clips' },
+    )
+    const token = 'BUCKET_TOKEN_99'
+    const cookieVal = 'dsh_owner=BUCKET_COOKIE_99'
+    const server = createServer(async (req, res) => {
+      const url = new URL(req.url, 'http://127.0.0.1')
+      if (req.method === 'GET' && url.pathname === '/' && url.searchParams.get('token') === token) {
+        res.writeHead(303, { Location: './', 'Set-Cookie': cookieVal + '; Path=/; HttpOnly; SameSite=Strict' })
+        res.end()
+        return
+      }
+      if (req.headers.cookie !== cookieVal) {
+        res.writeHead(401)
+        res.end('unauthorized')
+        return
+      }
+      if (req.method === 'POST' && url.pathname === '/api/siling.clip') {
+        const chunks = []
+        for await (const c of req) chunks.push(c)
+        const body = Buffer.concat(chunks).toString('utf8')
+        const out = await clipHandler(new Request('http://127.0.0.1/api/siling.clip', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body,
+        }))
+        res.writeHead(out.status, { 'Content-Type': 'application/json' })
+        res.end(await out.text())
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    server.listen(0, '127.0.0.1', () => {
+      console.log('PORT:' + server.address().port)
+    })
+    """
+
+    let scriptFile = tempDir.appendingPathComponent("server.mjs")
+    try serverScript.write(to: scriptFile, atomically: true, encoding: .utf8)
+
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+    proc.arguments = ["node", scriptFile.path]
+    let outPipe = Pipe()
+    proc.standardOutput = outPipe
+    proc.standardError = FileHandle.standardError
+    try proc.run()
+    defer {
+        proc.terminate()
+        proc.waitUntilExit()
+    }
+
+    var port = 0
+    var buf = ""
+    let deadline = Date().addingTimeInterval(5)
+    while Date() < deadline && port == 0 {
+        let data = outPipe.fileHandleForReading.availableData
+        if let chunk = String(data: data, encoding: .utf8) {
+            buf += chunk
+            if let range = buf.range(of: "PORT:") {
+                let tail = buf[range.upperBound...].split(separator: "\n").first ?? ""
+                if let parsed = Int(tail.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                    port = parsed
+                }
+            }
+        }
+    }
+    check(port > 0, "failed to start bucket E2E server")
+
+    let cfg = ClipperConfig(workspaceCheckout: tempDir.path, libraryRoot: tempDir.path, port: port, autoStartWorkspace: false)
+    try FileManager.default.createDirectory(at: cfg.runtimeDirectory, withIntermediateDirectories: true)
+    try "dsh web: http://127.0.0.1:\(port)/?token=BUCKET_TOKEN_99\n".write(to: cfg.webLogURL, atomically: true, encoding: .utf8)
+
+    let client = DshClient(config: cfg)
+    let sema = DispatchSemaphore(value: 0)
+    var asyncError: Error?
+    var firstAdd: ClipAddResponse?
+    var movedNew: ClipMoveItemResponse?
+    var secondAdd: ClipAddResponse?
+    var movedBack: ClipMoveItemResponse?
+    var thirdAdd: ClipAddResponse?
+
+    Task {
+        do {
+            let add1 = try await client.addClip(CapturedClipPayload(text: "第一段剪藏", appName: "Safari"))
+            firstAdd = add1
+            let itemId1 = add1.item?.id ?? ""
+            let move1 = try await client.moveClipItems(
+                fromBasketId: add1.basketId,
+                toBasketId: nil,
+                itemIds: [itemId1],
+                createNew: true,
+                newTitle: "新研究桶",
+                activateTarget: true
+            )
+            movedNew = move1
+            // No interaction on second clip -> should stay in "新研究桶"
+            let add2 = try await client.addClip(CapturedClipPayload(text: "第二段默认进上次桶", appName: "Chrome"))
+            secondAdd = add2
+            // Move second clip back to initial bucket -> becomes new last-used bucket
+            let move2 = try await client.moveClipItems(
+                fromBasketId: add2.basketId,
+                toBasketId: add1.basketId,
+                itemIds: [add2.item?.id ?? ""],
+                createNew: false,
+                activateTarget: true
+            )
+            movedBack = move2
+            // Third clip without interaction -> lands in initial bucket
+            thirdAdd = try await client.addClip(CapturedClipPayload(text: "第三段跟随切回的桶", appName: "Terminal"))
+        } catch {
+            asyncError = error
+        }
+        sema.signal()
+    }
+
+    check(sema.wait(timeout: .now() + 8) == .success, "bucket E2E timed out")
+    check(asyncError == nil, "bucket E2E error: \(String(describing: asyncError))")
+    check(firstAdd?.item?.id.isEmpty == false, "addClip should decode item.id")
+    check((firstAdd?.baskets?.count ?? 0) == 1, "addClip should decode baskets list")
+    check(movedNew?.movedTo.title == "新研究桶" && movedNew?.movedTo.createdNew == true, "createNew bucket failed")
+    check(movedNew?.activeBasketId == movedNew?.movedTo.id, "activateTarget should update activeBasketId")
+    check(secondAdd?.basketId == movedNew?.movedTo.id && secondAdd?.count == 2, "untouched clip must land in last-used bucket")
+    check(movedBack?.movedTo.id == firstAdd?.basketId && movedBack?.activeBasketId == firstAdd?.basketId, "move back failed")
+    check(thirdAdd?.basketId == firstAdd?.basketId && thirdAdd?.count == 2, "third clip should follow switched last-used bucket")
+}
+
+runTest("ScreenshotAnnotationStore manages commit, undo/redo, grouped eraser strokes, and hit testing") {
+    let store = ScreenshotAnnotationStore()
+    check(store.isEmpty && !store.canUndo && !store.canRedo, "fresh store must be empty")
+
+    // Meaningless tiny rectangle and whitespace-only text must be ignored
+    store.commit(AnnotationItem(geometry: .rectangle(rect: CGRect(x: 10, y: 10, width: 1, height: 1), filled: false)))
+    store.commit(AnnotationItem(geometry: .text(origin: CGPoint(x: 20, y: 40), text: "   \n ", fontSize: 18)))
+    check(store.items.isEmpty && !store.canUndo, "meaningless drafts must not commit")
+
+    let rectItem = AnnotationItem(
+        geometry: .rectangle(rect: CGRect(x: 100, y: 100, width: 80, height: 60), filled: false),
+        color: .crimson,
+        lineWidth: 4.0
+    )
+    let filledEllipse = AnnotationItem(
+        geometry: .ellipse(rect: CGRect(x: 220, y: 100, width: 60, height: 60), filled: true),
+        color: .sky,
+        lineWidth: 3.0
+    )
+    let arrowItem = AnnotationItem(
+        geometry: .arrow(start: CGPoint(x: 20, y: 20), end: CGPoint(x: 120, y: 20)),
+        color: .orange,
+        lineWidth: 4.0
+    )
+    let textItem = AnnotationItem(
+        geometry: .text(origin: CGPoint(x: 300, y: 200), text: "关键结论", fontSize: 20),
+        color: .white,
+        lineWidth: 3.0
+    )
+
+    store.commit(rectItem)
+    store.commit(filledEllipse)
+    store.commit(arrowItem)
+    store.commit(textItem)
+    check(store.items.count == 4 && store.canUndo && !store.canRedo, "expected 4 committed annotations")
+
+    // Hollow rectangle hits its border, misses its interior center
+    check(ScreenshotAnnotationStore.hitTest(rectItem, at: CGPoint(x: 100, y: 130)), "hollow rect border must hit")
+    check(!ScreenshotAnnotationStore.hitTest(rectItem, at: CGPoint(x: 140, y: 130)), "hollow rect center must miss")
+    // Filled ellipse hits its center
+    check(ScreenshotAnnotationStore.hitTest(filledEllipse, at: CGPoint(x: 250, y: 130)), "filled ellipse center must hit")
+    // Arrow hits midpoint, misses far point
+    check(ScreenshotAnnotationStore.hitTest(arrowItem, at: CGPoint(x: 70, y: 22)), "arrow shaft must hit")
+    check(!ScreenshotAnnotationStore.hitTest(arrowItem, at: CGPoint(x: 70, y: 80)), "far point must miss arrow")
+    // Text bounding box aligns maxY == origin.y and hits inside box
+    let tBox = ScreenshotAnnotationStore.textBoundingRect(text: "关键结论", fontSize: 20, origin: CGPoint(x: 300, y: 200))
+    check(abs(tBox.maxY - 200) < 0.5, "text bounding rect top must align with origin.y")
+    check(ScreenshotAnnotationStore.hitTest(textItem, at: CGPoint(x: tBox.midX, y: tBox.midY)), "text center must hit")
+
+    // Undo / Redo round-trip
+    check(store.undo() && store.items.count == 3 && store.canRedo, "undo should remove latest item")
+    check(store.redo() && store.items.count == 4 && !store.canRedo, "redo should restore item")
+
+    // Grouped eraser stroke removes two annotations in ONE undo entry
+    store.beginEraserStroke()
+    check(store.eraseDuringStroke(at: CGPoint(x: 100, y: 130), radius: 10), "eraser should remove hollow rect")
+    check(store.eraseDuringStroke(at: CGPoint(x: 70, y: 20), radius: 10), "eraser should remove arrow")
+    store.endEraserStroke()
+    check(store.items.count == 2, "grouped eraser stroke should leave 2 items")
+    check(store.undo() && store.items.count == 4, "single undo must restore all items removed in one eraser drag")
+
+    // Clear all is also undoable
+    store.clearAll()
+    check(store.items.isEmpty && store.canUndo, "clearAll should empty items and remain undoable")
+    check(store.undo() && store.items.count == 4, "undo after clearAll must restore all items")
+}
+
+runTest("ScreenshotAnnotationRenderer constrains Shift shapes/angles and composites annotations at Retina scale") {
+    // 1. Shift square constraint across positive & negative drag quadrants
+    let sqPos = ScreenshotAnnotationRenderer.constrainedRect(
+        from: CGPoint(x: 50, y: 50),
+        to: CGPoint(x: 110, y: 80),
+        keepSquare: true
+    )
+    check(sqPos == CGRect(x: 50, y: 50, width: 60, height: 60), "positive Shift square mismatch: \(sqPos)")
+    let sqNeg = ScreenshotAnnotationRenderer.constrainedRect(
+        from: CGPoint(x: 100, y: 100),
+        to: CGPoint(x: 70, y: 40),
+        keepSquare: true
+    )
+    check(sqNeg == CGRect(x: 40, y: 40, width: 60, height: 60), "negative Shift square mismatch: \(sqNeg)")
+
+    // 2. Shift 45-degree angle snapping
+    let snapped = ScreenshotAnnotationRenderer.constrainedEndpoint(
+        from: CGPoint(x: 0, y: 0),
+        to: CGPoint(x: 100, y: 12),
+        snapAngle: true
+    )
+    check(abs(snapped.y) < 0.01 && snapped.x > 99, "near-horizontal Shift line must snap to 0 deg: \(snapped)")
+
+    // 3. Tapered arrow polygon & smooth polyline paths
+    let arrowPath = ScreenshotAnnotationRenderer.taperedArrowPath(
+        from: CGPoint(x: 10, y: 10),
+        to: CGPoint(x: 110, y: 10),
+        lineWidth: 4.0
+    )
+    check(!arrowPath.isEmpty && arrowPath.boundingBox.width >= 99, "tapered arrow path should span from tail to tip")
+    let polyPath = ScreenshotAnnotationRenderer.smoothPolylinePath(points: [
+        CGPoint(x: 0, y: 0), CGPoint(x: 20, y: 15), CGPoint(x: 40, y: 5),
+    ])
+    check(!polyPath.isEmpty && polyPath.boundingBox.width >= 39, "smooth polyline path should span control points")
+
+    // 4. Build a 200x200 2x-Retina test image (logical 100x100 at display offset (50, 80))
+    // Left half solid dark blue, right half solid white -> allows testing both mosaic mixing & drawing pixels
+    let w = 200
+    let h = 200
+    let cs = CGColorSpaceCreateDeviceRGB()
+    let baseCtx = CGContext(
+        data: nil,
+        width: w,
+        height: h,
+        bitsPerComponent: 8,
+        bytesPerRow: w * 4,
+        space: cs,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    )!
+    baseCtx.setFillColor(NSColor(srgbRed: 0.1, green: 0.2, blue: 0.8, alpha: 1).cgColor)
+    baseCtx.fill(CGRect(x: 0, y: 0, width: 100, height: 200))
+    baseCtx.setFillColor(NSColor.white.cgColor)
+    baseCtx.fill(CGRect(x: 100, y: 0, width: 100, height: 200))
+    let baseImg = baseCtx.makeImage()!
+
+    let selLocal = CGRect(x: 50, y: 80, width: 100, height: 100)
+
+    // Empty annotations must short-circuit and return exact same CGImage instance (0ms path)
+    let passthrough = ScreenshotAnnotationRenderer.composite(
+        croppedImage: baseImg,
+        selectionLocalRect: selLocal,
+        annotations: []
+    )
+    check(passthrough === baseImg, "empty annotations must return original CGImage with zero overhead")
+
+    // Composite a crimson filled rectangle, an arrow, a pixelate mosaic across the color seam, a blur, and text
+    let items: [AnnotationItem] = [
+        AnnotationItem(
+            geometry: .mosaic(rect: CGRect(x: 85, y: 90, width: 30, height: 30), style: .pixelate, intensity: 12),
+            color: .white,
+            lineWidth: 4
+        ),
+        AnnotationItem(
+            geometry: .mosaic(rect: CGRect(x: 85, y: 130, width: 30, height: 25), style: .blur, intensity: 10),
+            color: .white,
+            lineWidth: 4
+        ),
+        AnnotationItem(
+            geometry: .rectangle(rect: CGRect(x: 110, y: 95, width: 30, height: 30), filled: true),
+            color: .crimson,
+            lineWidth: 4
+        ),
+        AnnotationItem(
+            geometry: .arrow(start: CGPoint(x: 60, y: 160), end: CGPoint(x: 135, y: 160)),
+            color: .green,
+            lineWidth: 4
+        ),
+        AnnotationItem(
+            geometry: .text(origin: CGPoint(x: 58, y: 145), text: "OK", fontSize: 18),
+            color: .yellow,
+            lineWidth: 3
+        ),
+    ]
+
+    let composited = ScreenshotAnnotationRenderer.composite(
+        croppedImage: baseImg,
+        selectionLocalRect: selLocal,
+        annotations: items
+    )
+    check(composited.width == w && composited.height == h, "composited image must preserve Retina pixel dimensions")
+
+    // Helper to sample pixel RGB at top-left pixel coords (px, py)
+    func sampleHex(_ img: CGImage, x: Int, y: Int) -> String {
+        ScreenshotStaging.sampleHexColor(in: img, pixelX: x, pixelY: y) ?? ""
+    }
+
+    // Center of crimson rectangle is at logical (125, 110) -> local-from-sel (75, 30) -> Retina top-left (150, 140)
+    // Original image there was pure white (#FFFFFF); filled crimson changes it distinctly!
+    let beforeRect = sampleHex(baseImg, x: 150, y: 140)
+    let afterRect = sampleHex(composited, x: 150, y: 140)
+    check(beforeRect == "#FFFFFF" && afterRect != "#FFFFFF", "filled crimson rectangle must alter Retina pixels (got \(afterRect))")
+
+    // Green arrow shaft passes through logical (110, 160) -> local (60, 80) -> Retina top-left (120, 40)
+    let beforeArrow = sampleHex(baseImg, x: 120, y: 40)
+    let afterArrow = sampleHex(composited, x: 120, y: 40)
+    check(beforeArrow == "#FFFFFF" && afterArrow != "#FFFFFF", "green arrow must paint over Retina pixels (got \(afterArrow))")
+
+    // Untouched bottom-right corner at logical (145, 85) -> local (95, 5) -> Retina top-left (190, 190) stays #FFFFFF
+    check(sampleHex(composited, x: 190, y: 190) == "#FFFFFF", "untouched background pixels must remain intact")
+}
+
+runTest("VisualEdgeBoxDetector detects dark-mode & light cards and SnapBoxResolver ranks pixelEdge + skips micro noise") {
+    let w = 640
+    let h = 400
+    let cs = CGColorSpaceCreateDeviceRGB()
+    let ctx = CGContext(
+        data: nil,
+        width: w,
+        height: h,
+        bitsPerComponent: 8,
+        bytesPerRow: w * 4,
+        space: cs,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    )!
+
+    // Dark-mode desktop background (#181B22)
+    ctx.setFillColor(NSColor(srgbRed: 24.0 / 255.0, green: 27.0 / 255.0, blue: 34.0 / 255.0, alpha: 1.0).cgColor)
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+
+    // Card 1: subtle dark card on left (AppKit bottom-left: x=40..240, y=80..320) with subtle border
+    let card1 = CGRect(x: 40, y: 80, width: 200, height: 240)
+    ctx.setFillColor(NSColor(srgbRed: 38.0 / 255.0, green: 43.0 / 255.0, blue: 54.0 / 255.0, alpha: 1.0).cgColor)
+    ctx.fill(card1)
+    ctx.setStrokeColor(NSColor(srgbRed: 72.0 / 255.0, green: 80.0 / 255.0, blue: 98.0 / 255.0, alpha: 1.0).cgColor)
+    ctx.setLineWidth(2.0)
+    ctx.stroke(card1)
+
+    // Card 2: crisp light dialog card on right (AppKit bottom-left: x=320..560, y=120..300)
+    let card2 = CGRect(x: 320, y: 120, width: 240, height: 180)
+    ctx.setFillColor(NSColor(srgbRed: 0.96, green: 0.97, blue: 0.99, alpha: 1.0).cgColor)
+    ctx.fill(card2)
+
+    let img = ctx.makeImage()!
+    let display = CGRect(x: 0, y: 0, width: 1280, height: 800) // 2x logical display
+    let boxes = VisualEdgeBoxDetector.detectBoxes(in: img, displayFrame: display)
+    check(!boxes.isEmpty, "VisualEdgeBoxDetector should find cards in dark/light scene")
+
+    // Expected AppKit rects at 2x logical scaling: card1 -> (80, 160, 400, 480), card2 -> (640, 240, 480, 360)
+    let expectedCard1 = CGRect(x: 80, y: 160, width: 400, height: 480)
+    let expectedCard2 = CGRect(x: 640, y: 240, width: 480, height: 360)
+    check(
+        boxes.contains(where: { SnapBoxResolver.iou($0.rect, expectedCard1) >= 0.85 }),
+        "expected dark card box near \(expectedCard1), got \(boxes.map(\.rect))"
+    )
+    check(
+        boxes.contains(where: { SnapBoxResolver.iou($0.rect, expectedCard2) >= 0.85 }),
+        "expected light card box near \(expectedCard2), got \(boxes.map(\.rect))"
+    )
+
+    // SnapBoxResolver: defaultDepthIndex skips 14x14 micro-fragment when a meaningful card exists
+    let pt = CGPoint(x: 200, y: 300)
+    let tiny = SnapBoxCandidate(rect: CGRect(x: 193, y: 293, width: 14, height: 14), source: .axElement, label: "微图标")
+    let edgeCard = SnapBoxCandidate(rect: expectedCard1, source: .pixelEdge, label: "画面区块")
+    let visionDup = SnapBoxCandidate(rect: expectedCard1.insetBy(dx: -2, dy: -2), source: .visionRect, label: "轮廓")
+    let win = SnapBoxCandidate(rect: CGRect(x: 0, y: 0, width: 1280, height: 800), source: .window, ownerName: "App")
+    let hierarchy = SnapBoxResolver.buildHierarchy(
+        at: pt,
+        displayFrame: display,
+        windowCandidate: win,
+        axCandidates: [tiny],
+        visionCandidates: [visionDup],
+        edgeCandidates: [edgeCard]
+    )
+    check(hierarchy.count == 3, "near-identical vision contour should dedup into pixelEdge card, got \(hierarchy.count)")
+    check(hierarchy[1].source == .pixelEdge, "pixelEdge should win tie over visionRect")
+    check(SnapBoxResolver.defaultDepthIndex(in: hierarchy) == 1, "defaultDepthIndex should skip 14x14 fragment to pick card")
+}
+
+runTest("PinnedTextCardRenderer renders Retina clipboard text cards and rejects blank input") {
+    check(PinnedTextCardRenderer.render(text: "   \n\t ") == nil, "blank text must return nil")
+
+    let prose = PinnedTextCardRenderer.render(text: "核心结论：将截图写入剪贴板，贴图严格读取剪贴板最新一条。", backingScale: 2.0)
+    check(prose != nil, "expected valid Retina prose card")
+    if let prose {
+        check(prose.logicalSize.width >= 140 && prose.logicalSize.height >= 52, "prose logical size too small")
+        check(prose.cgImage.width == Int(round(prose.logicalSize.width * 2.0)), "Retina width scale mismatch")
+        check(prose.cgImage.height == Int(round(prose.logicalSize.height * 2.0)), "Retina height scale mismatch")
+    }
+
+    let code = PinnedTextCardRenderer.render(text: "cd apps/desktop-macos && ./build_app.sh", backingScale: 2.0)
+    check(code != nil && code!.cgImage.width > 200, "expected valid Retina code card")
+}
+
+runTest("PetCenterStageChoreographer and PetStateController run full detach -> dash -> leap -> countdown -> return lifecycle") {
+    let visible = CGRect(x: 0, y: 0, width: 1440, height: 900)
+    let petBase = PetSizePreset.medium.pointSize
+    let cardSize = CGSize(width: 416, height: 290)
+    let layout = PetCenterStageLayout.compute(visibleFrame: visible, petBaseSize: petBase, cardSize: cardSize)
+
+    check(abs(layout.cardFrame.midX - visible.midX) <= 1.0, "center break card must be horizontally centered")
+    check(abs(layout.petTargetAnchor.x - layout.cardFrame.midX) <= 1.0, "pet anchor must align horizontally with card center")
+    check(abs(layout.petTargetAnchor.y - (layout.cardFrame.maxY - 8.0)) <= 1.0, "pet feet should perch atop card upper rim")
+    check(layout.heroScale > 1.2, "hero scale should emphasize pet at center stage")
+
+    // Action resolution across auto style, explicit extra action, edge-dock rejection, standard state, and nil fallback
+    let extraActions: [PetExtraAction] = [
+        PetExtraAction(id: "play-guitar", label: "弹吉他", row: 1, frameDurations: [0.14, 0.14]),
+        PetExtraAction(id: "edge-cling-right", label: "吸附右边缘", row: 2, frameDurations: [0.3, 0.3], dockEdge: .right),
+        PetExtraAction(id: "rest-reminder", label: "提醒休息（温柔）", row: 6, frameDurations: [0.3, 0.3]),
+        PetExtraAction(id: "rest-reminder-tsundere", label: "提醒休息（傲娇）", row: 7, frameDurations: [0.3, 0.3]),
+    ]
+    let manifest = PetManifest(
+        id: "yuezheng-ling",
+        displayName: "乐正绫",
+        spriteVersionNumber: 2,
+        spritesheetPath: "spritesheet.webp",
+        extraSpritesheetPath: "extra-actions.webp",
+        extraActions: extraActions
+    )
+    let dummyDir = URL(fileURLWithPath: "/tmp/pet-test")
+    let pkg = PetPackage(
+        manifest: manifest,
+        directoryURL: dummyDir,
+        spritesheetURL: dummyDir.appendingPathComponent("spritesheet.webp"),
+        extraSpritesheetURL: dummyDir.appendingPathComponent("extra-actions.webp"),
+        source: .bundled
+    )
+
+    let autoSeq0 = PetRestReminderScheduler.resolveAggressiveAction(configuredAction: "auto", style: .random, sequence: 0, pet: pkg)
+    check(autoSeq0.choice.actionId == "rest-reminder-tsundere" && autoSeq0.tone == .restTsundere, "random seq 0 should resolve tsundere rest action")
+    let autoSeq1 = PetRestReminderScheduler.resolveAggressiveAction(configuredAction: "auto", style: .random, sequence: 1, pet: pkg)
+    check(autoSeq1.choice.actionId == "rest-reminder" && autoSeq1.tone == .rest, "random seq 1 should resolve gentle rest action")
+    let explicitGuitar = PetRestReminderScheduler.resolveAggressiveAction(configuredAction: "play-guitar", style: .gentle, sequence: 0, pet: pkg)
+    check(explicitGuitar.choice.actionId == "play-guitar", "explicit extra action should be honored")
+    let dockedRejected = PetRestReminderScheduler.resolveAggressiveAction(configuredAction: "edge-cling-right", style: .tsundere, sequence: 0, pet: pkg)
+    check(dockedRejected.choice.actionId == "rest-reminder-tsundere", "docked action must not be picked for center stage")
+    let stdJump = PetRestReminderScheduler.resolveAggressiveAction(configuredAction: "jumping", style: .gentle, sequence: 0, pet: pkg)
+    check(stdJump.choice == .standard(.jumping), "standard state action should be honored")
+    let nilFallback = PetRestReminderScheduler.resolveAggressiveAction(configuredAction: "unknown-id", style: .gentle, sequence: 0, pet: nil)
+    check(nilFallback.choice == .standard(.waving), "missing pet/action should fall back to waving")
+
+    // Full choreography starting from right-edge docked
+    var choreo = PetCenterStageChoreographer(autoReturnDelay: 2.0)
+    let rightEdgeOrigin = CGPoint(x: 1410, y: 260)
+    choreo.begin(
+        originAnchor: rightEdgeOrigin,
+        originDockedEdge: .right,
+        targetAnchor: layout.petTargetAnchor,
+        heroScale: layout.heroScale,
+        breakDurationSeconds: 5.0,
+        isPreview: false
+    )
+    check(choreo.phase == .detaching && choreo.needsHighFrameRate, "right-docked pet must begin by detaching")
+
+    var sawDetachJump = false
+    var sawRunLeft = false
+    var sawFinalLeap = false
+    var arrived = false
+    for _ in 0..<240 {
+        let out = choreo.step(dt: 1.0 / 60.0)
+        if out.phase == .detaching && out.motionSprite == .jumping { sawDetachJump = true }
+        if out.phase == .entering && out.motionSprite == .runningLeft { sawRunLeft = true }
+        if out.phase == .entering && out.motionSprite == .jumping { sawFinalLeap = true }
+        if out.didJustArriveAtCenter {
+            arrived = true
+            check(out.phase == .presenting, "arrival tick must enter presenting phase")
+            check(out.motionSprite == nil, "presenting phase should hand sprite control to configured reminder action")
+            check(abs(out.anchor.x - layout.petTargetAnchor.x) < 0.5 && abs(out.anchor.y - layout.petTargetAnchor.y) < 0.5, "arrival anchor mismatch")
+            check(abs(out.scale - layout.heroScale) < 0.01, "arrival scale should equal heroScale")
+            break
+        }
+    }
+    check(sawDetachJump && sawRunLeft && sawFinalLeap && arrived, "choreography must execute detach jump -> sprint left -> center leap -> arrival")
+    check(!choreo.needsHighFrameRate && choreo.isShowingPopup, "presenting phase should drop to normal framerate while showing popup")
+
+    // Countdown, pause, extend, and completion
+    _ = choreo.step(dt: 1.5)
+    check(abs(choreo.breakRemainingSeconds - 3.5) < 0.05, "countdown should advance by dt")
+    choreo.togglePause()
+    _ = choreo.step(dt: 1.0)
+    check(abs(choreo.breakRemainingSeconds - 3.5) < 0.05 && choreo.isPaused, "paused countdown must not advance")
+    choreo.togglePause()
+    choreo.extendBreak(bySeconds: 2.0)
+    check(abs(choreo.breakRemainingSeconds - 5.5) < 0.05 && choreo.breakTotalSeconds >= 5.5, "extendBreak should add seconds cleanly")
+    choreo.setBreakDuration(seconds: 2.0)
+    check(abs(choreo.breakRemainingSeconds - 2.0) < 0.01, "setBreakDuration should reset countdown live")
+
+    let completeOut = choreo.step(dt: 0.25)
+    check(!completeOut.didJustCompleteBreak, "should still be presenting after 0.25s")
+    var completed = false
+    for _ in 0..<20 {
+        let out = choreo.step(dt: 0.15)
+        if out.didJustCompleteBreak {
+            completed = true
+            check(out.isCompleted && out.phase == .completed, "break hitting 0 should transition to completed")
+            break
+        }
+    }
+    check(completed, "break countdown must reach completion")
+
+    // Auto-return back to exact original docked edge & coordinates
+    var beganReturn = false
+    var finishedReturn = false
+    var sawRunRight = false
+    for _ in 0..<300 {
+        let out = choreo.step(dt: 1.0 / 60.0)
+        if out.didJustBeginReturn { beganReturn = true }
+        if out.phase == .returning && out.motionSprite == .runningRight { sawRunRight = true }
+        if out.didJustFinishReturn {
+            finishedReturn = true
+            check(out.phase == .idle && abs(out.scale - 1.0) < 0.01, "finished return must restore idle and 1.0 scale")
+            check(abs(out.anchor.x - rightEdgeOrigin.x) < 0.5 && abs(out.anchor.y - rightEdgeOrigin.y) < 0.5, "finished return must land on originAnchor")
+            check(choreo.originDockedEdge == .right, "originDockedEdge must be preserved for re-docking")
+            break
+        }
+    }
+    check(beganReturn && sawRunRight && finishedReturn, "completed break must auto-return smoothly to right edge")
+
+    // Re-trigger while returning preserves original home spot & snooze records cleanly
+    choreo.begin(originAnchor: CGPoint(x: 200, y: 120), originDockedEdge: .left, targetAnchor: layout.petTargetAnchor, breakDurationSeconds: 10, isPreview: true)
+    _ = choreo.step(dt: 0.2)
+    choreo.beginReturn(snoozeMinutes: 5)
+    check(choreo.phase == .returning && choreo.snoozeMinutesOnReturn == 5, "beginReturn(snoozeMinutes:) should start returning with snooze recorded")
+    _ = choreo.step(dt: 0.15)
+    choreo.begin(originAnchor: CGPoint(x: 999, y: 999), originDockedEdge: .none, targetAnchor: layout.petTargetAnchor, breakDurationSeconds: 10, isPreview: true)
+    check(choreo.phase == .entering && choreo.originAnchor == CGPoint(x: 200, y: 120) && choreo.originDockedEdge == .left, "re-trigger mid-return must preserve original home anchor & docked edge")
+
+    // PetStateController center-stage override priority & continuous looping
+    var stateCtrl = PetStateController()
+    stateCtrl.availableExtraActions = extraActions
+    stateCtrl.dockedEdge = .right
+    stateCtrl.lookDirectionIndex = 4
+    stateCtrl.setCenterStageStandard(.jumping, liftProgress: 0.8)
+    let f1 = stateCtrl.step(dt: 0.05, now: 1.0, supportsLookDirections: true)
+    check(f1.state == .jumping && !f1.isLooking && f1.dockedEdge == .none && abs(f1.jumpLiftProgress - 0.8) < 0.01, "center stage must override dockedEdge/gaze and honor liftProgress")
+    // Advance well past 1 full jumping cycle to confirm continuous looping
+    let f2 = stateCtrl.step(dt: 1.5, now: 2.5, supportsLookDirections: true)
+    check(f2.state == .jumping && stateCtrl.isCenterStageActive, "center stage clip must loop continuously")
+    stateCtrl.clearCenterStage()
+    let f3 = stateCtrl.step(dt: 0.05, now: 2.55, supportsLookDirections: true)
+    check(f3.extraActionId == "edge-cling-right" && f3.dockedEdge == .right, "clearing center stage must restore underlying edge-dock state")
 }
 
 print("Swift SilingCore tests: \(passed) passed, \(failed) failed")

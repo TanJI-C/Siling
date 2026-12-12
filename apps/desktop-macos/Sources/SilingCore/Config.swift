@@ -24,6 +24,63 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
     public var petRoamEnabled: Bool
     public var petEdgeSnapEnabled: Bool
     public var petIdleActionsEnabled: Bool
+    public var petRestReminderEnabled: Bool
+    public var petRestReminderIntervalMinutes: Int
+    public var petRestReminderStyle: String // "gentle" | "tsundere" | "random"
+    public var petRestReminderMode: String // "bubble" | "aggressive"
+    public var petRestBreakDurationMinutes: Int
+    public var petRestAggressiveAction: String // "auto" | extraActionId | standard state
+    public var launcherEnabled: Bool
+    public var launcherAnchorMode: String // "auto" | "center" | "dock"
+    public var clipboardHistoryEnabled: Bool
+    public var clipboardHistoryMaxItems: Int
+    public var clipboardHistoryRetentionDays: Int
+    public var clipboardAutoPaste: Bool
+    public var screenshotHotkeysEnabled: Bool
+    public var screenshotAutoDetectElements: Bool
+
+    public static let defaultPetRestReminderIntervalMinutes = 45
+    public static let minPetRestReminderIntervalMinutes = 1
+    public static let maxPetRestReminderIntervalMinutes = 240
+    public static let defaultPetRestReminderStyle = "random"
+    public static let defaultPetRestReminderMode = "bubble"
+    public static let defaultPetRestBreakDurationMinutes = 5
+    public static let minPetRestBreakDurationMinutes = 1
+    public static let maxPetRestBreakDurationMinutes = 60
+    public static let defaultPetRestAggressiveAction = "auto"
+
+    public static func clampRestReminderIntervalMinutes(_ minutes: Int) -> Int {
+        min(maxPetRestReminderIntervalMinutes, max(minPetRestReminderIntervalMinutes, minutes))
+    }
+
+    public static func normalizeRestReminderStyle(_ raw: String) -> String {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["gentle", "tsundere", "random"].contains(clean) ? clean : defaultPetRestReminderStyle
+    }
+
+    public static func normalizeRestReminderMode(_ raw: String) -> String {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch clean {
+        case "aggressive", "center", "popup", "strict":
+            return "aggressive"
+        case "bubble", "subtle", "gentle":
+            return "bubble"
+        default:
+            return defaultPetRestReminderMode
+        }
+    }
+
+    public static func clampRestBreakDurationMinutes(_ minutes: Int) -> Int {
+        min(maxPetRestBreakDurationMinutes, max(minPetRestBreakDurationMinutes, minutes))
+    }
+
+    public static func normalizeRestAggressiveAction(_ raw: String) -> String {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if clean.isEmpty || clean == "auto" || clean == "style" || clean == "default" {
+            return defaultPetRestAggressiveAction
+        }
+        return String(clean.prefix(64))
+    }
 
     public init(
         workspaceCheckout: String,
@@ -48,7 +105,21 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         petFollowCursor: Bool = true,
         petRoamEnabled: Bool = false,
         petEdgeSnapEnabled: Bool = true,
-        petIdleActionsEnabled: Bool = true
+        petIdleActionsEnabled: Bool = true,
+        petRestReminderEnabled: Bool = true,
+        petRestReminderIntervalMinutes: Int = defaultPetRestReminderIntervalMinutes,
+        petRestReminderStyle: String = defaultPetRestReminderStyle,
+        petRestReminderMode: String = defaultPetRestReminderMode,
+        petRestBreakDurationMinutes: Int = defaultPetRestBreakDurationMinutes,
+        petRestAggressiveAction: String = defaultPetRestAggressiveAction,
+        launcherEnabled: Bool = true,
+        launcherAnchorMode: String = "auto",
+        clipboardHistoryEnabled: Bool = true,
+        clipboardHistoryMaxItems: Int = 200,
+        clipboardHistoryRetentionDays: Int = 30,
+        clipboardAutoPaste: Bool = true,
+        screenshotHotkeysEnabled: Bool = true,
+        screenshotAutoDetectElements: Bool = true
     ) {
         self.workspaceCheckout = workspaceCheckout
         self.libraryRoot = libraryRoot
@@ -73,6 +144,20 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         self.petRoamEnabled = petRoamEnabled
         self.petEdgeSnapEnabled = petEdgeSnapEnabled
         self.petIdleActionsEnabled = petIdleActionsEnabled
+        self.petRestReminderEnabled = petRestReminderEnabled
+        self.petRestReminderIntervalMinutes = Self.clampRestReminderIntervalMinutes(petRestReminderIntervalMinutes)
+        self.petRestReminderStyle = Self.normalizeRestReminderStyle(petRestReminderStyle)
+        self.petRestReminderMode = Self.normalizeRestReminderMode(petRestReminderMode)
+        self.petRestBreakDurationMinutes = Self.clampRestBreakDurationMinutes(petRestBreakDurationMinutes)
+        self.petRestAggressiveAction = Self.normalizeRestAggressiveAction(petRestAggressiveAction)
+        self.launcherEnabled = launcherEnabled
+        self.launcherAnchorMode = ["auto", "center", "dock"].contains(launcherAnchorMode) ? launcherAnchorMode : "auto"
+        self.clipboardHistoryEnabled = clipboardHistoryEnabled
+        self.clipboardHistoryMaxItems = min(1000, max(20, clipboardHistoryMaxItems))
+        self.clipboardHistoryRetentionDays = min(365, max(1, clipboardHistoryRetentionDays))
+        self.clipboardAutoPaste = clipboardAutoPaste
+        self.screenshotHotkeysEnabled = screenshotHotkeysEnabled
+        self.screenshotAutoDetectElements = screenshotAutoDetectElements
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -81,7 +166,12 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
              autoLaunchOnWorkspaceStart, launchAtLogin, launchAtLoginSilently,
              stopBackendOnQuit, hibernateOnWindowClose, mailNotificationsEnabled, doubleTapThresholdMs,
              petEnabled, petId, petSize, petFollowCursor, petRoamEnabled,
-             petEdgeSnapEnabled, petIdleActionsEnabled
+             petEdgeSnapEnabled, petIdleActionsEnabled,
+             petRestReminderEnabled, petRestReminderIntervalMinutes, petRestReminderStyle,
+             petRestReminderMode, petRestBreakDurationMinutes, petRestAggressiveAction,
+             launcherEnabled, launcherAnchorMode, clipboardHistoryEnabled,
+             clipboardHistoryMaxItems, clipboardHistoryRetentionDays, clipboardAutoPaste,
+             screenshotHotkeysEnabled, screenshotAutoDetectElements
     }
 
     public init(from decoder: Decoder) throws {
@@ -117,6 +207,30 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         self.petRoamEnabled = try c.decodeIfPresent(Bool.self, forKey: .petRoamEnabled) ?? false
         self.petEdgeSnapEnabled = try c.decodeIfPresent(Bool.self, forKey: .petEdgeSnapEnabled) ?? true
         self.petIdleActionsEnabled = try c.decodeIfPresent(Bool.self, forKey: .petIdleActionsEnabled) ?? true
+        self.petRestReminderEnabled = try c.decodeIfPresent(Bool.self, forKey: .petRestReminderEnabled) ?? true
+        let rawRestInterval = try c.decodeIfPresent(Int.self, forKey: .petRestReminderIntervalMinutes) ?? Self.defaultPetRestReminderIntervalMinutes
+        self.petRestReminderIntervalMinutes = Self.clampRestReminderIntervalMinutes(rawRestInterval)
+        let rawRestStyle = try c.decodeIfPresent(String.self, forKey: .petRestReminderStyle) ?? Self.defaultPetRestReminderStyle
+        self.petRestReminderStyle = Self.normalizeRestReminderStyle(rawRestStyle)
+        let rawRestMode = try c.decodeIfPresent(String.self, forKey: .petRestReminderMode) ?? Self.defaultPetRestReminderMode
+        self.petRestReminderMode = Self.normalizeRestReminderMode(rawRestMode)
+        let rawBreakMins = try c.decodeIfPresent(Int.self, forKey: .petRestBreakDurationMinutes) ?? Self.defaultPetRestBreakDurationMinutes
+        self.petRestBreakDurationMinutes = Self.clampRestBreakDurationMinutes(rawBreakMins)
+        let rawAggressiveAction = try c.decodeIfPresent(String.self, forKey: .petRestAggressiveAction) ?? Self.defaultPetRestAggressiveAction
+        self.petRestAggressiveAction = Self.normalizeRestAggressiveAction(rawAggressiveAction)
+        self.launcherEnabled = try c.decodeIfPresent(Bool.self, forKey: .launcherEnabled) ?? true
+        let rawAnchor = (try c.decodeIfPresent(String.self, forKey: .launcherAnchorMode) ?? "auto")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        self.launcherAnchorMode = ["auto", "center", "dock"].contains(rawAnchor) ? rawAnchor : "auto"
+        self.clipboardHistoryEnabled = try c.decodeIfPresent(Bool.self, forKey: .clipboardHistoryEnabled) ?? true
+        let rawMaxItems = try c.decodeIfPresent(Int.self, forKey: .clipboardHistoryMaxItems) ?? 200
+        self.clipboardHistoryMaxItems = min(1000, max(20, rawMaxItems))
+        let rawRetention = try c.decodeIfPresent(Int.self, forKey: .clipboardHistoryRetentionDays) ?? 30
+        self.clipboardHistoryRetentionDays = min(365, max(1, rawRetention))
+        self.clipboardAutoPaste = try c.decodeIfPresent(Bool.self, forKey: .clipboardAutoPaste) ?? true
+        self.screenshotHotkeysEnabled = try c.decodeIfPresent(Bool.self, forKey: .screenshotHotkeysEnabled) ?? true
+        self.screenshotAutoDetectElements = try c.decodeIfPresent(Bool.self, forKey: .screenshotAutoDetectElements) ?? true
     }
 
     public static var configFileURL: URL {
@@ -222,6 +336,16 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
     public var fallbackMeetingsDirURL: URL {
         URL(fileURLWithPath: libraryRoot)
             .appendingPathComponent("data/runtime/meetings", isDirectory: true)
+    }
+
+    public var clipboardHistoryDirURL: URL {
+        URL(fileURLWithPath: libraryRoot)
+            .appendingPathComponent("data/runtime/clipboard", isDirectory: true)
+    }
+
+    public var launcherFrecencyFileURL: URL {
+        URL(fileURLWithPath: libraryRoot)
+            .appendingPathComponent("data/runtime/launcher-frecency.json")
     }
 
     public var baseOriginURL: URL {

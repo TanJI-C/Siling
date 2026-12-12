@@ -235,6 +235,41 @@ export function formatReviewCommentPrompt({ filePath = '', line = null, comment 
 }
 
 /**
+ * Standard monospace font stack for `@xterm/xterm`.
+ * Must remain a plain CSS font-family list without `var(...)` because xterm's
+ * Canvas `measureText` cell-size calculation ignores CSS custom properties and
+ * falls back to default `10px sans-serif`, producing broken character spacing.
+ */
+export const DEFAULT_TERMINAL_FONT_FAMILY =
+  "ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace"
+
+export const DEFAULT_TERMINAL_FONT_SIZE = 13
+
+/**
+ * Resolve a Canvas-safe font-family string for xterm.js, optionally prepending
+ * a user-configured terminal font list (e.g. from `--dsh-font-family-terminal`).
+ */
+export function resolveTerminalFontFamily(customList = '') {
+  const cleaned = String(customList || '').trim()
+  if (!cleaned || /\bvar\s*\(/i.test(cleaned)) {
+    return DEFAULT_TERMINAL_FONT_FAMILY
+  }
+  return `${cleaned}, ${DEFAULT_TERMINAL_FONT_FAMILY}`
+}
+
+/**
+ * Resolve a valid integer terminal font size (10..20px), e.g. from
+ * `--dsh-terminal-font-size`, falling back to `DEFAULT_TERMINAL_FONT_SIZE`.
+ */
+export function resolveTerminalFontSize(raw = '') {
+  const parsed = Number.parseInt(String(raw ?? '').trim(), 10)
+  if (!Number.isFinite(parsed) || parsed < 10 || parsed > 20) {
+    return DEFAULT_TERMINAL_FONT_SIZE
+  }
+  return parsed
+}
+
+/**
  * Format a terminal execution output snippet (`@terminal`) for direct insertion into Composer.
  */
 export function formatTerminalQuotePrompt({ command = '', cwd = '', exitCode = null, output = '' } = {}) {

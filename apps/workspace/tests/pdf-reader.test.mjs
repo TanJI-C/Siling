@@ -22,6 +22,7 @@ import {
   savePdfBytesForPaper,
   scanLocalPdfs,
 } from '../workspace/library/pdf-binding.mjs'
+import { createPdfRenderScheduler } from '../workspace/library/pdf-scheduler.mjs'
 
 function makeSamplePdf(outputPath) {
   execFileSync('python3', [
@@ -224,10 +225,136 @@ test('PDF auto-binding, manual bind/upload, PyMuPDF bbox index, excerpts context
   assert.match(injected, /Fault tolerance is achieved/)
   assert.match(injected, /pdf\.local\/cite/)
 
-  // 7. pdfjs-asset route serves worker
+  // 7. pdfjs-asset route serves legacy worker for Safari/WKWebView compatibility
+  assert.match(workerAsset.filePath, /legacy\/build\/pdf\.worker\.min\.mjs$/)
   const assetRes = await routes['/api/siling.pdfjs-asset'].fetch(
     new Request('http://local/api/siling.pdfjs-asset?session=b&kind=worker&file=pdf.worker.min.mjs'),
   )
   assert.equal(assetRes.status, 200)
   assert.ok((await assetRes.text()).length > 1000)
+
+  // 8. paper-asset route supports Content-Length, ETag/304, HEAD, and HTTP 206 byte ranges
+  work.catalog.expires = Infinity
+  const headRes = await routes['/api/siling.paper-asset'].fetch(
+    new Request(`http://local/api/siling.paper-asset?session=b&paper=${pid}`, { method: 'HEAD' }),
+  )
+  assert.equal(headRes.status, 200)
+  assert.equal(headRes.headers.get('accept-ranges'), 'bytes')
+  const totalLen = Number(headRes.headers.get('content-length'))
+  const etag = headRes.headers.get('etag')
+  assert.ok(totalLen > 100 && etag)
+
+  const notModRes = await routes['/api/siling.paper-asset'].fetch(
+    new Request(`http://local/api/siling.paper-asset?session=b&paper=${pid}`, {
+      headers: { 'If-None-Match': etag },
+    }),
+  )
+  assert.equal(notModRes.status, 304)
+
+  const rangeRes = await routes['/api/siling.paper-asset'].fetch(
+    new Request(`http://local/api/siling.paper-asset?session=b&paper=${pid}`, {
+      headers: { Range: 'bytes=0-15' },
+    }),
+  )
+  assert.equal(rangeRes.status, 206)
+  assert.equal(rangeRes.headers.get('content-range'), `bytes 0-15/${totalLen}`)
+  assert.equal(rangeRes.headers.get('content-length'), '16')
+  const sliceBuf = Buffer.from(await rangeRes.arrayBuffer())
+  assert.equal(sliceBuf.length, 16)
+  assert.ok(sliceBuf.toString('latin1').startsWith('%PDF-'))
+
+  const badRangeRes = await routes['/api/siling.paper-asset'].fetch(
+    new Request(`http://local/api/siling.paper-asset?session=b&paper=${pid}`, {
+      headers: { Range: `bytes=${totalLen + 10}-${totalLen + 20}` },
+    }),
+  )
+  assert.equal(badRangeRes.status, 416)
+})
+
+test('PDF render scheduler enforces priority, preemption, same-key upgrades, cancellation, and LRU eviction', async () => {
+  const sched = createPdfRenderScheduler({ maxConcurrent: 1, maxRetained: 3, keepRadius: 1 })
+  const started = []
+  const aborted = []
+  const resolvers = new Map()
+
+  const makeJob = (page) => (signal) =>
+    new Promise((resolve) => {
+      started.push(page)
+      const done = () => resolve()
+      signal.addEventListener(
+        'abort',
+        () => {
+          aborted.push(page)
+          done()
+        },
+        { once: true },
+      )
+      resolvers.set(page, done)
+    })
+
+  const tick = () => new Promise((r) => setTimeout(r, 10))
+
+  // 1. Coalescing within same commit: prefetch page 34 queued before visible page 35 -> 35 runs first without starting 34
+  sched.setCenter(35)
+  sched.setPinned(34, true)
+  sched.schedule(34, 2, makeJob(34), 'fw:30')
+  sched.setPinned(35, true)
+  sched.schedule(35, 1, makeJob(35), 'fw:30')
+  await tick()
+  assert.deepEqual(started, [35])
+  assert.deepEqual(aborted, [])
+
+  // Same jobKey upgrade on active page 35 must NOT abort it
+  sched.schedule(35, 0, makeJob(35), 'fw:30')
+  await tick()
+  assert.deepEqual(aborted, [])
+
+  // Finish page 35 -> queued prefetch page 34 now runs
+  resolvers.get(35)()
+  await tick()
+  assert.deepEqual(started, [35, 34])
+
+  // Higher-priority viewport page 10 arrives -> preempts active prefetch page 34
+  sched.setCenter(10)
+  sched.setPinned(10, true)
+  sched.schedule(10, 1, makeJob(10), 'fw:30')
+  await tick()
+  assert.deepEqual(aborted, [34])
+  assert.deepEqual(started, [35, 34, 10])
+
+  // Cancel off-screen page 34 so it is not restarted when page 10 finishes
+  sched.setPinned(34, false)
+  sched.cancel(34)
+
+  // Queue prefetch page 12 and viewport page 11; page 11 (tier 1) must run before page 12 (tier 2)
+  sched.setPinned(12, true)
+  sched.schedule(12, 2, makeJob(12), 'fw:30')
+  sched.setPinned(11, true)
+  sched.schedule(11, 1, makeJob(11), 'fw:30')
+
+  resolvers.get(10)()
+  await tick()
+  assert.deepEqual(started, [35, 34, 10, 11])
+
+  resolvers.get(11)()
+  await tick()
+  assert.deepEqual(started, [35, 34, 10, 11, 12])
+  resolvers.get(12)()
+  await tick()
+
+  // 2. Bounded LRU eviction releases far unpinned canvases while protecting pinned/center pages
+  const evicted = []
+  sched.setPinned(35, false)
+  sched.setPinned(10, false)
+  sched.setPinned(11, false)
+  sched.setPinned(12, false)
+  sched.setCenter(20)
+  for (const p of [1, 2, 19, 20, 21]) {
+    sched.markRendered(p, () => evicted.push(p))
+  }
+  // maxRetained = 3: pages 1 and 2 (far from 20) must be evicted; 19, 20, 21 stay warm
+  assert.deepEqual(evicted, [1, 2])
+  assert.equal(sched.stats().retainedCount, 3)
+
+  sched.dispose()
 })

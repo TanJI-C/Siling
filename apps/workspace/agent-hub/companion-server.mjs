@@ -612,6 +612,41 @@ export class CompanionServer {
         return
       }
 
+      // Full-Web Upstream Companion routes (lookup / clip / quick-chat / ingest-paper / open)
+      if (req.method === 'POST' && pathname.startsWith('/companion/web/')) {
+        const webHandler = this.hub.getWebUpstreamHandler?.()
+        if (!webHandler) {
+          this._sendJson(res, 503, { error: 'Web Upstream Companion 服务尚未就绪' })
+          return
+        }
+        const body = await readJsonBody(req)
+        if (pathname === '/companion/web/lookup') {
+          const result = await webHandler.lookup(body || {})
+          this._sendJson(res, 200, result)
+          return
+        }
+        if (pathname === '/companion/web/clip') {
+          const result = await webHandler.clip(body || {})
+          this._sendJson(res, 200, result)
+          return
+        }
+        if (pathname === '/companion/web/quick-chat') {
+          const result = await webHandler.quickChat(body || {})
+          this._sendJson(res, 200, result)
+          return
+        }
+        if (pathname === '/companion/web/ingest-paper') {
+          const result = await webHandler.ingestPaper(body || {})
+          this._sendJson(res, 200, result)
+          return
+        }
+        if (pathname === '/companion/web/open') {
+          const result = await webHandler.openWorkspace(body || {})
+          this._sendJson(res, 200, result)
+          return
+        }
+      }
+
       this._sendJson(res, 404, { error: `Unknown companion route: ${req.method} ${pathname}` })
     } catch (err) {
       const status = typeof err?.statusCode === 'number' ? err.statusCode : 400

@@ -172,10 +172,17 @@ CORE_SOURCES=(
   "$SCRIPT_DIR/Sources/SilingCore/DockDropParser.swift"
   "$SCRIPT_DIR/Sources/SilingCore/SourceDetector.swift"
   "$SCRIPT_DIR/Sources/SilingCore/ClipboardSnapshot.swift"
+  "$SCRIPT_DIR/Sources/SilingCore/FuzzyMatcher.swift"
+  "$SCRIPT_DIR/Sources/SilingCore/ClipboardHistoryStore.swift"
+  "$SCRIPT_DIR/Sources/SilingCore/AppSearchIndex.swift"
+  "$SCRIPT_DIR/Sources/SilingCore/FileSearchEngine.swift"
   "$SCRIPT_DIR/Sources/SilingCore/DshClient.swift"
+  "$SCRIPT_DIR/Sources/SilingCore/ClipBucketPicker.swift"
   "$SCRIPT_DIR/Sources/SilingCore/MeetingRecorder.swift"
   "$SCRIPT_DIR/Sources/SilingCore/RecorderBridgeServer.swift"
   "$SCRIPT_DIR/Sources/SilingCore/PetSpriteEngine.swift"
+  "$SCRIPT_DIR/Sources/SilingCore/ScreenCaptureMath.swift"
+  "$SCRIPT_DIR/Sources/SilingCore/ScreenshotAnnotationEngine.swift"
 )
 
 APP_SOURCES=(
@@ -185,7 +192,11 @@ APP_SOURCES=(
   "$SCRIPT_DIR/Sources/SilingApp/AppSettingsWindowController.swift"
   "$SCRIPT_DIR/Sources/SilingApp/FloatingPanel.swift"
   "$SCRIPT_DIR/Sources/SilingApp/QuickChatPanel.swift"
+  "$SCRIPT_DIR/Sources/SilingApp/QuickLauncherPanel.swift"
+  "$SCRIPT_DIR/Sources/SilingApp/PinnedImageController.swift"
+  "$SCRIPT_DIR/Sources/SilingApp/ScreenshotCaptureController.swift"
   "$SCRIPT_DIR/Sources/SilingApp/PetSpriteView.swift"
+  "$SCRIPT_DIR/Sources/SilingApp/RestBreakPopupController.swift"
   "$SCRIPT_DIR/Sources/SilingApp/FloatingDock.swift"
   "$SCRIPT_DIR/Sources/SilingApp/AppDelegate.swift"
   "$SCRIPT_DIR/Sources/SilingApp/main.swift"
@@ -223,6 +234,9 @@ swiftc \
   -framework CoreAudio \
   -framework AudioToolbox \
   -framework ImageIO \
+  -framework CoreImage \
+  -framework ScreenCaptureKit \
+  -framework Vision \
   -o "$MACOS_DIR/${APP_NAME}"
 
 chmod +x "$MACOS_DIR/${APP_NAME}"

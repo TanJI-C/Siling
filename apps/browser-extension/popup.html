@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Siling · ChatGPT 网页伴随同步</title>
+    <title>Siling · 全网页伴随与 ChatGPT 桥接</title>
     <link rel="stylesheet" href="popup.css" />
   </head>
   <body>
@@ -11,20 +11,69 @@
       <header class="uaw-header">
         <div class="uaw-title-group">
           <h1 class="uaw-title">
-            Siling · ChatGPT 伴随
-            <span class="uaw-ver-tag">v0.4.0</span>
+            Siling · 网页伴随
+            <span class="uaw-ver-tag">v0.5.0</span>
           </h1>
-          <p class="uaw-subtitle">双向 DOM 桥接 · 零 Cookie · 不绕人机验证</p>
+          <p class="uaw-subtitle">全网页上游雷达 · 馆藏提醒 · ChatGPT 双向桥接</p>
         </div>
         <span id="status-pill" class="uaw-status-pill is-idle">检测中</span>
       </header>
 
-      <div id="bridge-banner" class="uaw-bridge-banner is-idle">
-        <span class="uaw-bridge-dot"></span>
-        <span id="bridge-banner-text">正在检测双向桥接状态…</span>
-      </div>
+      <!-- Card 1: Full-Web Upstream Companion -->
+      <section id="web-upstream-card" class="uaw-card" aria-label="当前网页上游伴随">
+        <div class="uaw-section-head">
+          <span class="uaw-section-label">当前网页上游雷达</span>
+          <span id="web-page-kind" class="uaw-badge is-muted">检测中</span>
+        </div>
 
-      <section class="uaw-card" aria-label="同步当前对话">
+        <div id="web-page-title" class="uaw-web-title">正在读取当前标签页…</div>
+        <div id="web-lookup-box" class="uaw-lookup-box" hidden></div>
+
+        <div id="web-scope-row" class="uaw-scope-row" hidden>
+          <span class="uaw-label">发送范围：</span>
+          <div class="uaw-seg-group" role="group" aria-label="选择发送范围">
+            <button id="scope-selection" type="button" class="uaw-seg-btn is-active">当前划词</button>
+            <button id="scope-article" type="button" class="uaw-seg-btn">完整正文</button>
+          </div>
+        </div>
+
+        <div class="uaw-actions-grid">
+          <button id="btn-web-chat" type="button" class="uaw-btn uaw-btn-accent" disabled>
+            ✦ 带内容问随心聊
+          </button>
+          <button id="btn-web-clip" type="button" class="uaw-btn uaw-btn-secondary" disabled>
+            📥 收入随手剪藏
+          </button>
+        </div>
+
+        <button id="btn-web-ingest" type="button" class="uaw-btn uaw-btn-primary" hidden>
+          📚 送进待读并自动解析 PDF
+        </button>
+
+        <div id="web-feedback" class="uaw-feedback" hidden></div>
+
+        <label class="uaw-toggle-row">
+          <input id="chk-radar-auto" type="checkbox" checked />
+          <span>在论文 / GitHub 页面自动浮现馆藏提醒角标</span>
+        </label>
+        <label class="uaw-toggle-row">
+          <input id="chk-radar-all" type="checkbox" />
+          <span>所有网页静默检索本地笔记关联（有匹配才提示）</span>
+        </label>
+      </section>
+
+      <!-- Card 2: ChatGPT Bidirectional Bridge & Sync (v0.4.0 preserved) -->
+      <section id="chatgpt-card" class="uaw-card" aria-label="ChatGPT 双向桥接与同步">
+        <div class="uaw-section-head">
+          <span class="uaw-section-label">ChatGPT 网页双向桥接</span>
+          <span id="health-meta" class="uaw-health-meta"></span>
+        </div>
+
+        <div id="bridge-banner" class="uaw-bridge-banner is-idle">
+          <span class="uaw-bridge-dot"></span>
+          <span id="bridge-banner-text">正在检测双向桥接状态…</span>
+        </div>
+
         <div id="tab-hint" class="uaw-tab-hint">正在检测当前标签页…</div>
         <div class="uaw-actions">
           <button id="btn-sync" type="button" class="uaw-btn uaw-btn-primary" disabled>
@@ -39,77 +88,80 @@
 
       <section id="last-sync-card" class="uaw-card uaw-last-sync" hidden aria-label="最近同步记录">
         <div class="uaw-section-head">
-          <span class="uaw-section-label">最近已同步</span>
+          <span class="uaw-section-label">最近已同步 ChatGPT</span>
           <span id="last-sync-count" class="uaw-badge"></span>
         </div>
         <div id="last-sync-title" class="uaw-last-title"></div>
         <div id="last-sync-time" class="uaw-last-meta"></div>
       </section>
 
-      <section class="uaw-card" aria-label="连接配置">
-        <div class="uaw-section-head">
+      <!-- Card 3: Local Bridge Connection Config -->
+      <details id="config-details" class="uaw-card uaw-details" open>
+        <summary class="uaw-details-summary">
           <span class="uaw-section-label">本地 Bridge 连接配置</span>
-          <span id="health-meta" class="uaw-health-meta"></span>
-        </div>
+          <span class="uaw-summary-hint">127.0.0.1 回环</span>
+        </summary>
 
-        <label class="uaw-field">
-          <span class="uaw-label">一键粘贴 JSON 配置（来自 UAW 设置 → 协作与扩展）</span>
-          <textarea
-            id="input-json"
-            class="uaw-textarea"
-            rows="2"
-            placeholder='{"bridgeUrl":"http://127.0.0.1:3084","token":"...","workspaceUrl":"http://127.0.0.1:3083/#workspace=agents"}'
-          ></textarea>
-        </label>
-
-        <div class="uaw-field-row">
+        <div class="uaw-details-body">
           <label class="uaw-field">
-            <span class="uaw-label">Bridge URL</span>
+            <span class="uaw-label">一键粘贴 JSON 配置（来自 Siling 设置 → 协作与扩展）</span>
+            <textarea
+              id="input-json"
+              class="uaw-textarea"
+              rows="2"
+              placeholder='{"bridgeUrl":"http://127.0.0.1:3084","token":"...","workspaceUrl":"http://127.0.0.1:3081/#workspace=agents"}'
+            ></textarea>
+          </label>
+
+          <div class="uaw-field-row">
+            <label class="uaw-field">
+              <span class="uaw-label">Bridge URL</span>
+              <input
+                id="input-bridge-url"
+                class="uaw-input"
+                type="url"
+                placeholder="http://127.0.0.1:3084"
+                autocomplete="off"
+                spellcheck="false"
+              />
+            </label>
+          </div>
+
+          <div class="uaw-field">
+            <span class="uaw-label">Bearer Token</span>
+            <div class="uaw-token-wrap">
+              <input
+                id="input-token"
+                class="uaw-input"
+                type="password"
+                placeholder="粘贴 64 位 Companion Token"
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <button id="btn-toggle-token" type="button" class="uaw-icon-btn" title="显示或隐藏 Token">
+                显示
+              </button>
+            </div>
+          </div>
+
+          <label class="uaw-field">
+            <span class="uaw-label">Siling 工作台地址</span>
             <input
-              id="input-bridge-url"
+              id="input-workspace-url"
               class="uaw-input"
               type="url"
-              placeholder="http://127.0.0.1:3084"
+              placeholder="http://127.0.0.1:3081/#workspace=agents"
               autocomplete="off"
               spellcheck="false"
             />
           </label>
+
+          <button id="btn-save-test" type="button" class="uaw-btn uaw-btn-outline">
+            保存并测试连接
+          </button>
+          <div id="config-feedback" class="uaw-feedback" hidden></div>
         </div>
-
-        <div class="uaw-field">
-          <span class="uaw-label">Bearer Token</span>
-          <div class="uaw-token-wrap">
-            <input
-              id="input-token"
-              class="uaw-input"
-              type="password"
-              placeholder="粘贴 64 位 Companion Token"
-              autocomplete="off"
-              spellcheck="false"
-            />
-            <button id="btn-toggle-token" type="button" class="uaw-icon-btn" title="显示或隐藏 Token">
-              显示
-            </button>
-          </div>
-        </div>
-
-        <label class="uaw-field">
-          <span class="uaw-label">Agent 工作台地址</span>
-          <input
-            id="input-workspace-url"
-            class="uaw-input"
-            type="url"
-            placeholder="http://127.0.0.1:3083/#workspace=agents"
-            autocomplete="off"
-            spellcheck="false"
-          />
-        </label>
-
-        <button id="btn-save-test" type="button" class="uaw-btn uaw-btn-outline">
-          保存并测试连接
-        </button>
-        <div id="config-feedback" class="uaw-feedback" hidden></div>
-      </section>
+      </details>
     </div>
 
     <script src="popup.js"></script>

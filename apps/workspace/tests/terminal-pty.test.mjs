@@ -9,6 +9,12 @@ import {
   loadNodePty,
   WorkspaceTerminalManager,
 } from '../agent-hub/terminal-pty.mjs'
+import {
+  DEFAULT_TERMINAL_FONT_FAMILY,
+  DEFAULT_TERMINAL_FONT_SIZE,
+  resolveTerminalFontFamily,
+  resolveTerminalFontSize,
+} from '../workspace/agents/uaw-inspector-helpers.mjs'
 
 test('buildRemoteInteractiveScript handles empty, ~, ~/path, and absolute remote paths safely', () => {
   assert.equal(buildRemoteInteractiveScript(''), 'exec "${SHELL:-/bin/bash}" -l')
@@ -243,4 +249,35 @@ test('AgentHub + unified-agent-hub endpoints serve terminal.pty.* RPCs and /api/
     }
     await rm(tempDir, { recursive: true, force: true })
   }
+})
+
+test('resolveTerminalFontFamily returns Canvas-safe standard monospace stack without CSS var()', () => {
+  const def = resolveTerminalFontFamily('')
+  assert.equal(def, DEFAULT_TERMINAL_FONT_FAMILY)
+  assert.doesNotMatch(def, /\bvar\s*\(/i)
+  assert.ok(def.includes('ui-monospace'))
+  assert.ok(def.includes('Menlo'))
+  assert.ok(def.endsWith('monospace'))
+
+  // Rejects CSS custom property values that break xterm.js Canvas measureText
+  assert.equal(
+    resolveTerminalFontFamily("var(--ds-font-family-code, 'SF Mono', Menlo, monospace)"),
+    DEFAULT_TERMINAL_FONT_FAMILY,
+  )
+
+  // Prepends user-specified font ahead of the built-in stack
+  assert.equal(
+    resolveTerminalFontFamily("'JetBrains Mono', 'Fira Code'"),
+    `'JetBrains Mono', 'Fira Code', ${DEFAULT_TERMINAL_FONT_FAMILY}`,
+  )
+})
+
+test('resolveTerminalFontSize validates integer px range and falls back to default', () => {
+  assert.equal(resolveTerminalFontSize(''), DEFAULT_TERMINAL_FONT_SIZE)
+  assert.equal(resolveTerminalFontSize('14px'), 14)
+  assert.equal(resolveTerminalFontSize('10'), 10)
+  assert.equal(resolveTerminalFontSize('20px'), 20)
+  assert.equal(resolveTerminalFontSize('9px'), DEFAULT_TERMINAL_FONT_SIZE)
+  assert.equal(resolveTerminalFontSize('24px'), DEFAULT_TERMINAL_FONT_SIZE)
+  assert.equal(resolveTerminalFontSize('auto'), DEFAULT_TERMINAL_FONT_SIZE)
 })

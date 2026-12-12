@@ -34,12 +34,16 @@ const worktreeRoot = fileURLToPath(new URL('../../..', import.meta.url))
 
 function resolveDshDir() {
   if (process.env.SILING_DSH_CHECKOUT) return process.env.SILING_DSH_CHECKOUT
+  const vendored = join(worktreeRoot, 'vendor', 'deepseek-harness')
+  if (existsSync(join(vendored, 'apps/web/package.json'))) return vendored
   const direct = join(library, 'code', 'deepseek-harness')
   if (existsSync(join(direct, 'apps/web/package.json'))) return direct
   const common = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
     cwd: worktreeRoot,
     encoding: 'utf8',
   }).trim()
+  const commonVendored = join(dirname(common), 'vendor', 'deepseek-harness')
+  if (existsSync(join(commonVendored, 'apps/web/package.json'))) return commonVendored
   return join(dirname(common), 'code', 'deepseek-harness')
 }
 
@@ -218,12 +222,16 @@ try {
   await page.locator('button', { hasText: '接入 QQ 邮箱' }).waitFor({ state: 'visible' })
   if (shotsDir) await page.screenshot({ path: join(shotsDir, '01-mail-onboarding.png') })
 
-  // 3. Test AccountModal preset selection for University Email (verify university-imap is preselected!)
+  // 3. Test embedded MailAccountEditor inside unified Siling Settings for University Email (verify university-imap is preselected!)
   await page.locator('button', { hasText: '接入学校邮箱' }).click()
-  await page.locator('.mail-modal').waitFor({ state: 'visible' })
-  await page.locator('.mail-preset-card.is-selected', { hasText: '学校邮箱' }).waitFor({ state: 'visible' })
+  const mailSettingsModal = page.locator('[data-unified-settings-modal]')
+  await mailSettingsModal.waitFor({ state: 'visible' })
+  await mailSettingsModal.locator('[data-mail-account-editor]').waitFor({ state: 'visible' })
+  await mailSettingsModal.locator('.mail-preset-card.is-selected', { hasText: '学校邮箱' }).waitFor({ state: 'visible' })
   if (shotsDir) await page.screenshot({ path: join(shotsDir, '02-mail-account-modal.png') })
-  await page.locator('.mail-modal button', { hasText: '取消' }).click()
+  await mailSettingsModal.locator('[data-mail-account-editor] button', { hasText: '取消' }).click()
+  await page.keyboard.press('Escape')
+  await mailSettingsModal.waitFor({ state: 'hidden' })
 
   // 4. Create Gmail, University Email, and QQ Mail accounts + seed realistic emails via authenticated RPC
   await page.evaluate(

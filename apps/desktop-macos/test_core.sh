@@ -48,10 +48,17 @@ CORE_SOURCES=(
   "$SCRIPT_DIR/Sources/SilingCore/DockDropParser.swift"
   "$SCRIPT_DIR/Sources/SilingCore/SourceDetector.swift"
   "$SCRIPT_DIR/Sources/SilingCore/ClipboardSnapshot.swift"
+  "$SCRIPT_DIR/Sources/SilingCore/FuzzyMatcher.swift"
+  "$SCRIPT_DIR/Sources/SilingCore/ClipboardHistoryStore.swift"
+  "$SCRIPT_DIR/Sources/SilingCore/AppSearchIndex.swift"
+  "$SCRIPT_DIR/Sources/SilingCore/FileSearchEngine.swift"
   "$SCRIPT_DIR/Sources/SilingCore/DshClient.swift"
+  "$SCRIPT_DIR/Sources/SilingCore/ClipBucketPicker.swift"
   "$SCRIPT_DIR/Sources/SilingCore/MeetingRecorder.swift"
   "$SCRIPT_DIR/Sources/SilingCore/RecorderBridgeServer.swift"
   "$SCRIPT_DIR/Sources/SilingCore/PetSpriteEngine.swift"
+  "$SCRIPT_DIR/Sources/SilingCore/ScreenCaptureMath.swift"
+  "$SCRIPT_DIR/Sources/SilingCore/ScreenshotAnnotationEngine.swift"
 )
 
 swiftc \
@@ -80,6 +87,7 @@ swiftc \
   -framework CoreAudio \
   -framework AudioToolbox \
   -framework ImageIO \
+  -framework CoreImage \
   -o "$OUT_DIR/SilingCoreTests"
 
 "$OUT_DIR/SilingCoreTests"
