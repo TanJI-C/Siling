@@ -9,19 +9,26 @@
  *   `chatgpt.com` tab and relays live streaming / `human_required` events back.
  */
 
-const EXTENSION_VERSION = '0.4.0'
+const EXTENSION_VERSION = '0.5.0'
 const POLL_WAIT_MS = 15_000
 const WATCHDOG_ALARM = 'uaw-bridge-poll-watchdog'
 const CHATGPT_TAB_PATTERNS = ['https://chatgpt.com/*', 'https://chat.openai.com/*']
 const CHATGPT_URL_RE = /^https:\/\/(?:chatgpt\.com|chat\.openai\.com)(?:\/|$)/i
+const MENU_QUICK_CHAT = 'siling-menu-quick-chat'
+const MENU_CLIP_PAGE = 'siling-menu-clip-page'
+const MENU_INGEST_PAPER = 'siling-menu-ingest-paper'
+const LOOKUP_CACHE_TTL_MS = 8_000
+const lookupCache = new Map()
 
 const DEFAULT_CONFIG = {
   bridgeUrl: 'http://127.0.0.1:3084',
   token: '',
-  workspaceUrl: 'http://127.0.0.1:3083/#workspace=agents',
+  workspaceUrl: 'http://127.0.0.1:3081/#workspace=agents',
+  radarAutoBadge: true,
+  radarAllSites: false,
 }
 
-const STORAGE_KEYS = ['bridgeUrl', 'token', 'workspaceUrl', 'lastSync']
+const STORAGE_KEYS = ['bridgeUrl', 'token', 'workspaceUrl', 'lastSync', 'radarAutoBadge', 'radarAllSites']
 
 const bridgeRuntime = {
   polling: false,
@@ -101,6 +108,8 @@ async function loadStoredState() {
     token: raw.token || DEFAULT_CONFIG.token,
     workspaceUrl: raw.workspaceUrl || DEFAULT_CONFIG.workspaceUrl,
     lastSync: raw.lastSync || null,
+    radarAutoBadge: raw.radarAutoBadge !== false,
+    radarAllSites: Boolean(raw.radarAllSites),
   }
 }
 
@@ -114,9 +123,14 @@ async function saveConfig(patch = {}) {
   const workspaceUrl = normalizeWorkspaceUrl(
     patch.workspaceUrl !== undefined ? patch.workspaceUrl : current.workspaceUrl,
   )
-  await chrome.storage.local.set({ bridgeUrl, token, workspaceUrl })
+  const radarAutoBadge =
+    typeof patch.radarAutoBadge === 'boolean' ? patch.radarAutoBadge : current.radarAutoBadge
+  const radarAllSites =
+    typeof patch.radarAllSites === 'boolean' ? patch.radarAllSites : current.radarAllSites
+  await chrome.storage.local.set({ bridgeUrl, token, workspaceUrl, radarAutoBadge, radarAllSites })
+  lookupCache.clear()
   void ensurePollLoop(true)
-  return { bridgeUrl, token, workspaceUrl, lastSync: current.lastSync }
+  return { bridgeUrl, token, workspaceUrl, lastSync: current.lastSync, radarAutoBadge, radarAllSites }
 }
 
 function delay(ms) {
@@ -590,7 +604,7 @@ async function testConnection(override = null) {
     return {
       ok: false,
       status: 401,
-      error: '请先填写 UAW Companion Bearer Token（可在 UAW 设置 → 协作与扩展 一键复制）',
+      error: '请先填写 UAW Companion Bearer Token（可在 Siling 设置 → 协作与扩展 一键复制）',
     }
   }
 
@@ -625,7 +639,7 @@ async function testConnection(override = null) {
     return {
       ok: false,
       status: res.status,
-      error: 'Token 鉴权失败（401），请从 UAW 设置页重新复制连接配置',
+      error: 'Token 鉴权失败（401），请从 Siling 设置页重新复制连接配置',
     }
   }
 
@@ -709,7 +723,7 @@ async function syncConversation(conversation, options = {}) {
     return {
       ok: false,
       status: res.status,
-      error: 'Bearer Token 无效（401），请从 UAW 设置页重新复制配置',
+      error: 'Bearer Token 无效（401），请从 Siling 设置页重新复制配置',
     }
   }
 
@@ -751,6 +765,228 @@ async function syncConversation(conversation, options = {}) {
   }
 }
 
+// ── Full-Web Upstream Companion Helpers ──
+
+function workspaceOriginFromState(state) {
+  try {
+    const parsed = new URL(normalizeWorkspaceUrl(state.workspaceUrl))
+    return parsed.origin
+  } catch {
+    return 'http://127.0.0.1:3081'
+  }
+}
+
+async function postCompanionWeb(endpoint, payload = {}, timeoutMs = 15_000) {
+  const state = await loadStoredState()
+  const token = String(state.token || '').trim()
+  if (!token) {
+    return { ok: false, error: '尚未配置 Bearer Token，请先在扩展弹窗粘贴 Siling 配置' }
+  }
+  let bridgeUrl
+  try {
+    bridgeUrl = normalizeLoopbackUrl(state.bridgeUrl, DEFAULT_CONFIG.bridgeUrl)
+  } catch (err) {
+    return { ok: false, error: err && err.message ? err.message : String(err) }
+  }
+  try {
+    const res = await fetchWithTimeout(
+      `${bridgeUrl}${endpoint}`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(payload || {}),
+      },
+      timeoutMs,
+    )
+    const data = await res.json().catch(() => ({}))
+    if (res.status === 401 || res.status === 403) {
+      return { ok: false, status: res.status, error: 'Bearer Token 无效（401），请重新从 Siling 设置复制配置' }
+    }
+    if (!res.ok) {
+      return { ok: false, status: res.status, error: (data && data.error) || `请求失败（HTTP ${res.status}）` }
+    }
+    return { ...data, ok: data.ok !== false }
+  } catch (err) {
+    const isAbort = err && err.name === 'AbortError'
+    return {
+      ok: false,
+      error: isAbort
+        ? '请求超时，请检查本地 Siling 工作台状态'
+        : `无法连接本地 Siling Bridge（${bridgeUrl}）`,
+    }
+  }
+}
+
+async function lookupWebTarget(payload = {}, { force = false } = {}) {
+  const cacheKey = `${payload.url || ''}|${payload.arxivId || ''}|${payload.doi || ''}`
+  if (!force && cacheKey && lookupCache.has(cacheKey)) {
+    const cached = lookupCache.get(cacheKey)
+    if (Date.now() - cached.at < LOOKUP_CACHE_TTL_MS) {
+      return cached.result
+    }
+  }
+  const result = await postCompanionWeb('/companion/web/lookup', payload, 8_000)
+  if (result && result.ok && cacheKey) {
+    lookupCache.set(cacheKey, { at: Date.now(), result })
+    if (lookupCache.size > 60) {
+      const oldest = lookupCache.keys().next().value
+      if (oldest) lookupCache.delete(oldest)
+    }
+  }
+  return result
+}
+
+async function openSilingHash(hash = '#workspace=library') {
+  const cleanHash = String(hash || '#workspace=library').startsWith('#')
+    ? String(hash)
+    : `#${String(hash)}`
+  const res = await postCompanionWeb('/companion/web/open', { hash: cleanHash }, 5_000)
+  if (res && res.ok && res.mode === 'native') {
+    return res
+  }
+  const state = await loadStoredState()
+  const origin = workspaceOriginFromState(state)
+  const targetUrl = `${origin}/${cleanHash}`
+  try {
+    await chrome.tabs.create({ url: targetUrl })
+  } catch {
+    // ignore
+  }
+  return { ok: true, mode: 'web', url: targetUrl }
+}
+
+async function sendWebToQuickChat(payload = {}) {
+  const res = await postCompanionWeb('/companion/web/quick-chat', payload, 12_000)
+  if (res && res.ok && res.mode === 'web' && res.openQuery) {
+    const state = await loadStoredState()
+    const origin = workspaceOriginFromState(state)
+    const targetUrl = `${origin}/${res.openQuery}`
+    try {
+      await chrome.tabs.create({ url: targetUrl })
+    } catch {
+      // ignore
+    }
+    return { ...res, url: targetUrl }
+  }
+  return res
+}
+
+async function extractPageFromTab(tabId, mode = 'auto') {
+  try {
+    const res = await sendTabMessage(tabId, { type: 'SILING_EXTRACT_PAGE', mode })
+    if (res && res.ok) return res
+  } catch {
+    // inject lazily on tabs opened before extension reload
+  }
+  if (chrome.scripting && typeof chrome.scripting.executeScript === 'function') {
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        files: ['web-extractor.js', 'web-radar.js'],
+      })
+      await delay(80)
+      const retry = await sendTabMessage(tabId, { type: 'SILING_EXTRACT_PAGE', mode })
+      if (retry && retry.ok) return retry
+    } catch {
+      // ignore injection error on restricted pages (chrome://, PDF viewer, etc.)
+    }
+  }
+  try {
+    const tab = await chrome.tabs.get(tabId)
+    return {
+      ok: true,
+      url: tab.url || '',
+      title: tab.title || '',
+      text: tab.url ? `${tab.title || ''}\n${tab.url}`.trim() : '',
+      html: '',
+      mode: 'fallback',
+    }
+  } catch {
+    return { ok: false, error: '无法读取当前标签页内容' }
+  }
+}
+
+function installContextMenus() {
+  if (!chrome.contextMenus || typeof chrome.contextMenus.create !== 'function') return
+  try {
+    chrome.contextMenus.removeAll(() => {
+      chrome.contextMenus.create({
+        id: MENU_QUICK_CHAT,
+        title: 'Siling · 带此内容问随心聊',
+        contexts: ['page', 'selection', 'link'],
+      })
+      chrome.contextMenus.create({
+        id: MENU_CLIP_PAGE,
+        title: 'Siling · 收入随手剪藏',
+        contexts: ['page', 'selection', 'link'],
+      })
+      chrome.contextMenus.create({
+        id: MENU_INGEST_PAPER,
+        title: 'Siling · 送进论文待读并自动解析',
+        contexts: ['page', 'link'],
+      })
+    })
+  } catch {
+    // ignore context menu setup errors
+  }
+}
+
+if (chrome.contextMenus && chrome.contextMenus.onClicked) {
+  chrome.contextMenus.onClicked.addListener((info, tab) => {
+    if (!tab || typeof tab.id !== 'number') return
+    ;(async () => {
+      try {
+        if (info.menuItemId === MENU_INGEST_PAPER) {
+          const targetUrl = info.linkUrl || info.pageUrl || tab.url || ''
+          const extracted = info.linkUrl ? { url: targetUrl, title: '' } : await extractPageFromTab(tab.id, 'article')
+          await postCompanionWeb(
+            '/companion/web/ingest-paper',
+            {
+              url: info.linkUrl || extracted.url || targetUrl,
+              pdfUrl: info.linkUrl ? '' : extracted.pdfUrl || '',
+              arxivId: info.linkUrl ? '' : extracted.arxivId || '',
+              doi: info.linkUrl ? '' : extracted.doi || '',
+              title: info.linkUrl ? '' : extracted.title || tab.title || '',
+              authors: extracted.authors || [],
+              abstract: extracted.abstract || '',
+              process: true,
+              addToQueue: true,
+            },
+            180_000,
+          )
+          lookupCache.clear()
+          try {
+            await sendTabMessage(tab.id, { type: 'SILING_RADAR_REFRESH' })
+          } catch {
+            // ignore
+          }
+          return
+        }
+
+        const preferSelection = Boolean(info.selectionText && info.selectionText.trim())
+        const extracted = await extractPageFromTab(tab.id, preferSelection ? 'selection' : 'auto')
+        const payload = {
+          url: info.linkUrl || extracted.url || info.pageUrl || tab.url || '',
+          title: extracted.title || tab.title || '',
+          html: extracted.html || '',
+          text: extracted.text || info.selectionText || info.linkUrl || '',
+        }
+        if (info.menuItemId === MENU_QUICK_CHAT) {
+          await sendWebToQuickChat(payload)
+        } else if (info.menuItemId === MENU_CLIP_PAGE) {
+          await postCompanionWeb('/companion/web/clip', payload, 15_000)
+        }
+      } catch {
+        // ignore background menu error
+      }
+    })()
+  })
+}
+
 function ensureWatchdogAlarm() {
   try {
     if (chrome.alarms && typeof chrome.alarms.create === 'function') {
@@ -763,6 +999,7 @@ function ensureWatchdogAlarm() {
 
 if (chrome.runtime && chrome.runtime.onInstalled) {
   chrome.runtime.onInstalled.addListener(() => {
+    installContextMenus()
     ensureWatchdogAlarm()
     void ensurePollLoop(true)
   })
@@ -770,6 +1007,7 @@ if (chrome.runtime && chrome.runtime.onInstalled) {
 
 if (chrome.runtime && chrome.runtime.onStartup) {
   chrome.runtime.onStartup.addListener(() => {
+    installContextMenus()
     ensureWatchdogAlarm()
     void ensurePollLoop(true)
   })
@@ -842,6 +1080,32 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         case 'UAW_STREAM_EVENT': {
           const relayed = await postCompanionEvent(message.payload)
           sendResponse(relayed)
+          return
+        }
+        case 'SILING_WEB_LOOKUP': {
+          const res = await lookupWebTarget(message.payload || {}, { force: Boolean(message.force) })
+          sendResponse(res)
+          return
+        }
+        case 'SILING_WEB_CLIP': {
+          const res = await postCompanionWeb('/companion/web/clip', message.payload || {}, 15_000)
+          sendResponse(res)
+          return
+        }
+        case 'SILING_WEB_QUICK_CHAT': {
+          const res = await sendWebToQuickChat(message.payload || {})
+          sendResponse(res)
+          return
+        }
+        case 'SILING_WEB_INGEST_PAPER': {
+          const res = await postCompanionWeb('/companion/web/ingest-paper', message.payload || {}, 180_000)
+          if (res && res.ok) lookupCache.clear()
+          sendResponse(res)
+          return
+        }
+        case 'SILING_WEB_OPEN_WORKSPACE': {
+          const res = await openSilingHash(message.hash || '#workspace=library')
+          sendResponse(res)
           return
         }
         case 'UAW_GET_STATUS': {

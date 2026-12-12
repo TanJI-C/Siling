@@ -10,6 +10,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsWindowController: AppSettingsWindowController!
     private var panelController: FloatingClipController!
     private var quickChatController: QuickChatPanelController!
+    private var frecencyStore: FrecencyStore!
+    private var appSearchIndex: AppSearchIndex!
+    private var fileSearchEngine: FileSearchEngine!
+    private var clipboardStore: ClipboardHistoryStore!
+    private var clipboardMonitor: ClipboardHistoryMonitor!
+    private var quickLauncherController: QuickLauncherPanelController!
+    private var pinnedImageManager: PinnedImageManager!
+    private var screenshotController: ScreenshotCaptureController!
     private var hotKeyManager: HotKeyManager!
     private let recorder = MeetingRecorder()
     private let loginItemManager = LoginItemManager()
@@ -37,6 +45,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastKnownAccessibilityTrusted = false
     private var hasPromptedAccessibilityThisSession = false
     private var isAccessibilityAlertShowing = false
+    private let clipOperationLock = NSLock()
+    private var lastClipOperationTask: Task<Void, Never>?
 
     private var statusInfoItem: NSMenuItem!
     private var workspaceWindowMenuItem: NSMenuItem!
@@ -46,6 +56,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var petRoamMenuItem: NSMenuItem!
     private var petEdgeSnapMenuItem: NSMenuItem!
     private var petIdleActionsMenuItem: NSMenuItem!
+    private var petRestReminderRootMenuItem: NSMenuItem!
+    private var petRestReminderMenuItem: NSMenuItem!
+    private var petRestIntervalMenuItems: [Int: NSMenuItem] = [:]
+    private var petRestStyleMenuItems: [String: NSMenuItem] = [:]
+    private var petRestModeMenuItems: [String: NSMenuItem] = [:]
+    private var petRestBreakDurationMenuItems: [Int: NSMenuItem] = [:]
+    private var petRestActionMenuItems: [String: NSMenuItem] = [:]
     private var recordMenuItem: NSMenuItem!
     private var mailMenuItem: NSMenuItem!
     private var mailNotifyMenuItem: NSMenuItem!
@@ -53,6 +70,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var openWebModeItem: NSMenuItem!
     private var openPanelModeItem: NSMenuItem!
     private var hotkeysMenuItem: NSMenuItem!
+    private var launcherEnabledMenuItem: NSMenuItem!
+    private var screenshotHotkeysMenuItem: NSMenuItem!
+    private var clipboardHistoryMenuItem: NSMenuItem!
     private var followDshMenuItem: NSMenuItem!
     private var onTopMenuItem: NSMenuItem!
     private var permissionMenuItem: NSMenuItem!
@@ -102,7 +122,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 },
                 onOpenPreferences: { [weak self] in
                     DispatchQueue.main.async {
-                        self?.openPreferencesAction()
+                        // Offline recovery screen fallback when local web workspace cannot load
+                        self?.settingsWindowController.show()
+                    }
+                },
+                onOpenLog: { [weak self] in
+                    DispatchQueue.main.async {
+                        self?.openLauncherLogAction()
                     }
                 }
             )
@@ -142,9 +168,104 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 },
                 onOpenLog: { [weak self] in
                     self?.openLauncherLogAction()
+                },
+                getClipboardCount: { [weak self] in
+                    self?.clipboardStore?.count ?? 0
+                },
+                onOpenLauncher: { [weak self] in
+                    self?.openQuickLauncher(tab: .all, source: .menu)
+                },
+                onOpenClipboardHistory: { [weak self] in
+                    self?.openQuickLauncher(tab: .clipboard, source: .menu)
+                },
+                onClearClipboardHistory: { [weak self] in
+                    self?.clearClipboardHistoryAction() ?? 0
+                },
+                onPreviewRestReminder: { [weak self] in
+                    self?.previewPetRestReminderFromMenu()
+                },
+                onPreviewAggressiveRestReminder: { [weak self] in
+                    self?.previewPetRestAggressiveFromMenu()
+                },
+                getAvailablePetActions: { [weak self] in
+                    self?.availableRestActionOptions() ?? []
                 }
             )
         )
+        frecencyStore = FrecencyStore(fileURL: config.launcherFrecencyFileURL)
+        appSearchIndex = AppSearchIndex()
+        fileSearchEngine = FileSearchEngine(
+            extraScopes: [URL(fileURLWithPath: config.libraryRoot, isDirectory: true)],
+            frecency: frecencyStore
+        )
+        clipboardStore = ClipboardHistoryStore(
+            storageDir: config.clipboardHistoryDirURL,
+            maxItems: config.clipboardHistoryMaxItems,
+            retentionDays: config.clipboardHistoryRetentionDays
+        )
+        clipboardMonitor = ClipboardHistoryMonitor(store: clipboardStore)
+        quickLauncherController = QuickLauncherPanelController(
+            appIndex: appSearchIndex,
+            fileEngine: fileSearchEngine,
+            clipboardStore: clipboardStore,
+            frecency: frecencyStore,
+            callbacks: QuickLauncherPanelController.Callbacks(
+                getConfig: { [weak self] in
+                    self?.config ?? ClipperConfig.discover()
+                },
+                isRecordingActive: { [weak self] in
+                    self?.recorder.snapshot().state != .idle
+                },
+                onLaunchApp: { [weak self] app in
+                    self?.launchIndexedApp(app)
+                },
+                onRevealInFinder: { path in
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+                },
+                onOpenFile: { [weak self] file in
+                    self?.openSearchedFile(file)
+                },
+                onSendFileToClip: { [weak self] file in
+                    self?.sendFileToQuickClipFromLauncher(file)
+                },
+                onPasteClipboardItem: { [weak self] item, plainOnly, autoPaste, targetApp, targetWindow in
+                    self?.pasteClipboardHistoryItem(
+                        item,
+                        plainTextOnly: plainOnly,
+                        autoPaste: autoPaste,
+                        targetApp: targetApp,
+                        targetWindow: targetWindow
+                    )
+                },
+                onSendClipboardToClip: { [weak self] item in
+                    self?.sendClipboardItemToQuickClip(item)
+                },
+                onSendClipboardToQuickChat: { [weak self] item, targetApp in
+                    self?.sendClipboardItemToQuickChat(item, targetApp: targetApp)
+                },
+                onPinClipboardItemImage: { [weak self] item in
+                    self?.pinClipboardHistoryItemImage(item)
+                },
+                onExecuteQuickAction: { [weak self] actionId, queryText, targetApp in
+                    self?.executeLauncherQuickAction(actionId, queryText: queryText, targetApp: targetApp)
+                },
+                onToast: { [weak self] msg, dur in
+                    self?.toast.show(msg, duration: dur)
+                }
+            )
+        )
+        clipboardStore.onChange = { [weak self] in
+            self?.quickLauncherController?.reloadIfVisible()
+            self?.settingsWindowController?.syncFromConfig()
+        }
+        appSearchIndex.onUpdated = { [weak self] in
+            self?.quickLauncherController?.reloadIfVisible()
+        }
+        appSearchIndex.refreshAsync()
+        appSearchIndex.startLiveMonitoring()
+        if config.clipboardHistoryEnabled {
+            clipboardMonitor.start()
+        }
         panelController = FloatingClipController(client: client)
         quickChatController = QuickChatPanelController(
             client: client,
@@ -180,6 +301,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.handleHotKey(action)
             }
         )
+        pinnedImageManager = PinnedImageManager(
+            callbacks: PinnedImageManager.Callbacks(
+                onAskQuickChat: { [weak self] image, origin in
+                    self?.openQuickChatWithImage(image, origin: origin)
+                },
+                onSendToClip: { [weak self] image, origin in
+                    self?.sendImageToQuickClip(image, origin: origin)
+                },
+                onToast: { [weak self] msg, dur in
+                    self?.toast.show(msg, duration: dur)
+                }
+            )
+        )
+        screenshotController = ScreenshotCaptureController(
+            callbacks: ScreenshotCaptureController.Callbacks(
+                onFinish: { [weak self] finishAction in
+                    self?.handleScreenshotFinished(finishAction)
+                },
+                onCancel: {},
+                onToast: { [weak self] msg, dur in
+                    self?.toast.show(msg, duration: dur)
+                }
+            )
+        )
 
         let initialPetPref = currentPetPreferenceFromConfig()
         let initialPets = discoverPetCatalog()
@@ -196,8 +341,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 onClipClipboard: { [weak self] in self?.captureClipboardNow() },
                 onDropContent: { [weak self] content in self?.handleDroppedDockContent(content) },
                 onOpenMeetingTab: { [weak self] in self?.summonMeetingTab() },
-                onOpenClipTab: { [weak self] in self?.summonWorkbench() },
                 onOpenQuickChat: { [weak self] in self?.openQuickChatFromDock() },
+                onOpenLauncher: { [weak self] in self?.openQuickLauncher(tab: .all, source: .dock) },
+                onOpenClipboardHistory: { [weak self] in self?.openQuickLauncher(tab: .clipboard, source: .dock) },
+                onCaptureScreenshot: { [weak self] in self?.startScreenshotCapture() },
+                onPinClipboardImage: { [weak self] in self?.pinClipboardImageAction() },
                 onOpenMail: { [weak self] threadId in self?.summonMailWorkspace(threadId: threadId) },
                 onRequestMailPreview: { [weak self] in self?.showLatestUnreadPreviewFromDock() },
                 onMarkMailRead: { [weak self] notice in self?.markMailReadFromDock(notice) },
@@ -218,9 +366,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startRecorderBridge()
         setupApplicationMenuBar()
         setupStatusBar()
-        if config.hotkeysEnabled {
-            hotKeyManager.start()
-        }
+        hotKeyManager.configure(
+            clipHotkeysEnabled: config.hotkeysEnabled,
+            launcherHotkeysEnabled: config.launcherEnabled,
+            screenshotHotkeysEnabled: config.screenshotHotkeysEnabled
+        )
         if config.showFloatingDock {
             dockController.show()
         }
@@ -231,7 +381,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             workspaceWindowController.show(fragment: parsed.initialWorkspaceFragment)
         }
         if parsed.openSettingsOnLaunch {
-            settingsWindowController.show()
+            workspaceWindowController.openUnifiedSettings(tab: "desktop")
         }
         syncActivationPolicy()
         refreshMenuStates()
@@ -244,7 +394,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !silentLoginBoot {
             toast.show(
                 shouldOpenMainWindow
-                    ? "✓ Siling 已启动（⌘, 打开偏好设置）"
+                    ? "✓ Siling 已启动（⌘, 打开 Siling 设置）"
                     : "✓ Siling 桌面伙伴已就绪",
                 duration: 2.6
             )
@@ -314,6 +464,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         watchdogTimer?.invalidate()
         dockRefreshTimer?.invalidate()
         mailBadgeTimer?.invalidate()
+        clipboardMonitor?.stop()
+        appSearchIndex?.stopLiveMonitoring()
+        fileSearchEngine?.cancel()
         hotKeyManager?.stop()
         if recorder.snapshot().state != .idle {
             _ = try? recorder.stop()
@@ -425,7 +578,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 },
                 onAssistantStatus: { [weak self] in
                     guard let self else { return ["running": false] }
-                    return self.assistantStatusDictOnMain()
+                    var snap = self.assistantStatusDictOnMain()
+                    let cfg = self.runOnMain { self.config! }
+                    let backend = LocalStackManager.probeStatus(config: cfg)
+                    snap["apiRunning"] = backend.apiRunning
+                    snap["apiPort"] = backend.apiPort
+                    snap["dshRunning"] = backend.dshRunning
+                    snap["dshPort"] = backend.dshPort
+                    return snap
                 },
                 onAssistantConfig: { [weak self] patch in
                     guard let self else {
@@ -481,7 +641,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func assistantStatusDictOnMain() -> [String: Any] {
         runOnMain {
             let rec = recorder.snapshot()
-            return [
+            var status: [String: Any] = [
                 "running": true,
                 "supportsLiveControl": true,
                 "pid": Int(ProcessInfo.processInfo.processIdentifier),
@@ -499,6 +659,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 "autoStartWorkspace": config.autoStartWorkspace,
                 "autoLaunchOnWorkspaceStart": config.autoLaunchOnWorkspaceStart,
                 "launchAtLogin": loginItemManager.isEnabled(),
+                "loginItemTarget": loginItemManager.configuredAppPath() ?? "",
+                "launcherLogPath": LocalStackManager.launcherLogURL.path,
                 "launchAtLoginSilently": config.launchAtLoginSilently,
                 "stopBackendOnQuit": config.stopBackendOnQuit,
                 "hibernateOnWindowClose": config.hibernateOnWindowClose,
@@ -511,6 +673,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 "petRoamEnabled": config.petRoamEnabled,
                 "petEdgeSnapEnabled": config.petEdgeSnapEnabled,
                 "petIdleActionsEnabled": config.petIdleActionsEnabled,
+                "petRestReminderEnabled": config.petRestReminderEnabled,
+                "petRestReminderIntervalMinutes": config.petRestReminderIntervalMinutes,
+                "petRestReminderStyle": config.petRestReminderStyle,
+                "petRestReminderMode": config.petRestReminderMode,
+                "petRestBreakDurationMinutes": config.petRestBreakDurationMinutes,
+                "petRestAggressiveAction": config.petRestAggressiveAction,
+                "petRestBreakActive": dockController.isCenterStageBreakActive,
+                "launcherEnabled": config.launcherEnabled,
+                "launcherAnchorMode": config.launcherAnchorMode,
+                "launcherVisible": quickLauncherController?.isVisible ?? false,
+                "clipboardHistoryEnabled": config.clipboardHistoryEnabled,
+                "clipboardHistoryMaxItems": config.clipboardHistoryMaxItems,
+                "clipboardHistoryRetentionDays": config.clipboardHistoryRetentionDays,
+                "clipboardAutoPaste": config.clipboardAutoPaste,
+                "clipboardHistoryCount": clipboardStore?.count ?? 0,
+                "screenshotHotkeysEnabled": config.screenshotHotkeysEnabled,
+                "screenshotAutoDetectElements": config.screenshotAutoDetectElements,
+                "pinnedImagesCount": pinnedImageManager?.activeCount ?? 0,
+                "screenRecordingTrusted": CGPreflightScreenCaptureAccess(),
+                "indexedAppCount": appSearchIndex?.allApps.count ?? 0,
                 "petDockedEdge": dockController.currentDockedEdge.rawValue,
                 "availablePets": dockController.availablePets.map { $0.toSummaryDict() },
                 "activePet": dockController.activePet?.toSummaryDict() ?? [:],
@@ -523,6 +705,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 "recordingState": rec.state.rawValue,
                 "recordingMode": rec.mode.rawValue,
             ]
+            if let remSec = dockController.restReminderRemainingSeconds {
+                status["petRestReminderRemainingSeconds"] = remSec
+            }
+            if let breakRemSec = dockController.centerStageBreakRemainingSeconds {
+                status["petRestBreakRemainingSeconds"] = breakRemSec
+            }
+            return status
         }
     }
 
@@ -543,7 +732,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             followCursor: config.petFollowCursor,
             roamEnabled: config.petRoamEnabled,
             edgeSnapEnabled: config.petEdgeSnapEnabled,
-            idleActionsEnabled: config.petIdleActionsEnabled
+            idleActionsEnabled: config.petIdleActionsEnabled,
+            restReminderEnabled: config.petRestReminderEnabled,
+            restReminderIntervalMinutes: config.petRestReminderIntervalMinutes,
+            restReminderStyle: PetRestReminderStyle.parse(config.petRestReminderStyle),
+            restReminderMode: PetRestReminderMode.parse(config.petRestReminderMode),
+            restBreakDurationMinutes: config.petRestBreakDurationMinutes,
+            restAggressiveAction: config.petRestAggressiveAction
         )
     }
 
@@ -555,9 +750,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         config.petRoamEnabled = pref.roamEnabled
         config.petEdgeSnapEnabled = pref.edgeSnapEnabled
         config.petIdleActionsEnabled = pref.idleActionsEnabled
+        config.petRestReminderEnabled = pref.restReminderEnabled
+        config.petRestReminderIntervalMinutes = ClipperConfig.clampRestReminderIntervalMinutes(pref.restReminderIntervalMinutes)
+        config.petRestReminderStyle = pref.restReminderStyle.rawValue
+        config.petRestReminderMode = pref.restReminderMode.rawValue
+        config.petRestBreakDurationMinutes = ClipperConfig.clampRestBreakDurationMinutes(pref.restBreakDurationMinutes)
+        config.petRestAggressiveAction = ClipperConfig.normalizeRestAggressiveAction(pref.restAggressiveAction)
         persistConfig()
         settingsWindowController?.syncFromConfig()
         refreshMenuStates()
+    }
+
+    private func availableRestActionOptions() -> [(id: String, label: String)] {
+        var opts: [(id: String, label: String)] = []
+        if let acts = dockController?.activePet?.interactiveExtraActions {
+            for act in acts {
+                opts.append((id: act.id, label: act.label))
+            }
+        }
+        opts.append((id: PetAnimationState.waving.rawValue, label: "挥手打招呼"))
+        opts.append((id: PetAnimationState.jumping.rawValue, label: "开心跳"))
+        return opts
     }
 
     private func openCustomPetsFolder() {
@@ -596,17 +809,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     dockController.hide()
                 }
             }
+            var hotkeysChanged = false
             if let hk = patch["hotkeysEnabled"] as? Bool, hk != config.hotkeysEnabled {
                 config.hotkeysEnabled = hk
-                if hk {
-                    hotKeyManager.start()
+                hotkeysChanged = true
+            }
+            if let launcherOn = patch["launcherEnabled"] as? Bool, launcherOn != config.launcherEnabled {
+                config.launcherEnabled = launcherOn
+                hotkeysChanged = true
+            }
+            if let shotOn = patch["screenshotHotkeysEnabled"] as? Bool, shotOn != config.screenshotHotkeysEnabled {
+                config.screenshotHotkeysEnabled = shotOn
+                hotkeysChanged = true
+            }
+            if let autoDetect = patch["screenshotAutoDetectElements"] as? Bool {
+                config.screenshotAutoDetectElements = autoDetect
+            }
+            if hotkeysChanged {
+                hotKeyManager.configure(
+                    clipHotkeysEnabled: config.hotkeysEnabled,
+                    launcherHotkeysEnabled: config.launcherEnabled,
+                    screenshotHotkeysEnabled: config.screenshotHotkeysEnabled
+                )
+            }
+            if let anchor = patch["launcherAnchorMode"] as? String, ["auto", "center", "dock"].contains(anchor) {
+                config.launcherAnchorMode = anchor
+            }
+            if let clipHistOn = patch["clipboardHistoryEnabled"] as? Bool, clipHistOn != config.clipboardHistoryEnabled {
+                config.clipboardHistoryEnabled = clipHistOn
+                if clipHistOn {
+                    clipboardMonitor.start()
                 } else {
-                    hotKeyManager.stop()
+                    clipboardMonitor.stop()
                 }
+            }
+            var clipLimitsChanged = false
+            if let maxItems = patch["clipboardHistoryMaxItems"] as? Int {
+                config.clipboardHistoryMaxItems = min(1000, max(20, maxItems))
+                clipLimitsChanged = true
+            }
+            if let retention = patch["clipboardHistoryRetentionDays"] as? Int {
+                config.clipboardHistoryRetentionDays = min(365, max(1, retention))
+                clipLimitsChanged = true
+            }
+            if clipLimitsChanged {
+                clipboardStore.updateLimits(
+                    maxItems: config.clipboardHistoryMaxItems,
+                    retentionDays: config.clipboardHistoryRetentionDays
+                )
+            }
+            if let autoPaste = patch["clipboardAutoPaste"] as? Bool {
+                config.clipboardAutoPaste = autoPaste
             }
             if let mode = patch["openMode"] as? String, ["native", "web", "panel"].contains(mode) {
                 config.openMode = mode
                 syncActivationPolicy()
+            }
+            if let requestedPort = (patch["port"] as? Int)
+                ?? (patch["port"] as? Double).map({ Int($0.rounded()) }),
+               (requestedPort == 3081 || requestedPort == 3082),
+               requestedPort != config.port {
+                if requestedPort == 3082 {
+                    selectPort3082()
+                } else {
+                    selectPort3081()
+                }
             }
             if let onTop = patch["alwaysOnTop"] as? Bool {
                 config.alwaysOnTop = onTop
@@ -699,6 +966,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 config.petIdleActionsEnabled = idleActions
                 petChanged = true
             }
+            if let restEnabled = patch["petRestReminderEnabled"] as? Bool {
+                config.petRestReminderEnabled = restEnabled
+                petChanged = true
+            }
+            if let restMins = (patch["petRestReminderIntervalMinutes"] as? Int)
+                ?? (patch["petRestReminderIntervalMinutes"] as? Double).map({ Int($0.rounded()) }) {
+                config.petRestReminderIntervalMinutes = ClipperConfig.clampRestReminderIntervalMinutes(restMins)
+                petChanged = true
+            }
+            if let restStyle = patch["petRestReminderStyle"] as? String {
+                config.petRestReminderStyle = ClipperConfig.normalizeRestReminderStyle(restStyle)
+                petChanged = true
+            }
+            if let restMode = patch["petRestReminderMode"] as? String {
+                config.petRestReminderMode = ClipperConfig.normalizeRestReminderMode(restMode)
+                petChanged = true
+            }
+            if let breakMins = (patch["petRestBreakDurationMinutes"] as? Int)
+                ?? (patch["petRestBreakDurationMinutes"] as? Double).map({ Int($0.rounded()) }) {
+                config.petRestBreakDurationMinutes = ClipperConfig.clampRestBreakDurationMinutes(breakMins)
+                petChanged = true
+            }
+            if let aggAction = patch["petRestAggressiveAction"] as? String {
+                config.petRestAggressiveAction = ClipperConfig.normalizeRestAggressiveAction(aggAction)
+                petChanged = true
+            }
             if petChanged {
                 let catalog = discoverPetCatalog()
                 dockController.updatePetPreference(currentPetPreferenceFromConfig(), catalog: catalog)
@@ -728,6 +1021,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return assistantStatusDictOnMain()
             case "closePanel":
                 panelController.hide(restoreFocus: false)
+                return assistantStatusDictOnMain()
+            case "openLauncher":
+                openQuickLauncher(tab: .all, source: .menu)
+                return assistantStatusDictOnMain()
+            case "openClipboardHistory":
+                openQuickLauncher(tab: .clipboard, source: .menu)
+                return assistantStatusDictOnMain()
+            case "clearClipboardHistory":
+                _ = clearClipboardHistoryAction()
+                return assistantStatusDictOnMain()
+            case "startScreenshot":
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                    self?.startScreenshotCapture()
+                }
+                return assistantStatusDictOnMain()
+            case "pinClipboard":
+                pinClipboardImageAction()
+                return assistantStatusDictOnMain()
+            case "closeAllPins":
+                pinnedImageManager.closeAll()
+                return assistantStatusDictOnMain()
+            case "openQuickChat":
+                let attach = payload["attach"] as? Bool ?? false
+                let text = payload["text"] as? String ?? ""
+                let html = payload["html"] as? String ?? ""
+                let sourceApp = payload["sourceApp"] as? String ?? ""
+                let bundleId = payload["bundleId"] as? String ?? ""
+                let windowTitle = payload["windowTitle"] as? String ?? (payload["title"] as? String ?? "")
+                let pageUrl = payload["pageUrl"] as? String ?? (payload["url"] as? String ?? "")
+                let contextKind = payload["contextKind"] as? String ?? ""
+                let imageDataBase64 = payload["imageDataBase64"] as? String ?? ""
+                let imageName = payload["imageName"] as? String ?? ""
+                let imageMimeType = payload["imageMimeType"] as? String ?? "image/png"
+                let dockFrame = dockController.isVisible ? dockController.currentFrame : nil
+                quickChatController.show(
+                    nearDockFrame: dockFrame,
+                    returningFocusTo: nil,
+                    selectionHTML: html,
+                    selectionText: text,
+                    sourceApp: sourceApp,
+                    sourceBundleId: bundleId,
+                    windowTitle: windowTitle,
+                    attachSelection: attach,
+                    pageUrl: pageUrl,
+                    imageDataBase64: imageDataBase64,
+                    imageName: imageName,
+                    imageMimeType: imageMimeType,
+                    contextKind: contextKind
+                )
+                return assistantStatusDictOnMain()
+            case "openScreenRecordingSettings":
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                    NSWorkspace.shared.open(url)
+                }
                 return assistantStatusDictOnMain()
             case "openAccessibilitySettings":
                 if !AXIsProcessTrusted() {
@@ -782,6 +1129,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     dockController.stopActivePetAction()
                     return assistantStatusDictOnMain()
                 }
+                if raw == PetRestReminderScheduler.defaultActionId {
+                    dockController.triggerRestReminder(isScheduled: false, styleOverride: .gentle)
+                    return assistantStatusDictOnMain()
+                }
+                if raw == PetRestReminderScheduler.tsundereActionId {
+                    dockController.triggerRestReminder(isScheduled: false, styleOverride: .tsundere)
+                    return assistantStatusDictOnMain()
+                }
+                if raw == "rest-reminder-preview" {
+                    dockController.triggerRestReminder(isScheduled: false)
+                    return assistantStatusDictOnMain()
+                }
+                if raw == "rest-reminder-aggressive-preview" {
+                    dockController.triggerRestReminder(isScheduled: false, modeOverride: .aggressive)
+                    return assistantStatusDictOnMain()
+                }
+                if raw == "rest-reminder-dismiss" {
+                    dockController.dismissCenterStageBreak(snoozeMinutes: nil)
+                    return assistantStatusDictOnMain()
+                }
+                if raw == "rest-reminder-drawer" {
+                    dockController.openRestTimerDrawer()
+                    return assistantStatusDictOnMain()
+                }
+                if raw == "rest-reminder-reset" {
+                    dockController.resetRestReminderTimer()
+                    return assistantStatusDictOnMain()
+                }
+                if raw == "rest-reminder-snooze" {
+                    let snoozeMins = (payload["minutes"] as? Int) ?? 5
+                    dockController.snoozeRestReminder(minutes: snoozeMins)
+                    return assistantStatusDictOnMain()
+                }
                 let customCycles = payload["cycles"] as? Int
                 if dockController.triggerExtraAction(id: raw, cycles: customCycles) {
                     return assistantStatusDictOnMain()
@@ -807,7 +1187,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 openCustomPetsFolder()
                 return assistantStatusDictOnMain()
             case "openNativeSettings":
-                settingsWindowController.show()
+                let tab = (payload["tab"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                workspaceWindowController.openUnifiedSettings(tab: (tab?.isEmpty == false) ? tab! : "desktop")
+                return assistantStatusDictOnMain()
+            case "openLog":
+                openLauncherLogAction()
+                return assistantStatusDictOnMain()
+            case "resetAccessibility":
+                performResetAndReauthorizeAccessibility()
+                return assistantStatusDictOnMain()
+            case "revealApp":
+                revealAppInFinderAction()
                 return assistantStatusDictOnMain()
             case "restartServices":
                 if recorder.snapshot().state != .idle {
@@ -1287,7 +1677,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let appMenu = NSMenu(title: "Siling")
         appMenu.addItem(withTitle: "关于 Siling", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
-        let prefsItem = NSMenuItem(title: "偏好设置…", action: #selector(openPreferencesAction), keyEquivalent: ",")
+        let prefsItem = NSMenuItem(title: "Siling 设置…", action: #selector(openPreferencesAction), keyEquivalent: ",")
         prefsItem.target = self
         appMenu.addItem(prefsItem)
         appMenu.addItem(.separator())
@@ -1424,7 +1814,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         workspaceWindowMenuItem.target = self
         menu.addItem(workspaceWindowMenuItem)
 
-        let statusPrefsItem = NSMenuItem(title: "偏好设置…（开机自启 / 服务管理）", action: #selector(openPreferencesAction), keyEquivalent: ",")
+        let statusPrefsItem = NSMenuItem(title: "Siling 设置…（通用 / 桌宠 / 服务管理）", action: #selector(openPreferencesAction), keyEquivalent: ",")
         statusPrefsItem.target = self
         menu.addItem(statusPrefsItem)
 
@@ -1459,12 +1849,111 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         petIdleActionsMenuItem.target = self
         petSubmenu.addItem(petIdleActionsMenuItem)
 
+        let restSubmenu = NSMenu(title: "定时休息提醒")
+        petRestReminderMenuItem = NSMenuItem(title: "开启定时休息提醒", action: #selector(togglePetRestReminderFromMenu), keyEquivalent: "")
+        petRestReminderMenuItem.target = self
+        restSubmenu.addItem(petRestReminderMenuItem)
+        let openRestDrawerMenuItem = NSMenuItem(title: "在悬浮窗设置倒计时…", action: #selector(openPetRestDrawerFromMenu), keyEquivalent: "")
+        openRestDrawerMenuItem.target = self
+        restSubmenu.addItem(openRestDrawerMenuItem)
+        restSubmenu.addItem(.separator())
+        petRestModeMenuItems.removeAll()
+        for mode in [PetRestReminderMode.bubble, .aggressive] {
+            let title = (mode == .aggressive)
+                ? "模式：居中督促（桌面中央 + 倒计时弹窗）"
+                : "模式：轻量气泡（原位动画提示）"
+            let it = NSMenuItem(title: title, action: #selector(selectPetRestModeFromMenu(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = mode.rawValue
+            restSubmenu.addItem(it)
+            petRestModeMenuItems[mode.rawValue] = it
+        }
+        let breakSubmenu = NSMenu(title: "居中休息时长")
+        petRestBreakDurationMenuItems.removeAll()
+        for mins in PetRestReminderScheduler.presetBreakDurationMinutes {
+            let suffix = (mins == ClipperConfig.defaultPetRestBreakDurationMinutes) ? "（推荐）" : ""
+            let it = NSMenuItem(title: "休息 \(mins) 分钟\(suffix)", action: #selector(selectPetRestBreakDurationFromMenu(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = mins
+            breakSubmenu.addItem(it)
+            petRestBreakDurationMenuItems[mins] = it
+        }
+        let breakRoot = NSMenuItem(title: "居中休息时长", action: nil, keyEquivalent: "")
+        breakRoot.submenu = breakSubmenu
+        restSubmenu.addItem(breakRoot)
+
+        let aggActionSubmenu = NSMenu(title: "居中提醒动作")
+        petRestActionMenuItems.removeAll()
+        let autoActionItem = NSMenuItem(title: "跟随提醒风格（傲娇 / 温柔 / 随机）", action: #selector(selectPetRestAggressiveActionFromMenu(_:)), keyEquivalent: "")
+        autoActionItem.target = self
+        autoActionItem.representedObject = ClipperConfig.defaultPetRestAggressiveAction
+        aggActionSubmenu.addItem(autoActionItem)
+        petRestActionMenuItems[ClipperConfig.defaultPetRestAggressiveAction] = autoActionItem
+        aggActionSubmenu.addItem(.separator())
+        for (title, actionId) in [
+            ("提醒休息（傲娇）", "rest-reminder-tsundere"),
+            ("提醒休息（温柔）", "rest-reminder"),
+            ("唱跳", "sing-dance"),
+            ("弹吉他", "play-guitar"),
+            ("写歌", "write-song"),
+            ("给粉丝写信", "write-letter"),
+            ("挥手打招呼", "waving"),
+            ("开心跳", "jumping"),
+        ] {
+            let it = NSMenuItem(title: title, action: #selector(selectPetRestAggressiveActionFromMenu(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = actionId
+            aggActionSubmenu.addItem(it)
+            petRestActionMenuItems[actionId] = it
+        }
+        let aggActionRoot = NSMenuItem(title: "居中提醒动作", action: nil, keyEquivalent: "")
+        aggActionRoot.submenu = aggActionSubmenu
+        restSubmenu.addItem(aggActionRoot)
+
+        restSubmenu.addItem(.separator())
+        petRestStyleMenuItems.removeAll()
+        for style in [PetRestReminderStyle.tsundere, .gentle, .random] {
+            let it = NSMenuItem(title: "风格：\(style.label)", action: #selector(selectPetRestStyleFromMenu(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = style.rawValue
+            restSubmenu.addItem(it)
+            petRestStyleMenuItems[style.rawValue] = it
+        }
+        restSubmenu.addItem(.separator())
+        petRestIntervalMenuItems.removeAll()
+        for mins in PetRestReminderScheduler.presetIntervalMinutes {
+            let suffix = (mins == ClipperConfig.defaultPetRestReminderIntervalMinutes) ? "（推荐）" : ""
+            let it = NSMenuItem(title: "每隔 \(mins) 分钟\(suffix)", action: #selector(selectPetRestIntervalFromMenu(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = mins
+            restSubmenu.addItem(it)
+            petRestIntervalMenuItems[mins] = it
+        }
+        restSubmenu.addItem(.separator())
+        let previewAggressiveMenuItem = NSMenuItem(title: "立即试看：居中督促（过场动画 + 倒计时弹窗）", action: #selector(previewPetRestAggressiveFromMenu), keyEquivalent: "")
+        previewAggressiveMenuItem.target = self
+        restSubmenu.addItem(previewAggressiveMenuItem)
+        let previewTsundereMenuItem = NSMenuItem(title: "立即试看：傲娇提醒休息", action: #selector(previewPetRestTsundereFromMenu), keyEquivalent: "")
+        previewTsundereMenuItem.target = self
+        restSubmenu.addItem(previewTsundereMenuItem)
+        let previewGentleMenuItem = NSMenuItem(title: "立即试看：温柔端茶休息", action: #selector(previewPetRestGentleFromMenu), keyEquivalent: "")
+        previewGentleMenuItem.target = self
+        restSubmenu.addItem(previewGentleMenuItem)
+        let resetRestMenuItem = NSMenuItem(title: "重新开始休息计时", action: #selector(resetPetRestReminderFromMenu), keyEquivalent: "")
+        resetRestMenuItem.target = self
+        restSubmenu.addItem(resetRestMenuItem)
+        petRestReminderRootMenuItem = NSMenuItem(title: "定时休息提醒", action: nil, keyEquivalent: "")
+        petRestReminderRootMenuItem.submenu = restSubmenu
+        petSubmenu.addItem(petRestReminderRootMenuItem)
+
         petSubmenu.addItem(.separator())
         for (title, actionId) in [
             ("唱跳", "sing-dance"),
             ("弹吉他（释天）", "play-guitar"),
             ("写歌", "write-song"),
             ("给粉丝写信", "write-letter"),
+            ("提醒休息（傲娇）", "rest-reminder-tsundere"),
+            ("提醒休息（温柔）", "rest-reminder"),
         ] {
             let item = NSMenuItem(title: title, action: #selector(triggerPetExtraActionFromMenu(_:)), keyEquivalent: "")
             item.target = self
@@ -1513,6 +2002,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         quickChatItem.target = self
         menu.addItem(quickChatItem)
 
+        let launcherMenuItem = NSMenuItem(title: "打开快捷启动器：应用 / 文件 / 剪贴板（⌥Space）", action: #selector(openLauncherMenuAction), keyEquivalent: "")
+        launcherMenuItem.target = self
+        menu.addItem(launcherMenuItem)
+
+        let clipHistMenuItem = NSMenuItem(title: "打开剪贴板历史（⌥A）", action: #selector(openClipboardHistoryMenuAction), keyEquivalent: "")
+        clipHistMenuItem.target = self
+        menu.addItem(clipHistMenuItem)
+
+        let screenshotMenuItem = NSMenuItem(title: "截屏直问 / 贴图置顶（F1）", action: #selector(captureScreenshotMenuAction), keyEquivalent: "")
+        screenshotMenuItem.target = self
+        menu.addItem(screenshotMenuItem)
+
+        let pinClipboardMenuItem = NSMenuItem(title: "贴图置顶剪贴板最新内容（F3）", action: #selector(pinClipboardMenuAction), keyEquivalent: "")
+        pinClipboardMenuItem.target = self
+        menu.addItem(pinClipboardMenuItem)
+
         menu.addItem(.separator())
 
         let summonItem = NSMenuItem(title: "打开工作台 · 随手剪藏（⌥X）", action: #selector(summonWorkbenchAction), keyEquivalent: "")
@@ -1544,9 +2049,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         modeRoot.submenu = modeMenu
         menu.addItem(modeRoot)
 
-        hotkeysMenuItem = NSMenuItem(title: "启用全局快捷键（⌥S 随心聊 / ⌥C / ⌥X / ⌥V）", action: #selector(toggleHotkeys), keyEquivalent: "")
+        hotkeysMenuItem = NSMenuItem(title: "启用剪藏全局快捷键（⌥S 随心聊 / ⌥C / ⌥X / ⌥V）", action: #selector(toggleHotkeys), keyEquivalent: "")
         hotkeysMenuItem.target = self
         menu.addItem(hotkeysMenuItem)
+
+        launcherEnabledMenuItem = NSMenuItem(title: "启用快捷启动器热键（⌥Space 检索 / ⌥A 剪贴板）", action: #selector(toggleLauncherEnabled), keyEquivalent: "")
+        launcherEnabledMenuItem.target = self
+        menu.addItem(launcherEnabledMenuItem)
+
+        screenshotHotkeysMenuItem = NSMenuItem(title: "启用截屏与贴图热键（F1 截屏 / F3 贴图）", action: #selector(toggleScreenshotHotkeysEnabled), keyEquivalent: "")
+        screenshotHotkeysMenuItem.target = self
+        menu.addItem(screenshotHotkeysMenuItem)
+
+        clipboardHistoryMenuItem = NSMenuItem(title: "开启后台剪贴板历史记录", action: #selector(toggleClipboardHistoryEnabled), keyEquivalent: "")
+        clipboardHistoryMenuItem.target = self
+        menu.addItem(clipboardHistoryMenuItem)
 
         mailNotifyMenuItem = NSMenuItem(title: "悬浮栏新邮件提醒", action: #selector(toggleMailNotifications), keyEquivalent: "")
         mailNotifyMenuItem.target = self
@@ -1643,12 +2160,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         petRoamMenuItem?.state = config.petRoamEnabled ? .on : .off
         petEdgeSnapMenuItem?.state = config.petEdgeSnapEnabled ? .on : .off
         petIdleActionsMenuItem?.state = config.petIdleActionsEnabled ? .on : .off
+        petRestReminderMenuItem?.state = config.petRestReminderEnabled ? .on : .off
+        petRestReminderRootMenuItem?.title = config.petRestReminderEnabled
+            ? "定时休息提醒（每 \(config.petRestReminderIntervalMinutes) 分钟 · \(PetRestReminderMode.parse(config.petRestReminderMode).shortLabel)）"
+            : "定时休息提醒（已关闭）"
+        for (mins, item) in petRestIntervalMenuItems {
+            item.state = (config.petRestReminderEnabled && config.petRestReminderIntervalMinutes == mins) ? .on : .off
+        }
+        for (rawStyle, item) in petRestStyleMenuItems {
+            item.state = (config.petRestReminderStyle == rawStyle) ? .on : .off
+        }
+        for (rawMode, item) in petRestModeMenuItems {
+            item.state = (config.petRestReminderMode == rawMode) ? .on : .off
+        }
+        for (mins, item) in petRestBreakDurationMenuItems {
+            item.state = (config.petRestBreakDurationMinutes == mins) ? .on : .off
+        }
+        let normAggAction = ClipperConfig.normalizeRestAggressiveAction(config.petRestAggressiveAction)
+        for (rawAct, item) in petRestActionMenuItems {
+            item.state = (normAggAction == rawAct) ? .on : .off
+        }
         recordMenuItem.title = isRec ? "■ 停止当前会议录音" : "● 开始会议双轨录音"
         mailMenuItem?.title = mailUnreadCount > 0 ? "打开工作台 · 邮件（\(mailUnreadCount) 封未读）" : "打开工作台 · 邮件"
         openNativeModeItem?.state = config.openMode == "native" ? .on : .off
         openWebModeItem.state = config.openMode == "web" ? .on : .off
         openPanelModeItem.state = config.openMode == "panel" ? .on : .off
         hotkeysMenuItem.state = config.hotkeysEnabled ? .on : .off
+        launcherEnabledMenuItem?.state = config.launcherEnabled ? .on : .off
+        screenshotHotkeysMenuItem?.state = config.screenshotHotkeysEnabled ? .on : .off
+        clipboardHistoryMenuItem?.state = config.clipboardHistoryEnabled ? .on : .off
         mailNotifyMenuItem?.state = config.mailNotificationsEnabled ? .on : .off
         followDshMenuItem.state = config.followDshLifecycle ? .on : .off
         onTopMenuItem.state = config.alwaysOnTop ? .on : .off
@@ -1690,7 +2230,372 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             captureClipboardNow()
         case .quickChatWithSelection:
             openQuickChatWithSelection()
+        case .toggleLauncher:
+            toggleQuickLauncher(tab: .all, source: .hotkey)
+        case .openClipboardHistory:
+            toggleQuickLauncher(tab: .clipboard, source: .hotkey)
+        case .captureScreenshot:
+            startScreenshotCapture()
+        case .pinClipboardImage:
+            if screenshotController.isActive {
+                screenshotController.triggerPinFromHotKey()
+            } else {
+                pinClipboardImageAction()
+            }
         }
+    }
+
+    // MARK: - Visual Upstream: Low-Latency Screenshot & Snipaste-Style Pinning (F1 / F3)
+
+    private func startScreenshotCapture() {
+        screenshotController.startCapture(autoDetectElements: config.screenshotAutoDetectElements)
+    }
+
+    private func pinClipboardImageAction() {
+        pinnedImageManager.pinLatestFromClipboard(
+            fallbackItem: clipboardStore.allItems().first,
+            imageURLProvider: { [weak self] item in self?.clipboardStore.imageURL(for: item) }
+        )
+    }
+
+    private func pinClipboardHistoryItemImage(_ item: ClipboardHistoryItem) {
+        guard item.kind == .image, let url = clipboardStore.imageURL(for: item) else {
+            toast.show("该图片文件已不可用", duration: 2.2)
+            return
+        }
+        let origin = CapturedImageOrigin(
+            appName: item.sourceAppName.isEmpty ? "剪贴板历史" : item.sourceAppName,
+            bundleId: item.sourceBundleId
+        )
+        pinnedImageManager.pinImageFile(at: url, origin: origin)
+    }
+
+    private func handleScreenshotFinished(_ finishAction: ScreenshotFinishAction) {
+        switch finishAction {
+        case .pin(let img, let rect, let origin):
+            // Show pinned image first for < 3ms zero-flicker latency, then write screenshot into clipboard
+            pinnedImageManager.pin(cgImage: img, atScreenRect: rect, origin: origin)
+            PinnedImageManager.copyImageToPasteboard(img)
+        case .askQuickChat(let img, _, let origin):
+            PinnedImageManager.copyImageToPasteboard(img)
+            openQuickChatWithImage(img, origin: origin)
+        case .sendToClip(let img, _, let origin):
+            PinnedImageManager.copyImageToPasteboard(img)
+            sendImageToQuickClip(img, origin: origin)
+        case .copy(let img, _):
+            PinnedImageManager.copyImageToPasteboard(img)
+            toast.show("✓ 截图已复制到剪贴板（按 F3 可随时贴图置顶）", duration: 2.0)
+        case .save(let img, _):
+            if PinnedImageManager.saveImageWithDialog(img) {
+                PinnedImageManager.copyImageToPasteboard(img)
+                toast.show("✓ 截图已保存并复制到剪贴板", duration: 2.0)
+            }
+        case .copiedColorHex(let hex):
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(hex, forType: .string)
+            toast.show("✓ 已复制色值 \(hex)", duration: 1.8)
+        }
+    }
+
+    private func openQuickChatWithImage(_ image: CGImage, origin: CapturedImageOrigin) {
+        let dockFrame = dockController.isVisible ? dockController.currentFrame : nil
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let pngData = ScreenshotStaging.encodePNG(image) else {
+                DispatchQueue.main.async {
+                    self?.toast.show("截图编码失败", duration: 2.2)
+                }
+                return
+            }
+            let base64 = "data:image/png;base64," + pngData.base64EncodedString()
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "HHmmss"
+            let name = "screenshot-\(formatter.string(from: Date())).png"
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.quickChatController.show(
+                    nearDockFrame: dockFrame,
+                    returningFocusTo: nil,
+                    selectionHTML: "",
+                    selectionText: "",
+                    sourceApp: origin.appName.isEmpty ? "框选截屏" : origin.appName,
+                    sourceBundleId: origin.bundleId,
+                    windowTitle: origin.windowTitle,
+                    attachSelection: true,
+                    imageDataBase64: base64,
+                    imageName: name,
+                    imageMimeType: "image/png",
+                    contextKind: "screenshot"
+                )
+            }
+        }
+    }
+
+    private func sendImageToQuickClip(_ image: CGImage, origin: CapturedImageOrigin) {
+        let libRoot = config.libraryRoot
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let pngData = ScreenshotStaging.encodePNG(image) else {
+                DispatchQueue.main.async {
+                    self?.toast.show("截图编码失败", duration: 2.2)
+                }
+                return
+            }
+            do {
+                let stagedURL = try ScreenshotStaging.saveStagedPNG(pngData, libraryRoot: libRoot, prefix: "shot")
+                let ref = DroppedFileRef(path: stagedURL.path)
+                let sourceCtx = SourceContext(
+                    appName: origin.appName.isEmpty ? "框选截屏" : "\(origin.appName) · 截屏",
+                    bundleId: origin.bundleId,
+                    windowTitle: origin.windowTitle
+                )
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.deliverDroppedFiles([ref], sourceCtx: sourceCtx)
+                    if self.dockController.isVisible {
+                        self.dockController.triggerPetReaction(.jumping, cycles: 1)
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self?.toast.show("保存截图失败：\(error.localizedDescription)", duration: 2.6)
+                }
+            }
+        }
+    }
+
+    // MARK: - Quick Launcher & Clipboard History Flow (⌥Space / ⌥A / Dock)
+
+    private func toggleQuickLauncher(tab: LauncherTab, source: LauncherTriggerSource) {
+        let (frontApp, _) = SourceDetector.captureFrontmost()
+        let dockFrame = dockController.isVisible ? dockController.currentFrame : nil
+        quickLauncherController.toggle(tab: tab, source: source, dockFrame: dockFrame, returningFocusTo: frontApp)
+    }
+
+    private func openQuickLauncher(tab: LauncherTab, source: LauncherTriggerSource) {
+        let (frontApp, _) = SourceDetector.captureFrontmost()
+        let dockFrame = dockController.isVisible ? dockController.currentFrame : nil
+        quickLauncherController.show(tab: tab, source: source, dockFrame: dockFrame, returningFocusTo: frontApp)
+    }
+
+    private func launchIndexedApp(_ app: IndexedApp) {
+        let url = URL(fileURLWithPath: app.path)
+        let openConfig = NSWorkspace.OpenConfiguration()
+        openConfig.activates = true
+        NSWorkspace.shared.openApplication(at: url, configuration: openConfig) { [weak self] _, error in
+            if let error {
+                DispatchQueue.main.async {
+                    self?.toast.show("无法打开「\(app.displayName)」：\(error.localizedDescription)", duration: 2.8)
+                }
+            }
+        }
+    }
+
+    private func openSearchedFile(_ file: FileSearchResult) {
+        let url = URL(fileURLWithPath: file.path)
+        if !NSWorkspace.shared.open(url) {
+            toast.show("无法打开文件：\(file.name)", duration: 2.5)
+        }
+    }
+
+    private func sendFileToQuickClipFromLauncher(_ file: FileSearchResult) {
+        let ref = DroppedFileRef(path: file.path)
+        let sourceCtx = SourceContext(
+            appName: "快捷启动器",
+            bundleId: Bundle.main.bundleIdentifier ?? "",
+            windowTitle: file.parentDisplayPath
+        )
+        deliverDroppedFiles([ref], sourceCtx: sourceCtx)
+        if dockController.isVisible {
+            dockController.triggerPetReaction(.jumping, cycles: 1)
+        }
+    }
+
+    private func pasteClipboardHistoryItem(
+        _ item: ClipboardHistoryItem,
+        plainTextOnly: Bool,
+        autoPaste: Bool,
+        targetApp: NSRunningApplication?,
+        targetWindow: NSWindow?
+    ) {
+        let ok = clipboardStore.writeToPasteboard(item, plainTextOnly: plainTextOnly)
+        guard ok else {
+            toast.show("该条剪贴板内容无法写回（文件或图片可能已被清理）", duration: 2.6)
+            return
+        }
+        clipboardStore.markUsed(id: item.id)
+
+        guard autoPaste else {
+            toast.show(plainTextOnly ? "已复制纯文本回剪贴板" : "已复制回剪贴板", duration: 1.8)
+            return
+        }
+
+        // Case 1: Cursor was inside Siling's own window (main workspace or Quick Chat)
+        // Native AppKit responder paste works even without macOS Accessibility permission!
+        if let targetWindow, targetWindow.isVisible {
+            targetWindow.makeKeyAndOrderFront(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                let handled = NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
+                if !handled && AXIsProcessTrusted() {
+                    SelectionCapturer.simulateCommandV()
+                }
+            }
+            return
+        }
+
+        // Case 2: Cursor was inside an external application
+        guard AXIsProcessTrusted() else {
+            hotKeyManager.ensurePermissionMonitoring()
+            if !hasPromptedAccessibilityThisSession {
+                hasPromptedAccessibilityThisSession = true
+                promptAccessibilityIfNeeded()
+            }
+            toast.show("已复制回剪贴板（请先按 ⌘V）；在「系统设置 → 辅助功能」勾选 Siling 后点击即可直接贴入文本框", duration: 3.8)
+            return
+        }
+
+        guard let targetApp, !targetApp.isTerminated else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                SelectionCapturer.simulateCommandV()
+            }
+            return
+        }
+
+        if #available(macOS 14.0, *) {
+            NSApp.yieldActivation(to: targetApp)
+        }
+        targetApp.activate()
+
+        // Wait until macOS actually finishes activating targetApp before posting synthetic Cmd+V
+        let targetPid = targetApp.processIdentifier
+        let deadline = Date().addingTimeInterval(0.45)
+        func waitUntilFrontmostAndPaste() {
+            let currentPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            if currentPid == targetPid || Date() >= deadline {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
+                    SelectionCapturer.simulateCommandV()
+                }
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) {
+                waitUntilFrontmostAndPaste()
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) {
+            waitUntilFrontmostAndPaste()
+        }
+    }
+
+    private func sendClipboardItemToQuickClip(_ item: ClipboardHistoryItem) {
+        let appName = item.sourceAppName.isEmpty ? "剪贴板历史" : item.sourceAppName
+        let sourceCtx = SourceContext(appName: appName, bundleId: item.sourceBundleId)
+
+        switch item.kind {
+        case .files:
+            let refs = item.filePaths.map { DroppedFileRef(path: $0) }
+            deliverDroppedFiles(refs, sourceCtx: sourceCtx)
+        case .image:
+            if let url = clipboardStore.imageURL(for: item) {
+                deliverDroppedFiles([DroppedFileRef(path: url.path)], sourceCtx: sourceCtx)
+            } else {
+                toast.show("图片文件已不可用，无法送入随手剪藏", duration: 2.5)
+            }
+        case .link, .text:
+            let payload = CapturedClipPayload(
+                html: item.htmlText ?? "",
+                text: item.plainText,
+                appName: appName,
+                bundleId: item.sourceBundleId,
+                windowTitle: "",
+                url: item.urlString ?? ""
+            )
+            deliverClip(payload)
+        }
+    }
+
+    private func sendClipboardItemToQuickChat(_ item: ClipboardHistoryItem, targetApp: NSRunningApplication?) {
+        let dockFrame = dockController.isVisible ? dockController.currentFrame : nil
+        let text: String
+        switch item.kind {
+        case .files:
+            text = item.filePaths.joined(separator: "\n")
+        case .image:
+            if let url = clipboardStore.imageURL(for: item),
+               let imgData = try? Data(contentsOf: url), !imgData.isEmpty {
+                let ext = url.pathExtension.lowercased()
+                let mime = ext == "jpg" || ext == "jpeg" ? "image/jpeg" : (ext == "webp" ? "image/webp" : "image/png")
+                let dataUri = "data:\(mime);base64," + imgData.base64EncodedString()
+                quickChatController.show(
+                    nearDockFrame: dockFrame,
+                    returningFocusTo: targetApp,
+                    selectionHTML: "",
+                    selectionText: "",
+                    sourceApp: item.sourceAppName.isEmpty ? "剪贴板历史" : item.sourceAppName,
+                    sourceBundleId: item.sourceBundleId,
+                    windowTitle: "",
+                    attachSelection: true,
+                    imageDataBase64: dataUri,
+                    imageName: url.lastPathComponent,
+                    imageMimeType: mime,
+                    contextKind: "screenshot"
+                )
+                return
+            }
+            text = item.singleLinePreview
+        case .link, .text:
+            text = item.plainText
+        }
+        quickChatController.show(
+            nearDockFrame: dockFrame,
+            returningFocusTo: targetApp,
+            selectionHTML: item.htmlText ?? "",
+            selectionText: text,
+            sourceApp: item.sourceAppName.isEmpty ? "剪贴板历史" : item.sourceAppName,
+            sourceBundleId: item.sourceBundleId,
+            windowTitle: "",
+            attachSelection: !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        )
+    }
+
+    private func executeLauncherQuickAction(_ actionId: String, queryText: String, targetApp: NSRunningApplication?) {
+        switch actionId {
+        case "meeting-marker":
+            if !queryText.isEmpty {
+                submitMarkerFromDock(queryText)
+            }
+        case "quick-chat":
+            let dockFrame = dockController.isVisible ? dockController.currentFrame : nil
+            quickChatController.show(nearDockFrame: dockFrame, returningFocusTo: targetApp, attachSelection: false)
+        case "capture-screenshot":
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                self?.startScreenshotCapture()
+            }
+        case "pin-clipboard":
+            pinClipboardImageAction()
+        case "open-agents":
+            summonAgentsWorkspace()
+        case "open-library":
+            workspaceWindowController.switchWorkspace(fragment: "#workspace=library")
+        case "open-personal":
+            workspaceWindowController.switchWorkspace(fragment: "#workspace=personal")
+        case "open-mail":
+            summonMailWorkspace(threadId: latestUnreadMail?.threadId ?? "")
+        case "open-clip":
+            summonWorkbench()
+        case "toggle-recording":
+            toggleRecordMenuAction()
+        case "open-settings":
+            workspaceWindowController.openUnifiedSettings(tab: "general")
+        default:
+            break
+        }
+    }
+
+    @discardableResult
+    private func clearClipboardHistoryAction() -> Int {
+        let removed = clipboardStore.clear(includePinned: false)
+        quickLauncherController?.reloadIfVisible()
+        toast.show(removed > 0 ? "已清空 \(removed) 条非置顶剪贴板历史" : "没有可清空的非置顶剪贴板记录", duration: 2.2)
+        return removed
     }
 
     // MARK: - Quick Chat Flow (Entry A: Dock without context, Entry C: ⌥S with selection)
@@ -1822,10 +2727,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func enqueueClipOperation(_ operation: @escaping () async -> Void) {
+        clipOperationLock.lock()
+        let previous = lastClipOperationTask
+        let next = Task { [weak self] in
+            _ = self
+            await previous?.value
+            await operation()
+        }
+        lastClipOperationTask = next
+        clipOperationLock.unlock()
+    }
+
+    private func makeClipToastCallbacks() -> ClipToastCallbacks {
+        ClipToastCallbacks(
+            onSelectBasket: { [weak self] fromBasketId, targetBasketId, itemIds, completion in
+                guard let self else { return }
+                self.enqueueClipOperation { [weak self] in
+                    guard let self else { return }
+                    do {
+                        let moved = try await self.client.moveClipItems(
+                            fromBasketId: fromBasketId,
+                            toBasketId: targetBasketId,
+                            itemIds: itemIds,
+                            createNew: false,
+                            activateTarget: true
+                        )
+                        await MainActor.run {
+                            self.dockController.updateClipCount(moved.movedTo.count)
+                            self.panelController.notifyClipUpdated()
+                        }
+                        completion(.success(ClipToastActionResult(
+                            basketId: moved.movedTo.id,
+                            basketTitle: moved.movedTo.title,
+                            count: moved.movedTo.count,
+                            baskets: moved.baskets,
+                            createdNew: moved.movedTo.createdNew
+                        )))
+                    } catch {
+                        completion(.failure(error))
+                    }
+                }
+            },
+            onCreateNewBasket: { [weak self] fromBasketId, title, itemIds, completion in
+                guard let self else { return }
+                self.enqueueClipOperation { [weak self] in
+                    guard let self else { return }
+                    do {
+                        let moved = try await self.client.moveClipItems(
+                            fromBasketId: fromBasketId,
+                            toBasketId: nil,
+                            itemIds: itemIds,
+                            createNew: true,
+                            newTitle: title,
+                            activateTarget: true
+                        )
+                        await MainActor.run {
+                            self.dockController.updateClipCount(moved.movedTo.count)
+                            self.panelController.notifyClipUpdated()
+                        }
+                        completion(.success(ClipToastActionResult(
+                            basketId: moved.movedTo.id,
+                            basketTitle: moved.movedTo.title,
+                            count: moved.movedTo.count,
+                            baskets: moved.baskets,
+                            createdNew: moved.movedTo.createdNew
+                        )))
+                    } catch {
+                        completion(.failure(error))
+                    }
+                }
+            },
+            onOpenWorkbench: { [weak self] in
+                self?.summonWorkbench()
+            }
+        )
+    }
+
     private func deliverDroppedFiles(_ refs: [DroppedFileRef], sourceCtx: SourceContext) {
         guard !refs.isEmpty else { return }
         let appName = sourceCtx.appName.isEmpty ? "悬浮窗拖入" : sourceCtx.appName
-        Task { [weak self] in
+        enqueueClipOperation { [weak self] in
             guard let self else { return }
             do {
                 let res = try await self.client.addFiles(
@@ -1835,20 +2817,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     windowTitle: sourceCtx.windowTitle
                 )
                 let msg: String
+                let toastHeader: String
                 if res.addedCount == 1, let first = res.items.first {
                     let loc = first.lineRange.map { " (\($0))" } ?? ""
                     msg = "✓ 已收 #\(res.count) · \(first.fileName)\(loc)"
+                    toastHeader = "✓ 已剪藏 · \(first.fileName)\(loc)"
                 } else if res.addedCount > 1 {
                     let firstName = res.items.first?.fileName ?? refs.first?.displayName ?? "文档"
                     msg = "✓ 已收 \(res.addedCount) 份文档（共 #\(res.count)）· \(firstName) 等"
+                    toastHeader = "✓ 已剪藏 \(res.addedCount) 份文档 · \(firstName) 等"
                 } else {
                     msg = res.warnings.first ?? "未找到可收集的文档内容"
+                    toastHeader = msg
                 }
-                let warnSuffix = (!res.warnings.isEmpty && res.addedCount > 0) ? "（\(res.warnings[0])）" : ""
+                let warnNote = (!res.warnings.isEmpty && res.addedCount > 0) ? res.warnings[0] : nil
+                let itemIds = res.items.map(\.id).filter { !$0.isEmpty }
+                let resolvedBaskets: [ClipBasketSummary]
+                if let direct = res.baskets, !direct.isEmpty {
+                    resolvedBaskets = direct
+                } else if res.addedCount > 0 && !itemIds.isEmpty {
+                    resolvedBaskets = (try? await self.client.fetchClipBaskets())?.baskets ?? []
+                } else {
+                    resolvedBaskets = []
+                }
+                let basketTitle = ClipBucketPicker.resolveBasketTitle(
+                    basketId: res.basketId,
+                    explicitTitle: nil,
+                    baskets: resolvedBaskets
+                )
                 await MainActor.run {
                     self.dockController.updateClipCount(res.count)
                     self.panelController.notifyClipUpdated()
-                    self.toast.show(msg + warnSuffix, duration: 2.8)
+                    if res.addedCount > 0 && !itemIds.isEmpty {
+                        let presentation = ClipToastPresentation(
+                            headerTitle: toastHeader,
+                            itemIds: itemIds,
+                            currentBasketId: res.basketId,
+                            currentBasketTitle: basketTitle,
+                            currentBasketCount: res.count,
+                            baskets: resolvedBaskets,
+                            warningNote: warnNote
+                        )
+                        self.toast.showClipBucketPicker(presentation, callbacks: self.makeClipToastCallbacks())
+                    } else {
+                        let warnSuffix = warnNote.map { "（\($0)）" } ?? ""
+                        self.toast.show(msg + warnSuffix, duration: 2.8)
+                    }
                 }
             } catch DshClientError.disabled {
                 await MainActor.run {
@@ -1943,16 +2957,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func deliverClip(_ payload: CapturedClipPayload) {
-        Task { [weak self] in
+        enqueueClipOperation { [weak self] in
             guard let self else { return }
             do {
                 let res = try await self.client.addClip(payload)
                 let featureText = Self.formatFeatures(res.features)
                 let suffix = featureText.isEmpty ? "" : " · \(featureText)"
+                let plainHeaderText = "✓ 已收 #\(res.count) · \(res.label)\(suffix)"
+                let interactiveHeaderText = "✓ 已剪藏 · \(res.label)\(suffix)"
+                let itemIds = res.item.map { [$0.id] } ?? []
+                let resolvedBaskets: [ClipBasketSummary]
+                if let direct = res.baskets, !direct.isEmpty {
+                    resolvedBaskets = direct
+                } else if !itemIds.isEmpty {
+                    resolvedBaskets = (try? await self.client.fetchClipBaskets())?.baskets ?? []
+                } else {
+                    resolvedBaskets = []
+                }
+                let basketTitle = ClipBucketPicker.resolveBasketTitle(
+                    basketId: res.basketId,
+                    explicitTitle: res.basketTitle,
+                    baskets: resolvedBaskets
+                )
                 await MainActor.run {
                     self.dockController.updateClipCount(res.count)
                     self.panelController.notifyClipUpdated()
-                    self.toast.show("✓ 已收 #\(res.count) · \(res.label)\(suffix)")
+                    if !itemIds.isEmpty {
+                        let presentation = ClipToastPresentation(
+                            headerTitle: interactiveHeaderText,
+                            itemIds: itemIds,
+                            currentBasketId: res.basketId,
+                            currentBasketTitle: basketTitle,
+                            currentBasketCount: res.count,
+                            baskets: resolvedBaskets
+                        )
+                        self.toast.showClipBucketPicker(presentation, callbacks: self.makeClipToastCallbacks())
+                    } else {
+                        self.toast.show(plainHeaderText)
+                    }
                 }
             } catch DshClientError.disabled {
                 await MainActor.run {
@@ -2174,6 +3216,102 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         persistConfig()
     }
 
+    @objc private func togglePetRestReminderFromMenu() {
+        config.petRestReminderEnabled.toggle()
+        dockController.updatePetPreference(currentPetPreferenceFromConfig())
+        persistConfig()
+        settingsWindowController?.syncFromConfig()
+        toast.show(
+            config.petRestReminderEnabled
+                ? "✓ 已开启休息提醒（每 \(config.petRestReminderIntervalMinutes) 分钟）"
+                : "已关闭定时休息提醒"
+        )
+    }
+
+    @objc private func selectPetRestIntervalFromMenu(_ sender: NSMenuItem) {
+        guard let mins = sender.representedObject as? Int else { return }
+        config.petRestReminderEnabled = true
+        config.petRestReminderIntervalMinutes = ClipperConfig.clampRestReminderIntervalMinutes(mins)
+        dockController.updatePetPreference(currentPetPreferenceFromConfig())
+        persistConfig()
+        settingsWindowController?.syncFromConfig()
+        toast.show("✓ 已设为每 \(config.petRestReminderIntervalMinutes) 分钟提醒休息")
+    }
+
+    @objc private func previewPetRestReminderFromMenu() {
+        if !dockController.isVisible {
+            dockController.show()
+        }
+        dockController.triggerRestReminder(isScheduled: false)
+    }
+
+    @objc private func previewPetRestAggressiveFromMenu() {
+        if !dockController.isVisible {
+            dockController.show()
+        }
+        dockController.triggerRestReminder(isScheduled: false, modeOverride: .aggressive)
+    }
+
+    @objc private func selectPetRestModeFromMenu(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String else { return }
+        config.petRestReminderMode = ClipperConfig.normalizeRestReminderMode(raw)
+        dockController.updatePetPreference(currentPetPreferenceFromConfig())
+        persistConfig()
+        settingsWindowController?.syncFromConfig()
+        let parsed = PetRestReminderMode.parse(config.petRestReminderMode)
+        toast.show("✓ 已切换休息提醒模式：\(parsed.label)")
+    }
+
+    @objc private func selectPetRestBreakDurationFromMenu(_ sender: NSMenuItem) {
+        guard let mins = sender.representedObject as? Int else { return }
+        config.petRestBreakDurationMinutes = ClipperConfig.clampRestBreakDurationMinutes(mins)
+        dockController.updatePetPreference(currentPetPreferenceFromConfig())
+        persistConfig()
+        settingsWindowController?.syncFromConfig()
+        toast.show("✓ 已设居中休息倒计时为 \(config.petRestBreakDurationMinutes) 分钟")
+    }
+
+    @objc private func selectPetRestAggressiveActionFromMenu(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String else { return }
+        config.petRestAggressiveAction = ClipperConfig.normalizeRestAggressiveAction(raw)
+        dockController.updatePetPreference(currentPetPreferenceFromConfig())
+        persistConfig()
+        settingsWindowController?.syncFromConfig()
+        toast.show("✓ 已更新居中提醒动作：\(sender.title)")
+    }
+
+    @objc private func previewPetRestTsundereFromMenu() {
+        if !dockController.isVisible {
+            dockController.show()
+        }
+        dockController.triggerRestReminder(isScheduled: false, styleOverride: .tsundere)
+    }
+
+    @objc private func previewPetRestGentleFromMenu() {
+        if !dockController.isVisible {
+            dockController.show()
+        }
+        dockController.triggerRestReminder(isScheduled: false, styleOverride: .gentle)
+    }
+
+    @objc private func openPetRestDrawerFromMenu() {
+        dockController.openRestTimerDrawer()
+    }
+
+    @objc private func selectPetRestStyleFromMenu(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String else { return }
+        config.petRestReminderStyle = ClipperConfig.normalizeRestReminderStyle(raw)
+        dockController.updatePetPreference(currentPetPreferenceFromConfig())
+        persistConfig()
+        settingsWindowController?.syncFromConfig()
+        toast.show("✓ 已切换休息提醒风格：\(PetRestReminderStyle.parse(config.petRestReminderStyle).label)")
+    }
+
+    @objc private func resetPetRestReminderFromMenu() {
+        dockController.resetRestReminderTimer()
+        toast.show("✓ 已重新开始休息提醒计时（\(config.petRestReminderIntervalMinutes) 分钟）")
+    }
+
     @objc private func triggerPetExtraActionFromMenu(_ sender: NSMenuItem) {
         guard let actionId = sender.representedObject as? String, !actionId.isEmpty else { return }
         if !dockController.isVisible {
@@ -2219,12 +3357,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func openMeetingTabMenuAction() { summonMeetingTab() }
     @objc private func openMailMenuAction() { summonMailWorkspace(threadId: latestUnreadMail?.threadId ?? "") }
     @objc private func openQuickChatMenuAction() { openQuickChatFromDock() }
+    @objc private func openLauncherMenuAction() { openQuickLauncher(tab: .all, source: .menu) }
+    @objc private func openClipboardHistoryMenuAction() { openQuickLauncher(tab: .clipboard, source: .menu) }
+    @objc private func captureScreenshotMenuAction() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            self?.startScreenshotCapture()
+        }
+    }
+    @objc private func pinClipboardMenuAction() { pinClipboardImageAction() }
     @objc private func summonWorkbenchAction() { summonWorkbench() }
     @objc private func clipSelectionAction() { captureSelectionAndSend() }
     @objc private func clipClipboardAction() { captureClipboardNow() }
 
     @objc private func openPreferencesAction() {
-        settingsWindowController.show()
+        workspaceWindowController.openUnifiedSettings(tab: "general")
     }
 
     @objc private func restartBackendMenuAction() {
@@ -2383,12 +3529,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleHotkeys() {
         config.hotkeysEnabled.toggle()
+        hotKeyManager.configure(
+            clipHotkeysEnabled: config.hotkeysEnabled,
+            launcherHotkeysEnabled: config.launcherEnabled,
+            screenshotHotkeysEnabled: config.screenshotHotkeysEnabled
+        )
         if config.hotkeysEnabled {
-            hotKeyManager.start()
-            toast.show("已启用全局快捷键（⌥S 随心聊 / ⌥C / ⌥X / ⌥V）")
+            toast.show("已启用剪藏全局快捷键（⌥S 随心聊 / ⌥C / ⌥X / ⌥V）")
         } else {
-            hotKeyManager.stop()
-            toast.show("已暂停全局快捷键（仍可通过悬浮栏按钮操作）")
+            toast.show("已暂停剪藏全局快捷键（仍可通过悬浮栏按钮操作）")
+        }
+        persistConfig()
+    }
+
+    @objc private func toggleLauncherEnabled() {
+        config.launcherEnabled.toggle()
+        hotKeyManager.configure(
+            clipHotkeysEnabled: config.hotkeysEnabled,
+            launcherHotkeysEnabled: config.launcherEnabled,
+            screenshotHotkeysEnabled: config.screenshotHotkeysEnabled
+        )
+        toast.show(config.launcherEnabled ? "已启用快捷启动器热键（⌥Space / ⌥A）" : "已暂停快捷启动器热键（仍可从悬浮栏与菜单打开）")
+        persistConfig()
+    }
+
+    @objc private func toggleScreenshotHotkeysEnabled() {
+        config.screenshotHotkeysEnabled.toggle()
+        hotKeyManager.configure(
+            clipHotkeysEnabled: config.hotkeysEnabled,
+            launcherHotkeysEnabled: config.launcherEnabled,
+            screenshotHotkeysEnabled: config.screenshotHotkeysEnabled
+        )
+        toast.show(config.screenshotHotkeysEnabled ? "已启用截屏与贴图热键（F1 截屏 / F3 贴图）" : "已暂停截屏与贴图热键")
+        persistConfig()
+    }
+
+    @objc private func toggleClipboardHistoryEnabled() {
+        config.clipboardHistoryEnabled.toggle()
+        if config.clipboardHistoryEnabled {
+            clipboardMonitor.start()
+            toast.show("已开启后台剪贴板历史记录")
+        } else {
+            clipboardMonitor.stop()
+            toast.show("已暂停后台剪贴板历史记录")
         }
         persistConfig()
     }

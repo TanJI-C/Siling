@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, writeFile, rename, open } from 'node:fs/promises'
+import { mkdir, readFile, writeFile, rename, open, stat } from 'node:fs/promises'
 import { dirname, join, resolve, relative, basename, extname, sep } from 'node:path'
 import { homedir } from 'node:os'
 import { createRequire } from 'node:module'
@@ -333,7 +333,9 @@ export class Research {
   async apply(q, agent = false) {
     // The first screen can use the catalog row just displayed in the list.
     // The stamped detail poll waits for reindexing, as do source reads and edits.
-    const entering = !agent && (q.op === 'sessionExists' || q.op === 'context' || (q.op === 'detail' && !q.stamp))
+    const entering =
+      !agent &&
+      (q.op === 'sessionExists' || q.op === 'context' || q.op === 'pdfIndex' || (q.op === 'detail' && !q.stamp))
     const recent = this.catalog.items.has(q.paper) && this.catalog.expires > Date.now() - 6500
     const scan = this.catalog.refresh(q.op === 'refresh')
     if (entering && recent) scan.catch(() => { this.catalog.expires = 0 })
@@ -863,18 +865,50 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
       }
     },
   })
+  const parseByteRange = (header, total) => {
+    if (!header || total <= 0) return null
+    const m = /^bytes=(\d*)-(\d*)$/i.exec(header.trim())
+    if (!m || (!m[1] && !m[2])) return 'invalid'
+    let start, end
+    if (!m[1]) {
+      const suffix = Number(m[2])
+      if (!Number.isFinite(suffix) || suffix <= 0) return 'invalid'
+      start = Math.max(0, total - suffix)
+      end = total - 1
+    } else {
+      start = Number(m[1])
+      end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1
+    }
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= total || start > end) {
+      return 'invalid'
+    }
+    return { start, end }
+  }
   ctx.connection.fetch.register({
     path: '/api/siling.paper-asset',
-    methods: ['GET'],
+    methods: ['GET', 'HEAD'],
     requestBody: 'buffered',
     async fetch(req) {
       try {
         const q = new URL(req.url).searchParams
         scope(q.get('session'))
-        await work.catalog.refresh()
-        const p = work.catalog.get(q.get('paper')),
+        const paperId = q.get('paper')
+        const scan = work.catalog.refresh()
+        if (paperId && work.catalog.items.has(paperId)) {
+          scan.catch(() => {
+            work.catalog.expires = 0
+          })
+        } else {
+          await scan
+        }
+        let p = work.catalog.get(paperId),
           s = await work.state(p.id),
           src = await work.catalog.sources(p, s)
+        if (!q.has('image') && !src.pdf) {
+          await scan
+          p = work.catalog.get(paperId)
+          src = await work.catalog.sources(p, s)
+        }
         let path = src.pdf,
           mime = 'application/pdf'
         if (q.has('image')) {
@@ -896,14 +930,69 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
           mime = 'image/' + ({ '.jpg': 'jpeg' }[extname(path || '')] || extname(path || '').slice(1))
         }
         if (!path) throw Error('本地材料不可用')
-        const file = await open(path)
-        return new Response(Readable.toWeb(file.createReadStream()), {
-          headers: {
-            'Content-Type': mime,
-            'X-Content-Type-Options': 'nosniff',
-            'Cache-Control': 'private, no-cache',
-            'Content-Disposition': "inline; filename*=UTF-8''" + encodeURIComponent(basename(path)),
+        const info = await stat(path)
+        const total = info.size
+        const etag = `W/"${total.toString(16)}-${Math.trunc(info.mtimeMs).toString(16)}"`
+        const baseHeaders = {
+          'Content-Type': mime,
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'private, no-cache',
+          'Accept-Ranges': 'bytes',
+          ETag: etag,
+          'Last-Modified': info.mtime.toUTCString(),
+          'Content-Disposition': "inline; filename*=UTF-8''" + encodeURIComponent(basename(path)),
+        }
+        const rangeHeader = req.headers.get('range')
+        if (!rangeHeader) {
+          const inm = req.headers.get('if-none-match')
+          if (inm && inm.split(',').some((tag) => tag.trim() === etag)) {
+            return new Response(null, { status: 304, headers: baseHeaders })
+          }
+          if (req.method === 'HEAD') {
+            return new Response(null, {
+              status: 200,
+              headers: { ...baseHeaders, 'Content-Length': String(total) },
+            })
+          }
+        }
+        const parsedRange = parseByteRange(rangeHeader, total)
+        if (parsedRange === 'invalid') {
+          return new Response(null, {
+            status: 416,
+            headers: { ...baseHeaders, 'Content-Range': `bytes */${total}` },
+          })
+        }
+        if (parsedRange && req.method === 'HEAD') {
+          return new Response(null, {
+            status: 206,
+            headers: {
+              ...baseHeaders,
+              'Content-Range': `bytes ${parsedRange.start}-${parsedRange.end}/${total}`,
+              'Content-Length': String(parsedRange.end - parsedRange.start + 1),
+            },
+          })
+        }
+        const file = await open(path, 'r')
+        const stream = parsedRange
+          ? file.createReadStream({ start: parsedRange.start, end: parsedRange.end })
+          : file.createReadStream()
+        req.signal?.addEventListener(
+          'abort',
+          () => {
+            stream.destroy()
           },
+          { once: true },
+        )
+        const headers = parsedRange
+          ? {
+              ...baseHeaders,
+              'Content-Range': `bytes ${parsedRange.start}-${parsedRange.end}/${total}`,
+              'Content-Length': String(parsedRange.end - parsedRange.start + 1),
+            }
+          : { ...baseHeaders, 'Content-Length': String(total) }
+        return new Response(Readable.toWeb(stream), {
+          status: parsedRange ? 206 : 200,
+          headers,
         })
       } catch (e) {
         return json({ error: e.message }, 404)

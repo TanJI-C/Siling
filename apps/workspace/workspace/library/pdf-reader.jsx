@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { getDocument, PDFWorker, TextLayer } from 'pdfjs-dist'
+import { getDocument, PDFWorker, TextLayer } from 'pdfjs-dist/legacy/build/pdf.mjs'
 import { DocumentDialog } from '../shell/workbench.jsx'
 import { createImeCompositionTracker } from '../shell/ime-guard.mjs'
 import {
@@ -8,14 +8,19 @@ import {
   findMatchingSpanIndices,
   normalizePdfSelection,
 } from './pdf-match.mjs'
+import { createPdfRenderScheduler } from './pdf-scheduler.mjs'
 
-const MAX_CANVAS_PIXELS = 16_777_216
+const MAX_CANVAS_PIXELS = 8_388_608
+const MAX_RENDER_DPR = 2
 const BASE_SCALE = 96 / 72
 const ZOOM_STEPS = [0.6, 0.75, 0.9, 1, 1.15, 1.3, 1.5, 1.75, 2, 2.5]
 const EXCERPT_LIMIT = 4000
+const INTERACTION_SETTLE_MS = 140
+const EMPTY_RECTS = Object.freeze([])
 
 const workerCodeCache = new Map()
 const binaryAssetCache = new Map()
+let sharedWorkerEntry = null
 
 async function fetchWorkerCode(binding) {
   if (!workerCodeCache.has(binding)) {
@@ -34,6 +39,71 @@ async function fetchWorkerCode(binding) {
     workerCodeCache.set(binding, promise)
   }
   return workerCodeCache.get(binding)
+}
+
+function teardownWorkerEntry(entry) {
+  if (!entry) return
+  entry.broken = true
+  if (sharedWorkerEntry === entry) sharedWorkerEntry = null
+  try {
+    entry.bridge?.destroy?.()
+  } catch {}
+  try {
+    entry.nativeWorker?.terminate?.()
+  } catch {}
+  try {
+    if (entry.blobUrl) URL.revokeObjectURL(entry.blobUrl)
+  } catch {}
+}
+
+async function acquireSharedWorker(binding, signal) {
+  if (sharedWorkerEntry && !sharedWorkerEntry.broken && sharedWorkerEntry.binding === binding) {
+    return sharedWorkerEntry
+  }
+  const workerCode = await fetchWorkerCode(binding)
+  signal?.throwIfAborted?.()
+  if (sharedWorkerEntry && !sharedWorkerEntry.broken && sharedWorkerEntry.binding === binding) {
+    return sharedWorkerEntry
+  }
+  if (sharedWorkerEntry) {
+    teardownWorkerEntry(sharedWorkerEntry)
+  }
+
+  const blobUrl = URL.createObjectURL(new Blob([workerCode], { type: 'text/javascript' }))
+  const nativeWorker = new Worker(blobUrl, { type: 'module', name: 'library-pdfjs' })
+  const entry = {
+    binding,
+    blobUrl,
+    nativeWorker,
+    bridge: null,
+    broken: false,
+    errorListeners: new Set(),
+  }
+
+  const handleWorkerFailure = (evt) => {
+    if (entry.broken) return
+    const detail = evt?.message || 'PDF.js Worker 运行异常'
+    const err = new Error(`PDF 渲染引擎启动失败：${detail}`)
+    const listeners = [...entry.errorListeners]
+    entry.errorListeners.clear()
+    teardownWorkerEntry(entry)
+    for (const fn of listeners) {
+      try {
+        fn(err)
+      } catch {}
+    }
+  }
+  nativeWorker.addEventListener('error', handleWorkerFailure)
+  nativeWorker.addEventListener('messageerror', handleWorkerFailure)
+
+  try {
+    entry.bridge = PDFWorker.create({ port: nativeWorker })
+    sharedWorkerEntry = entry
+    return entry
+  } catch (err) {
+    teardownWorkerEntry(entry)
+    throw err
+  }
 }
 
 function createBinaryDataFactory(binding) {
@@ -63,9 +133,9 @@ function createBinaryDataFactory(binding) {
 }
 
 async function openPdfDocument(pdfUrl, binding, signal) {
-  const [pdfRes, workerCode] = await Promise.all([
+  const [pdfRes, workerEntry] = await Promise.all([
     fetch(pdfUrl, { signal }),
-    fetchWorkerCode(binding),
+    acquireSharedWorker(binding, signal),
   ])
   if (!pdfRes.ok) {
     let msg = `无法加载 PDF（HTTP ${pdfRes.status}）`
@@ -78,39 +148,47 @@ async function openPdfDocument(pdfUrl, binding, signal) {
   const bytes = new Uint8Array(await pdfRes.arrayBuffer())
   signal.throwIfAborted()
 
-  const blobUrl = URL.createObjectURL(new Blob([workerCode], { type: 'text/javascript' }))
-  const nativeWorker = new Worker(blobUrl, { type: 'module', name: 'library-pdfjs' })
-  let bridge
-  let loadingTask
+  let loadingTask = null
   let disposed = false
-
   const dispose = async () => {
     if (disposed) return
     disposed = true
     try {
       await loadingTask?.destroy?.()
     } catch {}
-    try {
-      bridge?.destroy?.()
-    } catch {}
-    try {
-      nativeWorker.terminate()
-    } catch {}
-    URL.revokeObjectURL(blobUrl)
   }
 
+  let onWorkerFail = null
+  let onAbort = null
   try {
-    bridge = PDFWorker.create({ port: nativeWorker })
     loadingTask = getDocument({
       data: bytes,
-      worker: bridge,
+      worker: workerEntry.bridge,
       BinaryDataFactory: createBinaryDataFactory(binding),
       cMapPacked: true,
       useWorkerFetch: false,
       enableXfa: false,
       stopAtErrors: false,
     })
-    const doc = await loadingTask.promise
+
+    const workerGuard = new Promise((_, reject) => {
+      if (workerEntry.broken) {
+        reject(new Error('PDF 渲染引擎已异常中止，请重试'))
+        return
+      }
+      onWorkerFail = (err) => reject(err)
+      workerEntry.errorListeners.add(onWorkerFail)
+    })
+    const abortGuard = new Promise((_, reject) => {
+      if (signal.aborted) {
+        reject(signal.reason || new DOMException('Aborted', 'AbortError'))
+        return
+      }
+      onAbort = () => reject(signal.reason || new DOMException('Aborted', 'AbortError'))
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+
+    const doc = await Promise.race([loadingTask.promise, workerGuard, abortGuard])
     if (signal.aborted) {
       await dispose()
       signal.throwIfAborted()
@@ -119,6 +197,9 @@ async function openPdfDocument(pdfUrl, binding, signal) {
   } catch (err) {
     await dispose()
     throw err
+  } finally {
+    if (onWorkerFail) workerEntry.errorListeners.delete(onWorkerFail)
+    if (onAbort) signal.removeEventListener('abort', onAbort)
   }
 }
 
@@ -154,18 +235,21 @@ function getPageRectsForCitation(pageEntry, citation) {
 
 const PdfPage = React.memo(function PdfPage({
   doc,
+  scheduler,
   pageNumber,
   pageMeta,
-  defaultAspect,
+  defaultPageSize,
   zoomMode,
   zoomScale,
+  renderZoomScale,
   containerWidth,
-  forceRender,
+  renderContainerWidth,
+  renderTier,
   highlightRects,
   highlightQuote,
   searchRects,
   pageFlash,
-  onVisible,
+  onMeasureFirstPage,
   registerNode,
 }) {
   const hostRef = useRef(null)
@@ -173,11 +257,9 @@ const PdfPage = React.memo(function PdfPage({
   const textHostRef = useRef(null)
   const textItemsRef = useRef({ divs: [], strs: [] })
   const textLayerRef = useRef(null)
-  const renderQueueRef = useRef(Promise.resolve())
-  const renderedScaleRef = useRef(null)
+  const renderedKeyRef = useRef(null)
+  const displayWidthRef = useRef(680)
 
-  const [requested, setRequested] = useState(pageNumber <= 2 || forceRender)
-  const [visible, setVisible] = useState(pageNumber <= 2)
   const [status, setStatus] = useState('idle') // idle | ready | error
   const [errorMsg, setErrorMsg] = useState('')
   const [intrinsicSize, setIntrinsicSize] = useState(() =>
@@ -188,78 +270,105 @@ const PdfPage = React.memo(function PdfPage({
   const [textVersion, setTextVersion] = useState(0)
 
   useEffect(() => {
+    if (pageMeta?.width > 0 && pageMeta?.height > 0) {
+      const w = pageMeta.width * BASE_SCALE
+      const h = pageMeta.height * BASE_SCALE
+      setIntrinsicSize((prev) =>
+        prev && Math.abs(prev.width - w) < 1 && Math.abs(prev.height - h) < 1 ? prev : { width: w, height: h },
+      )
+    }
+  }, [pageMeta])
+
+  useEffect(() => {
     registerNode(pageNumber, hostRef.current)
     return () => registerNode(pageNumber, null)
   }, [pageNumber, registerNode])
 
-  useEffect(() => {
-    if (forceRender) setRequested(true)
-  }, [forceRender])
-
-  useEffect(() => {
-    const node = hostRef.current
-    if (!node || typeof IntersectionObserver === 'undefined') {
-      setRequested(true)
-      setVisible(true)
-      return
-    }
-    const observer = new IntersectionObserver(
-      (entries) => {
-        const hit = entries.some((e) => e.isIntersecting)
-        setVisible(hit)
-        if (hit) {
-          setRequested(true)
-        }
-      },
-      { rootMargin: '120% 0px' },
-    )
-    observer.observe(node)
-
-    const currentObserver = new IntersectionObserver(
-      (entries) => {
-        for (const e of entries) {
-          if (e.isIntersecting) onVisible(pageNumber, e.intersectionRatio)
-        }
-      },
-      { threshold: [0.15, 0.5, 0.85] },
-    )
-    currentObserver.observe(node)
-    return () => {
-      observer.disconnect()
-      currentObserver.disconnect()
-    }
-  }, [pageNumber, onVisible])
+  const baseSize = intrinsicSize || defaultPageSize
 
   const displayWidth = useMemo(() => {
     const avail = Math.max(260, (containerWidth || 680) - 32)
     if (zoomMode === 'fit-width') return Math.round(avail)
-    const baseW = intrinsicSize?.width || 612 * BASE_SCALE
-    return Math.round(baseW * zoomScale)
-  }, [containerWidth, zoomMode, zoomScale, intrinsicSize])
+    return Math.round(baseSize.width * zoomScale)
+  }, [containerWidth, zoomMode, zoomScale, baseSize])
 
   const displayHeight = useMemo(() => {
-    if (intrinsicSize) return Math.round((displayWidth * intrinsicSize.height) / intrinsicSize.width)
-    return Math.round(displayWidth / defaultAspect)
-  }, [displayWidth, intrinsicSize, defaultAspect])
+    return Math.round((displayWidth * baseSize.height) / Math.max(1, baseSize.width))
+  }, [displayWidth, baseSize])
 
-  const effectiveZoom = intrinsicSize ? displayWidth / intrinsicSize.width : zoomScale
+  displayWidthRef.current = displayWidth
+
+  const targetFitWidth = Math.max(260, Math.round((renderContainerWidth || 680) - 32))
+  const renderKey =
+    zoomMode === 'fit-width'
+      ? `fw:${Math.round(targetFitWidth / 24)}`
+      : `fx:${Math.round(renderZoomScale * 20)}`
+
+  const evictPage = useCallback(() => {
+    const c = canvasRef.current
+    if (c) {
+      c.width = 0
+      c.height = 0
+    }
+    try {
+      textLayerRef.current?.layer?.cancel?.()
+    } catch {}
+    textLayerRef.current = null
+    textItemsRef.current = { divs: [], strs: [] }
+    if (textHostRef.current) textHostRef.current.replaceChildren()
+    renderedKeyRef.current = null
+    setStatus('idle')
+  }, [])
+
+  // Reset rendered state when document changes
+  useEffect(() => {
+    evictPage()
+    setErrorMsg('')
+  }, [doc, evictPage])
+
+  // Unmount cleanup
+  useEffect(() => {
+    return () => {
+      scheduler?.cancel(pageNumber)
+      scheduler?.unmarkRendered(pageNumber)
+      scheduler?.setPinned(pageNumber, false)
+      evictPage()
+    }
+  }, [scheduler, pageNumber, evictPage])
 
   useEffect(() => {
-    if (!requested || !doc) return
-    const roundedZoom = Math.round(effectiveZoom * 20) / 20
-    if (renderedScaleRef.current !== null && (!visible || Math.abs(renderedScaleRef.current - roundedZoom) < 0.04)) {
+    if (!scheduler) return
+    const isPinned = renderTier >= 0
+    scheduler.setPinned(pageNumber, isPinned)
+    if (!isPinned || !doc) {
+      scheduler.cancel(pageNumber)
       return
     }
-    const ac = new AbortController()
-    const { signal } = ac
-    let renderTask = null
-    let nextTextLayer = null
+    if (renderedKeyRef.current === renderKey && textLayerRef.current) {
+      scheduler.markRendered(pageNumber, evictPage)
+      return
+    }
 
-    renderQueueRef.current = renderQueueRef.current
-      .then(async () => {
+    scheduler.schedule(
+      pageNumber,
+      renderTier,
+      async (signal) => {
         if (signal.aborted) return
-        const page = await doc.getPage(pageNumber)
+        let page = null
+        let renderTask = null
+        let nextTextLayer = null
+        let offscreen = null
+        const onAbort = () => {
+          try {
+            renderTask?.cancel?.()
+          } catch {}
+          try {
+            nextTextLayer?.cancel?.()
+          } catch {}
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
         try {
+          page = await doc.getPage(pageNumber)
           if (signal.aborted) return
           const viewport = page.getViewport({ scale: BASE_SCALE })
           setIntrinsicSize((prev) =>
@@ -267,25 +376,73 @@ const PdfPage = React.memo(function PdfPage({
               ? prev
               : { width: viewport.width, height: viewport.height },
           )
-          const dpr = Math.max(1, window.devicePixelRatio || 1)
-          const desiredRatio = dpr * Math.max(0.5, roundedZoom)
+          if (pageNumber === 1) {
+            onMeasureFirstPage?.(viewport.width, viewport.height)
+          }
+
+          const dpr = Math.min(MAX_RENDER_DPR, Math.max(1, window.devicePixelRatio || 1))
+          const actualZoom = zoomMode === 'fit-width' ? targetFitWidth / viewport.width : renderZoomScale
+          const desiredRatio = dpr * Math.max(0.5, actualZoom)
           const maxRatio = Math.sqrt(MAX_CANVAS_PIXELS / Math.max(1, viewport.width * viewport.height))
           const ratio = Math.min(desiredRatio, maxRatio)
+          const pixelW = Math.max(1, Math.floor(viewport.width * ratio))
+          const pixelH = Math.max(1, Math.floor(viewport.height * ratio))
 
-          const offscreen = document.createElement('canvas')
-          offscreen.width = Math.max(1, Math.floor(viewport.width * ratio))
-          offscreen.height = Math.max(1, Math.floor(viewport.height * ratio))
+          const targetCanvas = canvasRef.current
+          if (!targetCanvas) return
+
+          const isInitialPaint = renderedKeyRef.current === null
+          let drawTarget
+          if (isInitialPaint) {
+            targetCanvas.width = pixelW
+            targetCanvas.height = pixelH
+            drawTarget = targetCanvas
+          } else {
+            offscreen = document.createElement('canvas')
+            offscreen.width = pixelW
+            offscreen.height = pixelH
+            drawTarget = offscreen
+          }
 
           renderTask = page.render({
-            canvas: offscreen,
+            canvas: drawTarget,
             viewport,
             transform: ratio === 1 ? undefined : [ratio, 0, 0, ratio, 0, 0],
           })
+          await renderTask.promise
 
-          let textPromise = Promise.resolve()
-          let detachedContainer = null
-          if (!textLayerRef.current && textHostRef.current) {
-            detachedContainer = document.createElement('div')
+          if (signal.aborted) {
+            if (offscreen) {
+              offscreen.width = 0
+              offscreen.height = 0
+              offscreen = null
+            } else if (isInitialPaint && renderedKeyRef.current === null) {
+              targetCanvas.width = 0
+              targetCanvas.height = 0
+            }
+            return
+          }
+
+          if (offscreen) {
+            const ctx2d = targetCanvas.getContext('2d')
+            if (ctx2d) {
+              targetCanvas.width = offscreen.width
+              targetCanvas.height = offscreen.height
+              ctx2d.drawImage(offscreen, 0, 0)
+            }
+            offscreen.width = 0
+            offscreen.height = 0
+            offscreen = null
+          }
+
+          renderedKeyRef.current = renderKey
+          setStatus('ready')
+          setErrorMsg('')
+          scheduler.markRendered(pageNumber, evictPage)
+
+          // Build TextLayer right after canvas paint so first paint is never delayed by DOM spans
+          if (!textLayerRef.current && textHostRef.current && !signal.aborted) {
+            const detachedContainer = document.createElement('div')
             detachedContainer.className = 'textLayer'
             detachedContainer.style.setProperty('--total-scale-factor', String(viewport.scale * viewport.userUnit))
             detachedContainer.style.setProperty('--scale-round-x', '1px')
@@ -298,95 +455,73 @@ const PdfPage = React.memo(function PdfPage({
               container: detachedContainer,
               viewport,
             })
-            textPromise = nextTextLayer.render().then(() => {
-              if (signal.aborted) return
-              const endOfContent = document.createElement('div')
-              endOfContent.className = 'endOfContent'
-              detachedContainer.append(endOfContent)
-            })
-          }
+            await nextTextLayer.render()
+            if (signal.aborted) {
+              nextTextLayer.cancel?.()
+              return
+            }
+            const endOfContent = document.createElement('div')
+            endOfContent.className = 'endOfContent'
+            detachedContainer.append(endOfContent)
 
-          await Promise.all([renderTask.promise, textPromise])
-          if (signal.aborted) {
+            if (textHostRef.current && !textLayerRef.current) {
+              textHostRef.current.replaceChildren(detachedContainer)
+              textLayerRef.current = { layer: nextTextLayer, container: detachedContainer, viewport }
+              textItemsRef.current = {
+                divs: nextTextLayer.textDivs || [],
+                strs: nextTextLayer.textContentItemsStr || [],
+              }
+              const hostW = textHostRef.current.getBoundingClientRect().width || displayWidthRef.current
+              detachedContainer.style.scale = String(hostW / viewport.width)
+              setTextVersion((v) => v + 1)
+            }
+          }
+        } catch (err) {
+          if (offscreen) {
             offscreen.width = 0
             offscreen.height = 0
-            nextTextLayer?.cancel?.()
+            offscreen = null
+          }
+          if (signal.aborted || err?.name === 'RenderingCancelledException') {
+            if (renderedKeyRef.current === null && canvasRef.current) {
+              canvasRef.current.width = 0
+              canvasRef.current.height = 0
+            }
             return
           }
-
-          const targetCanvas = canvasRef.current
-          if (targetCanvas) {
-            const ctx2d = targetCanvas.getContext('2d')
-            if (ctx2d) {
-              targetCanvas.width = offscreen.width
-              targetCanvas.height = offscreen.height
-              ctx2d.drawImage(offscreen, 0, 0)
-            }
-          }
-          offscreen.width = 0
-          offscreen.height = 0
-
-          if (detachedContainer && nextTextLayer && textHostRef.current && !textLayerRef.current) {
-            textHostRef.current.replaceChildren(detachedContainer)
-            textLayerRef.current = { layer: nextTextLayer, container: detachedContainer, viewport }
-            textItemsRef.current = {
-              divs: nextTextLayer.textDivs || [],
-              strs: nextTextLayer.textContentItemsStr || [],
-            }
-            const hostW = textHostRef.current.getBoundingClientRect().width || displayWidth
-            detachedContainer.style.scale = String(hostW / viewport.width)
-            setTextVersion((v) => v + 1)
-          }
-
-          renderedScaleRef.current = roundedZoom
-          setStatus('ready')
-          setErrorMsg('')
+          setStatus('error')
+          setErrorMsg(err?.message || '页面渲染失败')
         } finally {
-          page.cleanup()
+          signal.removeEventListener('abort', onAbort)
+          try {
+            page?.cleanup?.()
+          } catch {}
         }
-      })
-      .catch((err) => {
-        if (signal.aborted || err?.name === 'RenderingCancelledException') return
-        setStatus('error')
-        setErrorMsg(err?.message || '页面渲染失败')
-      })
+      },
+      renderKey,
+    )
+  }, [
+    doc,
+    scheduler,
+    pageNumber,
+    renderTier,
+    renderKey,
+    zoomMode,
+    targetFitWidth,
+    renderZoomScale,
+    evictPage,
+    onMeasureFirstPage,
+  ])
 
-    return () => {
-      ac.abort()
-      try {
-        renderTask?.cancel?.()
-      } catch {}
-      try {
-        nextTextLayer?.cancel?.()
-      } catch {}
-    }
-  }, [doc, pageNumber, requested, visible, effectiveZoom])
-
-  // Keep TextLayer scale synced with displayed sheet width
+  // Keep TextLayer scale synced with displayed sheet width without per-page ResizeObservers
   useLayoutEffect(() => {
     const entry = textLayerRef.current
     if (!entry || !textHostRef.current) return
-    const sync = () => {
-      const w = textHostRef.current?.getBoundingClientRect().width
-      if (w > 0 && entry.viewport?.width > 0) {
-        entry.container.style.scale = String(w / entry.viewport.width)
-      }
+    const w = textHostRef.current.getBoundingClientRect().width || displayWidth
+    if (w > 0 && entry.viewport?.width > 0) {
+      entry.container.style.scale = String(w / entry.viewport.width)
     }
-    sync()
-    const ro = new ResizeObserver(sync)
-    ro.observe(textHostRef.current)
-    return () => ro.disconnect()
   }, [textVersion, displayWidth])
-
-  // Cleanup text layer on unmount
-  useEffect(() => {
-    return () => {
-      try {
-        textLayerRef.current?.layer?.cancel?.()
-      } catch {}
-      textLayerRef.current = null
-    }
-  }, [])
 
   // Apply quote-level TextLayer span highlights whenever highlightQuote or textVersion updates
   useEffect(() => {
@@ -666,7 +801,14 @@ export function PdfBindDialog({ open, close, call, binding, paperId, src, onBoun
   )
 }
 
+function setsEqual(a, b) {
+  if (a.size !== b.size) return false
+  for (const v of a) if (!b.has(v)) return false
+  return true
+}
+
 export function PdfReader({
+  active = true,
   binding,
   paperId,
   src,
@@ -688,20 +830,39 @@ export function PdfReader({
   const scrollRef = useRef(null)
   const pageNodesRef = useRef(new Map())
   const visibleRatiosRef = useRef(new Map())
+  const viewportSetRef = useRef(new Set([1]))
+  const prefetchSetRef = useRef(new Set([1, 2]))
+  const viewportObsRef = useRef(null)
+  const prefetchObsRef = useRef(null)
+  const activeRef = useRef(active)
+  const currentPageRef = useRef(1)
+  const savedScrollTopRef = useRef(0)
+  const widthInitializedRef = useRef(false)
+  const widthDebounceRef = useRef(null)
+  const zoomDebounceRef = useRef(null)
+  const forcedTimerRef = useRef(null)
+  const pendingCiteJumpRef = useRef(false)
+  const lastCiteNonceRef = useRef(null)
   const latestPropsRef = useRef({ onSelectionFinished, onPageChange, pdfIndex: null })
 
   const [doc, setDoc] = useState(null)
+  const [scheduler, setScheduler] = useState(null)
   const [numPages, setNumPages] = useState(0)
   const [loadError, setLoadError] = useState('')
   const [loading, setLoading] = useState(false)
   const [reloadNonce, setReloadNonce] = useState(0)
   const [pdfIndex, setPdfIndex] = useState(null)
+  const [measuredFirstPage, setMeasuredFirstPage] = useState(null)
 
   const [currentPage, setCurrentPage] = useState(1)
   const [pageInput, setPageInput] = useState('1')
   const [zoomMode, setZoomMode] = useState('fit-width') // 'fit-width' | 'fixed'
   const [zoomScale, setZoomScale] = useState(1)
+  const [renderZoomScale, setRenderZoomScale] = useState(1)
   const [containerWidth, setContainerWidth] = useState(720)
+  const [renderContainerWidth, setRenderContainerWidth] = useState(720)
+  const [viewportPages, setViewportPages] = useState(() => new Set([1]))
+  const [prefetchPages, setPrefetchPages] = useState(() => new Set([1, 2]))
   const [bindOpen, setBindOpen] = useState(false)
 
   // In-PDF search state
@@ -722,12 +883,44 @@ export function PdfReader({
   // Floating selection bubble state
   const [bubble, setBubble] = useState(null)
 
+  activeRef.current = active
+  currentPageRef.current = currentPage
   latestPropsRef.current = { onSelectionFinished, onPageChange, pdfIndex }
 
-  // Load PDF document via pdfjs-dist Worker
+  // Cleanup debounce timers on unmount
+  useEffect(() => {
+    return () => {
+      clearTimeout(widthDebounceRef.current)
+      clearTimeout(zoomDebounceRef.current)
+      clearTimeout(forcedTimerRef.current)
+    }
+  }, [])
+
+  // Preserve scroll position & dismiss floating bubble across tab keep-alive toggles
+  useLayoutEffect(() => {
+    if (!active) {
+      setBubble(null)
+      return
+    }
+    const el = scrollRef.current
+    if (!el) return
+    const w = el.clientWidth
+    if (w > 0) {
+      setContainerWidth(w)
+      setRenderContainerWidth(w)
+      widthInitializedRef.current = true
+    }
+    if (!pendingCiteJumpRef.current && savedScrollTopRef.current > 0) {
+      el.scrollTop = savedScrollTopRef.current
+    }
+    pendingCiteJumpRef.current = false
+  }, [active])
+
+  // Load PDF document via shared legacy pdfjs-dist Worker
   useEffect(() => {
     if (!src?.pdf || !pdfUrl) {
       setDoc(null)
+      setScheduler(null)
       setNumPages(0)
       setLoadError('')
       setLoading(false)
@@ -735,12 +928,17 @@ export function PdfReader({
     }
     const ac = new AbortController()
     let handle = null
+    let nextScheduler = null
     setLoading(true)
     setLoadError('')
     setDoc(null)
+    setScheduler(null)
     setNumPages(0)
+    setMeasuredFirstPage(null)
     setCurrentPage(1)
     setPageInput('1')
+    savedScrollTopRef.current = 0
+    visibleRatiosRef.current.clear()
     openPdfDocument(pdfUrl, binding, ac.signal)
       .then((opened) => {
         if (ac.signal.aborted) {
@@ -748,6 +946,18 @@ export function PdfReader({
           return
         }
         handle = opened
+        nextScheduler = createPdfRenderScheduler({
+          maxConcurrent: 1,
+          maxRetained: 10,
+          keepRadius: 4,
+        })
+        const seedViewport = new Set([1])
+        const seedPrefetch = new Set(opened.doc.numPages >= 2 ? [1, 2] : [1])
+        viewportSetRef.current = seedViewport
+        prefetchSetRef.current = seedPrefetch
+        setViewportPages(new Set(seedViewport))
+        setPrefetchPages(new Set(seedPrefetch))
+        setScheduler(nextScheduler)
         setDoc(opened.doc)
         setNumPages(opened.doc.numPages)
         setLoading(false)
@@ -759,6 +969,7 @@ export function PdfReader({
       })
     return () => {
       ac.abort()
+      nextScheduler?.dispose()
       void handle?.dispose?.()
     }
   }, [src?.pdf, src?.pdfPath, pdfUrl, binding, reloadNonce])
@@ -782,19 +993,118 @@ export function PdfReader({
     }
   }, [call, src?.pdf, src?.pdfPath, reloadNonce])
 
-  // Track scroll container width for crisp fit-width rendering
+  // Track scroll container width with immediate CSS scaling + debounced high-DPI re-render
   useLayoutEffect(() => {
     const el = scrollRef.current
     if (!el || typeof ResizeObserver === 'undefined') return
     const update = () => {
+      if (!activeRef.current) return
       const w = el.clientWidth
-      if (w > 0) setContainerWidth(w)
+      if (w <= 0) return
+      setContainerWidth(w)
+      if (!widthInitializedRef.current) {
+        widthInitializedRef.current = true
+        setRenderContainerWidth(w)
+        return
+      }
+      clearTimeout(widthDebounceRef.current)
+      widthDebounceRef.current = setTimeout(() => {
+        setRenderContainerWidth(w)
+      }, INTERACTION_SETTLE_MS)
     }
     update()
     const ro = new ResizeObserver(update)
     ro.observe(el)
-    return () => ro.disconnect()
+    return () => {
+      ro.disconnect()
+      clearTimeout(widthDebounceRef.current)
+    }
   }, [src?.pdf])
+
+  // Two shared IntersectionObservers scoped to `.pdf-scroll` instead of 2*N per-page observers
+  useEffect(() => {
+    const scrollEl = scrollRef.current
+    if (!scrollEl || !doc || numPages <= 0) return
+    if (typeof IntersectionObserver === 'undefined') {
+      const fallback = new Set(Array.from({ length: Math.min(numPages, 4) }, (_, i) => i + 1))
+      viewportSetRef.current = fallback
+      prefetchSetRef.current = fallback
+      setViewportPages(new Set(fallback))
+      setPrefetchPages(new Set(fallback))
+      return
+    }
+
+    const viewportObserver = new IntersectionObserver(
+      (entries) => {
+        if (!activeRef.current) return
+        const nextSet = new Set(viewportSetRef.current)
+        for (const e of entries) {
+          const pNum = Number(e.target.getAttribute('data-pdf-page'))
+          if (!pNum) continue
+          if (e.isIntersecting) {
+            nextSet.add(pNum)
+            visibleRatiosRef.current.set(pNum, e.intersectionRatio)
+          } else {
+            nextSet.delete(pNum)
+            visibleRatiosRef.current.delete(pNum)
+          }
+        }
+        if (!setsEqual(nextSet, viewportSetRef.current)) {
+          viewportSetRef.current = nextSet
+          setViewportPages(nextSet)
+        }
+        if (visibleRatiosRef.current.size > 0) {
+          let bestPage = currentPageRef.current
+          let bestRatio = -1
+          for (const [p, r] of visibleRatiosRef.current.entries()) {
+            if (r > bestRatio) {
+              bestRatio = r
+              bestPage = p
+            }
+          }
+          scheduler?.setCenter(bestPage)
+          setCurrentPage((prev) => {
+            if (prev === bestPage) return prev
+            setPageInput(String(bestPage))
+            latestPropsRef.current.onPageChange?.(bestPage)
+            return bestPage
+          })
+        }
+      },
+      { root: scrollEl, rootMargin: '0px', threshold: [0, 0.15, 0.5, 0.85] },
+    )
+
+    const prefetchObserver = new IntersectionObserver(
+      (entries) => {
+        if (!activeRef.current) return
+        const nextSet = new Set(prefetchSetRef.current)
+        for (const e of entries) {
+          const pNum = Number(e.target.getAttribute('data-pdf-page'))
+          if (!pNum) continue
+          if (e.isIntersecting) nextSet.add(pNum)
+          else nextSet.delete(pNum)
+        }
+        if (!setsEqual(nextSet, prefetchSetRef.current)) {
+          prefetchSetRef.current = nextSet
+          setPrefetchPages(nextSet)
+        }
+      },
+      { root: scrollEl, rootMargin: '35% 0px', threshold: 0 },
+    )
+
+    viewportObsRef.current = viewportObserver
+    prefetchObsRef.current = prefetchObserver
+    for (const node of pageNodesRef.current.values()) {
+      viewportObserver.observe(node)
+      prefetchObserver.observe(node)
+    }
+    return () => {
+      viewportObserver.disconnect()
+      prefetchObserver.disconnect()
+      if (viewportObsRef.current === viewportObserver) viewportObsRef.current = null
+      if (prefetchObsRef.current === prefetchObserver) prefetchObsRef.current = null
+    }
+  }, [doc, numPages, scheduler])
 
   const pageMap = useMemo(() => {
     const map = new Map()
@@ -802,53 +1112,93 @@ export function PdfReader({
     return map
   }, [pdfIndex])
 
-  const defaultAspect = useMemo(() => {
+  const defaultPageSize = useMemo(() => {
     const first = pdfIndex?.pages?.[0]
-    if (first?.width > 0 && first?.height > 0) return first.width / first.height
-    return 612 / 792
-  }, [pdfIndex])
+    if (first?.width > 0 && first?.height > 0) {
+      return { width: first.width * BASE_SCALE, height: first.height * BASE_SCALE }
+    }
+    if (measuredFirstPage) return measuredFirstPage
+    return { width: 612 * BASE_SCALE, height: 792 * BASE_SCALE }
+  }, [pdfIndex, measuredFirstPage])
+
+  const handleMeasureFirstPage = useCallback((width, height) => {
+    if (!(width > 0 && height > 0)) return
+    setMeasuredFirstPage((prev) =>
+      prev && Math.abs(prev.width - width) < 1 && Math.abs(prev.height - height) < 1 ? prev : { width, height },
+    )
+  }, [])
 
   const registerNode = useCallback((pageNum, el) => {
-    if (el) pageNodesRef.current.set(pageNum, el)
-    else pageNodesRef.current.delete(pageNum)
-  }, [])
-
-  const handlePageVisible = useCallback((pageNum, ratio) => {
-    visibleRatiosRef.current.set(pageNum, ratio)
-    let bestPage = pageNum
-    let bestRatio = -1
-    for (const [p, r] of visibleRatiosRef.current.entries()) {
-      if (r > bestRatio) {
-        bestRatio = r
-        bestPage = p
-      }
+    const prev = pageNodesRef.current.get(pageNum)
+    if (prev && prev !== el) {
+      viewportObsRef.current?.unobserve(prev)
+      prefetchObsRef.current?.unobserve(prev)
     }
-    setCurrentPage((prev) => {
-      if (prev === bestPage) return prev
-      setPageInput(String(bestPage))
-      latestPropsRef.current.onPageChange?.(bestPage)
-      return bestPage
-    })
+    if (el) {
+      pageNodesRef.current.set(pageNum, el)
+      viewportObsRef.current?.observe(el)
+      prefetchObsRef.current?.observe(el)
+    } else {
+      pageNodesRef.current.delete(pageNum)
+    }
   }, [])
 
-  const scrollToPage = useCallback((targetPage, yFraction = 0) => {
-    const clamped = Math.max(1, Math.min(numPages || 9999, Math.floor(targetPage)))
-    setForcedPage(clamped)
-    setCurrentPage(clamped)
-    setPageInput(String(clamped))
-    latestPropsRef.current.onPageChange?.(clamped)
-    requestAnimationFrame(() => {
-      const scrollEl = scrollRef.current
-      const pageEl = pageNodesRef.current.get(clamped)
-      if (!scrollEl || !pageEl) return
-      const top = pageEl.offsetTop + Math.max(0, yFraction * pageEl.offsetHeight - 84)
-      scrollEl.scrollTo({ top: Math.max(0, top - 12), behavior: 'smooth' })
-    })
-  }, [numPages])
+  const searchRectsByPage = useMemo(() => {
+    const map = new Map()
+    for (const h of searchHits) {
+      let arr = map.get(h.page)
+      if (!arr) {
+        arr = []
+        map.set(h.page, arr)
+      }
+      arr.push(h.bbox)
+    }
+    return map
+  }, [searchHits])
+
+  const activeCiteInfo = useMemo(() => {
+    if (!activeCite?.page) return { page: 0, rects: EMPTY_RECTS, mode: 'none' }
+    const entry = pageMap.get(activeCite.page)
+    const info = getPageRectsForCitation(entry, activeCite)
+    return {
+      page: activeCite.page,
+      rects: info.rects.length ? info.rects : EMPTY_RECTS,
+      mode: info.mode,
+    }
+  }, [activeCite, pageMap])
+
+  const scrollToPage = useCallback(
+    (targetPage, yFraction = 0) => {
+      const clamped = Math.max(1, Math.min(numPages || 9999, Math.floor(targetPage)))
+      setForcedPage(clamped)
+      clearTimeout(forcedTimerRef.current)
+      forcedTimerRef.current = setTimeout(() => {
+        setForcedPage((prev) => (prev === clamped ? null : prev))
+      }, 1500)
+      scheduler?.setCenter(clamped)
+      setCurrentPage(clamped)
+      setPageInput(String(clamped))
+      latestPropsRef.current.onPageChange?.(clamped)
+      requestAnimationFrame(() => {
+        const scrollEl = scrollRef.current
+        const pageEl = pageNodesRef.current.get(clamped)
+        if (!scrollEl || !pageEl) return
+        const top = Math.max(0, pageEl.offsetTop + Math.max(0, yFraction * pageEl.offsetHeight - 84) - 12)
+        savedScrollTopRef.current = top
+        scrollEl.scrollTo({ top, behavior: 'smooth' })
+      })
+    },
+    [numPages, scheduler],
+  )
 
   // Handle incoming citation jump from Agent Chat or Excerpt click
   useEffect(() => {
-    if (!citation || !citation.page) return
+    if (!citation || !citation.page || !active) return
+    const citeKey = citation.nonce ?? `${citation.page}:${citation.quote || ''}:${(citation.blocks || []).join(',')}`
+    if (lastCiteNonceRef.current === citeKey && activeCite?.page === citation.page) return
+    lastCiteNonceRef.current = citeKey
+    pendingCiteJumpRef.current = true
+
     const targetPage = Math.max(1, Math.min(numPages || citation.page, citation.page))
     setActiveCite({ ...citation, page: targetPage })
     const entry = pageMap.get(targetPage)
@@ -865,27 +1215,35 @@ export function PdfReader({
     } else {
       setCiteStatus(`已定位：第 ${targetPage} 页`)
     }
-  }, [citation, numPages, pageMap, scrollToPage])
+  }, [citation, numPages, pageMap, scrollToPage, active, activeCite?.page])
 
-  // Ctrl/Cmd + Wheel zoom inside PDF viewport
+  // Ctrl/Cmd + Wheel zoom inside PDF viewport (immediate CSS scale + debounced rasterize)
   useEffect(() => {
     const el = scrollRef.current
     if (!el) return
     const onWheel = (e) => {
-      if (!e.ctrlKey && !e.metaKey) return
+      if (!activeRef.current || (!e.ctrlKey && !e.metaKey)) return
       e.preventDefault()
       setZoomMode('fixed')
       setZoomScale((prev) => {
-        const next = prev * (e.deltaY < 0 ? 1.1 : 0.9)
-        return Math.round(Math.max(0.5, Math.min(3, next)) * 100) / 100
+        const next = Math.round(Math.max(0.5, Math.min(3, prev * (e.deltaY < 0 ? 1.1 : 0.9))) * 100) / 100
+        clearTimeout(zoomDebounceRef.current)
+        zoomDebounceRef.current = setTimeout(() => {
+          setRenderZoomScale(next)
+        }, INTERACTION_SETTLE_MS)
+        return next
       })
     }
     el.addEventListener('wheel', onWheel, { passive: false })
-    return () => el.removeEventListener('wheel', onWheel)
+    return () => {
+      el.removeEventListener('wheel', onWheel)
+      clearTimeout(zoomDebounceRef.current)
+    }
   }, [src?.pdf])
 
-  // Cmd/Ctrl+F opens in-PDF search while focus is in PDF pane
+  // Cmd/Ctrl+F opens in-PDF search while focus is in active PDF pane
   useEffect(() => {
+    if (!active) return
     const onKeyDown = (e) => {
       if (e.key === 'Escape') {
         setBubble(null)
@@ -896,7 +1254,11 @@ export function PdfReader({
           onClearCitation?.()
         }
       }
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f' && scrollRef.current?.closest('.pdf-workspace')?.contains(document.activeElement)) {
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        e.key.toLowerCase() === 'f' &&
+        scrollRef.current?.closest('.pdf-workspace')?.contains(document.activeElement)
+      ) {
         e.preventDefault()
         setSearchOpen(true)
         requestAnimationFrame(() => searchInputRef.current?.focus())
@@ -904,7 +1266,7 @@ export function PdfReader({
     }
     document.addEventListener('keydown', onKeyDown)
     return () => document.removeEventListener('keydown', onKeyDown)
-  }, [searchOpen, activeCite, onClearCitation])
+  }, [active, searchOpen, activeCite, onClearCitation])
 
   // In-PDF search across PyMuPDF blocks
   useEffect(() => {
@@ -927,13 +1289,14 @@ export function PdfReader({
     if (hits.length) scrollToPage(hits[0].page, hits[0].bbox[1])
   }, [searchTerm, pdfIndex, scrollToPage])
 
-  // Selection detection & floating quote bubble (reusing journal-editor.jsx UX)
+  // Selection detection, passive scroll tracking & floating quote bubble
   useEffect(() => {
     const scroller = scrollRef.current
     if (!scroller) return
     let pointerId = null
 
     const finishSelection = (event) => {
+      if (!activeRef.current) return
       const targetEl = event.target instanceof Element ? event.target : null
       if (targetEl?.closest('.pdf-quote-bubble, .pdf-toolbar, .pdf-searchbar')) return
       const sel = window.getSelection()
@@ -954,7 +1317,7 @@ export function PdfReader({
       const anchorEl =
         sel.anchorNode?.nodeType === 1 ? sel.anchorNode : sel.anchorNode?.parentElement
       const pageHost = anchorEl?.closest?.('[data-pdf-page]')
-      const pageNum = Number(pageHost?.getAttribute('data-pdf-page')) || currentPage || 1
+      const pageNum = Number(pageHost?.getAttribute('data-pdf-page')) || currentPageRef.current || 1
       const pageEntry = latestPropsRef.current.pdfIndex?.pages?.find((p) => p.page === pageNum)
       const block = findBestBlockForSelection(pageEntry?.blocks || [], normalized)
 
@@ -990,6 +1353,7 @@ export function PdfReader({
     }
 
     const onPointerDown = (e) => {
+      if (!activeRef.current) return
       if (e.target instanceof Element && e.target.closest('.pdf-quote-bubble')) return
       if (e.isPrimary && e.button === 0) pointerId = e.pointerId
     }
@@ -1001,27 +1365,36 @@ export function PdfReader({
     const onDismiss = (e) => {
       if (!(e.target instanceof Element) || !e.target.closest('.pdf-quote-bubble')) setBubble(null)
     }
+    const onScroll = () => {
+      if (activeRef.current) savedScrollTopRef.current = scroller.scrollTop
+      setBubble(null)
+    }
     const hideBubble = () => setBubble(null)
 
     scroller.addEventListener('pointerdown', onPointerDown, true)
     window.addEventListener('pointerup', onPointerUp, true)
     document.addEventListener('pointerdown', onDismiss, true)
-    scroller.addEventListener('scroll', hideBubble, { passive: true })
+    scroller.addEventListener('scroll', onScroll, { passive: true })
     window.addEventListener('resize', hideBubble)
     return () => {
       scroller.removeEventListener('pointerdown', onPointerDown, true)
       window.removeEventListener('pointerup', onPointerUp, true)
       document.removeEventListener('pointerdown', onDismiss, true)
-      scroller.removeEventListener('scroll', hideBubble)
+      scroller.removeEventListener('scroll', onScroll)
       window.removeEventListener('resize', hideBubble)
     }
-  }, [currentPage, src?.pdf])
+  }, [src?.pdf])
 
   function stepZoom(dir) {
+    clearTimeout(zoomDebounceRef.current)
     setZoomMode('fixed')
     setZoomScale((prev) => {
-      if (dir > 0) return ZOOM_STEPS.find((z) => z > prev + 0.02) ?? ZOOM_STEPS.at(-1)
-      return [...ZOOM_STEPS].reverse().find((z) => z < prev - 0.02) ?? ZOOM_STEPS[0]
+      const next =
+        dir > 0
+          ? ZOOM_STEPS.find((z) => z > prev + 0.02) ?? ZOOM_STEPS.at(-1)
+          : [...ZOOM_STEPS].reverse().find((z) => z < prev - 0.02) ?? ZOOM_STEPS[0]
+      setRenderZoomScale(next)
+      return next
     })
   }
 
@@ -1037,6 +1410,7 @@ export function PdfReader({
 
   // Empty state when paper has no bound PDF yet
   if (!src?.pdf) {
+    if (!active) return null
     return (
       <div className="pdf-empty-wrap">
         <div className="pdf-empty-card">
@@ -1067,7 +1441,7 @@ export function PdfReader({
   }
 
   return (
-    <div className="pdf-workspace" tabIndex={-1}>
+    <div className={'pdf-workspace' + (active ? '' : ' pdf-workspace-hidden')} hidden={!active} tabIndex={-1}>
       <div className="pdf-toolbar" role="toolbar" aria-label="PDF 阅读工具栏">
         <div className="pdf-tool-group">
           <button
@@ -1116,9 +1490,11 @@ export function PdfReader({
             className="pdf-zoom-readout"
             title="切换适应宽度 / 100%"
             onClick={() => {
+              clearTimeout(zoomDebounceRef.current)
               if (zoomMode === 'fit-width') {
                 setZoomMode('fixed')
                 setZoomScale(1)
+                setRenderZoomScale(1)
               } else {
                 setZoomMode('fit-width')
               }
@@ -1234,30 +1610,42 @@ export function PdfReader({
             </p>
           </div>
         )}
-        {doc && numPages > 0 && (
+        {doc && scheduler && numPages > 0 && (
           <div className="pdf-pages">
             {Array.from({ length: numPages }, (_, idx) => {
               const pNum = idx + 1
               const meta = pageMap.get(pNum)
-              const isCitePage = activeCite?.page === pNum
-              const citeInfo = isCitePage ? getPageRectsForCitation(meta, activeCite) : { rects: [], mode: 'none' }
-              const pageSearchRects = searchHits.filter((h) => h.page === pNum).map((h) => h.bbox)
+              const isCitePage = activeCiteInfo.page === pNum
+              const highlightRects = isCitePage ? activeCiteInfo.rects : EMPTY_RECTS
+              const pageSearchRects = searchRectsByPage.get(pNum) || EMPTY_RECTS
+              const isForced = forcedPage === pNum || isCitePage
+              const isAdjacent = Math.abs(pNum - currentPage) === 1
+              const renderTier = isForced
+                ? 0
+                : viewportPages.has(pNum)
+                  ? 1
+                  : prefetchPages.has(pNum) || isAdjacent
+                    ? 2
+                    : -1
               return (
                 <PdfPage
                   key={pNum}
                   doc={doc}
+                  scheduler={scheduler}
                   pageNumber={pNum}
                   pageMeta={meta}
-                  defaultAspect={defaultAspect}
+                  defaultPageSize={defaultPageSize}
                   zoomMode={zoomMode}
                   zoomScale={zoomScale}
+                  renderZoomScale={renderZoomScale}
                   containerWidth={containerWidth}
-                  forceRender={forcedPage === pNum || isCitePage}
-                  highlightRects={citeInfo.rects}
+                  renderContainerWidth={renderContainerWidth}
+                  renderTier={renderTier}
+                  highlightRects={highlightRects}
                   highlightQuote={isCitePage ? activeCite.quote : ''}
                   searchRects={pageSearchRects}
-                  pageFlash={isCitePage && !citeInfo.rects.length}
-                  onVisible={handlePageVisible}
+                  pageFlash={isCitePage && !highlightRects.length}
+                  onMeasureFirstPage={pNum === 1 ? handleMeasureFirstPage : undefined}
                   registerNode={registerNode}
                 />
               )

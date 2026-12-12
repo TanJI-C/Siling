@@ -128,6 +128,24 @@ function SidebarIcon() {
   )
 }
 
+function FolderIcon() {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      width="13"
+      height="13"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="M3 7a2 2 0 0 1 2-2h4.6a2 2 0 0 1 1.4.6L12.4 7H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+    </svg>
+  )
+}
+
 function EditableTitle({ doc, buffer, onRename }) {
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(doc.title)
@@ -358,7 +376,6 @@ function JournalMetaPanel({
   }, [doc.id])
 
   const isRunning = isGenerating || metaJob?.status === 'running'
-  const isQueued = !isRunning && metaJob?.status === 'queued'
 
   function startEditing() {
     setForm({
@@ -451,9 +468,6 @@ function JournalMetaPanel({
   if (isRunning) {
     statusText = '生成中…'
     statusKind = 'running'
-  } else if (isQueued) {
-    statusText = '待自动更新'
-    statusKind = 'queued'
   } else if (metaJob?.status === 'error' && !metadata.hasContent) {
     statusText = '生成失败'
     statusKind = 'error'
@@ -528,7 +542,7 @@ function JournalMetaPanel({
 
       {!open && (doc.frontmatterWarning || localError || (metaJob?.status === 'error' && metaJob.error)) && (
         <p role="alert" className="jr-meta-warn jr-meta-warn-inline">
-          {localError || doc.frontmatterWarning || ('自动生成未完成：' + metaJob.error)}
+          {localError || doc.frontmatterWarning || ('生成未完成：' + metaJob.error)}
         </p>
       )}
 
@@ -537,7 +551,7 @@ function JournalMetaPanel({
           {doc.frontmatterWarning && <p role="alert" className="jr-meta-warn">{doc.frontmatterWarning}</p>}
           {(localError || (metaJob?.status === 'error' && metaJob.error)) && (
             <p role="alert" className="jr-meta-warn">
-              {localError || ('自动生成未完成：' + metaJob.error)}
+              {localError || ('生成未完成：' + metaJob.error)}
             </p>
           )}
           {localNotice && <p role="status" className="jr-meta-note">{localNotice}</p>}
@@ -678,8 +692,8 @@ function JournalMetaPanel({
           ) : (
             <p className="jr-meta-empty">
               {doc.exists
-                ? '尚无检索元信息。保存正文后会自动在后台生成，也可点右上角「生成元信息」立即提取。'
-                : '先输入正文并保存后，将自动生成检索元信息。'}
+                ? '尚无检索元信息。可点右上角「生成元信息」提取，或点「编辑」手动填写。'
+                : '先输入正文并保存后，可点右上角「生成元信息」或「编辑」补充检索元信息。'}
             </p>
           )}
         </div>
@@ -753,13 +767,20 @@ export function JournalView({
   const [stoppingIds, setStoppingIds] = useState(() => new Set())
   const [batchPending, setBatchPending] = useState(false)
   const [batchStopping, setBatchStopping] = useState(false)
+  const [revealing, setRevealing] = useState(false)
+  const [revealed, setRevealed] = useState(false)
   const metaControllers = useRef(new Map())
+  const revealResetTimer = useRef(null)
   const batchCancelRequested = useRef(false)
   const sequence = useRef(0)
   useEffect(
     () => () => {
       for (const ac of metaControllers.current.values()) ac.abort()
       metaControllers.current.clear()
+      if (revealResetTimer.current) {
+        clearTimeout(revealResetTimer.current)
+        revealResetTimer.current = null
+      }
     },
     [],
   )
@@ -802,8 +823,7 @@ export function JournalView({
     batchPending ||
     generatingIds.size > 0 ||
     view?.metaBatch?.running ||
-    view?.metaJob?.status === 'running' ||
-    view?.metaJob?.status === 'queued'
+    view?.metaJob?.status === 'running'
 
   useEffect(() => {
     refresh()
@@ -828,6 +848,15 @@ export function JournalView({
 
   const doc = view && (!id || view.doc.id === id) ? view.doc : null
   const docId = doc?.id
+  const activeDocIdRef = useRef('')
+  activeDocIdRef.current = docId || ''
+  useEffect(() => {
+    setRevealed(false)
+    if (revealResetTimer.current) {
+      clearTimeout(revealResetTimer.current)
+      revealResetTimer.current = null
+    }
+  }, [docId])
   const added = excerpts.some((item) => item.id === docId && item.text === picked)
   const followed = mode === 'auto' && !added && picked.length <= excerptLimit ? picked : ''
   const contextReady =
@@ -1113,6 +1142,28 @@ export function JournalView({
       setDeleteTarget(null)
     }
   }
+  async function revealInFinder() {
+    if (!doc || revealing) return
+    const targetId = doc.id
+    setRevealing(true)
+    setNotice('')
+    try {
+      await call('reveal', { id: targetId })
+      if (activeDocIdRef.current !== targetId) return
+      setRevealed(true)
+      if (revealResetTimer.current) clearTimeout(revealResetTimer.current)
+      revealResetTimer.current = setTimeout(() => {
+        setRevealed(false)
+        revealResetTimer.current = null
+      }, 1600)
+    } catch (e) {
+      if (activeDocIdRef.current !== targetId) return
+      setRevealed(false)
+      setNotice(e.message || '无法打开 Finder 目录')
+    } finally {
+      setRevealing(false)
+    }
+  }
   const related = new Set(
     Object.values(doc?.links || {})
       .filter((x) => x?.kind === 'web')
@@ -1144,7 +1195,7 @@ export function JournalView({
           batchRunning
             ? '点击停止后台批量生成检索元信息'
             : pendingMetaCount > 0
-              ? `为 ${pendingMetaCount} 篇缺失或已更新正文的笔记自动生成检索元信息`
+              ? `为 ${pendingMetaCount} 篇缺失或已更新正文的笔记批量生成检索元信息`
               : '为全部笔记重新生成检索元信息'
         }
         onClick={() =>
@@ -1301,6 +1352,22 @@ export function JournalView({
                 </button>
                 <EditableTitle doc={doc} buffer={view.buffer} onRename={renameDocument} />
                 <span className="jr-doc-group">{doc.group}</span>
+                <button
+                  type="button"
+                  className="jr-reveal-btn"
+                  data-revealed={revealed ? 'true' : undefined}
+                  disabled={revealing}
+                  aria-label="在 Finder 中打开所在目录"
+                  title={
+                    doc.exists || view.buffer?.revision !== null
+                      ? `在 Finder 中打开「${doc.title}.md」所在目录`
+                      : `在 Finder 中打开「${doc.group}」目录`
+                  }
+                  onClick={revealInFinder}
+                >
+                  <FolderIcon />
+                  <span>{revealing ? '打开中…' : revealed ? '已打开' : '在 Finder 中打开'}</span>
+                </button>
               </div>
               <JournalMetaPanel
                 doc={doc}

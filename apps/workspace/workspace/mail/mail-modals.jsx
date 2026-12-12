@@ -25,15 +25,15 @@ const AUTH_LABELS = {
   'local-proxy': '本地代理 (email-oauth2-proxy / DavMail)',
 }
 
-export function AccountModal({
-  open,
+export function MailAccountEditor({
   initialAccount = null,
   initialPresetId = '',
   presets = [],
   credentialBackend = 'keychain',
-  onClose,
+  onCancel,
   onSaved,
   onDeleted,
+  inline = true,
 }) {
   const isEdit = Boolean(initialAccount?.id)
   const presetById = useMemo(() => new Map(presets.map((p) => [p.id, p])), [presets])
@@ -48,7 +48,7 @@ export function AccountModal({
     hints: {},
   }
 
-  const [presetId, setPresetId] = useState(initialAccount?.presetId || defaultPreset.id)
+  const [presetId, setPresetId] = useState(initialAccount?.presetId || initialPresetId || defaultPreset.id)
   const [name, setName] = useState(initialAccount?.name || '')
   const [email, setEmail] = useState(initialAccount?.email || '')
   const [username, setUsername] = useState(initialAccount?.username || '')
@@ -78,17 +78,24 @@ export function AccountModal({
   const [savedAccountId, setSavedAccountId] = useState(initialAccount?.id || '')
   const [liveKeepAlive, setLiveKeepAlive] = useState(initialAccount?.keepAlive || null)
 
+  // Hydrate preset defaults once presets finish loading asynchronously
   useEffect(() => {
-    if (!open) return
-    const onKey = (e) => {
-      if (e.key === 'Escape') onClose()
+    if (isEdit || !presets.length) return
+    const p = presetById.get(presetId)
+    if (!p) return
+    if (!imapHost && p.imap?.host) {
+      setImapHost(p.imap.host)
+      setImapPort(p.imap.port || 993)
+      setImapSecure(Boolean(p.imap.secure))
     }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [open, onClose])
+    if (!smtpHost && p.smtp?.host) {
+      setSmtpHost(p.smtp.host)
+      setSmtpPort(p.smtp.port || 465)
+      setSmtpSecure(Boolean(p.smtp.secure))
+    }
+  }, [isEdit, presets, presetById, presetId])
 
   useEffect(() => {
-    if (!open) return
     const onMsg = (e) => {
       if (e.data?.type === 'siling-mail-oauth') {
         setOauthBusy(false)
@@ -102,9 +109,7 @@ export function AccountModal({
     }
     window.addEventListener('message', onMsg)
     return () => window.removeEventListener('message', onMsg)
-  }, [open])
-
-  if (!open) return null
+  }, [])
 
   const currentPreset = presetById.get(presetId) || defaultPreset
   const supportedAuth = currentPreset?.supportedAuthTypes || ['password', 'oauth2-google', 'oauth2-microsoft', 'local-proxy']
@@ -264,8 +269,8 @@ export function AccountModal({
     setError('')
     try {
       const res = await mailRpc('account.save', { account: buildPayload() })
-      onSaved?.(res.account, { triggerSync })
-      onClose()
+      await onSaved?.(res.account, { triggerSync })
+      onCancel?.()
     } catch (err) {
       setError(err.message || '保存邮箱账号失败')
     } finally {
@@ -301,8 +306,8 @@ export function AccountModal({
     setSaving(true)
     try {
       await mailRpc('account.delete', { accountId: initialAccount.id })
-      onDeleted?.(initialAccount.id)
-      onClose()
+      await onDeleted?.(initialAccount.id)
+      onCancel?.()
     } catch (err) {
       setError(err.message || '删除失败')
     } finally {
@@ -313,22 +318,27 @@ export function AccountModal({
   const isOAuth = authType === 'oauth2-google' || authType === 'oauth2-microsoft'
 
   return (
-    <div className="mail-modal-backdrop" role="dialog" aria-modal="true" aria-label={isEdit ? '编辑邮箱账号' : '添加邮箱账号'} onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="mail-modal">
-        <div className="mail-modal-head">
-          <div>
-            <h2>{isEdit ? '管理邮箱账号' : '添加邮箱账号'}</h2>
-            <p className="mail-modal-sub">
-              支持谷歌邮箱、学校邮箱、QQ 邮箱及任意 IMAP/SMTP · 凭证托管于{' '}
-              <strong>{credentialBackend === 'keychain' ? 'macOS 钥匙串 (Keychain)' : '本地加密保险库'}</strong>
-            </p>
-          </div>
-          <button type="button" className="uaw-ghost-icon" aria-label="关闭" onClick={onClose}>
+    <div className={inline ? 'mail-account-editor-inline' : 'mail-modal'} data-mail-account-editor="">
+      <div className={inline ? 'mail-editor-inline-head' : 'mail-modal-head'}>
+        <div>
+          <h3>{isEdit ? '管理邮箱账号' : '添加邮箱账号'}</h3>
+          <p className="mail-modal-sub">
+            支持谷歌邮箱、学校邮箱、QQ 邮箱及任意 IMAP/SMTP · 凭证托管于{' '}
+            <strong>{credentialBackend === 'keychain' ? 'macOS 钥匙串 (Keychain)' : '本地加密保险库'}</strong>
+          </p>
+        </div>
+        {inline ? (
+          <button type="button" className="uaw-mini-btn" onClick={onCancel}>
+            ← 返回账号列表
+          </button>
+        ) : (
+          <button type="button" className="uaw-ghost-icon" aria-label="关闭" onClick={onCancel}>
             ✕
           </button>
-        </div>
+        )}
+      </div>
 
-        <div className="mail-modal-body">
+      <div className={inline ? 'mail-editor-inline-body' : 'mail-modal-body'}>
           {isEdit && liveKeepAlive && (
             <div className="mail-health-box">
               <div className="mail-health-row">
@@ -608,7 +618,7 @@ export function AccountModal({
           )}
         </div>
 
-        <div className="mail-modal-foot">
+        <div className={inline ? 'mail-editor-inline-foot' : 'mail-modal-foot'}>
           <div className="mail-modal-foot-left">
             {isEdit && (
               <button type="button" className="mail-btn mail-btn-danger" disabled={saving} onClick={handleDelete}>
@@ -620,7 +630,7 @@ export function AccountModal({
             </button>
           </div>
           <div className="mail-modal-foot-right">
-            <button type="button" className="mail-btn mail-btn-ghost" onClick={onClose}>
+            <button type="button" className="mail-btn mail-btn-ghost" onClick={onCancel}>
               取消
             </button>
             <button
@@ -633,7 +643,31 @@ export function AccountModal({
             </button>
           </div>
         </div>
-      </div>
+    </div>
+  )
+}
+
+export function AccountModal({ open, onClose, ...rest }) {
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e) => {
+      if (e.key === 'Escape') onClose?.()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [open, onClose])
+
+  if (!open) return null
+
+  return (
+    <div
+      className="mail-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={rest.initialAccount?.id ? '编辑邮箱账号' : '添加邮箱账号'}
+      onMouseDown={(e) => e.target === e.currentTarget && onClose?.()}
+    >
+      <MailAccountEditor {...rest} inline={false} onCancel={onClose} />
     </div>
   )
 }

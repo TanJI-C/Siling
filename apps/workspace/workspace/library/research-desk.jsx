@@ -930,6 +930,7 @@ function Reading({
     [quotesOpen, setQuotesOpen] = useState(false),
     [quoteError, setQuoteError] = useState(''),
     [pdfPage, setPdfPage] = useState(1),
+    [pdfEverOpened, setPdfEverOpened] = useState(() => tab === 'PDF'),
     [citation, setCitation] = useState(null),
     [headerCompact, setHeaderCompact] = useState(false),
     [bindOpen, setBindOpen] = useState(false),
@@ -1093,8 +1094,22 @@ function Reading({
     [call, tab, pdfPage, followed, excerpts],
   )
   useEffect(() => {
-    syncContextNow().catch((e) => setError(e.message))
-  }, [syncContextNow])
+    if (tab === 'PDF') setPdfEverOpened(true)
+  }, [tab])
+  const lastImmediateSyncRef = useRef('')
+  useEffect(() => {
+    const immediateKey = `${tab}|${followed?.text || ''}|${followed?.page || ''}|${followed?.block || ''}|${excerpts.length}`
+    const changedImmediately = lastImmediateSyncRef.current !== immediateKey
+    lastImmediateSyncRef.current = immediateKey
+    if (changedImmediately) {
+      syncContextNow().catch((e) => setError(e.message))
+      return
+    }
+    const timer = setTimeout(() => {
+      syncContextNow().catch((e) => setError(e.message))
+    }, 220)
+    return () => clearTimeout(timer)
+  }, [syncContextNow, tab, followed, excerpts.length])
   const asset = 'api/siling.paper-asset?' + new URLSearchParams({ session: binding, paper: id })
   const pdfAssetUrl = d?.src?.pdfPath
     ? asset + '&v=' + encodeURIComponent(d.src.pdfPath)
@@ -1493,8 +1508,9 @@ function Reading({
                 </button>
               </div>
             )}
-            {tab === 'PDF' && (
+            {(tab === 'PDF' || (pdfEverOpened && d.src.pdf)) && (
               <PdfReader
+                active={tab === 'PDF'}
                 binding={binding}
                 paperId={id}
                 src={d.src}
@@ -2020,8 +2036,9 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
     const timer = setInterval(() => {
       if (!document.hidden) loadClipMeta()
     }, 3500)
-    const onHash = () => {
-      if (window.location.hash === '#section=clip') {
+    const applyLibraryDeepLinkHash = () => {
+      const rawHash = String(window.location.hash || '')
+      if (rawHash === '#section=clip') {
         area('clip')
         try {
           window.history.replaceState(null, '', window.location.pathname + window.location.search)
@@ -2032,8 +2049,9 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
           window.dispatchEvent(new CustomEvent('siling:clip-updated'))
           window.dispatchEvent(new CustomEvent('siling:clip-focus-input'))
         }, 80)
+        return
       }
-      if (window.location.hash === '#section=meeting') {
+      if (rawHash === '#section=meeting') {
         area('meeting')
         try {
           window.history.replaceState(null, '', window.location.pathname + window.location.search)
@@ -2043,8 +2061,47 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
         setTimeout(() => {
           window.dispatchEvent(new CustomEvent('siling:meeting-updated'))
         }, 80)
+        return
+      }
+      if (rawHash.startsWith('#workspace=library&')) {
+        const hp = new URLSearchParams(rawHash.slice(1))
+        const targetPaper = (hp.get('paper') || '').trim()
+        const targetTab = (hp.get('tab') || '').trim()
+        const targetSection = (hp.get('section') || '').trim()
+        const targetDoc = (hp.get('doc') || '').trim()
+        try {
+          window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#workspace=library`)
+        } catch {
+          // ignore
+        }
+        if (targetPaper) {
+          area('papers')
+          setId(targetPaper)
+          sessionStorage.setItem('siling.currentPaper', targetPaper)
+          if (targetTab && tabs.includes(targetTab)) {
+            setTab(targetTab)
+            sessionStorage.setItem('siling.currentTab', targetTab)
+          }
+          return
+        }
+        if (targetSection && ['papers', 'journal', 'notes', 'clip', 'meeting', 'news', 'survey', 'prompts'].includes(targetSection)) {
+          if (targetSection === 'notes') {
+            openNotes(targetDoc || undefined)
+          } else if (targetSection === 'journal') {
+            openJournal(targetDoc || undefined)
+          } else {
+            area(targetSection)
+          }
+          if (targetSection === 'clip') {
+            setTimeout(() => {
+              window.dispatchEvent(new CustomEvent('siling:clip-updated'))
+            }, 80)
+          }
+        }
       }
     }
+    applyLibraryDeepLinkHash()
+    const onHash = () => applyLibraryDeepLinkHash()
     const loadMeetingMeta = () => {
       meetingApi(binding, 'recordStatus')
         .then((st) => {

@@ -54,6 +54,47 @@ const SELECTION_QUICK_ACTIONS = Object.freeze([
   },
 ])
 
+const SCREENSHOT_QUICK_ACTIONS = Object.freeze([
+  {
+    id: 'explain-image',
+    label: '解释这张图',
+    prompt: '请结合附带截图，先说核心结论，再用清晰的中文解释图中的结构、关键信息或报错原因。',
+  },
+  {
+    id: 'extract-formula',
+    label: '提取公式 / LaTeX',
+    prompt: '请准确识别截图中的数学公式或推导步骤，以标准 LaTeX 格式输出，并简要说明关键符号含义。',
+  },
+  {
+    id: 'extract-table',
+    label: '提取表格 / 文字',
+    prompt: '请准确提取截图中的表格数据或文字内容，以规范的 Markdown 表格或要点整理输出。',
+  },
+  {
+    id: 'clip-image',
+    label: '存入随手剪藏',
+    kind: 'clip-image',
+  },
+])
+
+const WEBPAGE_QUICK_ACTIONS = Object.freeze([
+  {
+    id: 'summarize-page',
+    label: '总结本页要点',
+    prompt: '请先给出一句话核心结论，再用结构化要点总结上面这篇网页内容的关键信息与值得关注的细节。',
+  },
+  {
+    id: 'explain-page',
+    label: '深度解读',
+    prompt: '请结合上面的网页内容，解释其核心思路、关键机制与潜在局限，并指出值得进一步查证的问题。',
+  },
+  {
+    id: 'clip-page',
+    label: '收入随手剪藏',
+    kind: 'clip-page',
+  },
+])
+
 function makeQuickChatNativeId() {
   try {
     if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -74,15 +115,42 @@ function postNativeQuickChat(payload) {
   return false
 }
 
-function formatQuotedSelectionPrompt(selectionText, instruction) {
-  const cleanSel = String(selectionText || '').trim()
+function formatQuotedSelectionPrompt(selectionCtx, instruction) {
+  const cleanSel = String(selectionCtx?.text || '').trim()
   const cleanAsk = String(instruction || '').trim()
   if (!cleanSel) return cleanAsk
+  const headerParts = []
+  if (selectionCtx?.contextKind === 'webpage') {
+    if (selectionCtx.windowTitle) headerParts.push(`来源网页：${selectionCtx.windowTitle}`)
+    if (selectionCtx.pageUrl) headerParts.push(`链接：${selectionCtx.pageUrl}`)
+  }
+  const header = headerParts.length ? `${headerParts.join('\n')}\n\n` : ''
   const quoted = cleanSel
     .split(/\r?\n/)
     .map((line) => (line.trim() ? `> ${line}` : '>'))
     .join('\n')
-  return cleanAsk ? `${quoted}\n\n${cleanAsk}` : quoted
+  return cleanAsk ? `${header}${quoted}\n\n${cleanAsk}` : `${header}${quoted}`
+}
+
+async function uploadQuickChatDataUrl({ dataBase64, name, mimeType }) {
+  const res = await fetch('api/uaw.upload', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name: name || 'screenshot.png',
+      mimeType: mimeType || 'image/png',
+      dataBase64,
+    }),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || `截图上传失败 (HTTP ${res.status})`)
+  return data
+}
+
+function stripDataUrlPrefix(dataUrl) {
+  const raw = String(dataUrl || '')
+  const comma = raw.indexOf(',')
+  return comma >= 0 ? raw.slice(comma + 1) : raw
 }
 
 const MAX_SELECTION_CHARS = 120_000
@@ -95,12 +163,15 @@ function extractQuickChatSelection(detail) {
   const appName = String(detail.sourceApp || detail.appName || '').trim()
   const bundleId = String(detail.bundleId || '').trim()
   const windowTitle = String(detail.windowTitle || '').trim()
+  const pageUrl = String(detail.pageUrl || detail.url || '').trim()
+  const contextKind = String(detail.contextKind || (pageUrl ? 'webpage' : 'selection')).trim()
   const extracted = extractClipContent({
     html,
     text,
     appName,
     bundleId,
     windowTitle,
+    url: pageUrl,
   })
   const markdown = String(extracted.markdown || '').trim().slice(0, MAX_SELECTION_CHARS)
   if (!markdown) return null
@@ -111,6 +182,8 @@ function extractQuickChatSelection(detail) {
     features: Array.isArray(extracted.features) ? extracted.features : [],
     sourceApp: appName,
     windowTitle,
+    pageUrl,
+    contextKind,
   }
 }
 
@@ -142,9 +215,12 @@ export function QuickChatView() {
   const [selectedSandbox, setSelectedSandbox] = useState('')
   const [detailMode, setDetailMode] = useState(() => readSharedDetailMode())
 
-  // Selection context (populated ONLY via Entry C shortcut ⌥S; cleared on Entry A dock open or after send)
-  const [selectionCtx, setSelectionCtx] = useState(null) // { text, sourceApp, windowTitle } | null
+  // Selection / webpage context (populated via ⌥S or Chrome Web Companion)
+  const [selectionCtx, setSelectionCtx] = useState(null) // { text, sourceApp, windowTitle, pageUrl, contextKind } | null
   const [selectionExpanded, setSelectionExpanded] = useState(false)
+  // Screenshot / image context (populated via F1 screenshot, pinned image, or clipboard history image)
+  const [imageCtx, setImageCtx] = useState(null) // { dataUrl, name, mimeType, sourceApp, windowTitle, attachment, uploading, error } | null
+  const imageUploadRef = useRef(null)
 
   const inputRef = useRef(null)
   const activeKeyRef = useRef(sessionKey)
@@ -354,11 +430,12 @@ export function QuickChatView() {
     })
   }, [effectiveProviderId, defaultCwd, applyConfigSnapshot])
 
-  // Handle native Swift context injection (Entry A = no context, Entry C = rich HTML + text via Quick Clip extractor)
+  // Handle native Swift context injection (Entry A = no context, Entry C = rich HTML + text, F1 = screenshot, Chrome = webpage)
   const applyIncomingContext = useCallback(
     (detail) => {
       if (!detail || typeof detail !== 'object') return
       const shouldAttach = Boolean(detail.attach)
+      const incomingImage = typeof detail.imageDataBase64 === 'string' ? detail.imageDataBase64.trim() : ''
       const extracted = shouldAttach ? extractQuickChatSelection(detail) : null
       if (extracted) {
         setSelectionCtx(extracted)
@@ -366,6 +443,46 @@ export function QuickChatView() {
       } else {
         setSelectionCtx(null)
         setSelectionExpanded(false)
+      }
+
+      if (shouldAttach && incomingImage) {
+        const name = String(detail.imageName || 'screenshot.png').trim() || 'screenshot.png'
+        const mimeType = String(detail.imageMimeType || 'image/png').trim() || 'image/png'
+        const sourceApp = String(detail.sourceApp || '框选截屏').trim()
+        const windowTitle = String(detail.windowTitle || '').trim()
+        const token = Symbol('quick-chat-image')
+        setImageCtx({
+          token,
+          dataUrl: incomingImage,
+          name,
+          mimeType,
+          sourceApp,
+          windowTitle,
+          attachment: null,
+          uploading: true,
+          error: '',
+        })
+        const uploadPromise = uploadQuickChatDataUrl({ dataBase64: incomingImage, name, mimeType })
+          .then((uploaded) => {
+            setImageCtx((prev) =>
+              prev && prev.token === token
+                ? { ...prev, attachment: uploaded, uploading: false, error: '' }
+                : prev,
+            )
+            return uploaded
+          })
+          .catch((err) => {
+            setImageCtx((prev) =>
+              prev && prev.token === token
+                ? { ...prev, uploading: false, error: err?.message || '图片上传失败' }
+                : prev,
+            )
+            throw err
+          })
+        imageUploadRef.current = { token, promise: uploadPromise }
+      } else {
+        imageUploadRef.current = null
+        setImageCtx(null)
       }
       focusInput()
     },
@@ -378,6 +495,23 @@ export function QuickChatView() {
       const pending = window.__libraryPendingQuickChatContext
       window.__libraryPendingQuickChatContext = null
       applyIncomingContext(pending)
+    } else {
+      try {
+        const stageId = new URLSearchParams(window.location.search).get('stage')
+        if (stageId) {
+          fetch(`api/siling.quick-chat-stage?id=${encodeURIComponent(stageId)}`)
+            .then((res) => (res.ok ? res.json() : null))
+            .then((data) => {
+              if (data?.context) applyIncomingContext(data.context)
+            })
+            .catch(() => {})
+          const cleanUrl = new URL(window.location.href)
+          cleanUrl.searchParams.delete('stage')
+          window.history.replaceState(null, '', cleanUrl.pathname + cleanUrl.search + cleanUrl.hash)
+        }
+      } catch {
+        // ignore URL parse error
+      }
     }
     const onContext = (e) => applyIncomingContext(e?.detail)
     const onFocus = () => focusInput()
@@ -461,20 +595,53 @@ export function QuickChatView() {
     async ({ text = '', attachments = [], references = [] } = {}) => {
       const cleanAsk = String(text || '').trim()
       const activeSel = selectionCtx?.text ? String(selectionCtx.text).trim() : ''
-      if (!cleanAsk && !activeSel && !attachments.length) return
-      const finalPrompt = activeSel ? formatQuotedSelectionPrompt(activeSel, cleanAsk) : cleanAsk
+      const activeImg = imageCtx
+      if (!cleanAsk && !activeSel && !activeImg && !attachments.length) return
+
       setError('')
       try {
+        let mergedAttachments = Array.isArray(attachments) ? [...attachments] : []
+        if (activeImg) {
+          let uploaded = activeImg.attachment
+          if (!uploaded) {
+            if (imageUploadRef.current?.token === activeImg.token) {
+              uploaded = await imageUploadRef.current.promise
+            } else {
+              uploaded = await uploadQuickChatDataUrl({
+                dataBase64: activeImg.dataUrl,
+                name: activeImg.name,
+                mimeType: activeImg.mimeType,
+              })
+            }
+          }
+          if (uploaded) {
+            mergedAttachments = [uploaded, ...mergedAttachments]
+          }
+        }
+
+        const sourceLine =
+          activeImg && (activeImg.sourceApp || activeImg.windowTitle)
+            ? `[截图来源：${[activeImg.sourceApp, activeImg.windowTitle].filter(Boolean).join(' · ')}]\n\n`
+            : ''
+        const basePrompt = activeSel
+          ? formatQuotedSelectionPrompt(selectionCtx, cleanAsk)
+          : cleanAsk || (activeImg ? '请查看这张截图并说明其中的核心内容。' : '')
+        const finalPrompt = sourceLine ? `${sourceLine}${basePrompt}` : basePrompt
+
         const active = await ensureSessionForSend()
-        // Clear pending selection immediately after attaching it to this turn so follow-ups stay clean
+        // Clear pending selection & screenshot immediately after attaching to this turn so follow-ups stay clean
         if (activeSel) {
           setSelectionCtx(null)
           setSelectionExpanded(false)
         }
+        if (activeImg) {
+          imageUploadRef.current = null
+          setImageCtx(null)
+        }
         await uawRpc('turns.send', {
           sessionKey: active.sessionKey,
           text: finalPrompt,
-          attachments,
+          attachments: mergedAttachments,
           references,
           model: selectedModel || undefined,
           effort: selectedEffort || undefined,
@@ -489,6 +656,7 @@ export function QuickChatView() {
     },
     [
       selectionCtx,
+      imageCtx,
       ensureSessionForSend,
       selectedModel,
       selectedEffort,
@@ -497,12 +665,81 @@ export function QuickChatView() {
     ],
   )
 
+  const handleClipPendingImage = useCallback(async () => {
+    if (!imageCtx?.dataUrl) return
+    setError('')
+    try {
+      const res = await fetch('api/siling.clip', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          session: 'quick-chat',
+          op: 'uploadFiles',
+          force: true,
+          appName: imageCtx.sourceApp ? `${imageCtx.sourceApp} · 截屏` : '框选截屏',
+          files: [
+            {
+              name: imageCtx.name || 'screenshot.png',
+              mimeType: imageCtx.mimeType || 'image/png',
+              contentBase64: stripDataUrlPrefix(imageCtx.dataUrl),
+            },
+          ],
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data?.error || '收入随手剪藏失败')
+      if (typeof data.count === 'number') {
+        postNativeQuickChat({ action: 'clipUpdated', count: data.count })
+      }
+      showNotice(`✓ 截图已收入随手剪藏（当前 #${data.count ?? ''}）`)
+    } catch (err) {
+      setError(err?.message || '截图收入随手剪藏失败')
+    }
+  }, [imageCtx, showNotice])
+
+  const handleClipPendingWebpage = useCallback(async () => {
+    if (!selectionCtx?.text) return
+    setError('')
+    try {
+      const res = await fetch('api/siling.clip', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          session: 'quick-chat',
+          op: 'add',
+          force: true,
+          text: selectionCtx.text,
+          url: selectionCtx.pageUrl || '',
+          appName: selectionCtx.sourceApp || '网页伴随',
+          windowTitle: selectionCtx.windowTitle || '',
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data?.error || '收入随手剪藏失败')
+      if (typeof data.count === 'number') {
+        postNativeQuickChat({ action: 'clipUpdated', count: data.count })
+      }
+      showNotice(`✓ 网页内容已收入随手剪藏（当前 #${data.count ?? ''}）`)
+    } catch (err) {
+      setError(err?.message || '网页收入随手剪藏失败')
+    }
+  }, [selectionCtx, showNotice])
+
   const handleQuickAction = useCallback(
     (action) => {
-      if (!action?.prompt) return
+      if (!action) return
+      if (action.kind === 'clip-image') {
+        void handleClipPendingImage()
+        return
+      }
+      if (action.kind === 'clip-page') {
+        void handleClipPendingWebpage()
+        return
+      }
+      if (!action.prompt) return
       void sendMessage({ text: action.prompt }).catch(() => {})
     },
-    [sendMessage],
+    [sendMessage, handleClipPendingImage, handleClipPendingWebpage],
   )
 
   const handleSteer = useCallback(async ({ text = '', attachments = [], references = [] } = {}) => {
@@ -581,6 +818,9 @@ export function QuickChatView() {
   }
   const hasTurns = (displaySession.turns || []).length > 0 || (displaySession.inheritedTurns || []).length > 0
   const hasSelection = Boolean(selectionCtx?.text)
+  const hasImage = Boolean(imageCtx?.dataUrl)
+  const isWebpageContext = Boolean(selectionCtx?.contextKind === 'webpage' || selectionCtx?.pageUrl)
+  const activeSelectionActions = isWebpageContext ? WEBPAGE_QUICK_ACTIONS : SELECTION_QUICK_ACTIONS
 
   return (
     <div className="qchat-root" data-quick-chat="true" data-acw-provider={effectiveProviderId}>
@@ -695,14 +935,64 @@ export function QuickChatView() {
             <p>
               默认使用 <strong>{providerMeta?.name || 'DSH 内置'}</strong>，随时提问、边看边查；
               <br />
-              划词后按 <code>⌥S</code> 可自动带入选中内容。
+              划词后按 <code>⌥S</code> 带入文字，框选按 <code>F1</code> 带图直问。
             </p>
           </div>
         )}
       </div>
 
-      {/* Selection context chip + lightweight quick actions (only shown when Entry C attached text) */}
+      {/* Screenshot / Selection / Webpage context cards + quick actions */}
       <div className="qchat-composer-dock">
+        {hasImage && (
+          <div className="qchat-selection-card qchat-image-card" data-qchat-image-card="">
+            <div className="qchat-image-row">
+              <img
+                src={imageCtx.dataUrl}
+                alt={imageCtx.name || '截屏预览'}
+                className="qchat-image-thumb"
+              />
+              <div className="qchat-image-meta">
+                <div className="qchat-image-meta-top">
+                  <span className="qchat-selection-badge">截屏图像</span>
+                  <span className="qchat-selection-count">
+                    {imageCtx.uploading
+                      ? '准备附件中…'
+                      : imageCtx.error
+                        ? '上传失败'
+                        : [imageCtx.sourceApp, imageCtx.windowTitle].filter(Boolean).join(' · ') || imageCtx.name}
+                  </span>
+                </div>
+                <div className="qchat-quick-actions" role="group" aria-label="截屏快捷指令">
+                  {SCREENSHOT_QUICK_ACTIONS.map((act) => (
+                    <button
+                      key={act.id}
+                      type="button"
+                      className="qchat-qa-pill"
+                      data-qchat-qa={act.id}
+                      disabled={imageCtx.uploading && !act.kind}
+                      onClick={() => handleQuickAction(act)}
+                    >
+                      {act.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="qchat-selection-clear"
+                aria-label="移除截图"
+                title="移除截图"
+                onClick={() => {
+                  imageUploadRef.current = null
+                  setImageCtx(null)
+                }}
+              >
+                <CloseIcon size={11} />
+              </button>
+            </div>
+          </div>
+        )}
+
         {hasSelection && (
           <div className="qchat-selection-card" data-qchat-selection-card="">
             <div className="qchat-selection-head">
@@ -713,11 +1003,15 @@ export function QuickChatView() {
                 aria-expanded={selectionExpanded}
               >
                 {selectionExpanded ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
-                <span className="qchat-selection-badge">已选片段</span>
+                <span className="qchat-selection-badge">
+                  {isWebpageContext ? '网页正文' : '已选片段'}
+                </span>
                 <span className="qchat-selection-count">{selectionCtx.text.length} 字</span>
                 {!selectionExpanded && (
                   <span className="qchat-selection-preview">
-                    {clipPreviewLine(selectionCtx.plainText || selectionCtx.text)}
+                    {selectionCtx.windowTitle && isWebpageContext
+                      ? selectionCtx.windowTitle
+                      : clipPreviewLine(selectionCtx.plainText || selectionCtx.text)}
                   </span>
                 )}
               </button>
@@ -734,13 +1028,24 @@ export function QuickChatView() {
                 <CloseIcon size={11} />
               </button>
             </div>
+            {isWebpageContext && selectionCtx.pageUrl && (
+              <a
+                href={selectionCtx.pageUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="qchat-webpage-url"
+                title={selectionCtx.pageUrl}
+              >
+                {selectionCtx.pageUrl}
+              </a>
+            )}
             {selectionExpanded && (
               <div className="qchat-selection-full" data-qchat-selection-full="">
                 <Markdown text={selectionCtx.text} />
               </div>
             )}
-            <div className="qchat-quick-actions" role="group" aria-label="划词快捷指令">
-              {SELECTION_QUICK_ACTIONS.map((act) => (
+            <div className="qchat-quick-actions" role="group" aria-label="快捷指令">
+              {activeSelectionActions.map((act) => (
                 <button
                   key={act.id}
                   type="button"
@@ -777,9 +1082,13 @@ export function QuickChatView() {
           onSteer={handleSteer}
           onInterrupt={handleInterrupt}
           placeholder={
-            hasSelection
-              ? '针对上方选区输入问题，或直接点「解释这段 / 翻译」…'
-              : '随时问点什么…（Enter 发送，Esc 收起）'
+            hasImage
+              ? '针对上方截图提问，或直接点「解释这张图 / 提取公式 / 提取表格」…'
+              : hasSelection
+                ? isWebpageContext
+                  ? '针对这篇网页内容提问，或直接点「总结本页要点 / 深度解读」…'
+                  : '针对上方选区输入问题，或直接点「解释这段 / 翻译」…'
+                : '随时问点什么…（Enter 发送，Esc 收起）'
           }
         />
       </div>

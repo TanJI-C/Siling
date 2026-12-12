@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { mkdir, mkdtemp, realpath, readFile, writeFile, symlink, rm } from 'node:fs/promises'
 import { Journal } from '../workspace/notes/journal.mjs'
-import { registerJournal } from '../workspace/notes/journal-host.mjs'
+import { openPathInFileManager, registerJournal } from '../workspace/notes/journal-host.mjs'
 
 async function fixture(t) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'siling-journal-')))
@@ -228,7 +228,7 @@ test('journal strips duplicate leading H1, renames files with link rewrites, and
   assert.match(await readFile(join(j.base, caseRes.id), 'utf8'), /核心结论正文。$/)
 })
 
-test('journal metadata persists in YAML frontmatter, indexes into search, and supports auto/manual/batch generation', async (t) => {
+test('journal metadata persists in YAML frontmatter, indexes into search, and stays manual-only without auto-generation', async (t) => {
   const { j, root, id, topic } = await fixture(t)
   const routes = {}
   const chat = 'siling-journal-' + crypto.randomUUID()
@@ -263,7 +263,7 @@ test('journal metadata persists in YAML frontmatter, indexes into search, and su
       },
     },
   }
-  registerJournal(mockCtx, { root }, (s) => s?.cwd === root, () => {}, { meta: { autoDelayMs: 25, minAutoChars: 5 } })
+  registerJournal(mockCtx, { root }, (s) => s?.cwd === root, () => {})
   const web = async (op, args = {}) =>
     (
       await routes['/api/siling.journal'].fetch(
@@ -274,7 +274,7 @@ test('journal metadata persists in YAML frontmatter, indexes into search, and su
       )
     ).json()
 
-  // 1. Auto-generation after saving body
+  // 1. Saving, creating, and renaming notes must NOT auto-trigger LLM metadata generation
   const v0 = await web('view', { id: topic })
   assert.equal(v0.doc.metadata.status, 'missing')
   const saved = await web('save', {
@@ -283,11 +283,30 @@ test('journal metadata persists in YAML frontmatter, indexes into search, and su
     body: '## 条件\n\n保持预算相同，使用常驻 Isaac Sim 环境池。',
   })
   assert.ok(saved.bodyRevision)
-  for (let i = 0; i < 40; i++) {
-    const polled = await web('view', { id: topic })
-    if (polled.doc.metadata.status === 'fresh') break
-    await new Promise((r) => setTimeout(r, 25))
-  }
+  assert.equal(saved.metaJob, null)
+  const createdManual = await web('create', {
+    group: '专题笔记',
+    title: '纯手动验证',
+    body: '这是一段足够长的正文内容，用于验证新建和重命名都不会自动触发元信息生成。',
+  })
+  assert.equal(createdManual.metaJob, null)
+  const renamedManual = await web('rename', {
+    id: createdManual.id,
+    revision: createdManual.bodyRevision,
+    title: '纯手动验证-改名',
+  })
+  assert.equal(renamedManual.metaJob, null)
+  await new Promise((r) => setTimeout(r, 60))
+  assert.equal(llmCalls.length, 0)
+  const vBeforeManual = await web('view', { id: topic })
+  assert.equal(vBeforeManual.doc.metadata.status, 'missing')
+  assert.equal(vBeforeManual.metaJob, null)
+  await web('delete', { id: renamedManual.id, revision: renamedManual.revision })
+
+  // 1b. Manual generateMeta generates and persists unified YAML frontmatter
+  const generated = await web('generateMeta', { id: topic })
+  assert.equal(generated.fallback, false)
+  assert.equal(llmCalls.length, 1)
   const v1 = await web('view', { id: topic })
   assert.equal(v1.doc.metadata.status, 'fresh')
   assert.equal(v1.doc.metadata.type, 'topic')
@@ -312,13 +331,18 @@ test('journal metadata persists in YAML frontmatter, indexes into search, and su
   assert.equal(problemHit.rows[0].id, topic)
   assert.match(problemHit.rows[0].snippet, /研究问题/)
 
-  // 3. Body save preserves existing frontmatter and marks metadata stale until refreshed
+  // 3. Body save preserves existing frontmatter and marks metadata stale without auto-refreshing
+  const llmCountBeforeEdit = llmCalls.length
   const afterBodyEdit = await web('save', {
     id: topic,
     revision: v1.doc.bodyRevision,
     body: v1.doc.body + '\n\n补充 SGLang 调度记录。',
   })
   assert.ok(afterBodyEdit.revision)
+  await new Promise((r) => setTimeout(r, 60))
+  assert.equal(llmCalls.length, llmCountBeforeEdit)
+  const afterEditView = await web('view', { id: topic })
+  assert.equal(afterEditView.doc.metadata.status, 'stale')
   assert.match(await readFile(join(j.base, topic), 'utf8'), /^---\ntype: topic\ntitle: RL Infra\n/)
 
   // 4. Manual metadata edit overrides generator to manual and accepts unified & legacy keys
@@ -426,7 +450,7 @@ test('journal metadata single-doc cancelMeta and batchMeta cancel abort in-fligh
       },
     },
   }
-  registerJournal(mockCtx, { root }, (s) => s?.cwd === root, () => {}, { meta: { autoDelayMs: 5000 } })
+  registerJournal(mockCtx, { root }, (s) => s?.cwd === root, () => {})
   const web = async (op, args = {}) =>
     (
       await routes['/api/siling.journal'].fetch(
@@ -571,4 +595,182 @@ test('general notes workspace shares the journal engine in isolation and support
   assert.match(contexts['siling:notes'].text({ agent }), /siling_notes/)
   assert.match(contexts['siling:notes'].text({ agent }), /组内相对优势/)
   assert.equal(contexts['siling:journal'].text({ agent }), '')
+})
+
+test('journal revealTarget and reveal API open note files or parent folders safely on journal and notes spaces', async (t) => {
+  const { root, j, id, topic } = await fixture(t)
+  const nestedDir = join(j.base, '专题笔记/nested')
+  await mkdir(nestedDir, { recursive: true })
+  const nestedId = '专题笔记/nested/deep.md'
+  await writeFile(join(j.base, nestedId), '深层笔记内容')
+
+  const outsideFile = join(root, 'outside.md')
+  const outsideDir = join(root, 'outside-dir')
+  await writeFile(outsideFile, 'secret')
+  await mkdir(outsideDir, { recursive: true })
+  await symlink(outsideFile, join(j.base, '专题笔记/escape.md'))
+  await symlink(outsideDir, join(j.base, '专题笔记/escape-dir'))
+
+  assert.deepEqual(await j.revealTarget(id), {
+    targetPath: join(j.base, id),
+    dirPath: join(j.base, '每日日志'),
+    kind: 'file',
+  })
+  assert.deepEqual(await j.revealTarget(nestedId), {
+    targetPath: join(j.base, nestedId),
+    dirPath: nestedDir,
+    kind: 'file',
+  })
+  assert.deepEqual(await j.revealTarget(j.today()), {
+    targetPath: join(j.base, '每日日志'),
+    dirPath: join(j.base, '每日日志'),
+    kind: 'dir',
+  })
+  assert.deepEqual(await j.revealTarget(''), {
+    targetPath: j.base,
+    dirPath: j.base,
+    kind: 'dir',
+  })
+
+  await rm(join(j.base, '外部资料'), { recursive: true, force: true })
+  assert.deepEqual(await j.revealTarget('外部资料/未创建.md'), {
+    targetPath: j.base,
+    dirPath: j.base,
+    kind: 'dir',
+  })
+
+  for (const badId of [
+    '../outside.md',
+    '/etc/passwd',
+    'attachments/x y.png',
+    '.trash/abc/a.md',
+    '专题笔记/.hidden.md',
+    '专题笔记/not-md.txt',
+    '非法分类/note.md',
+    '专题笔记/escape.md',
+    '专题笔记/escape-dir/note.md',
+  ]) {
+    await assert.rejects(j.revealTarget(badId))
+  }
+
+  const execCalls = []
+  const fakeExec = async (cmd, args) => {
+    execCalls.push({ cmd, args })
+    return { stdout: '', stderr: '' }
+  }
+  await openPathInFileManager(
+    { targetPath: '/tmp/notes/专题笔记/a.md', dirPath: '/tmp/notes/专题笔记', kind: 'file' },
+    { platform: 'darwin', execFileImpl: fakeExec },
+  )
+  await openPathInFileManager(
+    { targetPath: '/tmp/notes/每日日志', dirPath: '/tmp/notes/每日日志', kind: 'dir' },
+    { platform: 'darwin', execFileImpl: fakeExec },
+  )
+  await openPathInFileManager(
+    { targetPath: '/tmp/notes/专题笔记/a.md', dirPath: '/tmp/notes/专题笔记', kind: 'file' },
+    { platform: 'linux', execFileImpl: fakeExec },
+  )
+  assert.deepEqual(execCalls, [
+    { cmd: '/usr/bin/open', args: ['-R', '/tmp/notes/专题笔记/a.md'] },
+    { cmd: '/usr/bin/open', args: ['/tmp/notes/每日日志'] },
+    { cmd: 'xdg-open', args: ['/tmp/notes/专题笔记'] },
+  ])
+  await assert.rejects(
+    openPathInFileManager(
+      { targetPath: '/tmp/a.md', dirPath: '/tmp', kind: 'file' },
+      { platform: 'freebsd', execFileImpl: fakeExec },
+    ),
+    /暂不支持/,
+  )
+
+  // Verify HTTP op: 'reveal' on both /api/siling.journal and /api/siling.notes without spawning real Finder
+  const notesDir = join(root, '普通笔记')
+  await mkdir(join(notesDir, '专题笔记'), { recursive: true })
+  await writeFile(join(notesDir, '专题笔记/架构笔记.md'), '正文')
+  const routes = {}
+  const apiExecCalls = []
+  const apiExec = async (cmd, args) => {
+    apiExecCalls.push({ cmd, args })
+    return { stdout: '', stderr: '' }
+  }
+  const mockCtx = {
+    connection: { fetch: { register: (r) => { routes[r.path] = r } } },
+    tools: { register: () => {} },
+    systemPrompt: { context: () => {} },
+  }
+  registerJournal(mockCtx, { root }, (s) => s?.cwd === root, (s) => assert.equal(s, 'browser'), {
+    platform: 'darwin',
+    execFileImpl: apiExec,
+  })
+  registerJournal(mockCtx, { root }, (s) => s?.cwd === root, (s) => assert.equal(s, 'browser'), {
+    folder: '普通笔记',
+    label: '普通笔记',
+    apiPath: '/api/siling.notes',
+    assetPath: '/api/siling.notes-asset',
+    sessionPrefix: 'siling-notes-',
+    contextName: 'siling:notes',
+    toolName: 'siling_notes',
+    platform: 'darwin',
+    execFileImpl: apiExec,
+  })
+
+  const journalChat = 'siling-journal-' + crypto.randomUUID()
+  const notesChat = 'siling-notes-' + crypto.randomUUID()
+  const post = async (path, body) => {
+    const res = await routes[path].fetch(
+      new Request('http://local' + path, { method: 'POST', body: JSON.stringify(body) }),
+    )
+    return { status: res.status, data: await res.json() }
+  }
+
+  const r1 = await post('/api/siling.journal', { session: 'browser', chat: journalChat, op: 'reveal', id: topic })
+  assert.equal(r1.status, 200)
+  assert.equal(r1.data.ok, true)
+  assert.equal(r1.data.kind, 'file')
+  assert.equal(r1.data.path, join(j.base, topic))
+  assert.equal(r1.data.dir, join(j.base, '专题笔记'))
+
+  const r2 = await post('/api/siling.journal', { session: 'browser', chat: journalChat, op: 'reveal', id: j.today() })
+  assert.equal(r2.status, 200)
+  assert.equal(r2.data.kind, 'dir')
+  assert.equal(r2.data.dir, join(j.base, '每日日志'))
+
+  const r3 = await post('/api/siling.notes', {
+    session: 'browser',
+    chat: notesChat,
+    op: 'reveal',
+    id: '专题笔记/架构笔记.md',
+  })
+  assert.equal(r3.status, 200)
+  assert.equal(r3.data.kind, 'file')
+  assert.equal(r3.data.path, join(notesDir, '专题笔记/架构笔记.md'))
+
+  assert.deepEqual(apiExecCalls, [
+    { cmd: '/usr/bin/open', args: ['-R', join(j.base, topic)] },
+    { cmd: '/usr/bin/open', args: [join(j.base, '每日日志')] },
+    { cmd: '/usr/bin/open', args: ['-R', join(notesDir, '专题笔记/架构笔记.md')] },
+  ])
+
+  const badTraversal = await post('/api/siling.notes', {
+    session: 'browser',
+    chat: notesChat,
+    op: 'reveal',
+    id: '../outside.md',
+  })
+  assert.equal(badTraversal.status, 400)
+  const badType = await post('/api/siling.notes', {
+    session: 'browser',
+    chat: notesChat,
+    op: 'reveal',
+    id: { bad: true },
+  })
+  assert.equal(badType.status, 400)
+  const wrongChat = await post('/api/siling.notes', {
+    session: 'browser',
+    chat: journalChat,
+    op: 'reveal',
+    id: '专题笔记/架构笔记.md',
+  })
+  assert.equal(wrongChat.status, 400)
+  assert.equal(apiExecCalls.length, 3)
 })

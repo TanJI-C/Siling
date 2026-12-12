@@ -149,242 +149,6 @@ function locationBadge(loc) {
   return null
 }
 
-function SettingsModal({ config, busy, onSave, onClose }) {
-  const [engine, setEngine] = useState(config.engine || 'doubao-flash')
-  const [dualTrackMode, setDualTrackMode] = useState(config.dualTrackMode || 'energy-1x')
-  const [trimSilence, setTrimSilence] = useState(config.trimSilence !== false)
-  const [defaultTarget, setDefaultTarget] = useState(config.defaultTarget || 'journal')
-  const [defaultGroup, setDefaultGroup] = useState(config.defaultGroup || '专题笔记')
-  const [preferExternal, setPreferExternal] = useState(config.preferExternalAudioArchive !== false)
-  const [autoMigrate, setAutoMigrate] = useState(config.autoMigrateOnMount !== false)
-  const [keepRawTracks, setKeepRawTracks] = useState(Boolean(config.keepRawTracks))
-
-  const [appKey, setAppKey] = useState('')
-  const [accessKey, setAccessKey] = useState('')
-  const [apiKey, setApiKey] = useState('')
-  const [resourceId, setResourceId] = useState(config.doubao?.resourceId || 'volc.bigasr.auc_turbo')
-  const [endpoint, setEndpoint] = useState(config.doubao?.endpoint || '')
-  const [localModel, setLocalModel] = useState(config.local?.model || 'small')
-  const [localLanguage, setLocalLanguage] = useState(config.local?.language ?? 'zh')
-  const [customCommand, setCustomCommand] = useState(config.local?.customCommand || '')
-
-  async function submit(e) {
-    e.preventDefault()
-    await onSave({
-      engine,
-      dualTrackMode,
-      trimSilence,
-      defaultTarget,
-      defaultGroup,
-      preferExternalAudioArchive: preferExternal,
-      autoMigrateOnMount: autoMigrate,
-      keepRawTracks,
-      doubao: {
-        ...(appKey.trim() ? { appKey: appKey.trim() } : {}),
-        ...(accessKey.trim() ? { accessKey: accessKey.trim() } : {}),
-        ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
-        resourceId: resourceId.trim(),
-        endpoint: endpoint.trim(),
-      },
-      local: {
-        model: localModel,
-        language: localLanguage,
-        customCommand,
-      },
-    })
-    onClose()
-  }
-
-  return (
-    <div className="mv-modal-backdrop" role="dialog" aria-modal="true" aria-label="会议语音转写与存储设置">
-      <form className="mv-modal" onSubmit={submit}>
-        <header className="mv-modal-head">
-          <h3>转写引擎与外置盘归档设置</h3>
-          <button type="button" onClick={onClose} aria-label="关闭设置">
-            ✕
-          </button>
-        </header>
-
-        <div className="mv-modal-body">
-          <fieldset className="mv-fieldset">
-            <legend>1. 默认转写策略</legend>
-            <label className="mv-field">
-              <span>默认转写引擎</span>
-              <select value={engine} onChange={(e) => setEngine(e.target.value)}>
-                {ENGINE_OPTIONS.map((o) => (
-                  <option key={o.id} value={o.id}>
-                    {o.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="mv-field">
-              <span>双轨录音转写方式</span>
-              <select value={dualTrackMode} onChange={(e) => setDualTrackMode(e.target.value)}>
-                <option value="energy-1x">1× 省费模式（单次混音转写 + 本地双轨能量区分我/对方，推荐）</option>
-                <option value="separate-tracks">双轨分转模式（分别转写麦克风与系统轨，抗多人同时抢话）</option>
-              </select>
-            </label>
-            <label className="mv-check">
-              <input type="checkbox" checked={trimSilence} onChange={(e) => setTrimSilence(e.target.checked)} />
-              <span>上传豆包 API 前自动裁剪 &gt;3 秒长静音（大幅减少无效空白计费，并无损还原真实时间戳）</span>
-            </label>
-          </fieldset>
-
-          <fieldset className="mv-fieldset">
-            <legend>
-              2. 豆包语音识别 API（火山引擎）
-              <span className={config.doubao?.configured ? 'mv-pill-ok' : 'mv-pill-warn'}>
-                {config.doubao?.configured ? `已配置（${config.doubao.authMode === 'app_access_key' ? 'App+Token' : 'API Key'}）` : '未配置'}
-              </span>
-            </legend>
-            <p className="mv-hint">
-              密钥保存在不纳入 Git 的 <code>data/runtime/meetings/asr-config.json</code>（权限 0600），也可直接在根目录 <code>.env</code> 中配置 <code>VOLC_ASR_APP_KEY</code> / <code>VOLC_ASR_ACCESS_KEY</code> 或 <code>VOLC_ASR_API_KEY</code>。留空表示保持原有密钥不变。
-            </p>
-            <div className="mv-grid-2">
-              <label className="mv-field">
-                <span>App Key / AppID {config.doubao?.appKeyHint ? `（当前：${config.doubao.appKeyHint}）` : ''}</span>
-                <input
-                  type="password"
-                  autoComplete="off"
-                  placeholder="留空保持当前配置"
-                  value={appKey}
-                  onChange={(e) => setAppKey(e.target.value)}
-                />
-              </label>
-              <label className="mv-field">
-                <span>Access Key / Token {config.doubao?.accessKeyHint ? `（当前：${config.doubao.accessKeyHint}）` : ''}</span>
-                <input
-                  type="password"
-                  autoComplete="off"
-                  placeholder="留空保持当前配置"
-                  value={accessKey}
-                  onChange={(e) => setAccessKey(e.target.value)}
-                />
-              </label>
-            </div>
-            <label className="mv-field">
-              <span>或单字段 X-Api-Key {config.doubao?.apiKeyHint ? `（当前：${config.doubao.apiKeyHint}）` : ''}</span>
-              <input
-                type="password"
-                autoComplete="off"
-                placeholder="若控制台发放的是单一 API Key 可只填这里"
-                value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
-              />
-            </label>
-            <div className="mv-grid-2">
-              <label className="mv-field">
-                <span>Resource ID</span>
-                <input value={resourceId} onChange={(e) => setResourceId(e.target.value)} placeholder="volc.bigasr.auc_turbo" />
-              </label>
-              <label className="mv-field">
-                <span>Endpoint URL</span>
-                <input value={endpoint} onChange={(e) => setEndpoint(e.target.value)} placeholder="https://openspeech.bytedance.com/..." />
-              </label>
-            </div>
-          </fieldset>
-
-          <fieldset className="mv-fieldset">
-            <legend>3. 本地离线开源 ASR（免费 · 数据不出本机）</legend>
-            <div className="mv-local-status">
-              {Object.entries(config.local?.engines || {}).map(([k, info]) => (
-                <span key={k} className={info.available ? 'mv-pill-ok' : 'mv-pill-muted'}>
-                  {info.available ? '✓ ' : '✗ '}
-                  {k}
-                </span>
-              ))}
-            </div>
-            <div className="mv-grid-2">
-              <label className="mv-field">
-                <span>Whisper / MLX 模型规格</span>
-                <select value={localModel} onChange={(e) => setLocalModel(e.target.value)}>
-                  {LOCAL_MODELS.map((m) => (
-                    <option key={m} value={m}>
-                      {m}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="mv-field">
-                <span>语言（zh / en / auto）</span>
-                <input value={localLanguage} onChange={(e) => setLocalLanguage(e.target.value)} placeholder="zh" />
-              </label>
-            </div>
-            <label className="mv-field">
-              <span>自定义本地命令（可选，支持 &#123;audio&#125; 和 &#123;output&#125; 占位符）</span>
-              <input
-                value={customCommand}
-                onChange={(e) => setCustomCommand(e.target.value)}
-                placeholder="例如：python3 my_sensevoice.py --input {audio} --out {output}"
-              />
-            </label>
-          </fieldset>
-
-          <fieldset className="mv-fieldset">
-            <legend>
-              4. 移动硬盘音频归档（复用 storage-offload.json）
-              <span className={config.externalDrive?.available ? 'mv-pill-ok' : 'mv-pill-warn'}>
-                {config.externalDrive?.available
-                  ? `已挂载：${config.externalDrive.volumeName || '外置盘'}`
-                  : config.externalDrive?.reason || '未挂载'}
-              </span>
-            </legend>
-            {config.externalDrive?.destination && (
-              <p className="mv-hint">
-                外置归档根目录：<code>{config.externalDrive.destination}/data/audio-archive/meetings/</code>
-              </p>
-            )}
-            <label className="mv-check">
-              <input type="checkbox" checked={preferExternal} onChange={(e) => setPreferExternal(e.target.checked)} />
-              <span>插了移动硬盘时默认直接将录音归档到移动硬盘（未插盘先暂存本机）</span>
-            </label>
-            <label className="mv-check">
-              <input type="checkbox" checked={autoMigrate} onChange={(e) => setAutoMigrate(e.target.checked)} />
-              <span>后续插入移动硬盘时自动校验并迁移本机待归档录音</span>
-            </label>
-            <label className="mv-check">
-              <input type="checkbox" checked={keepRawTracks} onChange={(e) => setKeepRawTracks(e.target.checked)} />
-              <span>转写完成后仍保留原始分轨 WAV（关闭可节省约 80% 体积，仅保留压缩后的 recording.m4a）</span>
-            </label>
-            <div className="mv-grid-2">
-              <label className="mv-field">
-                <span>默认纪要落点</span>
-                <select value={defaultTarget} onChange={(e) => setDefaultTarget(e.target.value)}>
-                  {TARGET_OPTIONS.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="mv-field">
-                <span>默认分类目录</span>
-                <select value={defaultGroup} onChange={(e) => setDefaultGroup(e.target.value)}>
-                  {GROUP_OPTIONS.map((g) => (
-                    <option key={g} value={g}>
-                      {g}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-          </fieldset>
-        </div>
-
-        <footer className="mv-modal-foot">
-          <button type="button" onClick={onClose}>
-            取消
-          </button>
-          <button type="submit" className="lw-primary" disabled={busy}>
-            保存设置
-          </button>
-        </footer>
-      </form>
-    </div>
-  )
-}
-
 function MinutesReviewCard({ meeting, binding, busy, onSave, onDismiss }) {
   const proposal = meeting.proposal
   const [viewMode, setViewMode] = useState('preview')
@@ -549,7 +313,6 @@ export function MeetingView({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
-  const [settingsOpen, setSettingsOpen] = useState(false)
   const [metaOpen, setMetaOpen] = useState(false)
 
   // Live native recorder polling state
@@ -1078,7 +841,10 @@ export function MeetingView({
               <button type="button" disabled={busy} onClick={() => fileInputRef.current?.click()}>
                 导入已有录音 / 视频
               </button>
-              <button type="button" onClick={() => setSettingsOpen(true)}>
+              <button
+                type="button"
+                onClick={() => openWorkspaceSettings({ workspace: 'library', tab: 'ws-library', section: 'meeting' })}
+              >
                 ⚙ 转写与外置盘设置
               </button>
             </div>
@@ -1100,7 +866,10 @@ export function MeetingView({
                 <button type="button" onClick={() => setMetaOpen((v) => !v)}>
                   {metaOpen ? '▾ 收起参会人/热词' : '▸ 参会人 / 热词'}
                 </button>
-                <button type="button" onClick={() => setSettingsOpen(true)}>
+                <button
+                  type="button"
+                  onClick={() => openWorkspaceSettings({ workspace: 'library', tab: 'ws-library', section: 'meeting' })}
+                >
                   ⚙ 设置
                 </button>
                 <button
@@ -1548,15 +1317,6 @@ export function MeetingView({
           </>
         )}
       </main>
-
-      {settingsOpen && config && (
-        <SettingsModal
-          config={config}
-          busy={busy}
-          onClose={() => setSettingsOpen(false)}
-          onSave={(patch) => runAction('config', { config: patch }, '转写与外置盘归档设置已保存')}
-        />
-      )}
 
       {data && (
         <PrimaryConversation>

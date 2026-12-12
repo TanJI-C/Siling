@@ -712,14 +712,15 @@ test('ChatGPT Companion Extension manifest.json MV3 validity & strict zero-cooki
   const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '0.4.0')
-  assert.equal(manifest.name, 'Siling · ChatGPT 网页伴随同步')
+  assert.equal(manifest.version, '0.5.0')
+  assert.equal(manifest.name, 'Siling · 全网页伴随与 ChatGPT 桥接')
   assert.ok(Array.isArray(manifest.permissions))
   assert.ok(manifest.permissions.includes('storage'))
   assert.ok(manifest.permissions.includes('activeTab'))
   assert.ok(manifest.permissions.includes('scripting'))
   assert.ok(manifest.permissions.includes('tabs'))
   assert.ok(manifest.permissions.includes('alarms'))
+  assert.ok(manifest.permissions.includes('contextMenus'))
 
   // NON-NEGOTIABLE safety checks
   assert.equal(manifest.permissions.includes('cookies'), false, 'Extension MUST NOT request cookies permission')
@@ -739,7 +740,7 @@ test('ChatGPT Companion Extension manifest.json MV3 validity & strict zero-cooki
   assert.ok(manifest.content_scripts[0].js.includes('content.js'))
 
   // Verify all referenced files exist and contain zero forbidden cookie / backend-api access
-  const jsFiles = ['background.js', 'content.js', 'popup.js']
+  const jsFiles = ['background.js', 'content.js', 'popup.js', 'web-extractor.js', 'web-radar.js']
   for (const rel of [...jsFiles, 'popup.html', 'popup.css', 'README.md']) {
     assert.equal(existsSync(join(EXT_DIR, rel)), true, `Missing extension file: ${rel}`)
   }
@@ -1035,7 +1036,7 @@ test('ChatGPT Companion Extension v0.3.1 cascading strategies (2026 section turn
   vm.createContext(sandbox)
   vm.runInContext(contentSrc, sandbox)
   const extractor = sandbox.__UAW_CHATGPT_EXTRACTOR__
-  assert.equal(extractor.version, '0.4.0')
+  assert.equal(extractor.version, '0.5.0')
 
   const { h } = createMockDom()
   const makeDoc = (rootEl, title, url) => ({

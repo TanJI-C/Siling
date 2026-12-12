@@ -1,8 +1,80 @@
 import Darwin
 import Foundation
 
+public struct ClipBasketSummary: Codable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let status: String
+    public let count: Int
+    public let target: String
+    public let group: String
+    public let updatedAt: String
+    public let hasProposal: Bool
+    public let savedCount: Int
+
+    public init(
+        id: String,
+        title: String,
+        status: String = "active",
+        count: Int = 0,
+        target: String = "notes",
+        group: String = "专题笔记",
+        updatedAt: String = "",
+        hasProposal: Bool = false,
+        savedCount: Int = 0
+    ) {
+        self.id = id
+        self.title = title
+        self.status = status
+        self.count = count
+        self.target = target
+        self.group = group
+        self.updatedAt = updatedAt
+        self.hasProposal = hasProposal
+        self.savedCount = savedCount
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, status, count, target, group, updatedAt, hasProposal, savedCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        self.status = try c.decodeIfPresent(String.self, forKey: .status) ?? "active"
+        self.count = try c.decodeIfPresent(Int.self, forKey: .count) ?? 0
+        self.target = try c.decodeIfPresent(String.self, forKey: .target) ?? "notes"
+        self.group = try c.decodeIfPresent(String.self, forKey: .group) ?? "专题笔记"
+        self.updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? ""
+        self.hasProposal = try c.decodeIfPresent(Bool.self, forKey: .hasProposal) ?? false
+        self.savedCount = try c.decodeIfPresent(Int.self, forKey: .savedCount) ?? 0
+    }
+
+    public var isArchived: Bool {
+        status == "archived"
+    }
+
+    public var displayTitle: String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "空收集篮" : trimmed
+    }
+}
+
+public struct ClipAddedItemRef: Codable, Equatable, Sendable {
+    public let id: String
+
+    public init(id: String) {
+        self.id = id
+    }
+}
+
 public struct ClipAddResponse: Codable, Equatable, Sendable {
+    public let item: ClipAddedItemRef?
     public let basketId: String
+    public let basketTitle: String?
+    public let activeBasketId: String?
+    public let baskets: [ClipBasketSummary]?
     public let count: Int
     public let label: String
     public let features: [String]
@@ -21,6 +93,8 @@ public struct ClipAddedFileSummary: Codable, Equatable, Sendable {
 
 public struct ClipAddFilesResponse: Codable, Equatable, Sendable {
     public let basketId: String
+    public let activeBasketId: String?
+    public let baskets: [ClipBasketSummary]?
     public let count: Int
     public let addedCount: Int
     public let skippedCount: Int
@@ -28,6 +102,28 @@ public struct ClipAddFilesResponse: Codable, Equatable, Sendable {
     public let items: [ClipAddedFileSummary]
     public let warnings: [String]
     public let revision: Int
+}
+
+public struct ClipBasketsSnapshot: Codable, Equatable, Sendable {
+    public let revision: Int
+    public let activeBasketId: String
+    public let baskets: [ClipBasketSummary]
+}
+
+public struct ClipMovedTarget: Codable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let count: Int
+    public let createdNew: Bool
+}
+
+public struct ClipMoveItemResponse: Codable, Equatable, Sendable {
+    public let revision: Int
+    public let activeBasketId: String
+    public let baskets: [ClipBasketSummary]
+    public let movedTo: ClipMovedTarget
+    public let unchanged: Bool?
+    public let movedCount: Int?
 }
 
 public struct NativeMeetingStartResponse: Codable, Equatable, Sendable {
@@ -323,8 +419,8 @@ public final class DshClient: @unchecked Sendable {
         try await postJsonRaw(path: "api/uaw.rpc", body: body, retryAuth: retryAuth)
     }
 
-    public func addClip(_ payload: CapturedClipPayload) async throws -> ClipAddResponse {
-        let body: [String: Any] = [
+    public func addClip(_ payload: CapturedClipPayload, basketId: String? = nil) async throws -> ClipAddResponse {
+        var body: [String: Any] = [
             "session": "native-clipper",
             "op": "add",
             "html": payload.html,
@@ -334,6 +430,10 @@ public final class DshClient: @unchecked Sendable {
             "windowTitle": payload.windowTitle,
             "url": payload.url,
         ]
+        if let bid = basketId?.trimmingCharacters(in: .whitespacesAndNewlines), !bid.isEmpty {
+            body["basketId"] = bid
+            body["fallbackToActive"] = true
+        }
         let parsed = try await postClipRaw(body: body)
         let encoded = try JSONSerialization.data(withJSONObject: parsed)
         return try JSONDecoder().decode(ClipAddResponse.self, from: encoded)
@@ -343,7 +443,8 @@ public final class DshClient: @unchecked Sendable {
         _ refs: [DroppedFileRef],
         appName: String = "悬浮窗拖入",
         bundleId: String = "",
-        windowTitle: String = ""
+        windowTitle: String = "",
+        basketId: String? = nil
     ) async throws -> ClipAddFilesResponse {
         let serialized: [[String: Any]] = refs.map { ref in
             var dict: [String: Any] = [
@@ -354,7 +455,7 @@ public final class DshClient: @unchecked Sendable {
             if let end = ref.lineEnd { dict["lineEnd"] = end }
             return dict
         }
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "session": "native-clipper",
             "op": "addFiles",
             "files": serialized,
@@ -362,9 +463,105 @@ public final class DshClient: @unchecked Sendable {
             "bundleId": bundleId,
             "windowTitle": windowTitle,
         ]
+        if let bid = basketId?.trimmingCharacters(in: .whitespacesAndNewlines), !bid.isEmpty {
+            body["basketId"] = bid
+            body["fallbackToActive"] = true
+        }
         let parsed = try await postClipRaw(body: body, useExtendedTimeout: true)
         let encoded = try JSONSerialization.data(withJSONObject: parsed)
         return try JSONDecoder().decode(ClipAddFilesResponse.self, from: encoded)
+    }
+
+    public func fetchClipBaskets() async throws -> ClipBasketsSnapshot {
+        let parsed = try await postClipRaw(body: [
+            "session": "native-clipper",
+            "op": "view",
+        ])
+        let encoded = try JSONSerialization.data(withJSONObject: parsed)
+        return try JSONDecoder().decode(ClipBasketsSnapshot.self, from: encoded)
+    }
+
+    public func selectClipBasket(_ basketId: String) async throws -> ClipBasketsSnapshot {
+        let parsed = try await postClipRaw(body: [
+            "session": "native-clipper",
+            "op": "selectBasket",
+            "basketId": basketId,
+        ])
+        let encoded = try JSONSerialization.data(withJSONObject: parsed)
+        return try JSONDecoder().decode(ClipBasketsSnapshot.self, from: encoded)
+    }
+
+    public func moveClipItems(
+        fromBasketId: String,
+        toBasketId: String? = nil,
+        itemIds: [String],
+        createNew: Bool = false,
+        newTitle: String = "",
+        activateTarget: Bool = true
+    ) async throws -> ClipMoveItemResponse {
+        let cleanIds = itemIds
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard let firstId = cleanIds.first else {
+            throw DshClientError.apiError("找不到要移动的片段")
+        }
+
+        var body: [String: Any] = [
+            "session": "native-clipper",
+            "op": "moveItem",
+            "fromBasketId": fromBasketId,
+            "itemId": firstId,
+            "createNew": createNew,
+            "activateTarget": activateTarget,
+        ]
+        if cleanIds.count > 1 {
+            body["itemIds"] = cleanIds
+        }
+        if let target = toBasketId?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty, !createNew {
+            body["toBasketId"] = target
+        }
+        let cleanTitle = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if createNew && !cleanTitle.isEmpty {
+            body["newTitle"] = cleanTitle
+        }
+
+        let parsed = try await postClipRaw(body: body)
+        let encoded = try JSONSerialization.data(withJSONObject: parsed)
+        var result = try JSONDecoder().decode(ClipMoveItemResponse.self, from: encoded)
+
+        // Backwards-compatibility fallback when connected to an older DSH process that only moves single itemId
+        if result.movedCount == nil && cleanIds.count > 1 {
+            let destId = result.movedTo.id
+            for extraId in cleanIds.dropFirst() {
+                let extraParsed = try await postClipRaw(body: [
+                    "session": "native-clipper",
+                    "op": "moveItem",
+                    "fromBasketId": fromBasketId,
+                    "toBasketId": destId,
+                    "itemId": extraId,
+                    "createNew": false,
+                    "activateTarget": activateTarget,
+                ])
+                let extraData = try JSONSerialization.data(withJSONObject: extraParsed)
+                result = try JSONDecoder().decode(ClipMoveItemResponse.self, from: extraData)
+            }
+        }
+
+        // Backwards-compatibility fallback when connected to an older DSH process without `activateTarget`
+        if activateTarget && result.activeBasketId != result.movedTo.id {
+            if let selected = try? await selectClipBasket(result.movedTo.id) {
+                result = ClipMoveItemResponse(
+                    revision: selected.revision,
+                    activeBasketId: selected.activeBasketId,
+                    baskets: selected.baskets,
+                    movedTo: result.movedTo,
+                    unchanged: result.unchanged,
+                    movedCount: result.movedCount ?? cleanIds.count
+                )
+            }
+        }
+
+        return result
     }
 
     public func setRemoteEnabled(_ enabled: Bool) async throws {

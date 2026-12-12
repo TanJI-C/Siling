@@ -106,6 +106,51 @@ public struct ClipboardSnapshot {
     }
 }
 
+/// Coordinates brief suppression of background clipboard history recording during
+/// Siling's own synthetic clipboard operations (such as SelectionCapturer's Cmd+C + restore
+/// or ClipboardHistoryStore's internal write-back).
+public final class ClipboardTransientGuard: @unchecked Sendable {
+    public static let shared = ClipboardTransientGuard()
+    public static let transientPasteboardType = NSPasteboard.PasteboardType("com.siling.app.transient")
+
+    private let lock = NSLock()
+    private var suppressedUntil: Date = .distantPast
+    private var activeCount: Int = 0
+
+    private init() {}
+
+    public func beginSuppression() {
+        lock.lock()
+        activeCount += 1
+        lock.unlock()
+    }
+
+    public func endSuppression(graceSeconds: TimeInterval = 0.35) {
+        lock.lock()
+        activeCount = max(0, activeCount - 1)
+        let candidate = Date().addingTimeInterval(max(0, graceSeconds))
+        if candidate > suppressedUntil {
+            suppressedUntil = candidate
+        }
+        lock.unlock()
+    }
+
+    public func suppress(for seconds: TimeInterval) {
+        lock.lock()
+        let candidate = Date().addingTimeInterval(max(0, seconds))
+        if candidate > suppressedUntil {
+            suppressedUntil = candidate
+        }
+        lock.unlock()
+    }
+
+    public var isSuppressed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeCount > 0 || Date() < suppressedUntil
+    }
+}
+
 public enum SelectionCapturer {
     private static func conflictingModifiersHeld() -> Bool {
         let flags = CGEventSource.flagsState(.combinedSessionState)
@@ -146,6 +191,7 @@ public enum SelectionCapturer {
         completion: @escaping (CapturedClipPayload?) -> Void
     ) {
         let pasteboard = NSPasteboard.general
+        ClipboardTransientGuard.shared.beginSuppression()
         let saved = ClipboardSnapshot.capture(from: pasteboard)
         let beforeCount = pasteboard.changeCount
 
@@ -171,11 +217,13 @@ public enum SelectionCapturer {
                         // Restore user's original clipboard shortly after reading
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                             saved.restore(to: pasteboard)
+                            ClipboardTransientGuard.shared.endSuppression(graceSeconds: 0.45)
                         }
                         completion(payload.isEmpty ? nil : payload)
                         return
                     }
                     if Date() >= deadline {
+                        ClipboardTransientGuard.shared.endSuppression(graceSeconds: 0.25)
                         completion(nil)
                         return
                     }
@@ -202,5 +250,24 @@ public enum SelectionCapturer {
             url: sourceMeta.url
         )
         return payload.isEmpty ? nil : payload
+    }
+
+    /// Posts a synthetic Cmd+V via a private CGEventSource after waiting briefly for
+    /// conflicting physical modifier keys (Option/Control/Shift) to be released.
+    public static func simulateCommandV(completion: (() -> Void)? = nil) {
+        let deadline = Date().addingTimeInterval(0.24)
+        waitForModifiersRelease(deadline: deadline) {
+            let source = CGEventSource(stateID: .privateState)
+            let keyCodeV: CGKeyCode = 9 // kVK_ANSI_V
+            if let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCodeV, keyDown: true),
+               let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCodeV, keyDown: false) {
+                keyDown.flags = .maskCommand
+                keyUp.flags = .maskCommand
+                keyDown.post(tap: .cgSessionEventTap)
+                usleep(8_000)
+                keyUp.post(tap: .cgSessionEventTap)
+            }
+            completion?()
+        }
     }
 }

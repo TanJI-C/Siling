@@ -915,6 +915,12 @@ public enum PetStatusTone: String, Equatable, Sendable {
     case review
     case failed
     case recording
+    case rest
+    case restTsundere
+
+    public var isRestReminder: Bool {
+        self == .rest || self == .restTsundere
+    }
 }
 
 public struct PetRenderFrame: Equatable, Sendable {
@@ -1047,6 +1053,13 @@ public struct PetStateController: Equatable, Sendable {
         var holdUntil: TimeInterval?
     }
 
+    private struct CenterStageOverride: Equatable, Sendable {
+        let clip: ClipKind
+        let statusText: String
+        let statusTone: PetStatusTone
+        let liftProgress: CGFloat?
+    }
+
     public var isDragging: Bool = false
     public var dragHorizontalVelocity: CGFloat = 0
     public var isDropTargeted: Bool = false
@@ -1059,6 +1072,7 @@ public struct PetStateController: Equatable, Sendable {
     public var roamDirection: Int = 0 // -1 left, 0 still, +1 right
     public var lookDirectionIndex: Int? = nil
 
+    private var centerStageOverride: CenterStageOverride? = nil
     private var oneShot: OneShotOverlay? = nil
     private var activeClip: ClipKind = .standard(.idle)
     private var frameIndex: Int = 0
@@ -1068,8 +1082,56 @@ public struct PetStateController: Equatable, Sendable {
 
     public var hasActiveOneShot: Bool { oneShot != nil }
 
+    public var isCenterStageActive: Bool { centerStageOverride != nil }
+
     public var activeExtraActionId: String? {
         activeClip.extraActionId
+    }
+
+    public mutating func setCenterStageStandard(
+        _ state: PetAnimationState,
+        statusText: String = "",
+        statusTone: PetStatusTone = .neutral,
+        liftProgress: CGFloat? = nil
+    ) {
+        let clip = ClipKind.standard(state)
+        let clipChanged = (activeClip != clip)
+        centerStageOverride = CenterStageOverride(
+            clip: clip,
+            statusText: statusText,
+            statusTone: statusTone,
+            liftProgress: liftProgress
+        )
+        if clipChanged {
+            activeClip = clip
+            frameIndex = 0
+            frameElapsed = 0
+        }
+    }
+
+    public mutating func setCenterStageExtra(
+        _ action: PetExtraAction,
+        statusText: String = "",
+        statusTone: PetStatusTone = .neutral,
+        liftProgress: CGFloat? = nil
+    ) {
+        let clip = ClipKind.extra(action)
+        let clipChanged = (activeClip != clip)
+        centerStageOverride = CenterStageOverride(
+            clip: clip,
+            statusText: statusText,
+            statusTone: statusTone,
+            liftProgress: liftProgress
+        )
+        if clipChanged {
+            activeClip = clip
+            frameIndex = 0
+            frameElapsed = 0
+        }
+    }
+
+    public mutating func clearCenterStage() {
+        centerStageOverride = nil
     }
 
     public mutating func triggerReaction(
@@ -1173,6 +1235,10 @@ public struct PetStateController: Equatable, Sendable {
             return (.standard(.waiting), "松手剪藏", .waiting)
         }
 
+        if let stage = centerStageOverride {
+            return (stage.clip, stage.statusText, stage.statusTone)
+        }
+
         if let overlay = oneShot {
             return (overlay.clip, overlay.statusText, overlay.statusTone)
         }
@@ -1265,6 +1331,9 @@ public struct PetStateController: Equatable, Sendable {
                 frameElapsed -= frameDur
                 if frameIndex + 1 < durations.count {
                     frameIndex += 1
+                } else if centerStageOverride != nil {
+                    // Center-stage transitions and active break performances always loop continuously.
+                    frameIndex = 0
                 } else if var overlay = oneShot, overlay.clip == activeClip {
                     if overlay.remainingCycles > 1 {
                         overlay.remainingCycles -= 1
@@ -1303,6 +1372,7 @@ public struct PetStateController: Equatable, Sendable {
 
         if case .standard(.idle) = clip,
            dockedEdge == .none,
+           centerStageOverride == nil,
            supportsLookDirections,
            let dirIdx = lookDirectionIndex {
             let cell = PetLookCalculator.atlasCell(forDirectionIndex: dirIdx)
@@ -1324,7 +1394,9 @@ public struct PetStateController: Equatable, Sendable {
 
         let clampedCol = max(0, min(clip.frameCount - 1, frameIndex))
         let lift: CGFloat
-        if case .standard(.jumping) = clip {
+        if let explicitLift = centerStageOverride?.liftProgress {
+            lift = max(0, min(1, explicitLift))
+        } else if case .standard(.jumping) = clip {
             // Frames 1, 2, 3 are airborne (frame 2 is peak)
             switch clampedCol {
             case 1, 3: lift = 0.55
@@ -1348,6 +1420,842 @@ public struct PetStateController: Equatable, Sendable {
             jumpLiftProgress: lift,
             hideShadow: clip.hideShadow,
             dockedEdge: clip.dockedEdge
+        )
+    }
+}
+
+/// Animation personality style for periodic rest reminders.
+public enum PetRestReminderStyle: String, CaseIterable, Codable, Equatable, Sendable {
+    case gentle
+    case tsundere
+    case random
+
+    public var label: String {
+        switch self {
+        case .gentle: return "温柔端茶"
+        case .tsundere: return "傲娇督促"
+        case .random: return "随机轮换"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .gentle: return "温柔"
+        case .tsundere: return "傲娇"
+        case .random: return "随机"
+        }
+    }
+
+    public static func parse(_ raw: String) -> PetRestReminderStyle {
+        PetRestReminderStyle(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? .random
+    }
+
+    /// Resolves `.random` deterministically by alternating (starting with `.tsundere` on sequence 0,
+    /// then `.gentle`, etc.) so both animations appear naturally without long streaks.
+    public func resolvedConcrete(sequence: Int) -> PetRestReminderStyle {
+        switch self {
+        case .gentle: return .gentle
+        case .tsundere: return .tsundere
+        case .random: return (abs(sequence) % 2 == 0) ? .tsundere : .gentle
+        }
+    }
+
+    public var extraActionId: String {
+        switch self {
+        case .tsundere: return PetRestReminderScheduler.tsundereActionId
+        case .gentle, .random: return PetRestReminderScheduler.defaultActionId
+        }
+    }
+
+    public var statusTone: PetStatusTone {
+        switch self {
+        case .tsundere: return .restTsundere
+        case .gentle, .random: return .rest
+        }
+    }
+}
+
+/// Deterministic periodic rest-reminder scheduler for the desktop companion pet.
+///
+/// Tracks continuous work sessions between reminders, automatically resets when the user
+/// takes a real break (system idle >= `inactivityResetSeconds` or wake from sleep), defers
+/// politely while busy (dragging / drop-targeting / active meeting recording), and supports
+/// manual reset, snooze, and live interval reconfiguration without spurious immediate firing.
+public struct PetRestReminderScheduler: Equatable, Sendable {
+    public static let defaultActionId = "rest-reminder"
+    public static let tsundereActionId = "rest-reminder-tsundere"
+    public static let defaultInactivityResetSeconds: TimeInterval = 5 * 60
+    public static let presetIntervalMinutes: [Int] = [15, 25, 30, 45, 60, 90, 120]
+
+    public static func isRestActionId(_ id: String) -> Bool {
+        let clean = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return clean == defaultActionId || clean == tsundereActionId
+    }
+
+    public static func style(forActionId id: String) -> PetRestReminderStyle? {
+        switch id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case defaultActionId: return .gentle
+        case tsundereActionId: return .tsundere
+        default: return nil
+        }
+    }
+
+    /// Formats remaining countdown seconds as compact `MM:SS` (or `H:MM:SS` when >= 1 hour).
+    public static func formatCountdown(seconds: TimeInterval) -> String {
+        let total = max(0, Int(ceil(seconds)))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%02d:%02d", m, s)
+    }
+
+    public private(set) var enabled: Bool
+    public private(set) var intervalMinutes: Int
+    public let inactivityResetSeconds: TimeInterval
+    public private(set) var nextReminderAt: TimeInterval?
+    public private(set) var isDeferred: Bool = false
+    public private(set) var reminderCount: Int = 0
+    private var wasAwayForBreak: Bool = false
+
+    public var intervalSeconds: TimeInterval {
+        TimeInterval(intervalMinutes) * 60.0
+    }
+
+    public init(
+        enabled: Bool = true,
+        intervalMinutes: Int = ClipperConfig.defaultPetRestReminderIntervalMinutes,
+        inactivityResetSeconds: TimeInterval = defaultInactivityResetSeconds
+    ) {
+        self.enabled = enabled
+        self.intervalMinutes = ClipperConfig.clampRestReminderIntervalMinutes(intervalMinutes)
+        self.inactivityResetSeconds = max(60.0, inactivityResetSeconds)
+    }
+
+    /// Applies updated user preferences. Changing the interval resets the countdown cleanly;
+    /// re-applying identical values preserves the running countdown untouched.
+    public mutating func configure(enabled nextEnabled: Bool, intervalMinutes nextMinutes: Int, now: TimeInterval) {
+        let clamped = ClipperConfig.clampRestReminderIntervalMinutes(nextMinutes)
+        let changedEnabled = (nextEnabled != enabled)
+        let changedInterval = (clamped != intervalMinutes)
+        enabled = nextEnabled
+        intervalMinutes = clamped
+        if !enabled {
+            nextReminderAt = nil
+            isDeferred = false
+            wasAwayForBreak = false
+        } else if changedEnabled || changedInterval || nextReminderAt == nil {
+            nextReminderAt = now + intervalSeconds
+            isDeferred = false
+            wasAwayForBreak = false
+        }
+    }
+
+    /// Resets the countdown to a full interval starting from `now` (e.g. after acknowledging
+    /// a break reminder, waking from macOS sleep, or clicking "重置休息计时").
+    public mutating func reset(now: TimeInterval) {
+        isDeferred = false
+        wasAwayForBreak = false
+        nextReminderAt = enabled ? (now + intervalSeconds) : nil
+    }
+
+    /// Snoozes the next reminder by `minutes` from `now` (clamped to 1...60).
+    public mutating func snooze(minutes: Int = 5, now: TimeInterval) {
+        guard enabled else { return }
+        let clamped = min(60, max(1, minutes))
+        isDeferred = false
+        wasAwayForBreak = false
+        nextReminderAt = now + TimeInterval(clamped) * 60.0
+    }
+
+    /// Remaining seconds until the next reminder (`0` when due/deferred, `nil` when disabled).
+    public func remainingSeconds(now: TimeInterval) -> TimeInterval? {
+        guard enabled, let target = nextReminderAt else { return nil }
+        return max(0, target - now)
+    }
+
+    /// Evaluates whether a rest reminder should fire at `now`.
+    ///
+    /// - Parameters:
+    ///   - now: Monotonic uptime seconds.
+    ///   - userIdleSeconds: Seconds since last keyboard/mouse input (`nil` if unavailable).
+    ///   - canTriggerNow: False while dragging, drop-targeting, or actively recording a meeting.
+    /// - Returns: `true` exactly once when a reminder should fire (and advances `nextReminderAt`).
+    public mutating func evaluate(
+        now: TimeInterval,
+        userIdleSeconds: TimeInterval? = nil,
+        canTriggerNow: Bool = true
+    ) -> Bool {
+        guard enabled else {
+            nextReminderAt = nil
+            isDeferred = false
+            return false
+        }
+
+        if nextReminderAt == nil {
+            nextReminderAt = now + intervalSeconds
+            return false
+        }
+
+        // If the user has stepped away for at least `inactivityResetSeconds` (default 5 min),
+        // treat that as a genuine break and hold the timer fresh until they return.
+        if let idle = userIdleSeconds, idle >= inactivityResetSeconds {
+            wasAwayForBreak = true
+            isDeferred = false
+            nextReminderAt = now + intervalSeconds
+            return false
+        }
+        if wasAwayForBreak {
+            wasAwayForBreak = false
+            isDeferred = false
+            nextReminderAt = now + intervalSeconds
+            return false
+        }
+
+        guard let target = nextReminderAt, now >= target else {
+            return false
+        }
+
+        guard canTriggerNow else {
+            isDeferred = true
+            return false
+        }
+
+        isDeferred = false
+        reminderCount += 1
+        nextReminderAt = now + intervalSeconds
+        return true
+    }
+
+    /// Friendly or tsundere rotating 乐正绫 reminder copy shown in the dialogue speech bubble.
+    public static func reminderMessage(
+        intervalMinutes: Int,
+        style: PetRestReminderStyle = .gentle,
+        sequence: Int = 0
+    ) -> String {
+        let mins = ClipperConfig.clampRestReminderIntervalMinutes(intervalMinutes)
+        let concrete = style.resolvedConcrete(sequence: sequence)
+        let templates: [String]
+        switch concrete {
+        case .tsundere:
+            templates = [
+                "💢 喂！都盯了 \(mins) 分钟屏幕了，还不快去休息！才、才不是担心你呢！",
+                "😤 哼！已经连续忙了 \(mins) 分钟啦，本小姐命令你立刻起身喝口水！",
+                "👉 不许再硬撑了！满 \(mins) 分钟就该歇一会儿，累坏了我可不管哦！",
+            ]
+        case .gentle, .random:
+            templates = [
+                "☕ 已经专注 \(mins) 分钟啦，喝口水歇一会儿吧~",
+                "🍵 连续工作 \(mins) 分钟咯，起来伸个懒腰护护眼吧~",
+                "✨ 专注满 \(mins) 分钟啦！休息一下再继续更高效哦~",
+            ]
+        }
+        let idx = abs(sequence) % templates.count
+        return templates[idx]
+    }
+
+    public static func acknowledgeMessage(style: PetRestReminderStyle) -> String {
+        switch style {
+        case .tsundere:
+            return "哼，算你听话…好好歇一会儿再回来哦！"
+        case .gentle, .random:
+            return "✓ 好的，好好休息一下吧~"
+        }
+    }
+
+    public static let presetBreakDurationMinutes: [Int] = [1, 3, 5, 10, 15]
+
+    /// Resolves which concrete animation & visual tone to play once the pet arrives at center stage.
+    ///
+    /// - `"auto"` follows `style` (`tsundere` -> `rest-reminder-tsundere`, `gentle` -> `rest-reminder`,
+    ///   `random` -> alternating), falling back cleanly to default rest-reminder or `.waving`.
+    /// - Any specific non-docked extra action ID (e.g. `sing-dance`, `play-guitar`, `write-song`) or
+    ///   standard `PetAnimationState` raw value (e.g. `waving`, `jumping`) plays that exact action.
+    public static func resolveAggressiveAction(
+        configuredAction: String,
+        style: PetRestReminderStyle,
+        sequence: Int,
+        pet: PetPackage?
+    ) -> (choice: PetCenterStageActionChoice, resolvedStyle: PetRestReminderStyle, tone: PetStatusTone) {
+        let clean = ClipperConfig.normalizeRestAggressiveAction(configuredAction)
+        let concreteStyle = style.resolvedConcrete(sequence: sequence)
+
+        if clean != ClipperConfig.defaultPetRestAggressiveAction {
+            if let extra = pet?.extraAction(id: clean), extra.dockEdge == .none {
+                let explicitStyle = Self.style(forActionId: extra.id) ?? concreteStyle
+                let tone = Self.style(forActionId: extra.id)?.statusTone ?? concreteStyle.statusTone
+                return (.extra(extra), explicitStyle, tone)
+            }
+            if let std = PetAnimationState(rawValue: clean) {
+                return (.standard(std), concreteStyle, concreteStyle.statusTone)
+            }
+        }
+
+        let primaryId = concreteStyle.extraActionId
+        if let primaryExtra = pet?.extraAction(id: primaryId), primaryExtra.dockEdge == .none {
+            return (.extra(primaryExtra), concreteStyle, concreteStyle.statusTone)
+        }
+        if primaryId != defaultActionId,
+           let fallbackExtra = pet?.extraAction(id: defaultActionId), fallbackExtra.dockEdge == .none {
+            return (.extra(fallbackExtra), .gentle, .rest)
+        }
+        return (.standard(.waving), concreteStyle, concreteStyle.statusTone)
+    }
+
+    public static func restGuidanceText(
+        style: PetRestReminderStyle,
+        actionChoice: PetCenterStageActionChoice,
+        isPaused: Bool,
+        isCompleted: Bool
+    ) -> String {
+        if isCompleted {
+            switch style {
+            case .tsundere:
+                return "哼，休息够了吧？元气满满回去继续加油，不准再硬撑哦！"
+            case .gentle, .random:
+                return "✨ 休息完成！喝口水带着好状态继续专注吧~"
+            }
+        }
+        if isPaused {
+            return "倒计时已暂停 · 点「继续」恢复本次休息，或点「提前结束」返回工作"
+        }
+        if case .extra(let act) = actionChoice, !isRestActionId(act.id) {
+            return "边看「\(act.label)」边放松一下吧 · 远眺 20 秒、舒展肩颈与双眼"
+        }
+        switch style {
+        case .tsundere:
+            return "本小姐就在这儿盯着你！快起身喝口水、眺望远处活动下肩颈~"
+        case .gentle, .random:
+            return "建议起身喝口水、眺望远处 20 秒，让眼睛和肩颈彻底放松一下"
+        }
+    }
+}
+
+/// Delivery mode for periodic rest reminders: subtle in-place bubble vs aggressive center-stage popup.
+public enum PetRestReminderMode: String, CaseIterable, Codable, Equatable, Sendable {
+    case bubble
+    case aggressive
+
+    public var label: String {
+        switch self {
+        case .bubble: return "轻量气泡"
+        case .aggressive: return "居中督促"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .bubble: return "轻量"
+        case .aggressive: return "居中"
+        }
+    }
+
+    public static func parse(_ raw: String) -> PetRestReminderMode {
+        PetRestReminderMode(rawValue: ClipperConfig.normalizeRestReminderMode(raw)) ?? .bubble
+    }
+}
+
+/// Concrete animation action performed by the pet once she arrives at center stage.
+public enum PetCenterStageActionChoice: Equatable, Sendable {
+    case extra(PetExtraAction)
+    case standard(PetAnimationState)
+
+    public var actionId: String {
+        switch self {
+        case .extra(let act): return act.id
+        case .standard(let state): return state.rawValue
+        }
+    }
+
+    public var displayLabel: String {
+        switch self {
+        case .extra(let act): return act.label
+        case .standard(let state):
+            switch state {
+            case .waving: return "挥手打招呼"
+            case .jumping: return "开心跳"
+            case .running: return "活力冲刺"
+            case .review: return "认真检查"
+            case .waiting: return "期待等待"
+            case .failed: return "嘟嘴抗议"
+            default: return state.rawValue
+            }
+        }
+    }
+}
+
+/// Phase lifecycle for the aggressive center-stage rest choreography.
+public enum PetCenterStagePhase: String, Equatable, Sendable {
+    case idle
+    case detaching
+    case entering
+    case presenting
+    case completed
+    case returning
+}
+
+/// Pure screen-space layout placing the enlarged pet standing right atop the centered rest popup card.
+public struct PetCenterStageLayout: Equatable, Sendable {
+    public static let defaultHeroScale: CGFloat = 1.32
+
+    public let cardFrame: CGRect
+    public let petTargetAnchor: CGPoint
+    public let heroScale: CGFloat
+
+    public init(cardFrame: CGRect, petTargetAnchor: CGPoint, heroScale: CGFloat) {
+        self.cardFrame = cardFrame
+        self.petTargetAnchor = petTargetAnchor
+        self.heroScale = heroScale
+    }
+
+    public static func compute(
+        visibleFrame: CGRect,
+        petBaseSize: CGSize,
+        cardSize: CGSize,
+        heroScale: CGFloat = defaultHeroScale,
+        cardOverlap: CGFloat = 8.0,
+        screenMargin: CGFloat = 16.0
+    ) -> PetCenterStageLayout {
+        let clampedScale = max(1.0, min(1.6, heroScale))
+        let heroPetH = petBaseSize.height * clampedScale
+        let combinedH = cardSize.height + heroPetH - cardOverlap
+
+        let rawBottom = visibleFrame.midY - combinedH * 0.5
+        let minBottom = visibleFrame.minY + screenMargin
+        let maxBottom = max(minBottom, visibleFrame.maxY - screenMargin - combinedH)
+        let cardY = min(max(minBottom, rawBottom), maxBottom).rounded()
+
+        let rawX = visibleFrame.midX - cardSize.width * 0.5
+        let minX = visibleFrame.minX + screenMargin
+        let maxX = max(minX, visibleFrame.maxX - screenMargin - cardSize.width)
+        let cardX = min(max(minX, rawX), maxX).rounded()
+
+        let cardFrame = CGRect(x: cardX, y: cardY, width: cardSize.width, height: cardSize.height)
+        let petAnchor = CGPoint(
+            x: cardFrame.midX.rounded(),
+            y: (cardFrame.maxY - cardOverlap).rounded()
+        )
+        return PetCenterStageLayout(cardFrame: cardFrame, petTargetAnchor: petAnchor, heroScale: clampedScale)
+    }
+}
+
+/// Single-tick output from `PetCenterStageChoreographer.step(dt:)`.
+public struct PetCenterStageStepOutput: Equatable, Sendable {
+    public let phase: PetCenterStagePhase
+    public let anchor: CGPoint
+    public let scale: CGFloat
+    /// Non-nil during transition/completion phases; `nil` during `.presenting` so the configured reminder action plays.
+    public let motionSprite: PetAnimationState?
+    public let liftProgress: CGFloat
+    public let spotlightAlpha: CGFloat
+    public let breakRemainingSeconds: TimeInterval
+    public let breakTotalSeconds: TimeInterval
+    public let breakProgress: Double
+    public let isPaused: Bool
+    public let isCompleted: Bool
+    public let autoReturnRemainingSeconds: TimeInterval
+    public let didJustArriveAtCenter: Bool
+    public let didJustCompleteBreak: Bool
+    public let didJustBeginReturn: Bool
+    public let didJustFinishReturn: Bool
+}
+
+/// Pure, deterministic choreography & break-countdown state machine for aggressive center-stage rest reminders:
+/// 1. `.detaching`: If clinging to a screen edge, hops cleanly inward off the bezel.
+/// 2. `.entering`: Sprints across the desktop along a curved arc (`running-left`/`running-right`) while scaling up,
+///    then performs a hero leap (`jumping`) landing right atop the center-stage rest popup card.
+/// 3. `.presenting`: Stands enlarged at center stage performing the specified reminder action while counting down
+///    the configured break duration (supports pause, live duration switching, +1 min extension, snooze, early skip).
+/// 4. `.completed`: Celebratory hop + wave with brief auto-return countdown once the break hits 00:00.
+/// 5. `.returning`: Smoothly scales back down and sprints/hops home to her exact pre-reminder spot & edge-dock state.
+public struct PetCenterStageChoreographer: Equatable, Sendable {
+    public static let defaultAutoReturnDelay: TimeInterval = 4.0
+
+    public private(set) var phase: PetCenterStagePhase = .idle
+    public private(set) var originAnchor: CGPoint = .zero
+    public private(set) var originDockedEdge: PetDockedEdge = .none
+    public private(set) var targetAnchor: CGPoint = .zero
+    public private(set) var currentAnchor: CGPoint = .zero
+    public private(set) var currentScale: CGFloat = 1.0
+    public private(set) var heroScale: CGFloat = PetCenterStageLayout.defaultHeroScale
+    public private(set) var breakTotalSeconds: TimeInterval = TimeInterval(ClipperConfig.defaultPetRestBreakDurationMinutes * 60)
+    public private(set) var breakRemainingSeconds: TimeInterval = 0
+    public private(set) var isPaused: Bool = false
+    public private(set) var isPreview: Bool = false
+    public private(set) var snoozeMinutesOnReturn: Int? = nil
+    public let autoReturnDelay: TimeInterval
+
+    private var segmentStartAnchor: CGPoint = .zero
+    private var segmentStartScale: CGFloat = 1.0
+    private var phaseElapsed: TimeInterval = 0
+    private var phaseDuration: TimeInterval = 0.6
+
+    public init(autoReturnDelay: TimeInterval = defaultAutoReturnDelay) {
+        self.autoReturnDelay = max(0.5, autoReturnDelay)
+    }
+
+    public var isActive: Bool { phase != .idle }
+
+    public var isShowingPopup: Bool { phase == .presenting || phase == .completed }
+
+    public var needsHighFrameRate: Bool {
+        phase == .detaching || phase == .entering || phase == .returning
+    }
+
+    public var breakProgress: Double {
+        guard breakTotalSeconds > 0 else { return phase == .completed ? 1.0 : 0.0 }
+        let ratio = 1.0 - (breakRemainingSeconds / breakTotalSeconds)
+        return max(0.0, min(1.0, ratio))
+    }
+
+    public mutating func begin(
+        originAnchor: CGPoint,
+        originDockedEdge: PetDockedEdge,
+        targetAnchor: CGPoint,
+        heroScale: CGFloat = PetCenterStageLayout.defaultHeroScale,
+        breakDurationSeconds: TimeInterval,
+        isPreview: Bool
+    ) {
+        let clampedBreak = max(1.0, min(3600.0, breakDurationSeconds))
+        let clampedScale = max(1.0, min(1.6, heroScale))
+
+        // Preserve original home coordinates if re-triggered while already away from home.
+        if phase == .idle {
+            self.originAnchor = originAnchor
+            self.originDockedEdge = originDockedEdge
+            self.currentAnchor = originAnchor
+            self.currentScale = 1.0
+        }
+
+        self.targetAnchor = targetAnchor
+        self.heroScale = clampedScale
+        self.breakTotalSeconds = clampedBreak
+        self.breakRemainingSeconds = clampedBreak
+        self.isPaused = false
+        self.isPreview = isPreview
+        self.snoozeMinutesOnReturn = nil
+        self.phaseElapsed = 0
+
+        if phase == .presenting || phase == .completed {
+            self.currentAnchor = targetAnchor
+            self.currentScale = clampedScale
+            self.phase = .presenting
+            return
+        }
+
+        if phase == .idle && originDockedEdge != .none {
+            self.phase = .detaching
+            self.segmentStartAnchor = originAnchor
+            self.segmentStartScale = 1.0
+            self.phaseDuration = 0.28
+        } else {
+            startEnteringSegment(from: currentAnchor, scale: currentScale)
+        }
+    }
+
+    public mutating func setBreakDuration(seconds: TimeInterval) {
+        guard isActive else { return }
+        let clamped = max(1.0, min(3600.0, seconds))
+        breakTotalSeconds = clamped
+        breakRemainingSeconds = clamped
+        if phase == .completed {
+            phase = .presenting
+            phaseElapsed = 0
+            isPaused = false
+        }
+    }
+
+    public mutating func extendBreak(bySeconds delta: TimeInterval) {
+        guard isActive, delta > 0 else { return }
+        if phase == .completed {
+            let added = max(1.0, min(3600.0, delta))
+            breakTotalSeconds = max(breakTotalSeconds, added)
+            breakRemainingSeconds = added
+            phase = .presenting
+            phaseElapsed = 0
+            isPaused = false
+            return
+        }
+        let nextRem = min(3600.0, breakRemainingSeconds + delta)
+        breakRemainingSeconds = nextRem
+        if nextRem > breakTotalSeconds {
+            breakTotalSeconds = nextRem
+        }
+    }
+
+    public mutating func togglePause() {
+        guard phase == .presenting else { return }
+        isPaused.toggle()
+    }
+
+    public mutating func setPaused(_ paused: Bool) {
+        guard phase == .presenting else { return }
+        isPaused = paused
+    }
+
+    public mutating func beginReturn(snoozeMinutes: Int? = nil) {
+        guard phase != .idle && phase != .returning else {
+            if let s = snoozeMinutes {
+                snoozeMinutesOnReturn = min(60, max(1, s))
+            }
+            return
+        }
+        if let s = snoozeMinutes {
+            snoozeMinutesOnReturn = min(60, max(1, s))
+        }
+        startReturningSegment(from: currentAnchor, scale: currentScale)
+    }
+
+    public mutating func cancelImmediately() {
+        phase = .idle
+        phaseElapsed = 0
+        currentScale = 1.0
+        isPaused = false
+        snoozeMinutesOnReturn = nil
+    }
+
+    private mutating func startEnteringSegment(from start: CGPoint, scale: CGFloat) {
+        phase = .entering
+        segmentStartAnchor = start
+        segmentStartScale = scale
+        phaseElapsed = 0
+        let dist = hypot(targetAnchor.x - start.x, targetAnchor.y - start.y)
+        if dist < 28.0 {
+            phaseDuration = 0.42
+        } else {
+            phaseDuration = min(1.02, max(0.56, 0.46 + Double(dist) / 1100.0))
+        }
+    }
+
+    private mutating func startReturningSegment(from start: CGPoint, scale: CGFloat) {
+        phase = .returning
+        segmentStartAnchor = start
+        segmentStartScale = scale
+        phaseElapsed = 0
+        let dist = hypot(originAnchor.x - start.x, originAnchor.y - start.y)
+        if dist < 28.0 {
+            phaseDuration = 0.34
+        } else {
+            phaseDuration = min(0.88, max(0.46, 0.40 + Double(dist) / 1200.0))
+        }
+    }
+
+    private static func lerp(_ a: CGFloat, _ b: CGFloat, _ t: CGFloat) -> CGFloat {
+        a + (b - a) * t
+    }
+
+    private static func easeInOutCubic(_ t: CGFloat) -> CGFloat {
+        t < 0.5 ? (4 * t * t * t) : (1 - pow(-2 * t + 2, 3) / 2)
+    }
+
+    private static func easeOutQuad(_ t: CGFloat) -> CGFloat {
+        1 - (1 - t) * (1 - t)
+    }
+
+    private static func easeOutBack(_ t: CGFloat, overshoot: CGFloat = 1.15) -> CGFloat {
+        let c3 = overshoot + 1.0
+        let x = t - 1.0
+        return 1.0 + c3 * x * x * x + overshoot * x * x
+    }
+
+    @discardableResult
+    public mutating func step(dt rawDt: TimeInterval) -> PetCenterStageStepOutput {
+        let dt = max(0, min(0.25, rawDt))
+        let clockDt = max(0, min(5.0, rawDt))
+        var didArrive = false
+        var didComplete = false
+        var didBeginReturn = false
+        var didFinishReturn = false
+        var motionSprite: PetAnimationState? = nil
+        var liftProgress: CGFloat = 0
+        var spotlightAlpha: CGFloat = 0
+
+        switch phase {
+        case .idle:
+            return PetCenterStageStepOutput(
+                phase: .idle,
+                anchor: currentAnchor,
+                scale: 1.0,
+                motionSprite: nil,
+                liftProgress: 0,
+                spotlightAlpha: 0,
+                breakRemainingSeconds: 0,
+                breakTotalSeconds: breakTotalSeconds,
+                breakProgress: 0,
+                isPaused: false,
+                isCompleted: false,
+                autoReturnRemainingSeconds: 0,
+                didJustArriveAtCenter: false,
+                didJustCompleteBreak: false,
+                didJustBeginReturn: false,
+                didJustFinishReturn: false
+            )
+
+        case .detaching:
+            phaseElapsed += dt
+            let u = CGFloat(min(1.0, phaseElapsed / max(0.05, phaseDuration)))
+            let detachDx: CGFloat = (originDockedEdge == .right) ? -58.0 : 58.0
+            let dest = CGPoint(x: segmentStartAnchor.x + detachDx, y: segmentStartAnchor.y)
+            let eased = Self.easeOutQuad(u)
+            let arc = sin(u * .pi) * 32.0
+            currentAnchor = CGPoint(
+                x: Self.lerp(segmentStartAnchor.x, dest.x, eased),
+                y: segmentStartAnchor.y + arc
+            )
+            currentScale = Self.lerp(1.0, 1.06, u)
+            motionSprite = .jumping
+            liftProgress = sin(u * .pi)
+            spotlightAlpha = 0
+
+            if u >= 1.0 {
+                currentAnchor = dest
+                currentScale = 1.06
+                startEnteringSegment(from: dest, scale: 1.06)
+                let dx = targetAnchor.x - dest.x
+                motionSprite = (abs(dx) < 8) ? .jumping : (dx >= 0 ? .runningRight : .runningLeft)
+            }
+
+        case .entering:
+            phaseElapsed += dt
+            let u = CGFloat(min(1.0, phaseElapsed / max(0.05, phaseDuration)))
+            let dx = targetAnchor.x - segmentStartAnchor.x
+            let dy = targetAnchor.y - segmentStartAnchor.y
+            let dist = hypot(dx, dy)
+
+            if dist < 28.0 {
+                let p = Self.easeInOutCubic(u)
+                let arc = sin(u * .pi) * 44.0
+                currentAnchor = CGPoint(
+                    x: Self.lerp(segmentStartAnchor.x, targetAnchor.x, p),
+                    y: Self.lerp(segmentStartAnchor.y, targetAnchor.y, p) + arc
+                )
+                currentScale = Self.lerp(segmentStartScale, heroScale, Self.easeOutBack(u, overshoot: 0.9))
+                motionSprite = .jumping
+                liftProgress = sin(u * .pi)
+                spotlightAlpha = u * 0.85
+            } else {
+                let sprintSplit: CGFloat = 0.72
+                let p = Self.easeInOutCubic(u)
+                let baseX = Self.lerp(segmentStartAnchor.x, targetAnchor.x, p)
+                let baseY = Self.lerp(segmentStartAnchor.y, targetAnchor.y, p)
+                let midScale = 1.0 + (heroScale - 1.0) * 0.62
+
+                if u < sprintSplit {
+                    let su = u / sprintSplit
+                    let curveArc = sin(su * .pi) * min(44.0, 16.0 + dist * 0.05)
+                    let strideBounce = abs(sin(su * .pi * 3.0)) * 5.0
+                    currentAnchor = CGPoint(x: baseX, y: baseY + curveArc + strideBounce)
+                    currentScale = Self.lerp(segmentStartScale, midScale, su)
+                    motionSprite = (dx >= 0) ? .runningRight : .runningLeft
+                    liftProgress = 0.14
+                    spotlightAlpha = su * 0.30
+                } else {
+                    let lu = (u - sprintSplit) / (1.0 - sprintSplit)
+                    let leapArc = sin(lu * .pi) * 46.0
+                    currentAnchor = CGPoint(x: baseX, y: baseY + leapArc)
+                    currentScale = Self.lerp(midScale, heroScale, Self.easeOutBack(lu, overshoot: 1.15))
+                    motionSprite = .jumping
+                    liftProgress = sin(lu * .pi)
+                    spotlightAlpha = 0.30 + lu * 0.70
+                }
+            }
+
+            if u >= 1.0 {
+                currentAnchor = targetAnchor
+                currentScale = heroScale
+                phase = .presenting
+                phaseElapsed = 0
+                didArrive = true
+                motionSprite = nil
+                liftProgress = 0
+                spotlightAlpha = 1.0
+            }
+
+        case .presenting:
+            currentAnchor = targetAnchor
+            currentScale = heroScale
+            motionSprite = nil
+            liftProgress = 0
+            spotlightAlpha = 1.0
+            if !isPaused {
+                breakRemainingSeconds = max(0, breakRemainingSeconds - clockDt)
+                if breakRemainingSeconds <= 0 {
+                    phase = .completed
+                    phaseElapsed = 0
+                    didComplete = true
+                    motionSprite = .jumping
+                }
+            }
+
+        case .completed:
+            phaseElapsed += clockDt
+            currentAnchor = targetAnchor
+            currentScale = heroScale
+            motionSprite = (phaseElapsed < 1.8) ? .jumping : .waving
+            liftProgress = 0
+            spotlightAlpha = 1.0
+            if phaseElapsed >= autoReturnDelay {
+                didBeginReturn = true
+                startReturningSegment(from: currentAnchor, scale: currentScale)
+            }
+
+        case .returning:
+            phaseElapsed += dt
+            let u = CGFloat(min(1.0, phaseElapsed / max(0.05, phaseDuration)))
+            let dx = originAnchor.x - segmentStartAnchor.x
+            let dy = originAnchor.y - segmentStartAnchor.y
+            let dist = hypot(dx, dy)
+            let p = Self.easeInOutCubic(u)
+            let arc = sin(u * .pi) * min(38.0, 14.0 + dist * 0.04)
+            currentAnchor = CGPoint(
+                x: Self.lerp(segmentStartAnchor.x, originAnchor.x, p),
+                y: Self.lerp(segmentStartAnchor.y, originAnchor.y, p) + arc
+            )
+            currentScale = Self.lerp(segmentStartScale, 1.0, Self.easeOutQuad(u))
+            if dist < 28.0 || (originDockedEdge != .none && u >= 0.72) {
+                motionSprite = .jumping
+                liftProgress = sin(u * .pi)
+            } else {
+                motionSprite = (dx >= 0) ? .runningRight : .runningLeft
+                liftProgress = 0.14
+            }
+            spotlightAlpha = max(0, 1.0 - u * 1.6)
+
+            if u >= 1.0 {
+                currentAnchor = originAnchor
+                currentScale = 1.0
+                phase = .idle
+                phaseElapsed = 0
+                didFinishReturn = true
+                motionSprite = nil
+                liftProgress = 0
+                spotlightAlpha = 0
+            }
+        }
+
+        let autoReturnRem: TimeInterval = (phase == .completed)
+            ? max(0, autoReturnDelay - phaseElapsed)
+            : 0
+
+        return PetCenterStageStepOutput(
+            phase: phase,
+            anchor: currentAnchor,
+            scale: currentScale,
+            motionSprite: motionSprite,
+            liftProgress: liftProgress,
+            spotlightAlpha: spotlightAlpha,
+            breakRemainingSeconds: breakRemainingSeconds,
+            breakTotalSeconds: breakTotalSeconds,
+            breakProgress: breakProgress,
+            isPaused: isPaused,
+            isCompleted: phase == .completed,
+            autoReturnRemainingSeconds: autoReturnRem,
+            didJustArriveAtCenter: didArrive,
+            didJustCompleteBreak: didComplete,
+            didJustBeginReturn: didBeginReturn,
+            didJustFinishReturn: didFinishReturn
         )
     }
 }

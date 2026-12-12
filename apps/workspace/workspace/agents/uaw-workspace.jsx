@@ -41,7 +41,7 @@ import { UawTimeline } from './uaw-timeline.jsx'
 import { UawComposer } from './uaw-composer.jsx'
 import { UawConsultModal } from './uaw-consult-modal.jsx'
 import { UawInspector } from './uaw-inspector.jsx'
-import { HandoffModal, TargetsModal } from './uaw-modals.jsx'
+import { HandoffModal } from './uaw-modals.jsx'
 import { CreateWorktreeModal, DeleteWorktreeModal } from './uaw-worktree-modals.jsx'
 import { CreateSubtopicModal } from './uaw-subtopic-modal.jsx'
 import { BotAvatar, BotStudioView, CreateBotModal } from './uaw-bot-studio.jsx'
@@ -256,7 +256,6 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   const [consultModalOpen, setConsultModalOpen] = useState(false)
   const [handoffSource, setHandoffSource] = useState(null)
   const [handoffTargetProvider, setHandoffTargetProvider] = useState('')
-  const [targetsModalOpen, setTargetsModalOpen] = useState(false)
   const [createWorktreeRepo, setCreateWorktreeRepo] = useState('')
   const [deleteWorktreeTarget, setDeleteWorktreeTarget] = useState(null)
   const [subtopicModalState, setSubtopicModalState] = useState(null) // { parentSession, bot }
@@ -287,8 +286,8 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
       !activeProviderForReadOnly?.capabilities?.streaming,
   )
 
-  const openSettings = useCallback((tab = 'general') => {
-    openWorkspaceSettings({ workspace: 'agents', tab: tab || 'general' })
+  const openSettings = useCallback((tab = 'general', section = '') => {
+    openWorkspaceSettings({ workspace: 'agents', tab: tab || 'general', section })
   }, [])
 
   const openHandoffFor = useCallback((sessionObj, preferredTargetId = '') => {
@@ -830,17 +829,17 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
       const key = e?.detail?.sessionKey
       if (key) void openSession(key)
     }
-    const onOpenTargetsEvent = () => setTargetsModalOpen(true)
     const onOpenConsultEvent = () => setConsultModalOpen(true)
+    const onTargetsChanged = () => void loadBootstrap({ refresh: true })
     window.addEventListener('uaw:focus-session', onFocusSession)
-    window.addEventListener('uaw:open-targets', onOpenTargetsEvent)
     window.addEventListener('uaw:open-consult', onOpenConsultEvent)
+    window.addEventListener('siling:uaw-targets-changed', onTargetsChanged)
     return () => {
       window.removeEventListener('uaw:focus-session', onFocusSession)
-      window.removeEventListener('uaw:open-targets', onOpenTargetsEvent)
       window.removeEventListener('uaw:open-consult', onOpenConsultEvent)
+      window.removeEventListener('siling:uaw-targets-changed', onTargetsChanged)
     }
-  }, [openSession])
+  }, [openSession, loadBootstrap])
 
   // Load launchpad native config whenever launchProviderId / launchTargetId changes (or becomes ready)
   const launchProviderState =
@@ -1790,7 +1789,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               onRestoreWorkspace={handleRestoreWorkspace}
               onSyncTarget={handleSyncTarget}
               onTargetSaved={handleTargetSaved}
-              onOpenTargets={() => setTargetsModalOpen(true)}
+              onOpenTargets={() => openSettings('ws-agents', 'targets')}
               onOpenBridgeSettings={() => openSettings('bridge')}
               onOpenInspector={() => openSettings('runtimes')}
               onOpenSettings={(tab) => openSettings(typeof tab === 'string' && tab ? tab : 'runtimes')}
@@ -2222,7 +2221,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                           className="uaw-menu-item uaw-menu-action"
                           onClick={() => {
                             setHeroPicker('')
-                            setTargetsModalOpen(true)
+                            openSettings('ws-agents', 'targets')
                           }}
                         >
                           <span>管理远程服务器 CLI…</span>
@@ -2605,15 +2604,6 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
             }
           }
         }}
-      />
-
-      <TargetsModal
-        open={targetsModalOpen}
-        targets={targets}
-        targetRuntimes={targetRuntimes}
-        onSyncTarget={handleSyncTarget}
-        onClose={() => setTargetsModalOpen(false)}
-        onSaved={handleTargetSaved}
       />
 
       <CreateWorktreeModal

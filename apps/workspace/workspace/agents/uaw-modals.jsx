@@ -224,7 +224,13 @@ function slugifyTargetId(raw = '') {
     .slice(0, 38)
 }
 
-export function TargetsModal({ open, targets = [], targetRuntimes = {}, onClose, onSaved, onSyncTarget }) {
+export function TargetsManagerPanel({
+  targets = [],
+  targetRuntimes = {},
+  active = true,
+  onSaved,
+  onSyncTarget,
+}) {
   const [draft, setDraft] = useState(EMPTY_TARGET)
   const [idTouched, setIdTouched] = useState(false)
   const [sshHosts, setSshHosts] = useState([])
@@ -236,9 +242,7 @@ export function TargetsModal({ open, targets = [], targetRuntimes = {}, onClose,
   const [error, setError] = useState('')
 
   useEffect(() => {
-    if (open) {
-      setDraft(EMPTY_TARGET)
-      setIdTouched(false)
+    if (active) {
       setProbeResult(null)
       setSyncNotice('')
       setError('')
@@ -246,18 +250,7 @@ export function TargetsModal({ open, targets = [], targetRuntimes = {}, onClose,
         .then((res) => setSshHosts(Array.isArray(res?.hosts) ? res.hosts : []))
         .catch(() => setSshHosts([]))
     }
-  }, [open])
-
-  useEffect(() => {
-    if (!open) return
-    const onKey = (e) => {
-      if (e.key === 'Escape') onClose?.()
-    }
-    document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
-  }, [open, onClose])
-
-  if (!open) return null
+  }, [active])
 
   const runProbe = async (targetObj) => {
     setTesting(true)
@@ -343,6 +336,287 @@ export function TargetsModal({ open, targets = [], targetRuntimes = {}, onClose,
   }
 
   return (
+    <div className="uaw-targets-grid uaw-targets-inline" data-remote-targets-manager="">
+      <div className="uaw-targets-list">
+        <h4>已配置目标 ({targets.length})</h4>
+        {targets.map((t) => {
+          const rt = targetRuntimes?.[t.id] || {}
+          const codexState = rt.codex?.status?.state
+          const agyState = rt.antigravity?.status?.state
+          return (
+            <div key={t.id} className="uaw-target-card">
+              <div>
+                <strong>{t.name}</strong>
+                <span className="uaw-tag">{t.kind}</span>
+                <div className="uaw-muted">
+                  {t.kind === 'local'
+                    ? '本机原生进程'
+                    : t.kind === 'ssh'
+                      ? `${t.user ? `${t.user}@` : ''}${t.host}${t.remoteCwd ? ` · ${t.remoteCwd}` : ''}`
+                      : t.wsUrl}
+                </div>
+                {!t.builtin && (codexState || agyState) && (
+                  <div className="uaw-target-cli-pills">
+                    {codexState && (
+                      <span className={'uaw-ws-badge ' + (codexState === 'ready' ? 'is-git' : 'is-muted')}>
+                        Codex: {codexState === 'ready' ? '在线' : codexState === 'auth_required' ? '需登录' : '未就绪'}
+                      </span>
+                    )}
+                    {agyState && (
+                      <span className={'uaw-ws-badge ' + (agyState === 'ready' ? 'is-git' : 'is-muted')}>
+                        Antigravity: {agyState === 'ready' ? '在线' : agyState === 'auth_required' ? '需登录' : '未就绪'}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+              {!t.builtin && (
+                <div className="uaw-target-card-acts">
+                  <button
+                    type="button"
+                    className="uaw-mini-btn"
+                    disabled={syncingId === t.id}
+                    onClick={() => void runSync(t.id)}
+                  >
+                    {syncingId === t.id ? '同步中…' : '同步会话'}
+                  </button>
+                  <button
+                    type="button"
+                    className="uaw-mini-btn"
+                    onClick={() => {
+                      setIdTouched(true)
+                      setDraft({ ...EMPTY_TARGET, ...t, port: t.port || '' })
+                    }}
+                  >
+                    编辑
+                  </button>
+                  <button type="button" className="uaw-mini-btn" onClick={() => void runProbe(t)}>
+                    探测
+                  </button>
+                  <button type="button" className="uaw-mini-btn is-danger" onClick={() => void handleDelete(t.id)}>
+                    删除
+                  </button>
+                </div>
+              )}
+            </div>
+          )
+        })}
+        {syncNotice && <div className="uaw-notice is-ok">{syncNotice}</div>}
+      </div>
+
+      <form className="uaw-target-form" onSubmit={handleSave}>
+        <h4>新增 / 编辑远程目标</h4>
+        {draft.kind === 'ssh' && sshHosts.length > 0 && (
+          <div className="uaw-ssh-presets">
+            <span className="uaw-ssh-presets-label">从 ~/.ssh/config 快速填入：</span>
+            <div className="uaw-ssh-presets-list">
+              {sshHosts.slice(0, 10).map((h) => (
+                <button
+                  key={h.alias}
+                  type="button"
+                  className={'uaw-ssh-preset-chip' + (draft.host === h.alias ? ' is-active' : '')}
+                  title={`${h.user ? `${h.user}@` : ''}${h.hostName || h.alias}${h.port ? `:${h.port}` : ''}`}
+                  onClick={() => applySshHostPreset(h)}
+                >
+                  {h.alias}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        <div className="uaw-form-grid">
+          <label className="uaw-field">
+            <span>目标 ID</span>
+            <input
+              className="uaw-input"
+              required
+              placeholder="例如 gpu-box"
+              value={draft.id}
+              onChange={(e) => {
+                setIdTouched(true)
+                setDraft((d) => ({ ...d, id: e.target.value }))
+              }}
+            />
+          </label>
+          <label className="uaw-field">
+            <span>显示名称</span>
+            <input
+              className="uaw-input"
+              placeholder="例如 Lab GPU 4090"
+              value={draft.name}
+              onChange={(e) => {
+                const val = e.target.value
+                setDraft((d) => ({
+                  ...d,
+                  name: val,
+                  ...(!idTouched && !d.host ? { id: slugifyTargetId(val) } : {}),
+                }))
+              }}
+            />
+          </label>
+        </div>
+
+        <label className="uaw-field">
+          <span>传输类型</span>
+          <select
+            className="uaw-input"
+            value={draft.kind}
+            onChange={(e) => setDraft((d) => ({ ...d, kind: e.target.value }))}
+          >
+            <option value="ssh">OpenSSH 通道 (支持 Codex + Antigravity)</option>
+            <option value="ws">Codex 原生 WebSocket (`codex app-server --listen ws://...`)</option>
+          </select>
+        </label>
+
+        {draft.kind === 'ssh' ? (
+          <>
+            <div className="uaw-form-grid">
+              <label className="uaw-field">
+                <span>SSH 主机或别名</span>
+                <input
+                  className="uaw-input"
+                  required
+                  placeholder="~/.ssh/config 别名或 IP"
+                  value={draft.host}
+                  onChange={(e) => {
+                    const val = e.target.value
+                    setDraft((d) => ({
+                      ...d,
+                      host: val,
+                      ...(!idTouched ? { id: slugifyTargetId(val) } : {}),
+                      ...(!d.name ? { name: val } : {}),
+                    }))
+                  }}
+                />
+              </label>
+              <label className="uaw-field">
+                <span>用户名（可选）</span>
+                <input
+                  className="uaw-input"
+                  placeholder="省略则读 ssh config"
+                  value={draft.user}
+                  onChange={(e) => setDraft((d) => ({ ...d, user: e.target.value }))}
+                />
+              </label>
+            </div>
+            <div className="uaw-form-grid">
+              <label className="uaw-field">
+                <span>远端默认工作目录</span>
+                <input
+                  className="uaw-input"
+                  placeholder="/home/user/project"
+                  value={draft.remoteCwd}
+                  onChange={(e) => setDraft((d) => ({ ...d, remoteCwd: e.target.value }))}
+                />
+              </label>
+              <label className="uaw-field">
+                <span>端口（可选）</span>
+                <input
+                  className="uaw-input"
+                  placeholder="22"
+                  value={draft.port}
+                  onChange={(e) => setDraft((d) => ({ ...d, port: e.target.value }))}
+                />
+              </label>
+            </div>
+            <div className="uaw-form-grid">
+              <label className="uaw-field">
+                <span>远端 codex 路径（可选）</span>
+                <input
+                  className="uaw-input"
+                  placeholder="默认 PATH 中 codex"
+                  value={draft.codexBin}
+                  onChange={(e) => setDraft((d) => ({ ...d, codexBin: e.target.value }))}
+                />
+              </label>
+              <label className="uaw-field">
+                <span>远端 agy 路径（可选）</span>
+                <input
+                  className="uaw-input"
+                  placeholder="默认 ~/.local/bin/agy"
+                  value={draft.agyBin}
+                  onChange={(e) => setDraft((d) => ({ ...d, agyBin: e.target.value }))}
+                />
+              </label>
+            </div>
+          </>
+        ) : (
+          <>
+            <label className="uaw-field">
+              <span>WebSocket URL</span>
+              <input
+                className="uaw-input"
+                required
+                placeholder="ws://127.0.0.1:4500 或 wss://host:4500"
+                value={draft.wsUrl}
+                onChange={(e) => setDraft((d) => ({ ...d, wsUrl: e.target.value }))}
+              />
+            </label>
+            <label className="uaw-field">
+              <span>鉴权 Token 环境变量名（可选）</span>
+              <input
+                className="uaw-input"
+                placeholder="例如 CODEX_REMOTE_TOKEN"
+                value={draft.wsTokenEnv}
+                onChange={(e) => setDraft((d) => ({ ...d, wsTokenEnv: e.target.value }))}
+              />
+            </label>
+          </>
+        )}
+
+        {probeResult && (
+          <div className={'uaw-notice ' + (probeResult.reachable ? 'is-ok' : 'is-error')}>
+            {probeResult.reachable ? (
+              <>
+                <strong>连接成功</strong>（{probeResult.latencyMs}ms）
+                {probeResult.hostname && ` · ${probeResult.hostname} (${probeResult.platform})`}
+                {probeResult.kind === 'ssh' && (
+                  <div>
+                    codex: <code>{probeResult.codexPath || '未检测到'}</code> · agy: <code>{probeResult.agyPath || '未检测到'}</code>
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
+                <strong>连接失败：</strong> {probeResult.error}
+              </>
+            )}
+          </div>
+        )}
+
+        {error && <div className="uaw-notice is-error">{error}</div>}
+
+        <div className="uaw-modal-foot">
+          <button
+            type="button"
+            className="uaw-btn uaw-btn-secondary"
+            disabled={testing || (!draft.host && !draft.wsUrl)}
+            onClick={() => void runProbe(draft)}
+          >
+            {testing ? '探测中…' : '测试连接'}
+          </button>
+          <button type="submit" className="uaw-btn uaw-btn-primary" disabled={saving}>
+            {saving ? '保存中…' : '保存目标'}
+          </button>
+        </div>
+      </form>
+    </div>
+  )
+}
+
+export function TargetsModal({ open, targets = [], targetRuntimes = {}, onClose, onSaved, onSyncTarget }) {
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e) => {
+      if (e.key === 'Escape') onClose?.()
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [open, onClose])
+
+  if (!open) return null
+
+  return (
     <div className="uaw-modal-backdrop" onClick={onClose}>
       <div className="uaw-modal uaw-modal-wide" role="dialog" aria-modal="true" aria-label="远程服务器 CLI 管理" onClick={(e) => e.stopPropagation()}>
         <header className="uaw-modal-head">
@@ -357,270 +631,14 @@ export function TargetsModal({ open, targets = [], targetRuntimes = {}, onClose,
           </button>
         </header>
 
-        <div className="uaw-modal-body uaw-targets-grid">
-          <div className="uaw-targets-list">
-            <h4>已配置目标 ({targets.length})</h4>
-            {targets.map((t) => {
-              const rt = targetRuntimes?.[t.id] || {}
-              const codexState = rt.codex?.status?.state
-              const agyState = rt.antigravity?.status?.state
-              return (
-                <div key={t.id} className="uaw-target-card">
-                  <div>
-                    <strong>{t.name}</strong>
-                    <span className="uaw-tag">{t.kind}</span>
-                    <div className="uaw-muted">
-                      {t.kind === 'local'
-                        ? '本机原生进程'
-                        : t.kind === 'ssh'
-                          ? `${t.user ? `${t.user}@` : ''}${t.host}${t.remoteCwd ? ` · ${t.remoteCwd}` : ''}`
-                          : t.wsUrl}
-                    </div>
-                    {!t.builtin && (codexState || agyState) && (
-                      <div className="uaw-target-cli-pills">
-                        {codexState && (
-                          <span className={'uaw-ws-badge ' + (codexState === 'ready' ? 'is-git' : 'is-muted')}>
-                            Codex: {codexState === 'ready' ? '在线' : codexState === 'auth_required' ? '需登录' : '未就绪'}
-                          </span>
-                        )}
-                        {agyState && (
-                          <span className={'uaw-ws-badge ' + (agyState === 'ready' ? 'is-git' : 'is-muted')}>
-                            Antigravity: {agyState === 'ready' ? '在线' : agyState === 'auth_required' ? '需登录' : '未就绪'}
-                          </span>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                  {!t.builtin && (
-                    <div className="uaw-target-card-acts">
-                      <button
-                        type="button"
-                        className="uaw-mini-btn"
-                        disabled={syncingId === t.id}
-                        onClick={() => void runSync(t.id)}
-                      >
-                        {syncingId === t.id ? '同步中…' : '同步会话'}
-                      </button>
-                      <button
-                        type="button"
-                        className="uaw-mini-btn"
-                        onClick={() => {
-                          setIdTouched(true)
-                          setDraft({ ...EMPTY_TARGET, ...t, port: t.port || '' })
-                        }}
-                      >
-                        编辑
-                      </button>
-                      <button type="button" className="uaw-mini-btn" onClick={() => void runProbe(t)}>
-                        探测
-                      </button>
-                      <button type="button" className="uaw-mini-btn is-danger" onClick={() => void handleDelete(t.id)}>
-                        删除
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )
-            })}
-            {syncNotice && <div className="uaw-notice is-ok">{syncNotice}</div>}
-          </div>
-
-          <form className="uaw-target-form" onSubmit={handleSave}>
-            <h4>新增 / 编辑远程目标</h4>
-            {draft.kind === 'ssh' && sshHosts.length > 0 && (
-              <div className="uaw-ssh-presets">
-                <span className="uaw-ssh-presets-label">从 ~/.ssh/config 快速填入：</span>
-                <div className="uaw-ssh-presets-list">
-                  {sshHosts.slice(0, 10).map((h) => (
-                    <button
-                      key={h.alias}
-                      type="button"
-                      className={'uaw-ssh-preset-chip' + (draft.host === h.alias ? ' is-active' : '')}
-                      title={`${h.user ? `${h.user}@` : ''}${h.hostName || h.alias}${h.port ? `:${h.port}` : ''}`}
-                      onClick={() => applySshHostPreset(h)}
-                    >
-                      {h.alias}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-            <div className="uaw-form-grid">
-              <label className="uaw-field">
-                <span>目标 ID</span>
-                <input
-                  className="uaw-input"
-                  required
-                  placeholder="例如 gpu-box"
-                  value={draft.id}
-                  onChange={(e) => {
-                    setIdTouched(true)
-                    setDraft((d) => ({ ...d, id: e.target.value }))
-                  }}
-                />
-              </label>
-              <label className="uaw-field">
-                <span>显示名称</span>
-                <input
-                  className="uaw-input"
-                  placeholder="例如 Lab GPU 4090"
-                  value={draft.name}
-                  onChange={(e) => {
-                    const val = e.target.value
-                    setDraft((d) => ({
-                      ...d,
-                      name: val,
-                      ...(!idTouched && !d.host ? { id: slugifyTargetId(val) } : {}),
-                    }))
-                  }}
-                />
-              </label>
-            </div>
-
-            <label className="uaw-field">
-              <span>传输类型</span>
-              <select
-                className="uaw-input"
-                value={draft.kind}
-                onChange={(e) => setDraft((d) => ({ ...d, kind: e.target.value }))}
-              >
-                <option value="ssh">OpenSSH 通道 (支持 Codex + Antigravity)</option>
-                <option value="ws">Codex 原生 WebSocket (`codex app-server --listen ws://...`)</option>
-              </select>
-            </label>
-
-            {draft.kind === 'ssh' ? (
-              <>
-                <div className="uaw-form-grid">
-                  <label className="uaw-field">
-                    <span>SSH 主机或别名</span>
-                    <input
-                      className="uaw-input"
-                      required
-                      placeholder="~/.ssh/config 别名或 IP"
-                      value={draft.host}
-                      onChange={(e) => {
-                        const val = e.target.value
-                        setDraft((d) => ({
-                          ...d,
-                          host: val,
-                          ...(!idTouched ? { id: slugifyTargetId(val) } : {}),
-                          ...(!d.name ? { name: val } : {}),
-                        }))
-                      }}
-                    />
-                  </label>
-                  <label className="uaw-field">
-                    <span>用户名（可选）</span>
-                    <input
-                      className="uaw-input"
-                      placeholder="省略则读 ssh config"
-                      value={draft.user}
-                      onChange={(e) => setDraft((d) => ({ ...d, user: e.target.value }))}
-                    />
-                  </label>
-                </div>
-                <div className="uaw-form-grid">
-                  <label className="uaw-field">
-                    <span>远端默认工作目录</span>
-                    <input
-                      className="uaw-input"
-                      placeholder="/home/user/project"
-                      value={draft.remoteCwd}
-                      onChange={(e) => setDraft((d) => ({ ...d, remoteCwd: e.target.value }))}
-                    />
-                  </label>
-                  <label className="uaw-field">
-                    <span>端口（可选）</span>
-                    <input
-                      className="uaw-input"
-                      placeholder="22"
-                      value={draft.port}
-                      onChange={(e) => setDraft((d) => ({ ...d, port: e.target.value }))}
-                    />
-                  </label>
-                </div>
-                <div className="uaw-form-grid">
-                  <label className="uaw-field">
-                    <span>远端 codex 路径（可选）</span>
-                    <input
-                      className="uaw-input"
-                      placeholder="默认 PATH 中 codex"
-                      value={draft.codexBin}
-                      onChange={(e) => setDraft((d) => ({ ...d, codexBin: e.target.value }))}
-                    />
-                  </label>
-                  <label className="uaw-field">
-                    <span>远端 agy 路径（可选）</span>
-                    <input
-                      className="uaw-input"
-                      placeholder="默认 ~/.local/bin/agy"
-                      value={draft.agyBin}
-                      onChange={(e) => setDraft((d) => ({ ...d, agyBin: e.target.value }))}
-                    />
-                  </label>
-                </div>
-              </>
-            ) : (
-              <>
-                <label className="uaw-field">
-                  <span>WebSocket URL</span>
-                  <input
-                    className="uaw-input"
-                    required
-                    placeholder="ws://127.0.0.1:4500 或 wss://host:4500"
-                    value={draft.wsUrl}
-                    onChange={(e) => setDraft((d) => ({ ...d, wsUrl: e.target.value }))}
-                  />
-                </label>
-                <label className="uaw-field">
-                  <span>鉴权 Token 环境变量名（可选）</span>
-                  <input
-                    className="uaw-input"
-                    placeholder="例如 CODEX_REMOTE_TOKEN"
-                    value={draft.wsTokenEnv}
-                    onChange={(e) => setDraft((d) => ({ ...d, wsTokenEnv: e.target.value }))}
-                  />
-                </label>
-              </>
-            )}
-
-            {probeResult && (
-              <div className={'uaw-notice ' + (probeResult.reachable ? 'is-ok' : 'is-error')}>
-                {probeResult.reachable ? (
-                  <>
-                    <strong>连接成功</strong>（{probeResult.latencyMs}ms）
-                    {probeResult.hostname && ` · ${probeResult.hostname} (${probeResult.platform})`}
-                    {probeResult.kind === 'ssh' && (
-                      <div>
-                        codex: <code>{probeResult.codexPath || '未检测到'}</code> · agy: <code>{probeResult.agyPath || '未检测到'}</code>
-                      </div>
-                    )}
-                  </>
-                ) : (
-                  <>
-                    <strong>连接失败：</strong> {probeResult.error}
-                  </>
-                )}
-              </div>
-            )}
-
-            {error && <div className="uaw-notice is-error">{error}</div>}
-
-            <div className="uaw-modal-foot">
-              <button
-                type="button"
-                className="uaw-btn uaw-btn-secondary"
-                disabled={testing || (!draft.host && !draft.wsUrl)}
-                onClick={() => void runProbe(draft)}
-              >
-                {testing ? '探测中…' : '测试连接'}
-              </button>
-              <button type="submit" className="uaw-btn uaw-btn-primary" disabled={saving}>
-                {saving ? '保存中…' : '保存目标'}
-              </button>
-            </div>
-          </form>
+        <div className="uaw-modal-body">
+          <TargetsManagerPanel
+            targets={targets}
+            targetRuntimes={targetRuntimes}
+            active={open}
+            onSaved={onSaved}
+            onSyncTarget={onSyncTarget}
+          />
         </div>
       </div>
     </div>

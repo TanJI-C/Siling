@@ -205,6 +205,22 @@ export function apply(ctx) {
       return { ...mod, ...(api || {}) }
     })
 
+  const ensureWebUpstream = () =>
+    once('webUpstream', async () => {
+      const { createWebUpstreamService } = await import('./capture/web-upstream.mjs')
+      const hub = ctx.get?.('agentHub') || ctx.agentHub || null
+      return createWebUpstreamService({
+        papers,
+        hub,
+        ensureResearch,
+        ensureClip,
+        ensureNotes,
+        ensureEmbodied,
+        ensureSurvey,
+        ensureQueue,
+      })
+    })
+
   const ensureLibraryBridge = () =>
     once('libraryBridge', async () => {
       const { createLibraryWorkspaceAdapter } = await import('./library/library-bridge.mjs')
@@ -402,9 +418,18 @@ export function apply(ctx) {
       executeAction: lazyPersonalExecute,
     })
 
+    const disposeWebUpstream = hubCtx.agentHub.registerWebUpstreamHandler?.({
+      lookup: async (payload) => (await ensureWebUpstream()).lookup(payload),
+      clip: async (payload) => (await ensureWebUpstream()).clip(payload),
+      quickChat: async (payload) => (await ensureWebUpstream()).quickChat(payload),
+      ingestPaper: async (payload) => (await ensureWebUpstream()).ingestPaper(payload),
+      openWorkspace: async (payload) => (await ensureWebUpstream()).openWorkspace(payload),
+    })
+
     hubCtx.effect?.(() => () => {
       disposeLibrary()
       disposePersonal()
+      disposeWebUpstream?.()
     })
   })
 
@@ -438,11 +463,30 @@ export function apply(ctx) {
   registerLazyRoute('/api/siling.personal', ['POST'], ensurePersonal)
   registerLazyRoute('/api/siling.news', ['POST'], ensureNews)
   registerLazyRoute('/api/siling.research', ['POST'], ensureResearch)
-  registerLazyRoute('/api/siling.paper-asset', ['GET'], ensureResearch)
+  registerLazyRoute('/api/siling.paper-asset', ['GET', 'HEAD'], ensureResearch)
   registerLazyRoute('/api/siling.paper-pdf-upload', ['POST'], ensureResearch, 'streaming')
   registerLazyRoute('/api/siling.pdfjs-asset', ['GET'], ensureResearch)
   registerLazyRoute('/api/siling.catalog-search', ['POST'], ensureResearch)
   registerLazyRoute('/api/siling.survey', ['POST'], ensureSurvey)
+
+  ctx.connection.fetch.register({
+    path: '/api/siling.quick-chat-stage',
+    methods: ['GET'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      try {
+        const svc = await ensureWebUpstream()
+        const id = new URL(request.url).searchParams.get('id') || ''
+        const payload = svc.consumeStagedQuickChatContext(id)
+        if (!payload) {
+          return Response.json({ error: '上下文已过期或不存在' }, { status: 404, headers: { 'Cache-Control': 'no-store' } })
+        }
+        return Response.json({ ok: true, context: payload }, { headers: { 'Cache-Control': 'no-store' } })
+      } catch (err) {
+        return Response.json({ error: err?.message || String(err) }, { status: 400, headers: { 'Cache-Control': 'no-store' } })
+      }
+    },
+  })
   registerLazyRoute('/api/siling.queue-file', ['GET'], ensureQueue)
 
   // Ensure all workspace tools & systemPrompt contexts are registered before any

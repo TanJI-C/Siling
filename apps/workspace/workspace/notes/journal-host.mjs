@@ -1,10 +1,37 @@
+import { execFile } from 'node:child_process'
 import { basename } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { promisify } from 'node:util'
 import { Journal } from './journal.mjs'
 import { JournalMetadataManager } from './journal-metadata.mjs'
 import { readNote } from './notes.mjs'
 import { validateExcerpts, excerptLimit } from './journal-excerpts.mjs'
 import { getDefaultPromptText } from '../library/prompts.mjs'
+
+const execFileAsync = promisify(execFile)
+
+export async function openPathInFileManager(
+  target,
+  { platform = process.platform, execFileImpl = execFileAsync } = {},
+) {
+  const { targetPath, dirPath, kind } = target || {}
+  if (!targetPath || !dirPath) throw Error('缺少目标路径')
+  if (platform === 'darwin') {
+    const args = kind === 'file' ? ['-R', targetPath] : [targetPath]
+    await execFileImpl('/usr/bin/open', args, { timeout: 5000 })
+    return { ok: true, path: targetPath, dir: dirPath, kind }
+  }
+  if (platform === 'linux') {
+    await execFileImpl('xdg-open', [dirPath], { timeout: 5000 })
+    return { ok: true, path: targetPath, dir: dirPath, kind }
+  }
+  if (platform === 'win32') {
+    const args = kind === 'file' ? ['/select,', targetPath] : [targetPath]
+    await execFileImpl('explorer.exe', args, { timeout: 5000 })
+    return { ok: true, path: targetPath, dir: dirPath, kind }
+  }
+  throw Error(`当前系统暂不支持打开本地目录（${platform}）`)
+}
 
 export function registerJournal(ctx, papers, belongs, scope, options = {}) {
   const prompts = options.prompts || null
@@ -18,6 +45,14 @@ export function registerJournal(ctx, papers, belongs, scope, options = {}) {
   const toolName = options.toolName || 'siling_journal'
   const chatPromptId = options.chatPromptId || 'notes.chat'
   const metaPromptId = options.metaPromptId || 'journal.metadata'
+  const revealPath =
+    typeof options.revealPath === 'function'
+      ? options.revealPath
+      : (target) =>
+          openPathInFileManager(target, {
+            platform: options.platform,
+            execFileImpl: options.execFileImpl,
+          })
   const escapedPrefix = sessionPrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const sessionRe = new RegExp(`^${escapedPrefix}[a-f0-9-]{36}$`)
   const journal = new Journal(papers.root, { folder, label, groups: options.groups }),
@@ -91,9 +126,6 @@ export function registerJournal(ctx, papers, belongs, scope, options = {}) {
         if (q.op === 'create') {
           const initialBody = typeof q.body === 'string' ? q.body : ''
           const result = await journal.create(q.group, q.title, initialBody)
-          if (initialBody.trim().length >= metaManager.minAutoChars) {
-            metaManager.scheduleAuto(result.id, q.chat, result.bodyRevision)
-          }
           return json({ ...result, metaJob: metaManager.job(result.id) })
         }
         if (q.op === 'context') {
@@ -117,9 +149,6 @@ export function registerJournal(ctx, papers, belongs, scope, options = {}) {
           if (q.proposalId && s.proposal && s.proposal.key !== q.proposalId) throw Error('助手草稿已变化')
           const result = await journal.save(q.id, q.revision, q.body)
           if (q.proposalId && s.proposal?.key === q.proposalId) s.proposal = null
-          if (q.body.trim().length >= metaManager.minAutoChars) {
-            metaManager.scheduleAuto(result.id, q.chat, result.bodyRevision)
-          }
           return json({ ...result, metaJob: metaManager.job(result.id) })
         }
         if (q.op === 'rename') {
@@ -135,7 +164,6 @@ export function registerJournal(ctx, papers, belongs, scope, options = {}) {
               if (session.proposal?.id === result.oldId)
                 session.proposal = { ...session.proposal, id: result.id }
             }
-            metaManager.scheduleAuto(result.id, q.chat, result.bodyRevision)
           }
           return json({ ...result, metaJob: metaManager.job(result.id) })
         }
@@ -197,6 +225,19 @@ export function registerJournal(ctx, papers, belongs, scope, options = {}) {
           if (q.proposalId === s.proposal?.key) s.proposal = null
           return json({ ok: true })
         }
+        if (q.op === 'reveal') {
+          if (q.id !== undefined && q.id !== null && typeof q.id !== 'string') throw Error('笔记路径无效')
+          const targetId = q.id || ''
+          const target = await journal.revealTarget(targetId)
+          const opened = await revealPath(target)
+          return json({
+            ok: true,
+            id: targetId,
+            path: opened?.path || target.targetPath,
+            dir: opened?.dir || target.dirPath,
+            kind: opened?.kind || target.kind,
+          })
+        }
         throw Error('未知日志操作')
       } catch (e) {
         return json({ error: e.message }, 400)
@@ -242,13 +283,6 @@ export function registerJournal(ctx, papers, belongs, scope, options = {}) {
       if (!title) throw Error('create 需要提供笔记标题 title')
       if (!body || body.length > 200000) throw Error('笔记正文为空或超出长度限制')
       const created = await journal.create(group, title, body)
-      const metaChat =
-        (args.chatSessionId && sessionRe.test(args.chatSessionId) ? args.chatSessionId : '') ||
-        (sessionId && sessionRe.test(sessionId) ? sessionId : '') ||
-        lastViewSession.chat
-      if (body.length >= metaManager.minAutoChars && metaChat) {
-        metaManager.scheduleAuto(created.id, metaChat, created.bodyRevision)
-      }
       notifyHub(`${moduleKey}.create`, created.id)
       return {
         status: '已创建并放入工作区',

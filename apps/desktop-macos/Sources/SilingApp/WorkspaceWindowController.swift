@@ -35,6 +35,7 @@ final class WorkspaceWindowController: NSObject,
         let onVisibilityChanged: (Bool) -> Void
         let onToast: (String, TimeInterval) -> Void
         let onOpenPreferences: () -> Void
+        let onOpenLog: () -> Void
     }
 
     private static let frameDefaultsKey = "Siling.mainWindowFrame"
@@ -50,6 +51,7 @@ final class WorkspaceWindowController: NSObject,
     private var isPageLoaded = false
     private var isLoadingConnection = false
     private var pendingFragment: String?
+    private var pendingSettingsTab: String?
     private var currentHash: String = ""
     private var downloadDestinations: [ObjectIdentifier: URL] = [:]
     private(set) var lastDownloadedURL: URL?
@@ -264,6 +266,33 @@ final class WorkspaceWindowController: NSObject,
         show(fragment: fragment)
     }
 
+    /// Shows the main workspace window and opens the single unified 「Siling 设置」 modal on `tab`.
+    func openUnifiedSettings(tab: String = "general") {
+        let cleanTab = tab.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "general" : tab
+        pendingSettingsTab = cleanTab
+        show(fragment: nil)
+        let port = client.config.port
+        if isPageLoaded && loadedPort == port && webView.url?.host == "127.0.0.1" {
+            pendingSettingsTab = nil
+            dispatchOpenSettingsInPlace(tab: cleanTab)
+        }
+    }
+
+    private func dispatchOpenSettingsInPlace(tab: String) {
+        guard let encoded = try? JSONSerialization.data(withJSONObject: tab, options: [.fragmentsAllowed]),
+              let jsLiteral = String(data: encoded, encoding: .utf8) else {
+            return
+        }
+        let js = """
+        (() => {
+          const tab = \(jsLiteral);
+          window.__SILING_PENDING_SETTINGS_TAB__ = tab;
+          window.dispatchEvent(new CustomEvent('workspace:open-settings', { detail: { tab } }));
+        })();
+        """
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
     func openCurrentInDefaultBrowser() {
         let fragment = currentHash
         if let loginURL = client.config.discoverLoginURL() {
@@ -340,7 +369,7 @@ final class WorkspaceWindowController: NSObject,
                     self.isLoadingConnection = false
                     self.showStatusHTML(
                         title: "尚未连接到本地工作台",
-                        detail: "\(error.localizedDescription)\n\n点击下方「启动并连接后台服务」可直接拉起本地 API (8787) 与工作台后端 (:\(port))，或在「偏好设置」查看启动日志。",
+                        detail: "\(error.localizedDescription)\n\n点击下方「启动并连接后台服务」可直接拉起本地 API (8787) 与工作台后端 (:\(port))，或查看启动日志排查原因。",
                         showActions: true
                     )
                 }
@@ -446,7 +475,8 @@ final class WorkspaceWindowController: NSObject,
             ? """
               <div class="actions">
                 <button class="primary" onclick="window.webkit.messageHandlers.nativeWorkspace.postMessage({type:'startAndConnect'})">启动并连接后台服务</button>
-                <button onclick="window.webkit.messageHandlers.nativeWorkspace.postMessage({type:'openPreferences'})">偏好设置…</button>
+                <button onclick="window.webkit.messageHandlers.nativeWorkspace.postMessage({type:'openLog'})">查看启动日志</button>
+                <button onclick="window.webkit.messageHandlers.nativeWorkspace.postMessage({type:'openPreferences'})">离线应急设置…</button>
               </div>
               """
             : """
@@ -538,6 +568,8 @@ final class WorkspaceWindowController: NSObject,
             loadIfNeeded(force: true, forceAutoStart: true)
         case "openPreferences":
             callbacks.onOpenPreferences()
+        case "openLog":
+            callbacks.onOpenLog()
         case "retry":
             reload(forceReauth: true)
         case "openInBrowser":
@@ -638,6 +670,13 @@ final class WorkspaceWindowController: NSObject,
             }
         } else if let frag = url.fragment, !frag.isEmpty {
             updateWindowTitle(forHash: "#\(frag)")
+        }
+        if let tab = pendingSettingsTab, !tab.isEmpty {
+            let toOpen = tab
+            pendingSettingsTab = nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.dispatchOpenSettingsInPlace(tab: toOpen)
+            }
         }
     }
 

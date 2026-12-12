@@ -89,6 +89,8 @@ test('sanitizeClipperPatch filters unknown keys and syncs autoStartWorkspace wit
       autoStartWorkspace: true,
       stopBackendOnQuit: false,
       hibernateOnWindowClose: true,
+      screenshotHotkeysEnabled: false,
+      screenshotAutoDetectElements: true,
     }),
     {
       launchAtLogin: true,
@@ -96,6 +98,8 @@ test('sanitizeClipperPatch filters unknown keys and syncs autoStartWorkspace wit
       autoStartWorkspace: true,
       stopBackendOnQuit: false,
       hibernateOnWindowClose: true,
+      screenshotHotkeysEnabled: false,
+      screenshotAutoDetectElements: true,
     },
   )
   assert.deepEqual(sanitizeClipperPatch({ openMode: 'invalid' }), {})
@@ -493,6 +497,12 @@ test('sanitizeClipperPatch and DesktopAssistantController support Codex V2 pet s
     petRoamEnabled: true,
     petEdgeSnapEnabled: false,
     petIdleActionsEnabled: false,
+    petRestReminderEnabled: false,
+    petRestReminderIntervalMinutes: 30,
+    petRestReminderStyle: 'tsundere',
+    petRestReminderMode: 'aggressive',
+    petRestBreakDurationMinutes: 8,
+    petRestAggressiveAction: ' PLAY-GUITAR ',
     evil: 123,
   })
   assert.deepEqual(clean, {
@@ -503,8 +513,22 @@ test('sanitizeClipperPatch and DesktopAssistantController support Codex V2 pet s
     petRoamEnabled: true,
     petEdgeSnapEnabled: false,
     petIdleActionsEnabled: false,
+    petRestReminderEnabled: false,
+    petRestReminderIntervalMinutes: 30,
+    petRestReminderStyle: 'tsundere',
+    petRestReminderMode: 'aggressive',
+    petRestBreakDurationMinutes: 8,
+    petRestAggressiveAction: 'play-guitar',
   })
   assert.deepEqual(sanitizeClipperPatch({ petSize: 'giant' }), {})
+  assert.deepEqual(sanitizeClipperPatch({ petRestReminderStyle: 'unknown' }), {})
+  assert.deepEqual(sanitizeClipperPatch({ petRestReminderMode: 'invalid' }), {})
+  assert.deepEqual(sanitizeClipperPatch({ petRestReminderMode: 'center' }), { petRestReminderMode: 'aggressive' })
+  assert.deepEqual(sanitizeClipperPatch({ petRestBreakDurationMinutes: 0 }), { petRestBreakDurationMinutes: 1 })
+  assert.deepEqual(sanitizeClipperPatch({ petRestBreakDurationMinutes: 120 }), { petRestBreakDurationMinutes: 60 })
+  assert.deepEqual(sanitizeClipperPatch({ petRestAggressiveAction: '   ' }), { petRestAggressiveAction: 'auto' })
+  assert.deepEqual(sanitizeClipperPatch({ petRestReminderIntervalMinutes: 0 }), { petRestReminderIntervalMinutes: 1 })
+  assert.deepEqual(sanitizeClipperPatch({ petRestReminderIntervalMinutes: 999 }), { petRestReminderIntervalMinutes: 240 })
 
   const dir = await mkdtemp(join(tmpdir(), 'clipper-pet-'))
   try {
@@ -563,6 +587,15 @@ test('sanitizeClipperPatch and DesktopAssistantController support Codex V2 pet s
     assert.equal(st.config.petSize, 'medium')
     assert.equal(st.config.petEdgeSnapEnabled, true)
     assert.equal(st.config.petIdleActionsEnabled, true)
+    assert.equal(st.config.petRestReminderEnabled, true)
+    assert.equal(st.config.petRestReminderIntervalMinutes, 45)
+    assert.equal(st.config.petRestReminderStyle, 'random')
+    assert.equal(st.config.petRestReminderMode, 'bubble')
+    assert.equal(st.config.petRestBreakDurationMinutes, 5)
+    assert.equal(st.config.petRestAggressiveAction, 'auto')
+    assert.equal(st.petRestReminderRemainingSeconds, null)
+    assert.equal(st.petRestBreakActive, false)
+    assert.equal(st.petRestBreakRemainingSeconds, null)
     assert.ok(st.availablePets.some((p) => p.id === 'demo-fox' && p.source === 'codex'))
     const bundledLing = st.availablePets.find((p) => p.id === 'yuezheng-ling' && p.source === 'bundled')
     assert.ok(bundledLing)
@@ -663,6 +696,167 @@ test('AgentDesktopNotifier bridges running, waiting, review, and failed AgentHub
     assert.equal(received.at(-1)?.label, 'DSH 任务出错')
 
     notifier.dispose()
+  } finally {
+    await bridge.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('sanitizeClipperPatch validates Quick Launcher and Clipboard History config keys and clamps bounds', () => {
+  const clean = sanitizeClipperPatch({
+    launcherEnabled: false,
+    launcherAnchorMode: 'dock',
+    clipboardHistoryEnabled: true,
+    clipboardHistoryMaxItems: 500,
+    clipboardHistoryRetentionDays: 14,
+    clipboardAutoPaste: false,
+  })
+  assert.deepEqual(clean, {
+    launcherEnabled: false,
+    launcherAnchorMode: 'dock',
+    clipboardHistoryEnabled: true,
+    clipboardHistoryMaxItems: 500,
+    clipboardHistoryRetentionDays: 14,
+    clipboardAutoPaste: false,
+  })
+
+  const clamped = sanitizeClipperPatch({
+    launcherAnchorMode: 'invalid-anchor',
+    clipboardHistoryMaxItems: 99999,
+    clipboardHistoryRetentionDays: 0,
+  })
+  assert.deepEqual(clamped, {
+    clipboardHistoryMaxItems: 1000,
+    clipboardHistoryRetentionDays: 1,
+  })
+})
+
+test('DesktopAssistantController proxies Quick Launcher and Clipboard History actions to live bridge', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'clipper-launcher-'))
+  let clipboardCount = 12
+  const executedActions = []
+
+  const bridge = await startMockBridge({
+    'GET /assistant/status': () => ({
+      running: true,
+      supportsLiveControl: true,
+      pid: process.pid,
+      port: 3081,
+      dockVisible: true,
+      launcherVisible: false,
+      launcherEnabled: true,
+      launcherAnchorMode: 'auto',
+      clipboardHistoryEnabled: true,
+      clipboardHistoryMaxItems: 200,
+      clipboardHistoryRetentionDays: 30,
+      clipboardAutoPaste: true,
+      clipboardHistoryCount: clipboardCount,
+      indexedAppCount: 88,
+      recordingState: 'idle',
+    }),
+    'POST /assistant/action': (body) => {
+      executedActions.push(body.action)
+      if (body.action === 'clearClipboardHistory') {
+        clipboardCount = 1
+      }
+      return { ok: true }
+    },
+  })
+
+  try {
+    const bridgeFile = join(dir, 'data/runtime/meetings/recorder-bridge.json')
+    await mkdir(join(dir, 'data/runtime/meetings'), { recursive: true })
+    await writeFile(
+      bridgeFile,
+      JSON.stringify({ pid: process.pid, port: bridge.port, token: bridge.token }),
+      'utf8',
+    )
+
+    const ctrl = new DesktopAssistantController(dir, {
+      platform: 'darwin',
+      homeDir: dir,
+      bridgeFile,
+      dshPort: 3081,
+    })
+
+    const initial = await ctrl.status()
+    assert.equal(initial.clipboardHistoryCount, 12)
+    assert.equal(initial.indexedAppCount, 88)
+    assert.equal(initial.config.launcherAnchorMode, 'auto')
+
+    await ctrl.performAction('openLauncher')
+    await ctrl.performAction('openClipboardHistory')
+    const afterClear = await ctrl.performAction('clearClipboardHistory')
+    assert.deepEqual(executedActions, ['openLauncher', 'openClipboardHistory', 'clearClipboardHistory'])
+    assert.equal(afterClear.clipboardHistoryCount, 1)
+  } finally {
+    await bridge.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('sanitizeClipperPatch validates port switching and controller proxies service/log/permission actions', async () => {
+  assert.deepEqual(sanitizeClipperPatch({ port: 3082 }), { port: 3082 })
+  assert.deepEqual(sanitizeClipperPatch({ port: 3081 }), { port: 3081 })
+  assert.deepEqual(sanitizeClipperPatch({ port: 9999 }), {})
+
+  const dir = await mkdtemp(join(tmpdir(), 'clipper-services-'))
+  const executedActions = []
+  let activePort = 3081
+  const bridge = await startMockBridge({
+    'GET /assistant/status': () => ({
+      running: true,
+      supportsLiveControl: true,
+      pid: process.pid,
+      port: activePort,
+      apiRunning: true,
+      apiPort: 8787,
+      dshRunning: true,
+      dshPort: activePort,
+      loginItemTarget: '/Applications/Siling.app',
+      launcherLogPath: '/tmp/backend-launcher.log',
+      recordingState: 'idle',
+    }),
+    'POST /assistant/config': (body) => {
+      if (body.port === 3081 || body.port === 3082) activePort = body.port
+      return { ok: true, port: activePort }
+    },
+    'POST /assistant/action': (body) => {
+      executedActions.push(body.action)
+      return { ok: true }
+    },
+  })
+
+  try {
+    const bridgeFile = join(dir, 'data/runtime/meetings/recorder-bridge.json')
+    const configFile = join(dir, '.siling.json')
+    await mkdir(join(dir, 'data/runtime/meetings'), { recursive: true })
+    await writeFile(bridgeFile, JSON.stringify({ pid: process.pid, port: bridge.port, token: bridge.token }))
+
+    const ctrl = new DesktopAssistantController(dir, {
+      platform: 'darwin',
+      homeDir: dir,
+      configFile,
+      bridgeFile,
+      dshPort: 3081,
+    })
+
+    const st = await ctrl.status()
+    assert.equal(st.apiRunning, true)
+    assert.equal(st.apiPort, 8787)
+    assert.equal(st.dshRunning, true)
+    assert.equal(st.loginItemTarget, '/Applications/Siling.app')
+    assert.equal(st.launcherLogPath, '/tmp/backend-launcher.log')
+
+    const switched = await ctrl.updateConfig({ port: 3082 })
+    assert.equal(switched.port, 3082)
+    const saved = JSON.parse(await readFile(configFile, 'utf8'))
+    assert.equal(saved.port, 3082)
+
+    await ctrl.performAction('openLog')
+    await ctrl.performAction('resetAccessibility')
+    await ctrl.performAction('revealApp')
+    assert.deepEqual(executedActions, ['openLog', 'resetAccessibility', 'revealApp'])
   } finally {
     await bridge.close()
     await rm(dir, { recursive: true, force: true })

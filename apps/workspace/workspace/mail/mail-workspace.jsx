@@ -13,7 +13,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AgentChatWindow } from '../../agent-chat-window/index.mjs'
 import { subscribeWorkspaceUpdates, uawRpc } from '../agents/uaw-api.mjs'
 import { WorkspaceSwitcher, WorkspaceToolbarActions, openWorkspaceSettings } from '../shell/workbench.jsx'
-import { AccountModal, ExportNoteModal } from './mail-modals.jsx'
+import { ExportNoteModal } from './mail-modals.jsx'
 import { MailComposer, MailThreadReader } from './mail-reader.jsx'
 import {
   connectMailStream,
@@ -159,7 +159,6 @@ export function MailWorkspace({
 
   // Composer / Drafts / Modals
   const [activeDraft, setActiveDraft] = useState(null)
-  const [accountModal, setAccountModal] = useState({ open: false, account: null, presetId: '' })
   const [exportModalOpen, setExportModalOpen] = useState(false)
 
   // Unified Agent Chat Window state (managed by AgentChatWindowPlugin)
@@ -640,14 +639,39 @@ export function MailWorkspace({
     window.addEventListener('pointerup', onUp)
   }
 
-  useEffect(() => {
-    const onOpenAccountModal = (e) => {
-      const account = e?.detail?.account || null
-      setAccountModal(account ? { mode: 'edit', account } : { mode: 'add', account: null })
-    }
-    window.addEventListener('mail:open-account-modal', onOpenAccountModal)
-    return () => window.removeEventListener('mail:open-account-modal', onOpenAccountModal)
+  const openMailAccountSettings = useCallback((account = null, presetId = 'gmail') => {
+    openWorkspaceSettings({
+      workspace: 'mail',
+      tab: 'ws-mail',
+      mailEditor: account
+        ? { mode: 'edit', account, presetId: account.presetId || presetId || '' }
+        : { mode: 'add', account: null, presetId: presetId || 'gmail' },
+    })
   }, [])
+
+  useEffect(() => {
+    const onAccountsChanged = async (e) => {
+      const detail = e?.detail || {}
+      if (detail.op === 'deleted') {
+        setNav({ accountId: '', folderId: '', folderRole: 'inbox', label: '全部收件箱' })
+        setActiveThread(null)
+        await loadBootstrap(true)
+        await loadThreads()
+        showToast('已移除邮箱账号')
+        return
+      }
+      await loadBootstrap(true)
+      const acc = detail.account
+      if (acc?.name) showToast(`已保存邮箱「${acc.name}」`)
+      if (detail.triggerSync && acc?.enabled && acc?.imap?.host) {
+        void mailRpc('sync.account', { accountId: acc.id }).catch((err) => {
+          showToast(`同步失败：${err?.message || err}`)
+        })
+      }
+    }
+    window.addEventListener('siling:mail-accounts-changed', onAccountsChanged)
+    return () => window.removeEventListener('siling:mail-accounts-changed', onAccountsChanged)
+  }, [loadBootstrap, loadThreads, showToast])
 
   function toggleChat() {
     if (chatLayout.open) chatWinRef.current?.close()
@@ -1043,7 +1067,7 @@ export function MailWorkspace({
                 <button
                   type="button"
                   className="mail-link-btn"
-                  onClick={() => setAccountModal({ open: true, account: null, presetId: 'gmail' })}
+                  onClick={() => openMailAccountSettings(null, 'gmail')}
                 >
                   ＋ 添加
                 </button>
@@ -1098,7 +1122,7 @@ export function MailWorkspace({
                         className="uaw-ghost-icon is-sm"
                         aria-label={`编辑 ${acc.name}`}
                         title="账号设置"
-                        onClick={() => setAccountModal({ open: true, account: acc, presetId: acc.presetId })}
+                        onClick={() => openMailAccountSettings(acc, acc.presetId)}
                       >
                         ⚙
                       </button>
@@ -1134,7 +1158,7 @@ export function MailWorkspace({
                           <button
                             type="button"
                             className="mail-acc-inline-btn"
-                            onClick={() => setAccountModal({ open: true, account: acc, presetId: acc.presetId })}
+                            onClick={() => openMailAccountSettings(acc, acc.presetId)}
                           >
                             检查设置
                           </button>
@@ -1194,7 +1218,7 @@ export function MailWorkspace({
             <button
               type="button"
               className="mail-btn mail-btn-secondary mail-btn-block"
-              onClick={() => setAccountModal({ open: true, account: null, presetId: 'gmail' })}
+              onClick={() => openMailAccountSettings(null, 'gmail')}
             >
               ＋ 添加邮箱账号
             </button>
@@ -1443,7 +1467,7 @@ export function MailWorkspace({
                   <button
                     type="button"
                     className="mail-onboard-btn"
-                    onClick={() => setAccountModal({ open: true, account: null, presetId: 'gmail' })}
+                    onClick={() => openMailAccountSettings(null, 'gmail')}
                   >
                     <span className="mail-preset-dot" style={{ background: '#ea4335' }} />
                     <strong>接入谷歌邮箱</strong>
@@ -1452,7 +1476,7 @@ export function MailWorkspace({
                   <button
                     type="button"
                     className="mail-onboard-btn"
-                    onClick={() => setAccountModal({ open: true, account: null, presetId: 'university-imap' })}
+                    onClick={() => openMailAccountSettings(null, 'university-imap')}
                   >
                     <span className="mail-preset-dot" style={{ background: '#2563eb' }} />
                     <strong>接入学校邮箱</strong>
@@ -1461,7 +1485,7 @@ export function MailWorkspace({
                   <button
                     type="button"
                     className="mail-onboard-btn"
-                    onClick={() => setAccountModal({ open: true, account: null, presetId: 'qq' })}
+                    onClick={() => openMailAccountSettings(null, 'qq')}
                   >
                     <span className="mail-preset-dot" style={{ background: '#f59e0b' }} />
                     <strong>接入 QQ 邮箱</strong>
@@ -1562,34 +1586,6 @@ export function MailWorkspace({
       />
 
       {/* Modals */}
-      {accountModal.open && (
-        <AccountModal
-          key={`${accountModal.account?.id || 'new'}:${accountModal.presetId || 'default'}`}
-          open={accountModal.open}
-          initialAccount={accountModal.account}
-          initialPresetId={accountModal.presetId}
-          presets={bootstrap?.presets || []}
-          credentialBackend={bootstrap?.credentialBackend || 'keychain'}
-          onClose={() => setAccountModal({ open: false, account: null, presetId: '' })}
-          onSaved={async (acc, { triggerSync }) => {
-            await loadBootstrap(true)
-            showToast(`已保存邮箱「${acc.name}」`)
-            if (triggerSync && acc.enabled && acc.imap?.host) {
-              void mailRpc('sync.account', { accountId: acc.id }).catch((err) => {
-                showToast(`同步失败：${err?.message || err}`)
-              })
-            }
-          }}
-          onDeleted={async () => {
-            setNav({ accountId: '', folderId: '', folderRole: 'inbox', label: '全部收件箱' })
-            setActiveThread(null)
-            await loadBootstrap(true)
-            await loadThreads()
-            showToast('已移除邮箱账号')
-          }}
-        />
-      )}
-
       <ExportNoteModal
         open={exportModalOpen}
         thread={activeThread}

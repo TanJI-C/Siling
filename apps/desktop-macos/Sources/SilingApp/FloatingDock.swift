@@ -1,9 +1,12 @@
 import AppKit
+import CoreGraphics
 import SilingCore
 
 private extension NSColor {
     /// Exact Siling Logo Crimson (#E02424) for native floating dock accents & borders.
     static let silingCrimson = NSColor(srgbRed: 224.0 / 255.0, green: 36.0 / 255.0, blue: 36.0 / 255.0, alpha: 1.0)
+    static let silingRestTeal = NSColor(srgbRed: 0.12, green: 0.72, blue: 0.56, alpha: 1.0)
+    static let silingTsundereRose = NSColor(srgbRed: 0.94, green: 0.34, blue: 0.44, alpha: 1.0)
 }
 
 private final class DockPanel: NSPanel {
@@ -653,6 +656,12 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         var roamEnabled: Bool
         var edgeSnapEnabled: Bool
         var idleActionsEnabled: Bool
+        var restReminderEnabled: Bool
+        var restReminderIntervalMinutes: Int
+        var restReminderStyle: PetRestReminderStyle
+        var restReminderMode: PetRestReminderMode
+        var restBreakDurationMinutes: Int
+        var restAggressiveAction: String
     }
 
     struct Callbacks {
@@ -664,8 +673,11 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         let onClipClipboard: () -> Void
         let onDropContent: (DockDropContent) -> Void
         let onOpenMeetingTab: () -> Void
-        let onOpenClipTab: () -> Void
         let onOpenQuickChat: () -> Void
+        let onOpenLauncher: () -> Void
+        let onOpenClipboardHistory: () -> Void
+        let onCaptureScreenshot: () -> Void
+        let onPinClipboardImage: () -> Void
         let onOpenMail: (String) -> Void
         let onRequestMailPreview: () -> Void
         let onMarkMailRead: (MailNotice) -> Void
@@ -735,6 +747,44 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     private var nextIdleActionUptime: TimeInterval = 0
     private var lastIdleActionId: String = ""
 
+    // Periodic rest reminder scheduler (smart idle/sleep reset + polite defer)
+    private var restReminderScheduler: PetRestReminderScheduler
+    private var lastRestIdleProbeUptime: TimeInterval = 0
+    private var cachedUserIdleSeconds: TimeInterval = 0
+    private var wakeObserver: NSObjectProtocol?
+    private var restTimerDrawerOpen = false
+    private var lastRenderedRestCountdownSecond: Int = -2
+    private var restPreviewCycleCounter: Int = 0
+
+    // Aggressive center-stage rest choreography & centered break countdown popup
+    private var centerStageChoreographer = PetCenterStageChoreographer()
+    private var centerStageLayout: PetCenterStageLayout? = nil
+    private var centerStageActiveChoice: PetCenterStageActionChoice = .standard(.waving)
+    private var centerStageResolvedStyle: PetRestReminderStyle = .tsundere
+    private var centerStageTone: PetStatusTone = .restTsundere
+    private var centerStageMessage: String = ""
+    private var centerStageCanvasExpanded: Bool = false
+    private var isHighFrameRateLoop: Bool = false
+    private lazy var restBreakPopup: RestBreakPopupController = RestBreakPopupController(
+        callbacks: RestBreakPopupController.Callbacks(
+            onSelectDurationMinutes: { [weak self] mins in
+                self?.selectLiveBreakDuration(minutes: mins)
+            },
+            onExtendOneMinute: { [weak self] in
+                self?.extendLiveBreak(bySeconds: 60)
+            },
+            onTogglePause: { [weak self] in
+                self?.toggleLiveBreakPause()
+            },
+            onSnooze: { [weak self] mins in
+                self?.dismissCenterStageBreak(snoozeMinutes: mins)
+            },
+            onFinishOrSkip: { [weak self] in
+                self?.dismissCenterStageBreak(snoozeMinutes: nil)
+            }
+        )
+    )
+
     // Screen anchor for keeping the pet's feet completely stationary when dock/bubbles expand or collapse
     private var savedAnchorPoint: NSPoint?
 
@@ -769,11 +819,11 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     private let recDotView = NSView()
 
     // Compact pet hover micro-controls (shown cleanly under pet feet on hover when collapsed)
+    private let petQuickLauncherBtn = DockPillButton()
     private let petQuickChatBtn = DockPillButton()
-    private let petQuickClipSelBtn = DockPillButton()
-    private let petQuickClipBoardBtn = DockPillButton()
     private let petQuickRecBtn = DockPillButton()
     private let petQuickMailBtn = DockPillButton()
+    private let petQuickRestBtn = DockPillButton()
     private let petQuickExpandBtn = DockPillButton()
 
     // Idle recording controls (expanded)
@@ -788,16 +838,15 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     private let sysMeter = LevelBarView(label: "系")
     private let markerBtn = DockPillButton()
 
-    // Navigation + Quick Clip + Quick Chat + Mail controls
+    // Navigation + Quick Launcher + Quick Chat + Mail controls
+    private let collapsedLauncherBtn = DockPillButton()
     private let collapsedQuickChatBtn = DockPillButton()
     private let collapsedMailBtn = DockPillButton()
     private let openMeetingBtn = DockPillButton()
     private let dividerA = NSView()
-    private let dividerB = NSView()
-    private let clipSelBtn = DockPillButton()
-    private let clipBoardBtn = DockPillButton()
-    private let openClipBtn = DockPillButton()
+    private let launcherBtn = DockPillButton()
     private let quickChatBtn = DockPillButton()
+    private let restTimerBtn = DockPillButton()
     private let mailBtn = DockPillButton()
 
     // Expandable inline new-mail notification strip
@@ -822,6 +871,28 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     private let markerSendBtn = DockPillButton()
     private let markerCancelBtn = DockPillButton()
 
+    // Expandable inline rest countdown drawer (quick presets, custom minutes, live countdown & style toggle)
+    private let restTimerRow = NSStackView()
+    private let restTimerDivider = NSView()
+    private let restTimerTopRow = NSStackView()
+    private let restTimerStatusBadge = NSTextField(labelWithString: " ⏱ 45:00 ")
+    private var restTimerPresetBtns: [(minutes: Int, button: DockPillButton)] = []
+    private let restTimerField = NSTextField(string: "")
+    private let restTimerUnitLabel = NSTextField(labelWithString: "分")
+    private let restTimerStartBtn = DockPillButton()
+    private let restTimerToggleBtn = DockPillButton()
+    private let restTimerCloseBtn = DockPillButton()
+    private let restTimerStyleRow = NSStackView()
+    private let restTimerStyleLabel = NSTextField(labelWithString: "提醒风格")
+    private var restTimerStyleBtns: [(style: PetRestReminderStyle, button: DockPillButton)] = []
+    private let restTimerPreviewBtn = DockPillButton()
+    private let restTimerSnoozeBtn = DockPillButton()
+    private let restTimerModeRow = NSStackView()
+    private let restTimerModeLabel = NSTextField(labelWithString: "提醒模式")
+    private var restTimerModeBtns: [(mode: PetRestReminderMode, button: DockPillButton)] = []
+    private let restTimerBreakLabel = NSTextField(labelWithString: "休息")
+    private var restTimerBreakBtns: [(minutes: Int, button: DockPillButton)] = []
+
     var isVisible: Bool { panel.isVisible }
     var currentFrame: NSRect { panel.frame }
     var currentPetPreference: PetPreference { petPref }
@@ -829,6 +900,18 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     var activePet: PetPackage? { petSpriteView.loadedPackage }
     var currentAgentActivity: PetAgentActivity { petStateController.agentActivity }
     var currentDockedEdge: PetDockedEdge { dockedEdge }
+    var isCenterStageBreakActive: Bool { centerStageChoreographer.isActive }
+    var centerStageBreakRemainingSeconds: Int? {
+        guard centerStageChoreographer.isActive else { return nil }
+        return max(0, Int(ceil(centerStageChoreographer.breakRemainingSeconds)))
+    }
+    var restReminderRemainingSeconds: Int? {
+        guard petPref.enabled,
+              let rem = restReminderScheduler.remainingSeconds(now: ProcessInfo.processInfo.systemUptime) else {
+            return nil
+        }
+        return Int(ceil(rem))
+    }
 
     init(
         initialSnapshot: RecordingSnapshot,
@@ -840,6 +923,10 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         self.petPref = petPreference
         self.petCatalog = petCatalog
         self.callbacks = callbacks
+        self.restReminderScheduler = PetRestReminderScheduler(
+            enabled: petPreference.restReminderEnabled,
+            intervalMinutes: petPreference.restReminderIntervalMinutes
+        )
         // When pet mode is active on first launch, default to collapsed clean companion if user never saved a preference
         if UserDefaults.standard.object(forKey: Self.collapsedDefaultsKey) == nil {
             self.collapsed = petPreference.enabled
@@ -929,9 +1016,27 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         loadSelectedPet()
         restorePositionOrDefault()
         refreshLayout(forceResize: true)
+
+        let now = ProcessInfo.processInfo.systemUptime
+        restReminderScheduler.configure(
+            enabled: petPreference.restReminderEnabled,
+            intervalMinutes: petPreference.restReminderIntervalMinutes,
+            now: now
+        )
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.restReminderScheduler.reset(now: ProcessInfo.processInfo.systemUptime)
+        }
     }
 
     deinit {
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
         animationTimer?.invalidate()
         hoverExitWork?.cancel()
         mailAlertDismissWork?.cancel()
@@ -1093,6 +1198,18 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         classicBrandBadge.toolTip = "短按展开悬浮栏 · 长按或拖动移动 · 拖入文档/链接即可剪藏"
 
         // Compact Pet Hover Micro-Bar controls (shown right beneath her boots on hover in collapsed pet mode)
+        petQuickLauncherBtn.configure(
+            title: "",
+            symbol: "magnifyingglass",
+            symbolSize: 11,
+            tooltip: "快捷启动器：检索应用 / 本地文件 / 剪贴板（⌥Space）",
+            style: .softAccent(.silingCrimson),
+            height: 24,
+            horizontalPadding: 5
+        )
+        petQuickLauncherBtn.target = self
+        petQuickLauncherBtn.action = #selector(openLauncherAction)
+
         petQuickChatBtn.configure(
             title: "随心聊",
             symbol: "sparkles",
@@ -1104,30 +1221,6 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         )
         petQuickChatBtn.target = self
         petQuickChatBtn.action = #selector(openQuickChatAction)
-
-        petQuickClipSelBtn.configure(
-            title: "",
-            symbol: "scissors",
-            symbolSize: 11,
-            tooltip: "静默收集当前选中片段（⌥C）",
-            style: .softAccent(.silingCrimson),
-            height: 24,
-            horizontalPadding: 5
-        )
-        petQuickClipSelBtn.target = self
-        petQuickClipSelBtn.action = #selector(clipSelectionAction)
-
-        petQuickClipBoardBtn.configure(
-            title: "",
-            symbol: "doc.on.clipboard",
-            symbolSize: 11,
-            tooltip: "收集当前剪贴板内容（⌥V，免权限）",
-            style: .ghost,
-            height: 24,
-            horizontalPadding: 5
-        )
-        petQuickClipBoardBtn.target = self
-        petQuickClipBoardBtn.action = #selector(clipClipboardAction)
 
         petQuickRecBtn.configure(
             title: "",
@@ -1154,6 +1247,19 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         petQuickMailBtn.action = #selector(mailBadgeButtonAction)
         petQuickMailBtn.menu = mailContextMenu
 
+        petQuickRestBtn.configure(
+            title: "",
+            symbol: "timer",
+            symbolSize: 11,
+            tooltip: "设置休息提醒倒计时与提醒风格",
+            style: .ghost,
+            height: 24,
+            horizontalPadding: 5
+        )
+        petQuickRestBtn.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        petQuickRestBtn.target = self
+        petQuickRestBtn.action = #selector(toggleRestTimerDrawerAction)
+
         petQuickExpandBtn.configure(
             title: "",
             symbol: "ellipsis",
@@ -1166,7 +1272,31 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         petQuickExpandBtn.target = self
         petQuickExpandBtn.action = #selector(toggleCollapseAction)
 
-        // Expanded primary hero: Quick Chat
+        // Expanded primary hero: Quick Launcher + Quick Chat
+        launcherBtn.configure(
+            title: "检索",
+            symbol: "magnifyingglass",
+            symbolSize: 11.5,
+            tooltip: "打开快捷启动器：检索应用 / 本地文件 / 剪贴板历史（⌥Space）",
+            style: .softAccent(.silingCrimson),
+            height: 26,
+            horizontalPadding: 8
+        )
+        launcherBtn.target = self
+        launcherBtn.action = #selector(openLauncherAction)
+
+        collapsedLauncherBtn.configure(
+            title: "",
+            symbol: "magnifyingglass",
+            symbolSize: 11.5,
+            tooltip: "打开快捷启动器：检索应用 / 本地文件 / 剪贴板历史（⌥Space）",
+            style: .softAccent(.silingCrimson),
+            height: 24,
+            horizontalPadding: 5
+        )
+        collapsedLauncherBtn.target = self
+        collapsedLauncherBtn.action = #selector(openLauncherAction)
+
         quickChatBtn.configure(
             title: "随心聊",
             symbol: "sparkles",
@@ -1284,51 +1414,6 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             dividerA.heightAnchor.constraint(equalToConstant: 15),
         ])
 
-        dividerB.wantsLayer = true
-        dividerB.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.36).cgColor
-        dividerB.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            dividerB.widthAnchor.constraint(equalToConstant: 1),
-            dividerB.heightAnchor.constraint(equalToConstant: 15),
-        ])
-
-        // Quick Clip buttons
-        clipSelBtn.configure(
-            title: "划词",
-            symbol: "scissors",
-            symbolSize: 11,
-            tooltip: "不抢焦点直接静默收集当前选中片段（⌥C）",
-            style: .softAccent(.silingCrimson),
-            height: 26,
-            horizontalPadding: 8
-        )
-        clipSelBtn.target = self
-        clipSelBtn.action = #selector(clipSelectionAction)
-
-        clipBoardBtn.configure(
-            title: "剪贴板",
-            symbol: "doc.on.clipboard",
-            symbolSize: 11,
-            tooltip: "零权限直接收集当前剪贴板内容（⌥V）",
-            style: .ghost,
-            height: 26,
-            horizontalPadding: 7
-        )
-        clipBoardBtn.target = self
-        clipBoardBtn.action = #selector(clipClipboardAction)
-
-        openClipBtn.configure(
-            title: "工作台",
-            symbol: "arrow.up.right.square",
-            symbolSize: 11,
-            tooltip: "打开 Siling 工作台「随手剪藏」页（⌥X）",
-            style: .ghost,
-            height: 26,
-            horizontalPadding: 7
-        )
-        openClipBtn.target = self
-        openClipBtn.action = #selector(openClipTabAction)
-
         mailContextMenu.delegate = self
         petContextMenu.delegate = self
 
@@ -1360,26 +1445,37 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         mailBtn.action = #selector(mailBadgeButtonAction)
         mailBtn.menu = mailContextMenu
 
+        restTimerBtn.configure(
+            title: "休息",
+            symbol: "timer",
+            symbolSize: 11,
+            tooltip: "设置休息提醒倒计时与风格（傲娇 / 温柔）",
+            style: .ghost,
+            height: 26,
+            horizontalPadding: 7
+        )
+        restTimerBtn.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        restTimerBtn.target = self
+        restTimerBtn.action = #selector(toggleRestTimerDrawerAction)
+
         for v: NSView in [
             // Classic collapsed cluster
             recDotView,
             classicBrandBadge,
+            collapsedLauncherBtn,
             collapsedQuickChatBtn,
             collapsedMailBtn,
             // Pet hover compact micro-bar cluster
+            petQuickLauncherBtn,
             petQuickChatBtn,
-            petQuickClipSelBtn,
-            petQuickClipBoardBtn,
             petQuickRecBtn,
             petQuickMailBtn,
+            petQuickRestBtn,
             petQuickExpandBtn,
-            // Expanded bar: Hero Chat -> Clip -> Recording -> Mail -> Collapse
+            // Expanded bar: Hero Launcher & Chat -> Recording -> Rest Timer -> Mail -> Collapse
+            launcherBtn,
             quickChatBtn,
             dividerA,
-            clipSelBtn,
-            clipBoardBtn,
-            openClipBtn,
-            dividerB,
             startRecBtn,
             modeBtn,
             stopRecBtn,
@@ -1389,6 +1485,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             sysMeter,
             markerBtn,
             openMeetingBtn,
+            restTimerBtn,
             mailBtn,
             collapseBtn,
         ] {
@@ -1518,6 +1615,219 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         markerRow.addArrangedSubview(markerCancelBtn)
         markerRow.isHidden = true
 
+        // Inline rest countdown timer drawer
+        restTimerRow.orientation = .vertical
+        restTimerRow.alignment = .leading
+        restTimerRow.spacing = 5
+        restTimerRow.translatesAutoresizingMaskIntoConstraints = false
+
+        restTimerDivider.wantsLayer = true
+        restTimerDivider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.30).cgColor
+        restTimerDivider.translatesAutoresizingMaskIntoConstraints = false
+        restTimerDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
+
+        restTimerTopRow.orientation = .horizontal
+        restTimerTopRow.alignment = .centerY
+        restTimerTopRow.spacing = 4
+        restTimerTopRow.translatesAutoresizingMaskIntoConstraints = false
+
+        restTimerStatusBadge.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        restTimerStatusBadge.textColor = .silingRestTeal
+        restTimerStatusBadge.wantsLayer = true
+        restTimerStatusBadge.layer?.cornerRadius = 6
+        restTimerStatusBadge.layer?.backgroundColor = NSColor.silingRestTeal.withAlphaComponent(0.14).cgColor
+        restTimerStatusBadge.translatesAutoresizingMaskIntoConstraints = false
+        restTimerStatusBadge.heightAnchor.constraint(equalToConstant: 21).isActive = true
+        restTimerTopRow.addArrangedSubview(restTimerStatusBadge)
+
+        restTimerPresetBtns.removeAll()
+        for mins in [15, 25, 30, 45, 60] {
+            let btn = DockPillButton()
+            btn.configure(
+                title: "\(mins)分",
+                tooltip: "立即开始 \(mins) 分钟休息倒计时",
+                style: .ghost,
+                height: 22,
+                horizontalPadding: 6
+            )
+            btn.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+            btn.tag = mins
+            btn.target = self
+            btn.action = #selector(restTimerQuickPresetAction(_:))
+            restTimerPresetBtns.append((mins, btn))
+            restTimerTopRow.addArrangedSubview(btn)
+        }
+
+        let restNumFormatter = NumberFormatter()
+        restNumFormatter.numberStyle = .none
+        restNumFormatter.allowsFloats = false
+        restNumFormatter.minimum = NSNumber(value: ClipperConfig.minPetRestReminderIntervalMinutes)
+        restNumFormatter.maximum = NSNumber(value: ClipperConfig.maxPetRestReminderIntervalMinutes)
+        restTimerField.formatter = restNumFormatter
+        restTimerField.placeholderString = "\(petPref.restReminderIntervalMinutes)"
+        restTimerField.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        restTimerField.alignment = .right
+        restTimerField.controlSize = .small
+        restTimerField.bezelStyle = .roundedBezel
+        restTimerField.delegate = self
+        restTimerField.toolTip = "输入 1–240 分钟自定义倒计时，按回车立即开始"
+        restTimerField.translatesAutoresizingMaskIntoConstraints = false
+        restTimerField.widthAnchor.constraint(equalToConstant: 42).isActive = true
+        restTimerTopRow.addArrangedSubview(restTimerField)
+
+        restTimerUnitLabel.font = NSFont.systemFont(ofSize: 11)
+        restTimerUnitLabel.textColor = .secondaryLabelColor
+        restTimerTopRow.addArrangedSubview(restTimerUnitLabel)
+
+        restTimerStartBtn.configure(
+            title: "开始",
+            tooltip: "按输入框分钟数启动或重置休息倒计时",
+            style: .softAccent(.silingRestTeal),
+            height: 22,
+            horizontalPadding: 7
+        )
+        restTimerStartBtn.target = self
+        restTimerStartBtn.action = #selector(applyRestTimerCustomInputAction)
+        restTimerTopRow.addArrangedSubview(restTimerStartBtn)
+
+        restTimerToggleBtn.configure(
+            title: "暂停",
+            tooltip: "开启 / 暂停定时休息提醒",
+            style: .ghost,
+            height: 22,
+            horizontalPadding: 6
+        )
+        restTimerToggleBtn.target = self
+        restTimerToggleBtn.action = #selector(togglePetRestReminderMenuAction)
+        restTimerTopRow.addArrangedSubview(restTimerToggleBtn)
+
+        restTimerCloseBtn.configure(
+            title: "",
+            symbol: "xmark",
+            symbolSize: 10,
+            tooltip: "收起倒计时设置面板（Esc）",
+            style: .ghost,
+            height: 22,
+            horizontalPadding: 5
+        )
+        restTimerCloseBtn.target = self
+        restTimerCloseBtn.action = #selector(closeRestTimerDrawerAction)
+        restTimerTopRow.addArrangedSubview(restTimerCloseBtn)
+
+        restTimerStyleRow.orientation = .horizontal
+        restTimerStyleRow.alignment = .centerY
+        restTimerStyleRow.spacing = 5
+        restTimerStyleRow.translatesAutoresizingMaskIntoConstraints = false
+
+        restTimerStyleLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        restTimerStyleLabel.textColor = .secondaryLabelColor
+        restTimerStyleRow.addArrangedSubview(restTimerStyleLabel)
+
+        restTimerStyleBtns.removeAll()
+        for style in [PetRestReminderStyle.tsundere, .gentle, .random] {
+            let btn = DockPillButton()
+            let tip: String
+            switch style {
+            case .tsundere: tip = "傲娇督促：乐正绫鼓着脸指着你提醒休息"
+            case .gentle: tip = "温柔端茶：乐正绫端着热茶温柔提醒休息"
+            case .random: tip = "随机轮换：傲娇与温柔两种风格交替登场"
+            }
+            btn.configure(
+                title: style.label,
+                tooltip: tip,
+                style: .ghost,
+                height: 21,
+                horizontalPadding: 7
+            )
+            btn.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+            btn.target = self
+            btn.action = #selector(selectRestStyleFromDrawerAction(_:))
+            restTimerStyleBtns.append((style, btn))
+            restTimerStyleRow.addArrangedSubview(btn)
+        }
+
+        restTimerPreviewBtn.configure(
+            title: "试看",
+            symbol: "play.fill",
+            symbolSize: 9.5,
+            tooltip: "立即播放当前风格的提醒休息动画",
+            style: .ghost,
+            height: 21,
+            horizontalPadding: 7
+        )
+        restTimerPreviewBtn.target = self
+        restTimerPreviewBtn.action = #selector(previewPetRestReminderMenuAction)
+        restTimerStyleRow.addArrangedSubview(restTimerPreviewBtn)
+
+        restTimerSnoozeBtn.configure(
+            title: "+5分",
+            tooltip: "临时延后 5 分钟后再提醒",
+            style: .ghost,
+            height: 21,
+            horizontalPadding: 6
+        )
+        restTimerSnoozeBtn.target = self
+        restTimerSnoozeBtn.action = #selector(snoozePetRestReminderMenuAction)
+        restTimerStyleRow.addArrangedSubview(restTimerSnoozeBtn)
+
+        restTimerModeRow.orientation = .horizontal
+        restTimerModeRow.alignment = .centerY
+        restTimerModeRow.spacing = 5
+        restTimerModeRow.translatesAutoresizingMaskIntoConstraints = false
+
+        restTimerModeLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        restTimerModeLabel.textColor = .secondaryLabelColor
+        restTimerModeRow.addArrangedSubview(restTimerModeLabel)
+
+        restTimerModeBtns.removeAll()
+        for mode in [PetRestReminderMode.bubble, .aggressive] {
+            let btn = DockPillButton()
+            let tip = (mode == .aggressive)
+                ? "居中督促：桌宠经动画过渡来到桌面中央执行提醒动作，并展开休息倒计时弹窗"
+                : "轻量气泡：桌宠在原位播放动画并弹出提示气泡"
+            btn.configure(
+                title: mode.label,
+                tooltip: tip,
+                style: .ghost,
+                height: 21,
+                horizontalPadding: 7
+            )
+            btn.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+            btn.target = self
+            btn.action = #selector(selectRestModeFromDrawerAction(_:))
+            restTimerModeBtns.append((mode, btn))
+            restTimerModeRow.addArrangedSubview(btn)
+        }
+
+        restTimerBreakLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        restTimerBreakLabel.textColor = .secondaryLabelColor
+        restTimerModeRow.addArrangedSubview(restTimerBreakLabel)
+
+        restTimerBreakBtns.removeAll()
+        for mins in [3, 5, 10] {
+            let btn = DockPillButton()
+            btn.configure(
+                title: "\(mins)分",
+                tooltip: "设置居中休息弹窗的默认倒计时为 \(mins) 分钟",
+                style: .ghost,
+                height: 21,
+                horizontalPadding: 6
+            )
+            btn.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+            btn.tag = mins
+            btn.target = self
+            btn.action = #selector(selectRestBreakDurationFromDrawerAction(_:))
+            restTimerBreakBtns.append((mins, btn))
+            restTimerModeRow.addArrangedSubview(btn)
+        }
+
+        restTimerRow.addArrangedSubview(restTimerDivider)
+        restTimerRow.addArrangedSubview(restTimerTopRow)
+        restTimerRow.addArrangedSubview(restTimerStyleRow)
+        restTimerRow.addArrangedSubview(restTimerModeRow)
+        restTimerDivider.widthAnchor.constraint(equalTo: restTimerRow.widthAnchor).isActive = true
+        restTimerRow.isHidden = true
+
         // Inline drop hover hint strip
         dropHintRow.orientation = .horizontal
         dropHintRow.alignment = .centerY
@@ -1554,6 +1864,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         dockRootStack.addArrangedSubview(dropHintRow)
         dockRootStack.addArrangedSubview(mailAlertRow)
         dockRootStack.addArrangedSubview(markerRow)
+        dockRootStack.addArrangedSubview(restTimerRow)
         statusBubbleDivider.widthAnchor.constraint(equalTo: dockRootStack.widthAnchor, constant: -16).isActive = true
 
         outerStack.addArrangedSubview(petStageContainer)
@@ -1608,8 +1919,17 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             petStateController.dockedEdge = .none
         }
         let ptSize = petPref.size.pointSize
-        petWidthConstraint?.constant = ptSize.width
-        petHeightConstraint?.constant = ptSize.height
+        if centerStageCanvasExpanded {
+            let stageMult: CGFloat = 1.44
+            petSpriteView.spriteBaseSize = ptSize
+            petWidthConstraint?.constant = ceil(ptSize.width * stageMult)
+            petHeightConstraint?.constant = ceil(ptSize.height * stageMult)
+        } else {
+            petSpriteView.spriteBaseSize = nil
+            petSpriteView.spriteRenderScale = 1.0
+            petWidthConstraint?.constant = ptSize.width
+            petHeightConstraint?.constant = ptSize.height
+        }
     }
 
     func updatePetPreference(_ next: PetPreference, catalog nextCatalog: [PetPackage]? = nil) {
@@ -1618,6 +1938,9 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         }
         let wasEnabled = petPref.enabled
         petPref = next
+        if !petPref.enabled && centerStageChoreographer.isActive {
+            cancelCenterStageImmediately(restoreHomePosition: true)
+        }
         if !petPref.roamEnabled {
             petStateController.roamDirection = 0
             roamTargetCenterX = nil
@@ -1628,8 +1951,13 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         if !petPref.idleActionsEnabled {
             nextIdleActionUptime = 0
         }
+        restReminderScheduler.configure(
+            enabled: petPref.restReminderEnabled,
+            intervalMinutes: petPref.restReminderIntervalMinutes,
+            now: ProcessInfo.processInfo.systemUptime
+        )
         loadSelectedPet()
-        if !wasEnabled && petPref.enabled && dockedEdge == .none {
+        if !wasEnabled && petPref.enabled && dockedEdge == .none && !centerStageChoreographer.isActive {
             triggerPetReaction(.waving)
         }
         refreshLayout()
@@ -1678,12 +2006,21 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             setDockedEdge(action.dockEdge)
             return true
         }
+        let restStyle = PetRestReminderScheduler.style(forActionId: action.id)
+        let resolvedTone: PetStatusTone = (restStyle != nil && statusTone == .neutral) ? (restStyle!.statusTone) : statusTone
+        let resolvedText: String? = (restStyle != nil && statusText == nil)
+            ? PetRestReminderScheduler.reminderMessage(
+                intervalMinutes: petPref.restReminderIntervalMinutes,
+                style: restStyle!,
+                sequence: restReminderScheduler.reminderCount
+            )
+            : statusText
         let now = ProcessInfo.processInfo.systemUptime
         petStateController.triggerExtraAction(
             action,
             cycles: cycles,
-            statusText: statusText,
-            statusTone: statusTone,
+            statusText: resolvedText,
+            statusTone: resolvedTone,
             now: now
         )
         let frame = petStateController.renderFrame(now: now, supportsLookDirections: petSpriteView.supportsLookDirections)
@@ -1692,7 +2029,478 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         return true
     }
 
+    func triggerRestReminder(
+        isScheduled: Bool = false,
+        styleOverride: PetRestReminderStyle? = nil,
+        modeOverride: PetRestReminderMode? = nil
+    ) {
+        guard petPref.enabled else { return }
+        let seq: Int
+        if isScheduled {
+            seq = max(0, restReminderScheduler.reminderCount - 1)
+        } else {
+            seq = restPreviewCycleCounter
+            restPreviewCycleCounter += 1
+        }
+        let requestedStyle = styleOverride ?? petPref.restReminderStyle
+        let effectiveMode = modeOverride ?? petPref.restReminderMode
+
+        if effectiveMode == .aggressive {
+            startAggressiveRestBreak(
+                isScheduled: isScheduled,
+                requestedStyle: requestedStyle,
+                sequence: seq
+            )
+            return
+        }
+
+        let concreteStyle = requestedStyle.resolvedConcrete(sequence: seq)
+        let message = PetRestReminderScheduler.reminderMessage(
+            intervalMinutes: petPref.restReminderIntervalMinutes,
+            style: concreteStyle,
+            sequence: seq
+        )
+        let tone = concreteStyle.statusTone
+        if isScheduled {
+            NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+        }
+        // Prefer the matching style action; fall back to default rest-reminder, then waving.
+        let primaryActionId = concreteStyle.extraActionId
+        if triggerExtraAction(
+            id: primaryActionId,
+            cycles: isScheduled ? 8 : nil,
+            statusText: message,
+            statusTone: tone
+        ) {
+            return
+        }
+        if primaryActionId != PetRestReminderScheduler.defaultActionId,
+           triggerExtraAction(
+            id: PetRestReminderScheduler.defaultActionId,
+            cycles: isScheduled ? 8 : nil,
+            statusText: message,
+            statusTone: tone
+           ) {
+            return
+        }
+        triggerPetReaction(
+            .waving,
+            cycles: 4,
+            holdSeconds: 2.0,
+            statusText: message,
+            statusTone: tone,
+            allowWhileDocked: true
+        )
+    }
+
+    // MARK: - Aggressive Center-Stage Rest Choreography & Popup
+
+    private func centerStageTargetScreen() -> NSScreen? {
+        let mouse = NSEvent.mouseLocation
+        if let underMouse = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) {
+            return underMouse
+        }
+        return bestScreen(for: panel.frame) ?? NSScreen.main ?? NSScreen.screens.first
+    }
+
+    private func centerStageAccentColor(for tone: PetStatusTone) -> NSColor {
+        switch tone {
+        case .restTsundere: return .silingTsundereRose
+        case .rest: return .silingRestTeal
+        default: return .silingTsundereRose
+        }
+    }
+
+    private func setPanelOrigin(forPetAnchor anchor: CGPoint) {
+        containerView.layoutSubtreeIfNeeded()
+        let feetInWin = petStageContainer.convert(
+            NSPoint(x: petStageContainer.bounds.midX, y: petStageContainer.bounds.minY),
+            to: nil
+        )
+        let nextOrigin = NSPoint(
+            x: (anchor.x - feetInWin.x).rounded(),
+            y: (anchor.y - feetInWin.y).rounded()
+        )
+        if panel.frame.origin != nextOrigin {
+            panel.setFrameOrigin(nextOrigin)
+        }
+    }
+
+    private func setCenterStageCanvasExpanded(_ expanded: Bool, keepAnchor anchor: CGPoint) {
+        let base = petPref.size.pointSize
+        if expanded {
+            if !centerStageCanvasExpanded {
+                let stageMult: CGFloat = 1.44
+                petSpriteView.spriteBaseSize = base
+                petSpriteView.spriteRenderScale = centerStageChoreographer.currentScale
+                petWidthConstraint?.constant = ceil(base.width * stageMult)
+                petHeightConstraint?.constant = ceil(base.height * stageMult)
+                centerStageCanvasExpanded = true
+                panel.level = .statusBar
+
+                containerView.layoutSubtreeIfNeeded()
+                let fitting = containerView.fittingSize
+                let newSize = NSSize(width: max(96, ceil(fitting.width)), height: max(46, ceil(fitting.height)))
+                panel.setFrame(NSRect(origin: panel.frame.origin, size: newSize), display: false, animate: false)
+                containerView.layoutSubtreeIfNeeded()
+                setPanelOrigin(forPetAnchor: anchor)
+            }
+        } else if centerStageCanvasExpanded {
+            petSpriteView.spriteBaseSize = nil
+            petSpriteView.spriteRenderScale = 1.0
+            petSpriteView.centerStageSpotlightAlpha = 0.0
+            petWidthConstraint?.constant = base.width
+            petHeightConstraint?.constant = base.height
+            centerStageCanvasExpanded = false
+            panel.level = .floating
+            savedAnchorPoint = anchor
+            resizeToFit(force: true)
+        }
+    }
+
+    private func startAggressiveRestBreak(
+        isScheduled: Bool,
+        requestedStyle: PetRestReminderStyle,
+        sequence: Int
+    ) {
+        if !panel.isVisible {
+            show()
+        }
+        guard petPref.enabled, let screen = centerStageTargetScreen() else { return }
+
+        // Dismiss transient overlays/drawers cleanly so the center-stage scene is crisp & uncluttered
+        hoverExitWork?.cancel()
+        hoverExitWork = nil
+        isPointerHoveringCompanion = false
+        roamTargetCenterX = nil
+        petStateController.roamDirection = 0
+        if restTimerDrawerOpen {
+            closeRestTimerDrawer(restoreFocus: false)
+        }
+        if markerInputOpen {
+            closeMarkerInput(restoreFocus: false)
+        }
+        hideBubblePanel(animated: false)
+        petStateController.clearOneShot()
+
+        let resolved = PetRestReminderScheduler.resolveAggressiveAction(
+            configuredAction: petPref.restAggressiveAction,
+            style: requestedStyle,
+            sequence: sequence,
+            pet: activePet
+        )
+        let message = PetRestReminderScheduler.reminderMessage(
+            intervalMinutes: petPref.restReminderIntervalMinutes,
+            style: resolved.resolvedStyle,
+            sequence: sequence
+        )
+        let layout = PetCenterStageLayout.compute(
+            visibleFrame: screen.visibleFrame,
+            petBaseSize: petPref.size.pointSize,
+            cardSize: RestBreakPopupController.cardSize
+        )
+
+        centerStageActiveChoice = resolved.choice
+        centerStageResolvedStyle = resolved.resolvedStyle
+        centerStageTone = resolved.tone
+        centerStageMessage = message
+        centerStageLayout = layout
+
+        let currentAnchor = currentPetAnchorOnScreen()
+        let currentEdge = dockedEdge
+        if currentEdge != .none && !centerStageChoreographer.isActive {
+            // Visually release from edge while choreographer remembers `originDockedEdge` for the return trip.
+            dockedEdge = .none
+            petStateController.dockedEdge = .none
+        }
+
+        let wasAlreadyShowingPopup = centerStageChoreographer.isShowingPopup
+        let breakSecs = TimeInterval(ClipperConfig.clampRestBreakDurationMinutes(petPref.restBreakDurationMinutes) * 60)
+
+        setCenterStageCanvasExpanded(true, keepAnchor: currentAnchor)
+        petSpriteView.centerStageSpotlightColor = centerStageAccentColor(for: resolved.tone)
+
+        centerStageChoreographer.begin(
+            originAnchor: currentAnchor,
+            originDockedEdge: currentEdge,
+            targetAnchor: layout.petTargetAnchor,
+            heroScale: layout.heroScale,
+            breakDurationSeconds: breakSecs,
+            isPreview: !isScheduled
+        )
+
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        panel.orderFrontRegardless()
+
+        if wasAlreadyShowingPopup {
+            // Re-triggered while already perched at center stage: immediately refresh action & popup!
+            applyCenterStagePresentingClip()
+            setPanelOrigin(forPetAnchor: layout.petTargetAnchor)
+            petSpriteView.spriteRenderScale = layout.heroScale
+            petSpriteView.centerStageSpotlightAlpha = 1.0
+            presentRestBreakPopup(animated: false)
+        } else {
+            // Apply initial launch pose right away and switch to silky 60fps loop.
+            let initialOut = centerStageChoreographer.step(dt: 0)
+            applyCenterStageOutput(initialOut, now: ProcessInfo.processInfo.systemUptime)
+        }
+
+        syncAnimationLoopRate()
+    }
+
+    private func applyCenterStagePresentingClip() {
+        switch centerStageActiveChoice {
+        case .extra(let action):
+            petStateController.setCenterStageExtra(
+                action,
+                statusText: "",
+                statusTone: centerStageTone,
+                liftProgress: 0
+            )
+        case .standard(let state):
+            petStateController.setCenterStageStandard(
+                state,
+                statusText: "",
+                statusTone: centerStageTone,
+                liftProgress: 0
+            )
+        }
+    }
+
+    private func presentRestBreakPopup(animated: Bool) {
+        guard let layout = centerStageLayout else { return }
+        let presentation = RestBreakPopupController.Presentation(
+            actionLabel: centerStageActiveChoice.displayLabel,
+            workIntervalMinutes: petPref.restReminderIntervalMinutes,
+            message: centerStageMessage,
+            style: centerStageResolvedStyle,
+            actionChoice: centerStageActiveChoice,
+            tone: centerStageTone,
+            totalSeconds: centerStageChoreographer.breakTotalSeconds,
+            remainingSeconds: centerStageChoreographer.breakRemainingSeconds,
+            isPreview: centerStageChoreographer.isPreview
+        )
+        restBreakPopup.show(presentation: presentation, atCardFrame: layout.cardFrame, animated: animated)
+        panel.order(.above, relativeTo: restBreakPopup.windowNumber)
+    }
+
+    private func stepCenterStage(dt: TimeInterval, now: TimeInterval) {
+        guard centerStageChoreographer.isActive else { return }
+        let out = centerStageChoreographer.step(dt: dt)
+        applyCenterStageOutput(out, now: now)
+    }
+
+    private func applyCenterStageOutput(_ out: PetCenterStageStepOutput, now: TimeInterval) {
+        if out.didJustFinishReturn {
+            let returnAnchor = centerStageChoreographer.originAnchor
+            let returnEdge = centerStageChoreographer.originDockedEdge
+            let snoozeMins = centerStageChoreographer.snoozeMinutesOnReturn
+            let wasPreview = centerStageChoreographer.isPreview
+
+            petStateController.clearCenterStage()
+            restBreakPopup.dismiss(animated: false)
+            setCenterStageCanvasExpanded(false, keepAnchor: returnAnchor)
+
+            if returnEdge != .none && petPref.edgeSnapEnabled && activePet?.dockAction(for: returnEdge) != nil {
+                setDockedEdge(returnEdge, nudgeInwardOnUndock: false)
+            } else {
+                ensureOnScreen()
+                saveAnchorAndOrigin()
+                refreshLayout()
+            }
+
+            if let snoozeMins {
+                restReminderScheduler.snooze(minutes: snoozeMins, now: now)
+            } else if !wasPreview {
+                restReminderScheduler.reset(now: now)
+            }
+            updateRestTimerControlsAppearance(force: true)
+            syncAnimationLoopRate()
+            return
+        }
+
+        setPanelOrigin(forPetAnchor: out.anchor)
+        petSpriteView.spriteRenderScale = out.scale
+        petSpriteView.centerStageSpotlightAlpha = out.spotlightAlpha
+
+        if let motion = out.motionSprite {
+            petStateController.setCenterStageStandard(
+                motion,
+                statusText: "",
+                statusTone: .neutral,
+                liftProgress: out.liftProgress
+            )
+        } else {
+            applyCenterStagePresentingClip()
+        }
+
+        if out.didJustArriveAtCenter {
+            NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+            presentRestBreakPopup(animated: true)
+            syncAnimationLoopRate()
+        }
+
+        if out.didJustCompleteBreak {
+            NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+            petSpriteView.centerStageSpotlightColor = NSColor(srgbRed: 0.14, green: 0.72, blue: 0.42, alpha: 1.0)
+        }
+
+        if out.didJustBeginReturn {
+            restBreakPopup.dismiss(animated: true)
+            syncAnimationLoopRate()
+        }
+
+        if centerStageChoreographer.isShowingPopup && restBreakPopup.isVisible {
+            restBreakPopup.updateCountdown(
+                remainingSeconds: out.breakRemainingSeconds,
+                totalSeconds: out.breakTotalSeconds,
+                progress: out.breakProgress,
+                isPaused: out.isPaused,
+                isCompleted: out.isCompleted,
+                autoReturnRemainingSeconds: out.autoReturnRemainingSeconds
+            )
+            panel.order(.above, relativeTo: restBreakPopup.windowNumber)
+        }
+    }
+
+    func dismissCenterStageBreak(snoozeMinutes: Int? = nil) {
+        guard centerStageChoreographer.isActive else { return }
+        restBreakPopup.dismiss(animated: true)
+        centerStageChoreographer.beginReturn(snoozeMinutes: snoozeMinutes)
+        syncAnimationLoopRate()
+    }
+
+    private func selectLiveBreakDuration(minutes: Int) {
+        guard centerStageChoreographer.isActive else { return }
+        let clamped = ClipperConfig.clampRestBreakDurationMinutes(minutes)
+        centerStageChoreographer.setBreakDuration(seconds: TimeInterval(clamped * 60))
+        petSpriteView.centerStageSpotlightColor = centerStageAccentColor(for: centerStageTone)
+        applyCenterStagePresentingClip()
+        restBreakPopup.updateCountdown(
+            remainingSeconds: centerStageChoreographer.breakRemainingSeconds,
+            totalSeconds: centerStageChoreographer.breakTotalSeconds,
+            progress: centerStageChoreographer.breakProgress,
+            isPaused: centerStageChoreographer.isPaused,
+            isCompleted: false,
+            autoReturnRemainingSeconds: 0,
+            force: true
+        )
+    }
+
+    private func extendLiveBreak(bySeconds delta: TimeInterval) {
+        guard centerStageChoreographer.isActive else { return }
+        centerStageChoreographer.extendBreak(bySeconds: delta)
+        petSpriteView.centerStageSpotlightColor = centerStageAccentColor(for: centerStageTone)
+        applyCenterStagePresentingClip()
+        restBreakPopup.updateCountdown(
+            remainingSeconds: centerStageChoreographer.breakRemainingSeconds,
+            totalSeconds: centerStageChoreographer.breakTotalSeconds,
+            progress: centerStageChoreographer.breakProgress,
+            isPaused: centerStageChoreographer.isPaused,
+            isCompleted: false,
+            autoReturnRemainingSeconds: 0,
+            force: true
+        )
+    }
+
+    private func toggleLiveBreakPause() {
+        guard centerStageChoreographer.isActive else { return }
+        centerStageChoreographer.togglePause()
+        restBreakPopup.updateCountdown(
+            remainingSeconds: centerStageChoreographer.breakRemainingSeconds,
+            totalSeconds: centerStageChoreographer.breakTotalSeconds,
+            progress: centerStageChoreographer.breakProgress,
+            isPaused: centerStageChoreographer.isPaused,
+            isCompleted: centerStageChoreographer.phase == .completed,
+            autoReturnRemainingSeconds: 0,
+            force: true
+        )
+    }
+
+    private func cancelCenterStageImmediately(restoreHomePosition: Bool) {
+        guard centerStageChoreographer.isActive || centerStageCanvasExpanded else { return }
+        let homeAnchor = centerStageChoreographer.originAnchor
+        let homeEdge = centerStageChoreographer.originDockedEdge
+        let wasPreview = centerStageChoreographer.isPreview
+        let currentAnchor = currentPetAnchorOnScreen()
+
+        centerStageChoreographer.cancelImmediately()
+        petStateController.clearCenterStage()
+        restBreakPopup.dismiss(animated: false)
+        setCenterStageCanvasExpanded(false, keepAnchor: restoreHomePosition ? homeAnchor : currentAnchor)
+
+        if restoreHomePosition && homeEdge != .none && petPref.enabled && petPref.edgeSnapEnabled && activePet?.dockAction(for: homeEdge) != nil {
+            setDockedEdge(homeEdge, nudgeInwardOnUndock: false)
+        } else if !restoreHomePosition && !wasPreview {
+            restReminderScheduler.reset(now: ProcessInfo.processInfo.systemUptime)
+        }
+        syncAnimationLoopRate()
+    }
+
+    func resetRestReminderTimer() {
+        restReminderScheduler.reset(now: ProcessInfo.processInfo.systemUptime)
+        updateRestTimerControlsAppearance(force: true)
+    }
+
+    func snoozeRestReminder(minutes: Int = 5) {
+        if centerStageChoreographer.isActive {
+            dismissCenterStageBreak(snoozeMinutes: minutes)
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        restReminderScheduler.snooze(minutes: minutes, now: now)
+        if activeStatusBubbleTone.isRestReminder {
+            stopActivePetAction()
+        }
+        updateRestTimerControlsAppearance(force: true)
+    }
+
+    func openRestTimerDrawer() {
+        if !panel.isVisible {
+            show()
+        }
+        if centerStageChoreographer.isActive {
+            cancelCenterStageImmediately(restoreHomePosition: true)
+        }
+        if dockedEdge != .none {
+            setDockedEdge(.none)
+        }
+        if markerInputOpen {
+            closeMarkerInput(restoreFocus: false)
+        }
+        let front = NSWorkspace.shared.frontmostApplication
+        if let front, front.bundleIdentifier != Bundle.main.bundleIdentifier {
+            previousApp = front
+        }
+        restTimerDrawerOpen = true
+        restTimerField.stringValue = "\(petPref.restReminderIntervalMinutes)"
+        updateRestTimerControlsAppearance(force: true)
+        refreshLayout()
+        let host = speechBubbleHostPanel
+        host.allowsKeyFocus = true
+        host.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        host.makeFirstResponder(restTimerField)
+    }
+
+    private func closeRestTimerDrawer(restoreFocus: Bool) {
+        guard restTimerDrawerOpen else { return }
+        restTimerDrawerOpen = false
+        if !markerInputOpen {
+            panel.allowsKeyFocus = false
+            bubblePanel.allowsKeyFocus = false
+        }
+        refreshLayout()
+        if restoreFocus, let prev = previousApp, !prev.isTerminated {
+            prev.activate(options: [])
+        }
+    }
+
     func stopActivePetAction() {
+        if centerStageChoreographer.isActive {
+            dismissCenterStageBreak(snoozeMinutes: nil)
+            return
+        }
         petStateController.clearOneShot()
         let now = ProcessInfo.processInfo.systemUptime
         let frame = petStateController.renderFrame(now: now, supportsLookDirections: petSpriteView.supportsLookDirections)
@@ -1701,6 +2509,9 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     }
 
     func setDockedEdge(_ edge: PetDockedEdge, nudgeInwardOnUndock: Bool = true) {
+        if centerStageChoreographer.isActive {
+            cancelCenterStageImmediately(restoreHomePosition: false)
+        }
         let target: PetDockedEdge
         if edge != .none && petPref.enabled && activePet?.dockAction(for: edge) != nil {
             target = edge
@@ -1724,6 +2535,9 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             UserDefaults.standard.set(true, forKey: Self.collapsedDefaultsKey)
             if markerInputOpen {
                 closeMarkerInput(restoreFocus: false)
+            }
+            if restTimerDrawerOpen {
+                closeRestTimerDrawer(restoreFocus: false)
             }
             if previous != target {
                 NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
@@ -1762,25 +2576,39 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     }
 
     private func startAnimationLoop() {
-        guard animationTimer == nil else { return }
+        let wantHighFPS = centerStageChoreographer.needsHighFrameRate
+        if animationTimer != nil && isHighFrameRateLoop == wantHighFPS {
+            return
+        }
+        animationTimer?.invalidate()
+        animationTimer = nil
+        isHighFrameRateLoop = wantHighFPS
         lastTickUptime = ProcessInfo.processInfo.systemUptime
         lastMouseScreenPoint = NSEvent.mouseLocation
-        let timer = Timer(timeInterval: 1.0 / 20.0, repeats: true) { [weak self] _ in
+        let interval: TimeInterval = wantHighFPS ? (1.0 / 60.0) : (1.0 / 20.0)
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             self?.tickPetAnimation()
         }
         RunLoop.main.add(timer, forMode: .common)
         animationTimer = timer
     }
 
+    private func syncAnimationLoopRate() {
+        guard panel.isVisible && petPref.enabled else { return }
+        startAnimationLoop()
+    }
+
     private func stopAnimationLoop() {
         animationTimer?.invalidate()
         animationTimer = nil
+        isHighFrameRateLoop = false
     }
 
     private func tickPetAnimation() {
         guard panel.isVisible, petPref.enabled else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        let dt = min(0.2, max(0, now - lastTickUptime))
+        let rawDt = max(0, now - lastTickUptime)
+        let dt = min(0.2, rawDt)
         lastTickUptime = now
 
         let mouse = NSEvent.mouseLocation
@@ -1789,11 +2617,14 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             lastMouseMoveUptime = now
         }
 
+        // 0. Advance aggressive center-stage rest choreography & break countdown if active
+        stepCenterStage(dt: rawDt, now: now)
+
         // 1. Track hover state cleanly for collapsed pet hover micro-bar (never gets stuck)
         updateHoverState(mouseLocation: mouse)
 
-        // 2. Update Codex V2 16-direction cursor gaze when idle & pointer active (paused when edge-docked)
-        if petPref.followCursor && dockedEdge == .none && petSpriteView.supportsLookDirections && !isTrackingInteraction && (now - lastMouseMoveUptime) < 3.6 {
+        // 2. Update Codex V2 16-direction cursor gaze when idle & pointer active (paused when edge-docked or center-stage)
+        if petPref.followCursor && dockedEdge == .none && !centerStageChoreographer.isActive && petSpriteView.supportsLookDirections && !isTrackingInteraction && (now - lastMouseMoveUptime) < 3.6 {
             let headInWindow = petSpriteView.convert(petSpriteView.headCenterInView, to: nil)
             let headOnScreen = panel.convertPoint(toScreen: headInWindow)
             petStateController.lookDirectionIndex = PetLookCalculator.directionIndex(
@@ -1812,6 +2643,9 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         // 3.5. Optional spontaneous idle performances (唱跳 / 弹吉他 / 写歌 / 给粉丝写信)
         stepIdlePerformances(now: now)
 
+        // 3.6. Periodic rest reminder timer (reminds user to hydrate & stretch at configured interval)
+        stepRestReminder(now: now)
+
         // 4. Advance sprite frame state machine
         petStateController.recordingState = snapshot.state
         petStateController.hasActiveMailAlert = (activeMailAlert != nil)
@@ -1827,6 +2661,16 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
 
     private func updateHoverState(mouseLocation: NSPoint) {
         guard !isTrackingInteraction else { return }
+        if centerStageChoreographer.isActive {
+            hoverExitWork?.cancel()
+            hoverExitWork = nil
+            petSpriteView.isHoveredVisual = false
+            if isPointerHoveringCompanion {
+                isPointerHoveringCompanion = false
+                refreshLayout()
+            }
+            return
+        }
 
         let overPet: Bool
         if !petStageContainer.isHidden {
@@ -1846,11 +2690,11 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             overBubble = false
         }
 
-        let bubbleHasKeyboardFocus = markerInputOpen && speechBubbleHostPanel.isKeyWindow
+        let bubbleHasKeyboardFocus = (markerInputOpen || restTimerDrawerOpen) && speechBubbleHostPanel.isKeyWindow
 
         petSpriteView.isHoveredVisual = overPet
 
-        let shouldHover = overPet || (isPointerHoveringCompanion && overBubble) || bubbleHasKeyboardFocus
+        let shouldHover = overPet || (isPointerHoveringCompanion && overBubble) || bubbleHasKeyboardFocus || restTimerDrawerOpen
         if shouldHover {
             hoverExitWork?.cancel()
             hoverExitWork = nil
@@ -1878,11 +2722,13 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     private func stepAutonomousRoam(dt: TimeInterval, now: TimeInterval) {
         let canRoam = petPref.roamEnabled
             && dockedEdge == .none
+            && !centerStageChoreographer.isActive
             && collapsed
             && !isTrackingInteraction
             && !isPointerHoveringCompanion
             && activeMailAlert == nil
             && activeDropHint == nil
+            && !restTimerDrawerOpen
             && snapshot.state == .idle
             && !petStateController.agentActivity.isActive
             && !petStateController.hasActiveOneShot
@@ -1944,11 +2790,13 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             && petPref.idleActionsEnabled
             && !eligible.isEmpty
             && dockedEdge == .none
+            && !centerStageChoreographer.isActive
             && collapsed
             && !isTrackingInteraction
             && !isPointerHoveringCompanion
             && activeMailAlert == nil
             && activeDropHint == nil
+            && !restTimerDrawerOpen
             && snapshot.state == .idle
             && !petStateController.agentActivity.isActive
             && petStateController.roamDirection == 0
@@ -1973,6 +2821,188 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         nextIdleActionUptime = now + Double.random(in: 55.0...95.0)
     }
 
+    private func stepRestReminder(now: TimeInterval) {
+        guard petPref.enabled, petPref.restReminderEnabled else { return }
+        if centerStageChoreographer.isActive {
+            return
+        }
+        if now - lastRestIdleProbeUptime >= 1.0 {
+            lastRestIdleProbeUptime = now
+            if let anyInput = CGEventType(rawValue: ~0) {
+                let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput)
+                if idle.isFinite && idle >= 0 {
+                    cachedUserIdleSeconds = idle
+                }
+            }
+        }
+        let canTriggerNow = !isTrackingInteraction
+            && activeDropHint == nil
+            && snapshot.state != .recording
+        if restReminderScheduler.evaluate(
+            now: now,
+            userIdleSeconds: cachedUserIdleSeconds,
+            canTriggerNow: canTriggerNow
+        ) {
+            triggerRestReminder(isScheduled: true)
+        }
+        updateRestTimerControlsAppearance(force: false)
+    }
+
+    private func updateRestTimerControlsAppearance(force: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let enabled = petPref.restReminderEnabled
+        let remSec: Int
+        if enabled, let rem = restReminderScheduler.remainingSeconds(now: now) {
+            remSec = Int(ceil(rem))
+        } else {
+            remSec = -1
+        }
+        if !force && remSec == lastRenderedRestCountdownSecond {
+            return
+        }
+        lastRenderedRestCountdownSecond = remSec
+
+        let accent: NSColor = (petPref.restReminderStyle == .tsundere) ? .silingTsundereRose : .silingRestTeal
+        let countdownStr = (remSec >= 0) ? PetRestReminderScheduler.formatCountdown(seconds: TimeInterval(remSec)) : ""
+
+        let tipMode = petPref.restReminderMode == .aggressive
+            ? "居中督促（休息 \(petPref.restBreakDurationMinutes) 分钟）"
+            : "轻量气泡"
+        if enabled && !countdownStr.isEmpty {
+            let tip = "休息倒计时剩余 \(countdownStr)（每 \(petPref.restReminderIntervalMinutes) 分钟 · \(petPref.restReminderStyle.label) · \(tipMode)）· 点击打开倒计时设置"
+            petQuickRestBtn.configure(
+                title: countdownStr,
+                symbol: "timer",
+                symbolSize: 10.5,
+                tooltip: tip,
+                style: .softAccent(accent),
+                height: 24,
+                horizontalPadding: 6
+            )
+            restTimerBtn.configure(
+                title: countdownStr,
+                symbol: "timer",
+                symbolSize: 11,
+                tooltip: tip,
+                style: .softAccent(accent),
+                height: 26,
+                horizontalPadding: 7
+            )
+            restTimerStatusBadge.stringValue = " ⏱ \(countdownStr) "
+            restTimerStatusBadge.textColor = accent
+            restTimerStatusBadge.layer?.backgroundColor = accent.withAlphaComponent(0.14).cgColor
+            restTimerToggleBtn.title = "暂停"
+            restTimerSnoozeBtn.isHidden = false
+        } else {
+            let tip = "定时休息提醒已关闭 · 点击在悬浮窗设置倒计时"
+            petQuickRestBtn.configure(
+                title: "",
+                symbol: "timer",
+                symbolSize: 11,
+                tooltip: tip,
+                style: .ghost,
+                height: 24,
+                horizontalPadding: 5
+            )
+            restTimerBtn.configure(
+                title: "休息",
+                symbol: "timer",
+                symbolSize: 11,
+                tooltip: tip,
+                style: .ghost,
+                height: 26,
+                horizontalPadding: 7
+            )
+            restTimerStatusBadge.stringValue = " ⏱ 已暂停 "
+            restTimerStatusBadge.textColor = .secondaryLabelColor
+            restTimerStatusBadge.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+            restTimerToggleBtn.title = "开启"
+            restTimerSnoozeBtn.isHidden = true
+        }
+        petQuickRestBtn.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        restTimerBtn.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+
+        for (mins, btn) in restTimerPresetBtns {
+            let active = enabled && petPref.restReminderIntervalMinutes == mins
+            btn.configure(
+                title: "\(mins)分",
+                tooltip: "立即开始 \(mins) 分钟休息倒计时",
+                style: active ? .softAccent(accent) : .ghost,
+                height: 22,
+                horizontalPadding: 6
+            )
+            btn.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: active ? .semibold : .medium)
+        }
+
+        for (style, btn) in restTimerStyleBtns {
+            let active = (petPref.restReminderStyle == style)
+            let styleTint: NSColor
+            switch style {
+            case .tsundere: styleTint = .silingTsundereRose
+            case .gentle: styleTint = .silingRestTeal
+            case .random: styleTint = .systemPurple
+            }
+            let tip: String
+            switch style {
+            case .tsundere: tip = "傲娇督促：乐正绫鼓着脸指着你提醒休息"
+            case .gentle: tip = "温柔端茶：乐正绫端着热茶温柔提醒休息"
+            case .random: tip = "随机轮换：傲娇与温柔两种风格交替登场"
+            }
+            btn.configure(
+                title: style.label,
+                tooltip: tip,
+                style: active ? .softAccent(styleTint) : .ghost,
+                height: 21,
+                horizontalPadding: 7
+            )
+            btn.font = NSFont.systemFont(ofSize: 10.5, weight: active ? .semibold : .medium)
+        }
+
+        for (mode, btn) in restTimerModeBtns {
+            let active = (petPref.restReminderMode == mode)
+            let modeTint: NSColor = (mode == .aggressive) ? .silingCrimson : .silingRestTeal
+            let tip = (mode == .aggressive)
+                ? "居中督促：桌宠经动画过渡来到桌面中央执行提醒动作，并展开休息倒计时弹窗"
+                : "轻量气泡：桌宠在原位播放动画并弹出提示气泡"
+            btn.configure(
+                title: mode.label,
+                tooltip: tip,
+                style: active ? .softAccent(modeTint) : .ghost,
+                height: 21,
+                horizontalPadding: 7
+            )
+            btn.font = NSFont.systemFont(ofSize: 10.5, weight: active ? .semibold : .medium)
+        }
+
+        let isAggressive = (petPref.restReminderMode == .aggressive)
+        restTimerBreakLabel.isHidden = !isAggressive
+        for (mins, btn) in restTimerBreakBtns {
+            btn.isHidden = !isAggressive
+            let active = isAggressive && (petPref.restBreakDurationMinutes == mins)
+            btn.configure(
+                title: "\(mins)分",
+                tooltip: "设置居中休息弹窗默认倒计时为 \(mins) 分钟",
+                style: active ? .softAccent(.silingCrimson) : .ghost,
+                height: 21,
+                horizontalPadding: 6
+            )
+            btn.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: active ? .semibold : .medium)
+        }
+
+        restTimerPreviewBtn.toolTip = isAggressive
+            ? "立即试看居中督促过场动画与休息倒计时弹窗"
+            : "立即播放当前风格的提醒休息动画"
+
+        restTimerStartBtn.configure(
+            title: "开始",
+            tooltip: "按输入框分钟数启动或重置休息倒计时",
+            style: .softAccent(accent),
+            height: 22,
+            horizontalPadding: 7
+        )
+        restTimerToggleBtn.invalidateIntrinsicContentSize()
+    }
+
     private func syncStatusBubble(from frame: PetRenderFrame) {
         let shouldShow = petPref.enabled && !frame.statusText.isEmpty && activeDropHint == nil
         let nextText = shouldShow ? frame.statusText : ""
@@ -1991,10 +3021,20 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             case .review: dotColor = .systemGreen
             case .failed: dotColor = .systemRed
             case .recording: dotColor = .systemRed
+            case .rest: dotColor = .silingRestTeal
+            case .restTsundere: dotColor = .silingTsundereRose
             case .neutral: dotColor = .silingCrimson
             }
             statusBubbleDot.layer?.backgroundColor = dotColor.cgColor
             statusBubbleBtn.title = nextText
+            switch nextTone {
+            case .rest, .restTsundere:
+                statusBubbleBtn.toolTip = "点击确认已收到休息提醒并重新开始计时"
+            case .neutral:
+                statusBubbleBtn.toolTip = "点击关闭当前动作提示"
+            default:
+                statusBubbleBtn.toolTip = "点击在 Agent 工作台查看详情"
+            }
             statusBubbleBtn.invalidateIntrinsicContentSize()
             statusBubbleRow.isHidden = false
         } else {
@@ -2019,12 +3059,14 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     }
 
     func hide() {
+        cancelCenterStageImmediately(restoreHomePosition: true)
         stopAnimationLoop()
         hoverExitWork?.cancel()
         hoverExitWork = nil
         isPointerHoveringCompanion = false
         dismissMailAlert()
         closeMarkerInput(restoreFocus: false)
+        closeRestTimerDrawer(restoreFocus: false)
         saveAnchorAndOrigin()
         hideBubblePanel(animated: false)
         panel.orderOut(nil)
@@ -2046,12 +3088,9 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     func updateClipCount(_ count: Int) {
         let increased = count > clipCount
         clipCount = max(0, count)
-        openClipBtn.title = clipCount > 0 ? "剪藏(\(clipCount))" : "工作台"
-        openClipBtn.invalidateIntrinsicContentSize()
         if increased {
             triggerPetReaction(.jumping)
         }
-        refreshLayout()
     }
 
     private static func truncate(_ text: String, maxChars: Int) -> String {
@@ -2294,9 +3333,9 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         statusBubbleRow.isHidden = !showStatusRow
 
         // Determine what dialogue bubble / glass dock content should be shown
-        let showPetHoverMicroBar = petMode && collapsed && !isRecording && isPointerHoveringCompanion
+        let showPetHoverMicroBar = petMode && collapsed && !isRecording && (isPointerHoveringCompanion || restTimerDrawerOpen)
         let showPetCollapsedRecordingPill = petMode && collapsed && isRecording
-        let hasInlineDrawer = (activeDropHint != nil) || (activeMailAlert != nil) || (!collapsed && isRecording && markerInputOpen)
+        let hasInlineDrawer = (activeDropHint != nil) || (activeMailAlert != nil) || (!collapsed && isRecording && markerInputOpen) || restTimerDrawerOpen
         let showMainRow = !collapsed || !petMode || showPetHoverMicroBar || showPetCollapsedRecordingPill
         mainStack.isHidden = !showMainRow
 
@@ -2334,24 +3373,22 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         if showClassicCollapsed {
             classicBrandBadge.stringValue = isRecording ? formatTimer(snapshot.elapsedMs) : "Library"
         }
+        collapsedLauncherBtn.isHidden = !showClassicCollapsed
         collapsedQuickChatBtn.isHidden = !showClassicCollapsed
         collapsedMailBtn.isHidden = !(showClassicCollapsed && (mailUnreadCount > 0 || activeMailAlert != nil))
 
         // Pet hover dialogue quick-controls (auto-positioned around her without ever pushing her off edges)
+        petQuickLauncherBtn.isHidden = !showPetHoverMicroBar
         petQuickChatBtn.isHidden = !showPetHoverMicroBar
-        petQuickClipSelBtn.isHidden = !showPetHoverMicroBar
-        petQuickClipBoardBtn.isHidden = !showPetHoverMicroBar
         petQuickRecBtn.isHidden = !showPetHoverMicroBar
         petQuickMailBtn.isHidden = !showPetHoverMicroBar
+        petQuickRestBtn.isHidden = !showPetHoverMicroBar
         petQuickExpandBtn.isHidden = !showPetHoverMicroBar
 
         // Expanded primary controls
+        launcherBtn.isHidden = !showExpanded
         quickChatBtn.isHidden = !showExpanded
         dividerA.isHidden = !showExpanded
-        clipSelBtn.isHidden = !showExpanded
-        clipBoardBtn.isHidden = !showExpanded
-        openClipBtn.isHidden = !showExpanded
-        dividerB.isHidden = !showExpanded
 
         // Recording controls (idle vs active)
         startRecBtn.isHidden = !(showExpanded && !isRecording)
@@ -2383,10 +3420,12 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             )
         }
 
+        restTimerBtn.isHidden = !(showExpanded && petMode)
         mailBtn.isHidden = !showExpanded
         collapseBtn.isHidden = !(showExpanded || showClassicCollapsed)
 
         updateMailButtonsAppearance()
+        updateRestTimerControlsAppearance(force: true)
 
         dropHintWidthConstraint?.constant = collapsed ? 220 : 340
         mailAlertSnippetWidthConstraint?.constant = collapsed ? 370 : 475
@@ -2394,10 +3433,14 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         mailAlertRow.isHidden = (activeMailAlert == nil)
         mailAlertDivider.isHidden = !showMainRow
         markerRow.isHidden = !(showExpanded && isRecording && markerInputOpen)
+        restTimerRow.isHidden = !restTimerDrawerOpen
+        restTimerDivider.isHidden = !showMainRow
 
         dockGlassSurface.cornerRadius = (hasInlineDrawer || showStatusRow) ? 15 : 16
-        resizeToFit(force: forceResize)
-        syncDecoupledBubblePanel(shouldShow: petMode && showGlassDock)
+        if !centerStageChoreographer.isActive && !centerStageCanvasExpanded {
+            resizeToFit(force: forceResize)
+        }
+        syncDecoupledBubblePanel(shouldShow: petMode && showGlassDock && !centerStageChoreographer.isActive)
     }
 
     private func syncDecoupledBubblePanel(shouldShow: Bool) {
@@ -2405,8 +3448,8 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             hideBubblePanel(animated: false)
             return
         }
-        if !shouldShow || !panel.isVisible || isTrackingInteraction {
-            let allowFade = panel.isVisible && !isTrackingInteraction
+        if !shouldShow || !panel.isVisible || isTrackingInteraction || centerStageChoreographer.isActive {
+            let allowFade = panel.isVisible && !isTrackingInteraction && !centerStageChoreographer.isActive
             hideBubblePanel(animated: allowFade)
             return
         }
@@ -2635,6 +3678,26 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     }
 
     @objc private func statusBubbleClickedAction() {
+        if activeStatusBubbleTone.isRestReminder {
+            let ackStyle: PetRestReminderStyle = (activeStatusBubbleTone == .restTsundere) ? .tsundere : .gentle
+            let now = ProcessInfo.processInfo.systemUptime
+            restReminderScheduler.reset(now: now)
+            updateRestTimerControlsAppearance(force: true)
+            petStateController.clearOneShot()
+            triggerPetReaction(
+                .jumping,
+                cycles: 1,
+                holdSeconds: 1.2,
+                statusText: PetRestReminderScheduler.acknowledgeMessage(style: ackStyle),
+                statusTone: .neutral,
+                allowWhileDocked: true
+            )
+            return
+        }
+        if activeStatusBubbleTone == .neutral && petStateController.activeExtraActionId != nil {
+            stopActivePetAction()
+            return
+        }
         let sk = activeAgentSessionKey
         petStateController.clearTransientAgentStatus()
         let now = ProcessInfo.processInfo.systemUptime
@@ -2676,8 +3739,11 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     @objc private func clipSelectionAction() { callbacks.onClipSelection() }
     @objc private func clipClipboardAction() { callbacks.onClipClipboard() }
     @objc private func openMeetingTabAction() { callbacks.onOpenMeetingTab() }
-    @objc private func openClipTabAction() { callbacks.onOpenClipTab() }
     @objc private func openQuickChatAction() { callbacks.onOpenQuickChat() }
+    @objc private func openLauncherAction() { callbacks.onOpenLauncher() }
+    @objc private func openClipboardHistoryAction() { callbacks.onOpenClipboardHistory() }
+    @objc private func captureScreenshotAction() { callbacks.onCaptureScreenshot() }
+    @objc private func pinClipboardImageAction() { callbacks.onPinClipboardImage() }
 
     @objc private func mailBadgeButtonAction() {
         if mailUnreadCount > 0 && activeMailAlert == nil {
@@ -2768,6 +3834,164 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             nextIdleActionUptime = 0
         }
         callbacks.onPetPreferenceChanged(next)
+    }
+
+    @objc private func togglePetRestReminderMenuAction() {
+        var next = petPref
+        next.restReminderEnabled.toggle()
+        petPref = next
+        restReminderScheduler.configure(
+            enabled: next.restReminderEnabled,
+            intervalMinutes: next.restReminderIntervalMinutes,
+            now: ProcessInfo.processInfo.systemUptime
+        )
+        updateRestTimerControlsAppearance(force: true)
+        refreshLayout()
+        callbacks.onPetPreferenceChanged(next)
+    }
+
+    @objc private func selectPetRestIntervalMenuAction(_ sender: NSMenuItem) {
+        guard let mins = sender.representedObject as? Int else { return }
+        startRestCountdown(minutes: mins)
+    }
+
+    private func startRestCountdown(minutes: Int) {
+        let clamped = ClipperConfig.clampRestReminderIntervalMinutes(minutes)
+        var next = petPref
+        next.restReminderEnabled = true
+        next.restReminderIntervalMinutes = clamped
+        petPref = next
+        let now = ProcessInfo.processInfo.systemUptime
+        restReminderScheduler.configure(enabled: true, intervalMinutes: clamped, now: now)
+        restReminderScheduler.reset(now: now)
+        restTimerField.stringValue = "\(clamped)"
+        updateRestTimerControlsAppearance(force: true)
+        refreshLayout()
+        callbacks.onPetPreferenceChanged(next)
+    }
+
+    @objc private func selectPetRestStyleMenuAction(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String else { return }
+        applyRestReminderStyle(PetRestReminderStyle.parse(raw))
+    }
+
+    @objc private func selectRestStyleFromDrawerAction(_ sender: NSButton) {
+        guard let matched = restTimerStyleBtns.first(where: { $0.button === sender }) else { return }
+        applyRestReminderStyle(matched.style)
+    }
+
+    private func applyRestReminderStyle(_ style: PetRestReminderStyle) {
+        var next = petPref
+        next.restReminderStyle = style
+        petPref = next
+        updateRestTimerControlsAppearance(force: true)
+        refreshLayout()
+        callbacks.onPetPreferenceChanged(next)
+    }
+
+    @objc private func selectRestModeFromDrawerAction(_ sender: NSButton) {
+        guard let matched = restTimerModeBtns.first(where: { $0.button === sender }) else { return }
+        applyRestReminderMode(matched.mode)
+    }
+
+    @objc private func selectPetRestModeMenuAction(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String else { return }
+        applyRestReminderMode(PetRestReminderMode.parse(raw))
+    }
+
+    private func applyRestReminderMode(_ mode: PetRestReminderMode) {
+        var next = petPref
+        next.restReminderMode = mode
+        petPref = next
+        updateRestTimerControlsAppearance(force: true)
+        refreshLayout()
+        callbacks.onPetPreferenceChanged(next)
+    }
+
+    @objc private func selectRestBreakDurationFromDrawerAction(_ sender: NSButton) {
+        guard sender.tag > 0 else { return }
+        applyRestBreakDuration(minutes: sender.tag)
+    }
+
+    @objc private func selectPetRestBreakDurationMenuAction(_ sender: NSMenuItem) {
+        guard let mins = sender.representedObject as? Int else { return }
+        applyRestBreakDuration(minutes: mins)
+    }
+
+    private func applyRestBreakDuration(minutes: Int) {
+        let clamped = ClipperConfig.clampRestBreakDurationMinutes(minutes)
+        var next = petPref
+        next.restBreakDurationMinutes = clamped
+        petPref = next
+        updateRestTimerControlsAppearance(force: true)
+        refreshLayout()
+        callbacks.onPetPreferenceChanged(next)
+    }
+
+    @objc private func selectPetRestAggressiveActionMenuAction(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String else { return }
+        var next = petPref
+        next.restAggressiveAction = ClipperConfig.normalizeRestAggressiveAction(raw)
+        petPref = next
+        callbacks.onPetPreferenceChanged(next)
+    }
+
+    @objc private func previewPetRestAggressiveMenuAction() {
+        triggerRestReminder(isScheduled: false, modeOverride: .aggressive)
+    }
+
+    @objc private func dismissCenterStageBreakMenuAction() {
+        dismissCenterStageBreak(snoozeMinutes: nil)
+    }
+
+    @objc private func toggleRestTimerDrawerAction() {
+        if restTimerDrawerOpen {
+            closeRestTimerDrawer(restoreFocus: true)
+        } else {
+            openRestTimerDrawer()
+        }
+    }
+
+    @objc private func openRestTimerDrawerMenuAction() {
+        openRestTimerDrawer()
+    }
+
+    @objc private func closeRestTimerDrawerAction() {
+        closeRestTimerDrawer(restoreFocus: true)
+    }
+
+    @objc private func restTimerQuickPresetAction(_ sender: NSButton) {
+        let mins = sender.tag
+        guard mins > 0 else { return }
+        startRestCountdown(minutes: mins)
+        closeRestTimerDrawer(restoreFocus: true)
+    }
+
+    @objc private func applyRestTimerCustomInputAction() {
+        let raw = restTimerField.integerValue
+        let target = raw > 0 ? raw : petPref.restReminderIntervalMinutes
+        startRestCountdown(minutes: target)
+        closeRestTimerDrawer(restoreFocus: true)
+    }
+
+    @objc private func previewPetRestReminderMenuAction() {
+        triggerRestReminder(isScheduled: false)
+    }
+
+    @objc private func previewPetRestGentleMenuAction() {
+        triggerRestReminder(isScheduled: false, styleOverride: .gentle)
+    }
+
+    @objc private func previewPetRestTsundereMenuAction() {
+        triggerRestReminder(isScheduled: false, styleOverride: .tsundere)
+    }
+
+    @objc private func snoozePetRestReminderMenuAction() {
+        snoozeRestReminder(minutes: 5)
+    }
+
+    @objc private func resetPetRestReminderMenuAction() {
+        resetRestReminderTimer()
     }
 
     @objc private func selectPetMenuAction(_ sender: NSMenuItem) {
@@ -2889,9 +4113,25 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         toggleBar.target = self
         menu.addItem(toggleBar)
 
+        let launcherItem = NSMenuItem(title: "打开快捷启动器：应用 / 文件 / 剪贴板（⌥Space）", action: #selector(openLauncherAction), keyEquivalent: "")
+        launcherItem.target = self
+        menu.addItem(launcherItem)
+
+        let clipHistItem = NSMenuItem(title: "打开剪贴板历史（⌥A）", action: #selector(openClipboardHistoryAction), keyEquivalent: "")
+        clipHistItem.target = self
+        menu.addItem(clipHistItem)
+
         let chatItem = NSMenuItem(title: "打开随心聊浮窗（⌥S）", action: #selector(openQuickChatAction), keyEquivalent: "")
         chatItem.target = self
         menu.addItem(chatItem)
+
+        let screenshotItem = NSMenuItem(title: "截屏直问 / 贴图置顶（F1）", action: #selector(captureScreenshotAction), keyEquivalent: "")
+        screenshotItem.target = self
+        menu.addItem(screenshotItem)
+
+        let pinItem = NSMenuItem(title: "贴图置顶剪贴板最新内容（F3）", action: #selector(pinClipboardImageAction), keyEquivalent: "")
+        pinItem.target = self
+        menu.addItem(pinItem)
 
         let recTitle = snapshot.state == .idle ? "开始会议双轨录音" : "停止当前会议录音"
         let recItem = NSMenuItem(
@@ -3014,6 +4254,159 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         idleActionsItem.state = petPref.idleActionsEnabled ? .on : .off
         menu.addItem(idleActionsItem)
 
+        // Rest reminder submenu
+        let restMenu = NSMenu(title: "定时休息提醒")
+        if centerStageChoreographer.isActive {
+            let dismissNowItem = NSMenuItem(title: "结束当前居中休息并返回原位", action: #selector(dismissCenterStageBreakMenuAction), keyEquivalent: "")
+            dismissNowItem.target = self
+            restMenu.addItem(dismissNowItem)
+            restMenu.addItem(.separator())
+        }
+        let restToggleItem = NSMenuItem(title: "开启定时休息提醒", action: #selector(togglePetRestReminderMenuAction), keyEquivalent: "")
+        restToggleItem.target = self
+        restToggleItem.state = petPref.restReminderEnabled ? .on : .off
+        restMenu.addItem(restToggleItem)
+
+        let openDrawerItem = NSMenuItem(title: "在悬浮窗设置倒计时…", action: #selector(openRestTimerDrawerMenuAction), keyEquivalent: "")
+        openDrawerItem.target = self
+        restMenu.addItem(openDrawerItem)
+
+        if petPref.restReminderEnabled, let remSec = restReminderRemainingSeconds {
+            let formatted = PetRestReminderScheduler.formatCountdown(seconds: TimeInterval(remSec))
+            let statusItem = NSMenuItem(title: "剩余倒计时：\(formatted)", action: nil, keyEquivalent: "")
+            statusItem.isEnabled = false
+            restMenu.addItem(statusItem)
+        }
+        restMenu.addItem(.separator())
+
+        for mode in [PetRestReminderMode.bubble, .aggressive] {
+            let title = (mode == .aggressive)
+                ? "模式：居中督促（移至中央 + 休息倒计时弹窗）"
+                : "模式：轻量气泡（原位动画提示）"
+            let it = NSMenuItem(title: title, action: #selector(selectPetRestModeMenuAction(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = mode.rawValue
+            it.state = (petPref.restReminderMode == mode) ? .on : .off
+            restMenu.addItem(it)
+        }
+
+        // Break duration submenu (for aggressive center-stage popup)
+        let breakDurMenu = NSMenu(title: "每次休息时长")
+        for mins in PetRestReminderScheduler.presetBreakDurationMinutes {
+            let suffix = (mins == ClipperConfig.defaultPetRestBreakDurationMinutes) ? "（推荐）" : ""
+            let it = NSMenuItem(title: "休息 \(mins) 分钟\(suffix)", action: #selector(selectPetRestBreakDurationMenuAction(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = mins
+            it.state = (petPref.restBreakDurationMinutes == mins) ? .on : .off
+            breakDurMenu.addItem(it)
+        }
+        if !PetRestReminderScheduler.presetBreakDurationMinutes.contains(petPref.restBreakDurationMinutes) {
+            let customBreakIt = NSMenuItem(
+                title: "当前自定义：休息 \(petPref.restBreakDurationMinutes) 分钟",
+                action: #selector(selectPetRestBreakDurationMenuAction(_:)),
+                keyEquivalent: ""
+            )
+            customBreakIt.target = self
+            customBreakIt.representedObject = petPref.restBreakDurationMinutes
+            customBreakIt.state = .on
+            breakDurMenu.addItem(customBreakIt)
+        }
+        let breakDurRoot = NSMenuItem(title: "居中休息时长（当前 \(petPref.restBreakDurationMinutes) 分钟）", action: nil, keyEquivalent: "")
+        breakDurRoot.submenu = breakDurMenu
+        restMenu.addItem(breakDurRoot)
+
+        // Center-stage reminder action submenu
+        let aggActionMenu = NSMenu(title: "居中提醒动作")
+        let normalizedAction = ClipperConfig.normalizeRestAggressiveAction(petPref.restAggressiveAction)
+        let autoActItem = NSMenuItem(title: "跟随提醒风格（傲娇 / 温柔 / 随机）", action: #selector(selectPetRestAggressiveActionMenuAction(_:)), keyEquivalent: "")
+        autoActItem.target = self
+        autoActItem.representedObject = ClipperConfig.defaultPetRestAggressiveAction
+        autoActItem.state = (normalizedAction == ClipperConfig.defaultPetRestAggressiveAction) ? .on : .off
+        aggActionMenu.addItem(autoActItem)
+        let interactiveActs = activePet?.interactiveExtraActions ?? []
+        if !interactiveActs.isEmpty {
+            aggActionMenu.addItem(.separator())
+            for act in interactiveActs {
+                let it = NSMenuItem(title: act.label, action: #selector(selectPetRestAggressiveActionMenuAction(_:)), keyEquivalent: "")
+                it.target = self
+                it.representedObject = act.id
+                it.state = (normalizedAction == act.id.lowercased()) ? .on : .off
+                aggActionMenu.addItem(it)
+            }
+        }
+        aggActionMenu.addItem(.separator())
+        for (title, rawId) in [("挥手打招呼", PetAnimationState.waving.rawValue), ("开心跳", PetAnimationState.jumping.rawValue)] {
+            let it = NSMenuItem(title: title, action: #selector(selectPetRestAggressiveActionMenuAction(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = rawId
+            it.state = (normalizedAction == rawId) ? .on : .off
+            aggActionMenu.addItem(it)
+        }
+        let aggActionRoot = NSMenuItem(title: "居中提醒动作", action: nil, keyEquivalent: "")
+        aggActionRoot.submenu = aggActionMenu
+        restMenu.addItem(aggActionRoot)
+        restMenu.addItem(.separator())
+
+        for style in [PetRestReminderStyle.tsundere, .gentle, .random] {
+            let it = NSMenuItem(title: "风格：\(style.label)", action: #selector(selectPetRestStyleMenuAction(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = style.rawValue
+            it.state = (petPref.restReminderStyle == style) ? .on : .off
+            restMenu.addItem(it)
+        }
+        restMenu.addItem(.separator())
+
+        let presets = PetRestReminderScheduler.presetIntervalMinutes
+        for mins in presets {
+            let suffix = (mins == ClipperConfig.defaultPetRestReminderIntervalMinutes) ? "（推荐）" : ""
+            let it = NSMenuItem(title: "每隔 \(mins) 分钟\(suffix)", action: #selector(selectPetRestIntervalMenuAction(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = mins
+            it.state = (petPref.restReminderEnabled && petPref.restReminderIntervalMinutes == mins) ? .on : .off
+            restMenu.addItem(it)
+        }
+        if !presets.contains(petPref.restReminderIntervalMinutes) {
+            let customIt = NSMenuItem(
+                title: "当前自定义：每隔 \(petPref.restReminderIntervalMinutes) 分钟",
+                action: #selector(selectPetRestIntervalMenuAction(_:)),
+                keyEquivalent: ""
+            )
+            customIt.target = self
+            customIt.representedObject = petPref.restReminderIntervalMinutes
+            customIt.state = petPref.restReminderEnabled ? .on : .off
+            restMenu.addItem(customIt)
+        }
+        restMenu.addItem(.separator())
+
+        let previewAggressiveItem = NSMenuItem(title: "立即试看：居中督促（过场动画 + 倒计时弹窗）", action: #selector(previewPetRestAggressiveMenuAction), keyEquivalent: "")
+        previewAggressiveItem.target = self
+        restMenu.addItem(previewAggressiveItem)
+
+        let previewTsundereItem = NSMenuItem(title: "立即试看：傲娇提醒休息", action: #selector(previewPetRestTsundereMenuAction), keyEquivalent: "")
+        previewTsundereItem.target = self
+        restMenu.addItem(previewTsundereItem)
+
+        let previewGentleItem = NSMenuItem(title: "立即试看：温柔端茶休息", action: #selector(previewPetRestGentleMenuAction), keyEquivalent: "")
+        previewGentleItem.target = self
+        restMenu.addItem(previewGentleItem)
+
+        if petPref.restReminderEnabled {
+            let snoozeRestItem = NSMenuItem(title: "稍后 5 分钟提醒", action: #selector(snoozePetRestReminderMenuAction), keyEquivalent: "")
+            snoozeRestItem.target = self
+            restMenu.addItem(snoozeRestItem)
+
+            let resetRestItem = NSMenuItem(title: "重新开始计时", action: #selector(resetPetRestReminderMenuAction), keyEquivalent: "")
+            resetRestItem.target = self
+            restMenu.addItem(resetRestItem)
+        }
+
+        let restRootTitle = petPref.restReminderEnabled
+            ? "定时休息提醒（每 \(petPref.restReminderIntervalMinutes) 分钟 · \(petPref.restReminderMode.shortLabel)）"
+            : "定时休息提醒（已关闭）"
+        let restRoot = NSMenuItem(title: restRootTitle, action: nil, keyEquivalent: "")
+        restRoot.submenu = restMenu
+        menu.addItem(restRoot)
+
         let classicItem = NSMenuItem(title: "关闭宠物形象（切回极简胶囊）", action: #selector(togglePetEnabledMenuAction), keyEquivalent: "")
         classicItem.target = self
         menu.addItem(classicItem)
@@ -3028,6 +4421,17 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     // MARK: - NSTextFieldDelegate
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if control === restTimerField {
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+                applyRestTimerCustomInputAction()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                closeRestTimerDrawer(restoreFocus: true)
+                return true
+            }
+            return false
+        }
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
             submitMarkerAction()
             return true
@@ -3150,6 +4554,9 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         if isTrackingInteraction {
             return true
         }
+        if centerStageChoreographer.needsHighFrameRate {
+            return true
+        }
         if event.modifierFlags.contains(.control) {
             return false
         }
@@ -3165,6 +4572,9 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         }
 
         if markerInputOpen && isDescendant(hitView, of: markerField) {
+            return false
+        }
+        if restTimerDrawerOpen && isDescendant(hitView, of: restTimerField) {
             return false
         }
 
@@ -3347,6 +4757,9 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         switch outcome {
         case .finishedDrag(let finalOrigin):
             panel.setFrameOrigin(finalOrigin)
+            if centerStageChoreographer.isActive {
+                cancelCenterStageImmediately(restoreHomePosition: false)
+            }
             // Update anchor immediately to the released drop coordinates before any layout pass.
             savedAnchorPoint = currentPetAnchorOnScreen()
             if petPref.enabled && petPref.edgeSnapEnabled && activePet?.supportsEdgeDock == true {
@@ -3364,7 +4777,12 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
                 refreshLayout()
             }
         case .triggerShortPressAction:
-            if isPetClickToggle {
+            if centerStageChoreographer.isShowingPopup {
+                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+                if restBreakPopup.isVisible {
+                    panel.order(.above, relativeTo: restBreakPopup.windowNumber)
+                }
+            } else if isPetClickToggle {
                 toggleCollapseAction()
             } else if let btn = targetButton, btn.isEnabled, !btn.isHidden, let action = btn.action {
                 NSApp.sendAction(action, to: btn.target, from: btn)
@@ -3381,7 +4799,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     // MARK: - Frame & Anchor Persistence
 
     func windowDidMove(_ notification: Notification) {
-        if !isTrackingInteraction && petStateController.roamDirection == 0 {
+        if !isTrackingInteraction && petStateController.roamDirection == 0 && !centerStageChoreographer.isActive && !centerStageCanvasExpanded {
             saveAnchorAndOrigin()
             if petPref.enabled && bubblePanel.isVisible {
                 positionAndShowBubblePanel(animated: false)

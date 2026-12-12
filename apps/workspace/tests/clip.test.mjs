@@ -615,3 +615,112 @@ except Exception:
     [pngItem.id, sliceItem.id],
   )
 })
+
+test('registerClip add returns basket summaries and moveItem(activateTarget) updates last-used bucket for subsequent clips', async (t) => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'siling-clip-buckets-')))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+
+  let clipHandler
+  const hubEvents = []
+  const fakeCtx = {
+    agentHub: {
+      notifyWorkspaceUpdated: (evt) => hubEvents.push(evt),
+    },
+    connection: {
+      fetch: {
+        register: (r) => {
+          if (r.path === '/api/siling.clip') clipHandler = r.fetch
+        },
+      },
+    },
+    systemPrompt: { context() {} },
+    tools: { register() {} },
+  }
+
+  registerClip(fakeCtx, { root: dir }, () => true, (s) => s, { storageDir: join(dir, 'clips') })
+
+  const callApi = async (body, expectedStatus = 200) => {
+    const res = await clipHandler(
+      new Request('http://127.0.0.1/api/siling.clip', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      }),
+    )
+    assert.equal(res.status, expectedStatus)
+    return res.json()
+  }
+
+  // 1. First clip lands in default active basket and returns basket list + title
+  const add1 = await callApi({
+    session: 'native-clipper',
+    op: 'add',
+    text: '第一条划词：VLA 模型架构对比',
+    appName: 'Google Chrome',
+    windowTitle: 'ChatGPT',
+  })
+  assert.ok(add1.item?.id)
+  assert.equal(add1.basketTitle, 'ChatGPT')
+  assert.equal(add1.activeBasketId, add1.basketId)
+  assert.equal(Array.isArray(add1.baskets), true)
+  assert.equal(add1.baskets.length, 1)
+  const firstBasketId = add1.basketId
+
+  // 2. User clicks "+ 新桶" in toast -> creates named bucket and activates it as last-used
+  const movedNew = await callApi({
+    session: 'native-clipper',
+    op: 'moveItem',
+    fromBasketId: firstBasketId,
+    itemId: add1.item.id,
+    createNew: true,
+    newTitle: 'VLA论文',
+    activateTarget: true,
+  })
+  assert.equal(movedNew.movedCount, 1)
+  assert.equal(movedNew.movedTo.createdNew, true)
+  assert.equal(movedNew.movedTo.title, 'VLA论文')
+  assert.equal(movedNew.movedTo.count, 1)
+  assert.equal(movedNew.activeBasketId, movedNew.movedTo.id)
+  assert.equal(movedNew.basket.id, movedNew.movedTo.id)
+  const vlaBasketId = movedNew.movedTo.id
+
+  // 3. Subsequent clip without user interaction lands automatically in last-used bucket ("VLA论文")
+  const add2 = await callApi({
+    session: 'native-clipper',
+    op: 'add',
+    text: '第二条划词：未操作应留在 VLA论文 桶',
+    appName: 'Antigravity',
+  })
+  assert.equal(add2.basketId, vlaBasketId)
+  assert.equal(add2.basketTitle, 'VLA论文')
+  assert.equal(add2.count, 2)
+  assert.equal(add2.baskets.length, 2)
+
+  // 4. Multi-item move back to first basket with activateTarget=true
+  const movedBatch = await callApi({
+    session: 'native-clipper',
+    op: 'moveItem',
+    fromBasketId: vlaBasketId,
+    toBasketId: firstBasketId,
+    itemIds: [add1.item.id, add2.item.id],
+    activateTarget: true,
+  })
+  assert.equal(movedBatch.movedCount, 2)
+  assert.equal(movedBatch.movedTo.id, firstBasketId)
+  assert.equal(movedBatch.movedTo.count, 2)
+  assert.equal(movedBatch.activeBasketId, firstBasketId)
+
+  // 5. Third clip without interaction now lands in firstBasketId (last-used)
+  const add3 = await callApi({
+    session: 'native-clipper',
+    op: 'add',
+    text: '第三条划词：跟随最新选中的桶',
+    appName: 'Ghostty',
+  })
+  assert.equal(add3.basketId, firstBasketId)
+  assert.equal(add3.count, 3)
+
+  // 6. selectBasket emits hub notification
+  await callApi({ session: 'native-clipper', op: 'selectBasket', basketId: vlaBasketId })
+  assert.ok(hubEvents.some((e) => e.action === 'clip.selectBasket' && e.entityId === vlaBasketId))
+})

@@ -1,29 +1,24 @@
-# Siling · ChatGPT 网页伴随扩展（v0.4.0 方式 B · 双向 DOM 桥接）
+# Siling · 全网页上游伴随与 ChatGPT 桥接扩展（v0.5.0）
 
-将您 Chrome 中已登录的 ChatGPT 网页与本地 **Siling（Unified Agent Workspace）** 双向连接：既可以一键同步现有网页对话（Markdown、代码块、表格、KaTeX 公式），也可以直接在 Siling 中向 ChatGPT 网页发消息、实时流式接收回复，或让 Codex CLI / Antigravity 通过 MCP 咨询 ChatGPT 网页优化 Prompt。
+将 Chrome / Edge / Arc 升级为本地 **Siling** 的全网页上游感知层，同时完整保留 `chatgpt.com` 双向 DOM 桥接：
+
+- **全网页上游伴随（任意 `http(s)` 网页）**：
+  - **一键带正文 / 选区问随心聊**：自动提取当前划词或清洗后的网页主正文（保留代码块、表格、KaTeX 公式与来源链接），若原生 `Siling.app` 在线则直接弹起桌面置顶「随心聊」浮窗，离线时自动降级到浏览器「随心聊」页。
+  - **一键高保真收入随手剪藏**：跳过剪贴板中转，将当前网页正文/选区 HTML、URL 与标题直接送入 Siling「随手剪藏」收集篮。
+  - **“过去的自己主动提醒”（Shadow DOM 角落雷达角标）**：打开 arXiv、alphaXiv、ar5iv、Hugging Face Papers、OpenReview、ACL Anthology、PDF 或 GitHub 仓库页时（亦可在弹窗开启「所有网页静默检索」），通过本地回环静默检索 Library 论文库、待读清单、普通笔记、具身学习日志与深度调研；命中时自动在右下角浮现轻量角标（展示笔记数、星标/赞状态、上次阅读时间与摘要），点「在 Siling 打开 ↗」直达对应论文或笔记。
+  - **arXiv / PDF 一键「送进待读并自动解析」**：在论文页或右键论文链接点击一键入库，后端自动下载校验 `%PDF-` 存入 `papers/inbox/`、调用公开 `backend.cli ingest & process` 解析正文并写入 `papers/待读/待读清单.md`（若遇需登录页面则优雅降级为保留待读链接并提示原因）。
+  - **右键菜单直达**：在任意网页、选中文本或链接上右键即可选择「问随心聊」「收入随手剪藏」或「送进论文待读并自动解析」。
+- **ChatGPT 网页双向 DOM 桥接（保留 v0.4.0 全部能力）**：
+  - 支持在 Siling Agent 工作台与已登录 `chatgpt.com` 标签页实时流式双向对话、同步模型/推理档位、归档/删除同步、跨 Agent 咨询优化 Prompt 以及一键同步历史会话。
 
 ## 3 步安装 / 升级指南（Chrome / Edge / Arc）
 
 1. 在浏览器地址栏打开 `chrome://extensions/`，开启右上角的 **「开发者模式」**。
-2. 首次安装点击 **「加载已解压的扩展程序」** 选择当前 `apps/browser-extension/` 目录；若已安装旧版本，直接点击扩展卡片上的 **↻ 重新加载**（确认版本号变为 `0.4.0`）。
-3. 在 UAW 界面打开 **「设置 → 协作与扩展」**，一键复制连接配置 JSON，粘贴到扩展弹窗并点击 **「保存并测试连接」**。
-
-## 使用方式
-
-在工作台输入框点击 **模型与推理深度**，可以读取并切换当前 ChatGPT 网页提供的选项。会话菜单里的 **归档会话** 和 **删除会话** 同步操作对应的 ChatGPT 对话。删除前会显示会话名并要求确认。桥接断开或网页未确认时，工作台保留本地记录。
-
-- **双向实时对话**：保持浏览器中打开至少一个已登录的 `https://chatgpt.com/` 标签页（扩展弹窗显示 `● 双向桥接已就绪`），即可直接在 UAW 中新建或继续 `ChatGPT 网页` 会话并实时流式接收回复，或随时点击停止生成。
-- **跨 Agent 咨询 ChatGPT 网页**：在 Codex CLI / Antigravity 会话中点击 **「✨ 优化 Prompt」** 或调用 MCP 工具 `uaw_consult_agent(target_provider: "chatgpt-web")`，即可直接向已登录的 ChatGPT 网页发起单跳咨询。
-- **手动同步历史对话**：打开任意 `https://chatgpt.com/c/...` 页面，点击右下角 **「同步到 UAW」** 胶囊或扩展弹窗中的 **「同步当前 ChatGPT 对话」**。
-
-## 工作台与扩展的控制协议
-
-工作台打开选择器时调用 `chatgpt.config`，切换选项时调用 `config.update`。扩展 v0.4.0 通过轮询接收 `web_control` 指令，支持 `read`、`configure`、`archive`、`unarchive`、`delete`。网页模型名取自原生菜单，推理档位使用该模型滑块的 `aria-valuenow`。模型变化后，扩展会重新读取可用档位。
-
-每条指令带有 `commandId`、`sessionId`、目标网页会话 ID 和截止时间。扩展核对页面后执行操作，用同一对标识提交 `control_result`，携带实际配置或错误信息。工作台收到成功回执后才保存变更。删除聊天时会取消勾选原网页的附带文件删除选项。
+2. 首次安装点击 **「加载已解压的扩展程序」** 选择当前 `apps/browser-extension/` 目录；若已安装旧版本，点击扩展卡片上的 **↻ 重新加载**（确认版本号变为 `0.5.0`）。
+3. 在 Siling 界面打开 **「Siling 设置 → 协作与扩展」**，一键复制连接配置 JSON，粘贴到扩展弹窗并点击 **「保存并测试连接」**。
 
 ## 隐私与安全边界（严格不可逾越）
 
-- **零 Cookie / 零私有接口**：`manifest.json` 仅申请 `storage`、`activeTab`、`scripting`、`tabs` 与 `alarms` 权限，**绝不申请 `cookies` 权限**，绝不读取浏览器 Cookie 或认证 Token，绝不请求 `chatgpt.com/backend-api/*`。
-- **绝不绕过登录或人机验证**：若检测到登录失效、Cloudflare / Turnstile / CAPTCHA 验证或限流提示，扩展会立即中止发送并向 UAW 上报 `HUMAN_INTERVENTION_REQUIRED`，交由您切回 Chrome 标签页手动完成。
-- **纯本地回环通信**：所有数据与控制指令仅通过带 Bearer Token 鉴权的 `http://127.0.0.1` 本地回环接口与您本机运行的 UAW 通信，绝不上传至任何第三方服务器。
+- **零 Cookie / 零私有接口**：`manifest.json` 仅申请 `storage`、`activeTab`、`scripting`、`tabs`、`alarms` 与 `contextMenus` 权限，**绝不申请 `cookies` 权限**，绝不读取浏览器 Cookie 或认证 Token，绝不请求 `chatgpt.com/backend-api/*`。
+- **绝不绕过登录或人机验证**：遇到登录失效、Cloudflare / Turnstile / CAPTCHA 验证或限流时立即中止并交由用户手动处理。
+- **纯本地回环通信**：所有查询、剪藏、入库与控制指令仅通过带 Bearer Token 鉴权的 `http://127.0.0.1` 本地回环接口与您本机运行的 Siling 通信，绝不上传至任何第三方服务器。

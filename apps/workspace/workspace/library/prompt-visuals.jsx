@@ -438,16 +438,16 @@ function JournalScreen({ slotsById, activeId, compact, onSelect }) {
                 slotsById={slotsById}
                 onSelect={onSelect}
                 className="pm-hotspot-inline"
-                badge="直连 LLM / 停笔自动"
+                badge="直连 LLM / 手动触发"
               >
                 生成 / 更新元信息
               </Hotspot>
             </div>
-            <small>自动抽取 type、retrieval_summary、retrieval_keywords、research_problems 与 retrieval_questions</small>
+            <small>手动触发抽取 type、retrieval_summary、retrieval_keywords、research_problems 与 retrieval_questions</small>
           </div>
           <div className="pm-mock-editor-area">
             <p>## 核心观察</p>
-            <p className="pm-mock-highlight-text">划选正文片段会自动同步到右侧日志对话，停笔保存后后台触发元信息刷新。</p>
+            <p className="pm-mock-highlight-text">划选正文片段会自动同步到右侧日志对话，需更新检索元信息时可手动点击上方按钮。</p>
           </div>
         </div>
         <aside className="pm-mock-assistant">

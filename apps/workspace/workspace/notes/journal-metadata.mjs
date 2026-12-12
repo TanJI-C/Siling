@@ -704,16 +704,13 @@ export async function generateMetadataForDoc({
 }
 
 export class JournalMetadataManager {
-  constructor(journal, ctx, { root, autoDelayMs = 4000, minAutoChars = 15, generator, prompts, promptId = 'journal.metadata' } = {}) {
+  constructor(journal, ctx, { root, generator, prompts, promptId = 'journal.metadata' } = {}) {
     this.journal = journal
     this.ctx = ctx
     this.root = root || journal.root
-    this.autoDelayMs = autoDelayMs
-    this.minAutoChars = minAutoChars
     this.generatorFn = generator || generateMetadataForDoc
     this.prompts = prompts || null
     this.promptId = promptId
-    this.timers = new Map()
     this.jobs = new Map()
     this.inFlight = new Map()
     this.batch = {
@@ -735,17 +732,7 @@ export class JournalMetadataManager {
   batchStatus() {
     return { ...this.batch, errors: [...this.batch.errors] }
   }
-  clearTimer(id) {
-    const timer = this.timers.get(id)
-    if (timer) {
-      clearTimeout(timer)
-      this.timers.delete(id)
-      return true
-    }
-    return false
-  }
   cancelDoc(id, { markCanceled = false } = {}) {
-    const hadTimer = this.clearTimer(id)
     const active = this.inFlight.get(id)
     if (active) {
       this.inFlight.delete(id)
@@ -765,23 +752,7 @@ export class JournalMetadataManager {
       }
       return true
     }
-    const existing = this.jobs.get(id)
-    if (existing?.status === 'queued') {
-      if (markCanceled) {
-        this.jobs.set(id, {
-          status: 'canceled',
-          mode: existing.mode || 'auto',
-          error: '',
-          warning: '',
-          fallback: false,
-          updatedAt: new Date().toISOString(),
-        })
-      } else {
-        this.jobs.delete(id)
-      }
-      return true
-    }
-    return hadTimer
+    return false
   }
   renamed(oldId, newId) {
     this.cancelDoc(oldId)
@@ -795,61 +766,7 @@ export class JournalMetadataManager {
     this.cancelDoc(id)
     this.jobs.delete(id)
   }
-  scheduleAuto(id, chat, expectedBodyRevision = '') {
-    this.cancelDoc(id)
-    this.jobs.set(id, {
-      status: 'queued',
-      mode: 'auto',
-      error: '',
-      warning: '',
-      fallback: false,
-      updatedAt: new Date().toISOString(),
-    })
-    const timer = setTimeout(() => {
-      this.timers.delete(id)
-      void this.runAuto(id, chat, expectedBodyRevision)
-    }, this.autoDelayMs)
-    timer.unref?.()
-    this.timers.set(id, timer)
-    return true
-  }
-  async runAuto(id, chat, expectedBodyRevision = '') {
-    try {
-      const catalog = await this.journal.catalog()
-      const entry = catalog.entries.get(id)
-      if (!entry || entry.body.trim().length < this.minAutoChars) {
-        this.jobs.delete(id)
-        return
-      }
-      if (expectedBodyRevision && entry.bodyRevision !== expectedBodyRevision) {
-        this.jobs.delete(id)
-        return
-      }
-      if (entry.metadata.status === 'fresh') {
-        this.jobs.set(id, {
-          status: 'ready',
-          mode: 'auto',
-          error: '',
-          warning: '',
-          fallback: entry.metadata.generator === 'local-fallback',
-          updatedAt: new Date().toISOString(),
-        })
-        return
-      }
-      await this.generateOne(id, { chat, mode: 'auto', force: false, allowFallback: false })
-    } catch (e) {
-      this.jobs.set(id, {
-        status: 'error',
-        mode: 'auto',
-        error: e.message,
-        warning: '',
-        fallback: false,
-        updatedAt: new Date().toISOString(),
-      })
-    }
-  }
   async generateOne(id, { chat = '', mode = 'manual', force = true, allowFallback = true, signal } = {}) {
-    this.clearTimer(id)
     const active = this.inFlight.get(id)
     if (active) return active.task
     const controller = new AbortController()
@@ -913,10 +830,6 @@ export class JournalMetadataManager {
           fallback: !!generated.fallback,
           updatedAt: new Date().toISOString(),
         })
-        // If the user kept editing while generation ran, schedule one follow-up refresh.
-        if (saved.metadata.status === 'stale' && mode === 'auto') {
-          this.scheduleAuto(id, chat, saved.bodyRevision)
-        }
       }
       return {
         ...saved,
@@ -1031,8 +944,6 @@ export class JournalMetadataManager {
     return this.batchStatus()
   }
   dispose() {
-    for (const timer of this.timers.values()) clearTimeout(timer)
-    this.timers.clear()
     for (const active of this.inFlight.values()) {
       active.canceled = true
       active.controller.abort(createAbortError('服务已关闭'))

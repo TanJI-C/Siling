@@ -757,6 +757,45 @@ export class Journal {
       await release()
     }
   }
+  async revealTarget(id = '') {
+    await this.checkedRoot()
+    if (!id) {
+      return { targetPath: this.base, dirPath: this.base, kind: 'dir' }
+    }
+    if (typeof id !== 'string' || /[\x00\\]/.test(id)) throw Error('笔记路径无效')
+    const segments = id.split('/')
+    if (
+      segments.length < 2 ||
+      !this.groups.includes(segments[0]) ||
+      !id.endsWith('.md') ||
+      segments.some((seg) => !seg || seg === '.' || seg === '..' || seg.startsWith('.'))
+    ) {
+      throw Error('笔记路径无效')
+    }
+    const file = resolve(this.base, id)
+    if (!file.startsWith(this.base + sep)) throw Error('笔记路径无效')
+    const realFile = await realpath(file).catch((e) => (e.code === 'ENOENT' ? '' : Promise.reject(e)))
+    if (realFile) {
+      if (realFile !== file) throw Error('文件已移动或不可访问')
+      const st = await stat(file)
+      if (!st.isFile()) throw Error('文件已移动或不可访问')
+      return { targetPath: file, dirPath: dirname(file), kind: 'file' }
+    }
+    let dir = dirname(file)
+    while (dir.startsWith(this.base + sep)) {
+      const realDir = await realpath(dir).catch((e) => (e.code === 'ENOENT' ? '' : Promise.reject(e)))
+      if (realDir) {
+        if (realDir !== dir) throw Error('文件已移动或不可访问')
+        const st = await stat(dir)
+        if (!st.isDirectory()) throw Error('文件已移动或不可访问')
+        return { targetPath: dir, dirPath: dir, kind: 'dir' }
+      }
+      const parent = dirname(dir)
+      if (parent === dir) break
+      dir = parent
+    }
+    return { targetPath: this.base, dirPath: this.base, kind: 'dir' }
+  }
   async asset(id) {
     if (
       typeof id !== 'string' ||

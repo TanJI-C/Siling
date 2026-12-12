@@ -26,11 +26,16 @@ final class QuickChatPanelController: NSObject, WKNavigationDelegate, WKUIDelega
 
     private struct PendingContext {
         let attach: Bool
+        let contextKind: String // "selection" | "screenshot" | "webpage"
         let html: String
         let text: String
         let sourceApp: String
         let bundleId: String
         let windowTitle: String
+        let pageUrl: String
+        let imageDataBase64: String
+        let imageName: String
+        let imageMimeType: String
     }
 
     private static let legacyFrameDefaultsKey = "Siling.quickChatFrame"
@@ -131,7 +136,8 @@ final class QuickChatPanelController: NSObject, WKNavigationDelegate, WKUIDelega
     }
 
     /// Opens Quick Chat anchored near the floating dock
-    /// and optionally attaches selected rich HTML + plain text (Entry C: ⌥S).
+    /// and optionally attaches selected rich HTML + plain text (`⌥S`), a screenshot image (`F1`),
+    /// or rich webpage context from the Chrome companion extension.
     func show(
         nearDockFrame dockFrame: NSRect?,
         returningFocusTo app: NSRunningApplication? = nil,
@@ -140,7 +146,12 @@ final class QuickChatPanelController: NSObject, WKNavigationDelegate, WKUIDelega
         sourceApp: String = "",
         sourceBundleId: String = "",
         windowTitle: String = "",
-        attachSelection: Bool = false
+        attachSelection: Bool = false,
+        pageUrl: String = "",
+        imageDataBase64: String = "",
+        imageName: String = "",
+        imageMimeType: String = "image/png",
+        contextKind: String = ""
     ) {
         if let app, app.bundleIdentifier != Bundle.main.bundleIdentifier {
             previousApp = app
@@ -167,13 +178,29 @@ final class QuickChatPanelController: NSObject, WKNavigationDelegate, WKUIDelega
             : selectionText
         let hasText = !boundedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasHTML = !boundedHTML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasImage = !imageDataBase64.isEmpty
+        let resolvedKind: String
+        if !contextKind.isEmpty {
+            resolvedKind = contextKind
+        } else if hasImage {
+            resolvedKind = "screenshot"
+        } else if !pageUrl.isEmpty {
+            resolvedKind = "webpage"
+        } else {
+            resolvedKind = "selection"
+        }
         let ctx = PendingContext(
-            attach: attachSelection && (hasText || hasHTML),
+            attach: (attachSelection && (hasText || hasHTML || hasImage)) || hasImage,
+            contextKind: resolvedKind,
             html: boundedHTML,
             text: boundedText,
             sourceApp: sourceApp,
             bundleId: sourceBundleId,
-            windowTitle: windowTitle
+            windowTitle: windowTitle,
+            pageUrl: pageUrl,
+            imageDataBase64: imageDataBase64,
+            imageName: imageName.isEmpty ? "screenshot.png" : imageName,
+            imageMimeType: imageMimeType.isEmpty ? "image/png" : imageMimeType
         )
         pendingContext = ctx
         loadIfNeeded()
@@ -242,14 +269,21 @@ final class QuickChatPanelController: NSObject, WKNavigationDelegate, WKUIDelega
     }
 
     private func serializedContextJSON(_ ctx: PendingContext) -> String? {
-        let dict: [String: Any] = [
+        var dict: [String: Any] = [
             "attach": ctx.attach,
+            "contextKind": ctx.contextKind,
             "html": ctx.html,
             "text": ctx.text,
             "sourceApp": ctx.sourceApp,
             "bundleId": ctx.bundleId,
             "windowTitle": ctx.windowTitle,
+            "pageUrl": ctx.pageUrl,
         ]
+        if !ctx.imageDataBase64.isEmpty {
+            dict["imageDataBase64"] = ctx.imageDataBase64
+            dict["imageName"] = ctx.imageName
+            dict["imageMimeType"] = ctx.imageMimeType
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: dict),
               let jsonStr = String(data: data, encoding: .utf8) else {
             return nil

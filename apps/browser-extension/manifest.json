@@ -1,19 +1,23 @@
 {
   "manifest_version": 3,
-  "name": "Siling · ChatGPT 网页伴随同步",
-  "version": "0.4.0",
-  "description": "双向伴随桥接当前打开的 ChatGPT 网页与本地 Unified Agent Workspace（零 Cookie 抓取，绝不绕过人机验证）。",
+  "name": "Siling · 全网页伴随与 ChatGPT 桥接",
+  "version": "0.5.0",
+  "description": "全网页上游伴随雷达（任意网页直发随心聊/随手剪藏、论文与 GitHub 馆藏提醒、arXiv/PDF 一键入待读并解析）与 ChatGPT 网页双向 DOM 桥接（零 Cookie，绝不绕过人机验证）。",
   "permissions": [
     "storage",
     "activeTab",
     "scripting",
     "tabs",
-    "alarms"
+    "alarms",
+    "contextMenus"
   ],
   "host_permissions": [
     "http://127.0.0.1/*",
+    "http://localhost/*",
     "https://chatgpt.com/*",
-    "https://chat.openai.com/*"
+    "https://chat.openai.com/*",
+    "https://*/*",
+    "http://*/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -25,13 +29,31 @@
         "https://chat.openai.com/*"
       ],
       "js": [
-        "content.js", "web-controls.js"
+        "content.js",
+        "web-controls.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://*/*",
+        "http://*/*"
+      ],
+      "exclude_matches": [
+        "http://127.0.0.1/*",
+        "http://localhost/*",
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*"
+      ],
+      "js": [
+        "web-extractor.js",
+        "web-radar.js"
       ],
       "run_at": "document_idle"
     }
   ],
   "action": {
-    "default_title": "Siling · ChatGPT 网页伴随同步",
+    "default_title": "Siling · 全网页伴随与 ChatGPT 桥接",
     "default_popup": "popup.html"
   }
 }

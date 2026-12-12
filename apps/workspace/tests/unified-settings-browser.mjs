@@ -22,12 +22,16 @@ const worktreeRoot = fileURLToPath(new URL('../../..', import.meta.url))
 
 function resolveDshDir() {
   if (process.env.SILING_DSH_CHECKOUT) return process.env.SILING_DSH_CHECKOUT
+  const vendored = join(worktreeRoot, 'vendor', 'deepseek-harness')
+  if (existsSync(join(vendored, 'apps/web/package.json'))) return vendored
   const direct = join(library, 'code', 'deepseek-harness')
   if (existsSync(join(direct, 'apps/web/package.json'))) return direct
   const common = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
     cwd: worktreeRoot,
     encoding: 'utf8',
   }).trim()
+  const commonVendored = join(dirname(common), 'vendor', 'deepseek-harness')
+  if (existsSync(join(commonVendored, 'apps/web/package.json'))) return commonVendored
   return join(dirname(common), 'code', 'deepseek-harness')
 }
 
@@ -218,7 +222,13 @@ try {
   const context = await browser.newContext({ viewport: { width: 1380, height: 860 } })
   const page = await context.newPage()
   const pageErrors = []
-  page.on('pageerror', (err) => pageErrors.push(err.message))
+  page.on('pageerror', (err) => {
+    console.error('[E2E pageerror]', err?.stack || err?.message || err)
+    pageErrors.push(err.message)
+  })
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') console.error('[E2E console.error]', msg.text())
+  })
 
   await page.goto(loginUrl, { waitUntil: 'domcontentloaded' })
   const welcome = page.getByRole('button', { name: '继续', exact: true })
@@ -229,7 +239,8 @@ try {
   }
   await page.locator('[data-uaw-workspace]').waitFor({ timeout: 20_000 })
 
-  const GLOBAL_TAB_IDS = ['general', 'desktop', 'remote-connection', 'runtimes', 'capabilities', 'bridge', 'diag']
+  const GLOBAL_TAB_IDS = ['general', 'desktop', 'dsh-native', 'remote-connection', 'runtimes', 'capabilities', 'bridge', 'diag']
+  const ALL_WS_TAB_IDS = ['ws-agents', 'ws-library', 'ws-personal', 'ws-mail']
 
   async function verifyTopbarRightSettingsButton(wsId) {
     const trigger = page.locator(`[data-workspace-settings-trigger="${wsId}"]`)
@@ -246,7 +257,21 @@ try {
     const tabs = await modal.locator('[data-uaw-settings-tab]').evaluateAll((els) =>
       els.map((el) => el.getAttribute('data-uaw-settings-tab')),
     )
-    assert.deepEqual(tabs, [...GLOBAL_TAB_IDS, expectedWsTabId], `Unified tabs mismatch in ${expectedWsId}`)
+    assert.deepEqual(tabs, [...GLOBAL_TAB_IDS, ...ALL_WS_TAB_IDS], `Unified tabs mismatch in ${expectedWsId}`)
+    assert.equal(
+      await modal.locator('button', { hasText: 'DSH 模型与快捷键设置' }).count(),
+      0,
+      'Must not expose a separate DSH settings window trigger',
+    )
+    assert.equal(
+      await modal.locator('button', { hasText: 'Mac 偏好' }).count(),
+      0,
+      'Must not expose a separate Mac preferences window trigger',
+    )
+    assert.equal(
+      await modal.locator(`[data-uaw-settings-tab="${expectedWsTabId}"] .uaw-settings-nav-badge`).textContent(),
+      '当前',
+    )
     return modal
   }
 
@@ -298,6 +323,25 @@ try {
     { timeout: 6_000 },
   )
   assert.equal(mockState.showFloatingDock, true)
+
+  // Verify consolidated macOS port selector & backend service controls exist inside Desktop tab
+  await agentsModal.locator('[data-clipper-port="3081"]').waitFor({ state: 'visible', timeout: 5_000 })
+  await agentsModal.locator('[data-clipper-port="3082"]').waitFor({ state: 'visible', timeout: 5_000 })
+  await agentsModal.locator('[data-clipper-open-log]').waitFor({ state: 'visible', timeout: 5_000 })
+  await agentsModal.locator('[data-clipper-reset-ax]').waitFor({ state: 'visible', timeout: 5_000 })
+  await agentsModal.locator('[data-clipper-reveal-app]').waitFor({ state: 'visible', timeout: 5_000 })
+
+  // Verify embedded DSH native settings tab (`models` + `general`) renders directly inside Unified Settings
+  await agentsModal.locator('[data-uaw-settings-tab="dsh-native"]').click()
+  const dshPanel = agentsModal.locator('[data-dsh-native-settings-panel]')
+  await dshPanel.waitFor({ state: 'visible', timeout: 6_000 })
+  await dshPanel.locator('[data-dsh-native-section="models"]').waitFor({ state: 'visible', timeout: 6_000 })
+  if (shotsDir) await page.screenshot({ path: join(shotsDir, '01a-dsh-native-models.png') })
+  const dshGeneralSubtab = dshPanel.locator('[data-dsh-native-subtab="general"]')
+  await dshGeneralSubtab.waitFor({ state: 'visible', timeout: 5_000 })
+  await dshGeneralSubtab.click()
+  await dshPanel.locator('[data-dsh-native-section="general"]').waitFor({ state: 'visible', timeout: 6_000 })
+  if (shotsDir) await page.screenshot({ path: join(shotsDir, '01a2-dsh-native-general.png') })
 
   // Test native DSH Remote Connection tab (login link + real cross-browser device pairing approval)
   await agentsModal.locator('[data-uaw-settings-tab="remote-connection"]').click()
@@ -386,9 +430,11 @@ try {
   await agentsModal.locator('[data-settings-theme="light"]').click()
   await page.waitForFunction(() => document.body.hasAttribute('data-ds-dark-theme') === false)
 
-  // Check Agent workspace-specific tab
+  // Check Agent workspace-specific tab (including embedded Remote Targets manager)
   await agentsModal.locator('[data-uaw-settings-tab="ws-agents"]').click()
   await agentsModal.locator('[data-workspace-specific-panel="agents"]').waitFor({ timeout: 5_000 })
+  await agentsModal.locator('[data-remote-targets-manager]').waitFor({ state: 'visible', timeout: 5_000 })
+  if (shotsDir) await page.screenshot({ path: join(shotsDir, '01e-agents-remote-targets.png') })
 
   await page.keyboard.press('Escape')
   await agentsModal.waitFor({ state: 'hidden', timeout: 5_000 })
@@ -455,6 +501,11 @@ try {
   assert.equal(await page.locator('[data-mail-keepalive]').getAttribute('data-mail-active'), 'true')
   await mailModal.locator('[data-uaw-settings-tab="ws-mail"]').click()
   await mailModal.locator('[data-workspace-specific-panel="mail"]').waitFor({ timeout: 5_000 })
+  // Verify inline Mail Account Editor opens right inside Siling Settings without popping a second modal
+  await mailModal.locator('[data-mail-add-account-btn]').click()
+  await mailModal.locator('[data-mail-account-editor]').waitFor({ state: 'visible', timeout: 5_000 })
+  await mailModal.locator('[data-mail-account-editor] button', { hasText: '返回账号列表' }).click()
+  await mailModal.locator('[data-mail-add-account-btn]').waitFor({ state: 'visible', timeout: 5_000 })
   if (shotsDir) await page.screenshot({ path: join(shotsDir, '04-mail-unified-settings.png') })
 
   // Verify desktop tab works identically from Mail workspace too

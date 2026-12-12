@@ -17,7 +17,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { formatDuration, shortCwd, stripAnsi, uawRpc } from './uaw-api.mjs'
-import { extractSessionCommands, formatTerminalQuotePrompt } from './uaw-inspector-helpers.mjs'
+import {
+  extractSessionCommands,
+  formatTerminalQuotePrompt,
+  resolveTerminalFontFamily,
+  resolveTerminalFontSize,
+} from './uaw-inspector-helpers.mjs'
 import {
   AlertCircleIcon,
   CheckCircleIcon,
@@ -90,6 +95,16 @@ const LIGHT_XTERM_THEME = {
 
 function isDarkThemeActive() {
   return typeof document !== 'undefined' && document.body?.hasAttribute('data-ds-dark-theme')
+}
+
+function readTerminalFontFamily() {
+  if (typeof document === 'undefined' || !document.body) return resolveTerminalFontFamily('')
+  return resolveTerminalFontFamily(document.body.style.getPropertyValue('--dsh-font-family-terminal'))
+}
+
+function readTerminalFontSize() {
+  if (typeof document === 'undefined' || !document.body) return resolveTerminalFontSize('')
+  return resolveTerminalFontSize(document.body.style.getPropertyValue('--dsh-terminal-font-size'))
 }
 
 export function UawTerminalPanel({
@@ -203,9 +218,9 @@ export function UawTerminalPanel({
 
     const term = new Terminal({
       cursorBlink: true,
-      fontSize: 12,
-      lineHeight: 1.32,
-      fontFamily: "var(--ds-font-family-code, 'SF Mono', Menlo, Monaco, Consolas, monospace)",
+      fontSize: readTerminalFontSize(),
+      lineHeight: 1.25,
+      fontFamily: readTerminalFontFamily(),
       scrollback: 4000,
       theme: isDarkThemeActive() ? DARK_XTERM_THEME : LIGHT_XTERM_THEME,
       allowTransparency: false,
@@ -261,14 +276,25 @@ export function UawTerminalPanel({
       enqueuePtyInput(data)
     })
 
-    // Sync xterm color palette whenever Siling switches between light & dark mode
+    // Sync xterm color palette and terminal typography whenever Siling theme settings change
     const themeObserver = new MutationObserver(() => {
-      if (!disposed) {
-        term.options.theme = isDarkThemeActive() ? DARK_XTERM_THEME : LIGHT_XTERM_THEME
+      if (disposed) return
+      term.options.theme = isDarkThemeActive() ? DARK_XTERM_THEME : LIGHT_XTERM_THEME
+      const nextFontFamily = readTerminalFontFamily()
+      const nextFontSize = readTerminalFontSize()
+      if (term.options.fontFamily !== nextFontFamily || term.options.fontSize !== nextFontSize) {
+        term.options.fontFamily = nextFontFamily
+        term.options.fontSize = nextFontSize
+        syncFit(true)
       }
     })
     if (document.body) {
-      themeObserver.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] })
+      themeObserver.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme', 'style'] })
+    }
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      document.fonts.ready.then(() => {
+        if (!disposed) syncFit(true)
+      }).catch(() => {})
     }
 
     const resizeObserver = new ResizeObserver(() => {

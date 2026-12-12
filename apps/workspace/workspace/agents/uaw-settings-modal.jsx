@@ -7,7 +7,7 @@
  * code-focused (Git & Files).
  */
 
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   formatDuration,
   formatRelativeTime,
@@ -216,6 +216,15 @@ const WORKSPACE_META = {
   },
 }
 
+const WORKSPACE_ORDER = ['agents', 'library', 'personal', 'mail']
+
+const WORKSPACE_TABS = WORKSPACE_ORDER.map((id) => ({
+  id: WORKSPACE_META[id].tabId,
+  workspaceKind: id,
+  label: WORKSPACE_META[id].tabLabel,
+  subtitle: WORKSPACE_META[id].subtitle,
+}))
+
 const GLOBAL_NAV_TABS = [
   {
     id: 'general',
@@ -226,8 +235,14 @@ const GLOBAL_NAV_TABS = [
   {
     id: 'desktop',
     label: 'Siling 桌面应用',
-    subtitle: '管理 Siling.app 原生主窗口、开机自启、桌面伙伴桌宠、悬浮栏录音与快捷键',
+    subtitle: '管理 Siling.app 原生主窗口、开机自启、桌面伙伴桌宠、快捷启动器、端口、后台服务与权限',
     Icon: DesktopDockIcon,
+  },
+  {
+    id: 'dsh-native',
+    label: '模型与底层设置',
+    subtitle: '配置 DeepSeek Harness 模型提供商与 API Key、底层快捷键、会话默认权限与插件',
+    Icon: SparkleIcon,
   },
   {
     id: 'remote-connection',
@@ -263,10 +278,15 @@ const GLOBAL_NAV_TABS = [
 
 function normalizeTabId(tab, workspaceTabId) {
   if (!tab || tab === 'display') return 'general'
+  if (tab === 'models' || tab === 'dsh' || tab === 'shortcuts') return 'dsh-native'
   if (tab === 'remote' || tab === 'pairing') return 'remote-connection'
+  if (tab === 'targets') return 'ws-agents'
+  if (tab === 'clip' || tab === 'meeting') return 'ws-library'
+  if (tab === 'fx') return 'ws-personal'
+  if (tab === 'mail-accounts') return 'ws-mail'
   if (tab === 'workspace') return workspaceTabId || 'general'
   if (GLOBAL_NAV_TABS.some((t) => t.id === tab)) return tab
-  if (tab === workspaceTabId) return tab
+  if (WORKSPACE_TABS.some((t) => t.id === tab)) return tab
   return 'general'
 }
 
@@ -292,10 +312,14 @@ function sseStateText(sseStatus) {
 
 export function UawSettingsModal({
   open,
+  openNonce = 0,
   initialTab = 'general',
+  initialSection = '',
+  initialMailEditor = null,
   activeWorkspace = 'agents',
   providers = [],
   targets = [],
+  targetRuntimes = {},
   session = null,
   diagnostics = null,
   sseStatus = 'connected',
@@ -316,6 +340,8 @@ export function UawSettingsModal({
   onBuildClipper,
   remoteConnectionAvailable = false,
   renderRemoteConnection,
+  dshSections = [],
+  renderDshSection,
   workspaceSettingsState = null,
   onRefreshWorkspaceSettings,
   onSaveClipConfig,
@@ -323,15 +349,15 @@ export function UawSettingsModal({
   onSavePersonalSettings,
   onSyncAllMail,
   onSyncMailAccount,
-  onAddMailAccount,
-  onEditMailAccount,
+  onMailAccountSaved,
+  onMailAccountDeleted,
+  onTargetsSaved,
+  onSyncTarget,
   onDefaultProviderChange,
   onDetailModeChange,
   onRefreshStatus,
   onRefreshQuota,
   onLoadDiagnostics,
-  onOpenTargets,
-  onOpenDshSettings,
   onRestoreWorkspace,
   onImportChatGpt,
   onRefreshCompanion,
@@ -350,6 +376,9 @@ export function UawSettingsModal({
   )
   const validInitialTab = normalizeTabId(initialTab, workspaceTab.id)
   const [activeTab, setActiveTab] = useState(validInitialTab)
+  const [activeDshSection, setActiveDshSection] = useState('')
+  const [pendingScrollSection, setPendingScrollSection] = useState('')
+  const paneBodyRef = useRef(null)
   const [capProviderId, setCapProviderId] = useState('')
   const [busyStatusById, setBusyStatusById] = useState({})
   const [busyQuotaById, setBusyQuotaById] = useState({})
@@ -369,9 +398,38 @@ export function UawSettingsModal({
 
   useEffect(() => {
     if (open) {
-      setActiveTab(normalizeTabId(initialTab, workspaceTab.id))
+      const nextTab = normalizeTabId(initialTab, workspaceTab.id)
+      setActiveTab(nextTab)
+      if (nextTab === 'dsh-native') {
+        if (initialSection) setActiveDshSection(initialSection)
+        else if (initialTab === 'shortcuts') setActiveDshSection('general')
+        else setActiveDshSection('models')
+      }
+      if (initialSection) {
+        setPendingScrollSection(initialSection)
+      } else if (initialTab === 'targets') {
+        setPendingScrollSection('targets')
+      } else if (initialTab === 'clip' || initialTab === 'meeting' || initialTab === 'fx') {
+        setPendingScrollSection(initialTab)
+      } else {
+        setPendingScrollSection('')
+      }
     }
-  }, [open, initialTab, workspaceTab.id])
+  }, [open, openNonce, initialTab, initialSection, workspaceTab.id])
+
+  useEffect(() => {
+    if (!open || !pendingScrollSection) return
+    const timer = setTimeout(() => {
+      const container = paneBodyRef.current
+      if (!container) return
+      const target = container.querySelector(`[data-settings-section="${CSS.escape(pendingScrollSection)}"]`)
+      if (target && typeof target.scrollIntoView === 'function') {
+        target.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      }
+      setPendingScrollSection('')
+    }, 60)
+    return () => clearTimeout(timer)
+  }, [open, activeTab, pendingScrollSection, workspaceSettingsState?.loading])
 
   useEffect(() => {
     if (!open || (activeTab !== 'desktop' && activeTab !== 'general')) return
@@ -379,14 +437,21 @@ export function UawSettingsModal({
   }, [open, activeTab, onRefreshClipper])
 
   useEffect(() => {
-    if (!open || activeTab !== workspaceTab.id) return
-    void Promise.resolve(onRefreshWorkspaceSettings?.(wsMeta.id)).catch(() => {})
-  }, [open, activeTab, workspaceTab.id, wsMeta.id, onRefreshWorkspaceSettings])
+    if (!open) return
+    const matchedWs = WORKSPACE_TABS.find((t) => t.id === activeTab)
+    if (!matchedWs || matchedWs.workspaceKind === 'agents') return
+    void Promise.resolve(onRefreshWorkspaceSettings?.(matchedWs.workspaceKind)).catch(() => {})
+  }, [open, activeTab, onRefreshWorkspaceSettings])
 
   useEffect(() => {
     if (!open) return
     const onKey = (e) => {
-      if (e.key === 'Escape') onClose?.()
+      if (e.key !== 'Escape' || e.defaultPrevented) return
+      // Do not dismiss unified Siling Settings when a nested DSH dialog (e.g. provider editor) is on top
+      const dialogs = Array.from(document.querySelectorAll('[role="dialog"]'))
+      const hasNestedDialog = dialogs.some((el) => !el.hasAttribute('data-unified-settings-modal'))
+      if (hasNestedDialog) return
+      onClose?.()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
@@ -492,15 +557,24 @@ export function UawSettingsModal({
   if (!open) return null
 
   const isDesktopCarrier = typeof globalThis !== 'undefined' && 'dshDesktop' in globalThis
-  const visibleGlobalTabs =
-    isDesktopCarrier && !remoteConnectionAvailable
-      ? GLOBAL_NAV_TABS.filter((t) => t.id !== 'remote-connection')
-      : GLOBAL_NAV_TABS
+  const visibleGlobalTabs = GLOBAL_NAV_TABS.filter((t) => {
+    if (t.id === 'remote-connection' && isDesktopCarrier && !remoteConnectionAvailable) return false
+    return true
+  })
 
   const activeNavMeta =
     visibleGlobalTabs.find((t) => t.id === activeTab) ||
     GLOBAL_NAV_TABS.find((t) => t.id === activeTab) ||
-    (activeTab === workspaceTab.id ? workspaceTab : GLOBAL_NAV_TABS[0])
+    WORKSPACE_TABS.find((t) => t.id === activeTab) ||
+    GLOBAL_NAV_TABS[0]
+  const effectiveDshSectionId =
+    !Array.isArray(dshSections) || dshSections.length === 0
+      ? ''
+      : activeDshSection && dshSections.some((s) => s.id === activeDshSection)
+        ? activeDshSection
+        : dshSections.some((s) => s.id === 'models')
+          ? 'models'
+          : dshSections[0].id
   const clipperStatus = clipperState?.status || null
   const clipperDockActive = Boolean(clipperStatus?.running && clipperStatus?.dockVisible)
 
@@ -713,33 +787,30 @@ export function UawSettingsModal({
             })}
 
             <div className="uaw-settings-nav-divider" aria-hidden="true" />
-            <div className="uaw-settings-nav-group-label">当前工作区专属</div>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === workspaceTab.id}
-              data-uaw-settings-tab={workspaceTab.id}
-              data-workspace-settings-tab={wsMeta.id}
-              className={'uaw-settings-nav-item' + (activeTab === workspaceTab.id ? ' is-active' : '')}
-              onClick={() => setActiveTab(workspaceTab.id)}
-            >
-              <WorkspaceIcon kind={wsMeta.id} size={15} />
-              <span className="uaw-settings-nav-label">{workspaceTab.label}</span>
-              <span className="uaw-settings-nav-badge is-ws">专属</span>
-            </button>
+            <div className="uaw-settings-nav-group-label">工作区设置</div>
+            {WORKSPACE_TABS.map((wsTab) => {
+              const isActive = activeTab === wsTab.id
+              const isCurrentWs = wsTab.workspaceKind === wsMeta.id
+              return (
+                <button
+                  key={wsTab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  data-uaw-settings-tab={wsTab.id}
+                  data-workspace-settings-tab={wsTab.workspaceKind}
+                  className={'uaw-settings-nav-item' + (isActive ? ' is-active' : '')}
+                  onClick={() => setActiveTab(wsTab.id)}
+                >
+                  <WorkspaceIcon kind={wsTab.workspaceKind} size={15} />
+                  <span className="uaw-settings-nav-label">{wsTab.label}</span>
+                  {isCurrentWs && <span className="uaw-settings-nav-badge is-ws">当前</span>}
+                </button>
+              )
+            })}
           </nav>
 
           <div className="uaw-settings-nav-foot">
-            {onOpenDshSettings && (
-              <button
-                type="button"
-                className="uaw-btn-secondary"
-                style={{ width: '100%', marginBottom: 8, justifyContent: 'center', fontSize: 12 }}
-                onClick={onOpenDshSettings}
-              >
-                DSH 模型与快捷键设置 ↗
-              </button>
-            )}
             <div className="uaw-settings-sse-chip">
               <span
                 className={'uaw-dot ' + (sseStatus === 'connected' ? 'is-ready' : 'is-auth_required')}
@@ -768,7 +839,7 @@ export function UawSettingsModal({
             </button>
           </header>
 
-          <div className="uaw-settings-pane-body">
+          <div className="uaw-settings-pane-body" ref={paneBodyRef}>
             {/* TAB 1: Runtimes & Quotas */}
             {activeTab === 'runtimes' && (
               <div className="uaw-settings-stack">
@@ -926,18 +997,16 @@ export function UawSettingsModal({
                         <p>通过 OpenSSH 隧道或 Codex WebSocket 连接远端开发机运行 Agent CLI。</p>
                       </div>
                     </div>
-                    {onOpenTargets && (
-                      <button
-                        type="button"
-                        className="uaw-btn uaw-btn-secondary uaw-settings-sm-btn"
-                        onClick={() => {
-                          onClose?.()
-                          onOpenTargets()
-                        }}
-                      >
-                        管理主机
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      className="uaw-btn uaw-btn-secondary uaw-settings-sm-btn"
+                      onClick={() => {
+                        setActiveTab('ws-agents')
+                        setPendingScrollSection('targets')
+                      }}
+                    >
+                      管理主机
+                    </button>
                   </div>
                   {targets.length > 0 && (
                     <div className="uaw-settings-target-chips">
@@ -1062,6 +1131,49 @@ export function UawSettingsModal({
               />
             )}
 
+            {/* TAB: Embedded DSH Native Settings (Models / API Keys / Shortcuts / General / Plugins) */}
+            {activeTab === 'dsh-native' && (
+              <div className="uaw-settings-stack" data-dsh-native-settings-panel="">
+                {Array.isArray(dshSections) && dshSections.length > 0 && typeof renderDshSection === 'function' ? (
+                  <>
+                    {dshSections.length > 1 && (
+                      <div className="uaw-settings-seg-bar" role="tablist" aria-label="DSH 底层设置分区">
+                        {dshSections.map((sec) => {
+                          const active = effectiveDshSectionId === sec.id
+                          return (
+                            <button
+                              key={sec.id}
+                              type="button"
+                              role="tab"
+                              aria-selected={active}
+                              data-dsh-native-subtab={sec.id}
+                              className={'uaw-settings-seg-btn' + (active ? ' is-active' : '')}
+                              onClick={() => setActiveDshSection(sec.id)}
+                            >
+                              <span>{sec.label}</span>
+                            </button>
+                          )
+                        })}
+                      </div>
+                    )}
+                    <div
+                      className="uaw-dsh-native-host"
+                      data-dsh-native-section={effectiveDshSectionId}
+                    >
+                      {renderDshSection(effectiveDshSectionId)}
+                    </div>
+                  </>
+                ) : (
+                  <section className="uaw-settings-card">
+                    <div className="uaw-settings-sec-header">
+                      <strong>DSH 底层设置正在加载</strong>
+                      <p>暂未检测到已注册的 DeepSeek Harness 模型或通用设置分区，请确认宿主连接状态后重试。</p>
+                    </div>
+                  </section>
+                )}
+              </div>
+            )}
+
             {/* TAB: DSH Native Remote Connection (Token Link, QR Login & Device Pairing Approvals) */}
             {activeTab === 'remote-connection' && (
               <div className="uaw-remote-connection-host" data-remote-connection-panel="">
@@ -1077,17 +1189,6 @@ export function UawSettingsModal({
                         DSH 远程连接模块仅在 Web Host 模式下提供登录链接、二维码和设备配对审批；如刚刚启动，请稍候片刻或检查宿主连接状态。
                       </p>
                     </div>
-                    {onOpenDshSettings && (
-                      <div>
-                        <button
-                          type="button"
-                          className="uaw-btn-secondary"
-                          onClick={onOpenDshSettings}
-                        >
-                          打开 DSH 原生设置 ↗
-                        </button>
-                      </div>
-                    )}
                   </section>
                 )}
               </div>
@@ -1098,10 +1199,12 @@ export function UawSettingsModal({
               <AgentsWorkspaceSettingsPanel
                 providers={providers}
                 targets={targets}
+                targetRuntimes={targetRuntimes}
                 defaultProviderId={defaultProviderId}
                 hiddenWorkspaces={normalizedHiddenWorkspaces}
                 onDefaultProviderChange={onDefaultProviderChange}
-                onOpenTargets={onOpenTargets}
+                onTargetsSaved={onTargetsSaved}
+                onSyncTarget={onSyncTarget}
                 onGoDisplayTab={() => setActiveTab('general')}
               />
             )}
@@ -1132,6 +1235,10 @@ export function UawSettingsModal({
             {activeTab === 'ws-mail' && (
               <MailWorkspaceSettingsPanel
                 accounts={workspaceSettingsState?.mail?.accounts || []}
+                presets={workspaceSettingsState?.mail?.presets || []}
+                credentialBackend={workspaceSettingsState?.mail?.credentialBackend || 'keychain'}
+                initialMailEditor={initialMailEditor}
+                openNonce={openNonce}
                 loading={Boolean(workspaceSettingsState?.loading)}
                 syncing={Boolean(workspaceSettingsState?.saving)}
                 error={workspaceSettingsState?.error || ''}
@@ -1139,8 +1246,8 @@ export function UawSettingsModal({
                 onRefresh={() => onRefreshWorkspaceSettings?.('mail')}
                 onSyncAll={onSyncAllMail}
                 onSyncAccount={onSyncMailAccount}
-                onAddAccount={onAddMailAccount}
-                onEditAccount={onEditMailAccount}
+                onAccountSaved={onMailAccountSaved}
+                onAccountDeleted={onMailAccountDeleted}
               />
             )}
 

@@ -5261,6 +5261,19 @@ export class AgentHub {
     return this.companionServer.subscribeChatGptEvents(handler)
   }
 
+  registerWebUpstreamHandler(handler) {
+    this._webUpstreamHandler = handler || null
+    return () => {
+      if (this._webUpstreamHandler === handler) {
+        this._webUpstreamHandler = null
+      }
+    }
+  }
+
+  getWebUpstreamHandler() {
+    return this._webUpstreamHandler || null
+  }
+
   async _broadcastChatGptBridgeStatus() {
     if (this.disposed) return
     const entry = this.providers.get('chatgpt-web')
