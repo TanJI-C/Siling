@@ -200,8 +200,14 @@ APP_SOURCES=(
   "$SCRIPT_DIR/Sources/SilingApp/ScreenshotCaptureController.swift"
   "$SCRIPT_DIR/Sources/SilingApp/PetSpriteView.swift"
   "$SCRIPT_DIR/Sources/SilingApp/RestBreakPopupController.swift"
+  "$SCRIPT_DIR/Sources/SilingApp/FloatingDockViews.swift"
   "$SCRIPT_DIR/Sources/SilingApp/FloatingDock.swift"
+  "$SCRIPT_DIR/Sources/SilingApp/FloatingDock+PetAndRest.swift"
+  "$SCRIPT_DIR/Sources/SilingApp/FloatingDock+Interactions.swift"
   "$SCRIPT_DIR/Sources/SilingApp/AppDelegate.swift"
+  "$SCRIPT_DIR/Sources/SilingApp/AppDelegate+RecorderBridge.swift"
+  "$SCRIPT_DIR/Sources/SilingApp/AppDelegate+Flows.swift"
+  "$SCRIPT_DIR/Sources/SilingApp/AppDelegate+StatusMenu.swift"
   "$SCRIPT_DIR/Sources/SilingApp/main.swift"
 )
 

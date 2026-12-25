@@ -12,26 +12,28 @@ Siling/
 │   │   ├── Resources/pets/           # Bundled Codex V2 desktop pets
 │   │   └── Tests/SilingCoreTests/    # Swift core tests (`bash test_core.sh`)
 │   ├── workspace/                    # Siling Workspace: Agent Base + Library / Personal / Mail UI & Cordis hubs
-│   │   ├── agent-hub/                # AgentHub core service, SSE/RPC, bots, automations, PTY terminal, worktrees, MCP bridge
+│   │   ├── agent-hub/                # AgentHub core (`hub.mjs` + 8 `hub-*.mjs` domain modules), SSE/RPC, bots, automations, PTY, worktrees, MCP bridge
 │   │   ├── agent-plugins/            # Runtime plugins: dsh, codex, antigravity, chatgpt-web
-│   │   ├── agent-chat-window/        # Reusable floating/docked Agent Chat window plugin
+│   │   ├── agent-chat-window/        # Reusable floating/docked Agent Chat window plugin (powered by unified chat session hook)
 │   │   ├── mail-hub/                 # Local-first IMAP/SMTP/FTS5 mail hub
 │   │   ├── paper-index/              # Markdown & paper-note catalog indexer
+│   │   ├── scripts/                  # Architecture & bundle budget guard (`check-arch.mjs`)
 │   │   ├── workspace/                # Siling Cordis workspace plugin
-│   │   │   ├── index.mjs             # Host entry point
+│   │   │   ├── index.mjs             # Host entry point (including `/api/siling.chunk` lazy chunk route)
+│   │   │   ├── shared/               # Pure leaf primitives (IME guard, client log, ErrorBoundary, brand, Markdown, hotkeys, lazy chunk loader)
 │   │   │   ├── shell/                # App shell, topbar, unified settings, quick-update, Quick Chat, theme, desktop control
-│   │   │   ├── agents/               # Agent 工作台 (UAW sidebar, inspector, terminal, git graph, composer, timeline, bots, automations)
-│   │   │   ├── library/              # Library workspace (catalog, PDF, queue, news, survey, prompts)
-│   │   │   ├── notes/                # 具身学习日志 & 普通笔记 & notes CLI bridge
+│   │   │   ├── agents/               # Agent 工作台 (unified session/find hooks, UAW sidebar, topbar, hero, inspector, terminal, git graph, composer, timeline, bots, automations)
+│   │   │   ├── library/              # Library workspace (catalog, lazy PDF reader, queue, news, survey, prompts)
+│   │   │   ├── notes/                # 具身学习日志 & 普通笔记 & lazy rich editors (Crepe / CodeMirror)
 │   │   │   ├── capture/              # 随手剪藏 & 会议语音
-│   │   │   ├── personal/             # 个人管家 & 日历 & CLI
+│   │   │   ├── personal/             # 个人管家 & lazy FullCalendar & CLI
 │   │   │   ├── mail/                 # 邮件工作区 UI
-│   │   │   └── dist/                 # Generated esbuild bundles (`client.js`, `update.js`, gitignored)
+│   │   │   └── dist/                 # Generated esbuild bundles (`client.js`, `chunks/chunk-*.js`, `update.js`, gitignored)
 │   │   ├── macos-launcher/           # Optional lightweight macOS launcher wrapper
 │   │   ├── siling-paths.mjs          # Shared CODE_ROOT / SILING_HOME resolver
 │   │   ├── workspace-release.mjs     # Signal-driven quick-update release/hash helper
 │   │   ├── launch.py                 # Unified local launcher
-│   │   └── tests/                    # Node unit & browser E2E tests (`npm test`)
+│   │   └── tests/                    # Node unit tests, `helpers/siling-browser-harness.mjs` & Playwright E2E suites (`npm test`, `npm run test:parity`)
 │   └── browser-extension/            # Chrome MV3 ChatGPT Companion extension
 ├── services/
 │   └── library-api/                  # Python backend service (`PYTHONPATH=services/library-api`)
