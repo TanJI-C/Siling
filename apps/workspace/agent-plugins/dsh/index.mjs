@@ -19,7 +19,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
-import { inferWorkspaceOrigin } from '../../agent-hub/contract.mjs'
+import { inferWorkspaceOrigin, normalizeTurn } from '../../agent-hub/contract.mjs'
 import {
   applyUnifiedPermissionToConfig,
   DSH_AUTO_EDIT_TOOLS,
@@ -213,7 +213,7 @@ export function normalizeDshToolItem(call, result = null) {
   const toolName = String(call?.name || 'tool')
   const args = safeJsonParse(call?.arguments)
   const isError = Boolean(result?.message?.isError || result?.error)
-  const status = result ? (isError ? 'failed' : 'completed') : 'in_progress'
+  const status = result ? (isError ? 'failed' : 'completed') : 'running'
   const resultText = result ? extractTextFromBlocks(result.message?.content) : ''
   const meta = result?.meta && typeof result.meta === 'object' ? result.meta : null
   const errMsg = result?.error
@@ -489,7 +489,7 @@ export function normalizeDshEventsToTurns(events = []) {
   }
 
   for (const t of turns) delete t._started
-  return turns
+  return turns.map(normalizeTurn)
 }
 
 const DSH_MODES = Object.freeze([

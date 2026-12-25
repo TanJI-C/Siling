@@ -32,6 +32,7 @@ import {
   normalizeTurn,
   normalizeWorkspaceOrigin,
   parseSessionKey,
+  settleTurnItems,
   stripBotContextEnvelope,
   stripBranchContextEnvelope,
   stripInjectedPromptEnvelopes,
@@ -990,6 +991,13 @@ export class AgentHub {
         this._setLiveSession(sessionKey, live)
       }
       live.status = 'running'
+      for (const prevTurn of live.turns) {
+        if (prevTurn && prevTurn.id !== event.turnId && prevTurn.status === 'running') {
+          prevTurn.status = 'completed'
+          prevTurn.completedAt = prevTurn.completedAt || now
+          prevTurn.items = settleTurnItems(prevTurn.items, prevTurn.status)
+        }
+      }
       const existingTurn = live.turns.find((t) => t.id === event.turnId)
       if (!existingTurn) {
         live.turns.push(
@@ -1011,6 +1019,18 @@ export class AgentHub {
       if (live) {
         const turn = this._ensureTurn(live, event.turnId, now)
         const idx = turn.items.findIndex((it) => it.id === event.item.id)
+        if (event.item?.type !== 'plan' && event.item?.type !== 'system_notice') {
+          for (const prev of turn.items) {
+            if (
+              prev &&
+              prev.id !== event.item.id &&
+              prev.streaming &&
+              (prev.type === 'reasoning' || prev.type === 'assistant_message')
+            ) {
+              prev.streaming = false
+            }
+          }
+        }
         if (idx >= 0) {
           const prevItem = turn.items[idx]
           const merged = { ...prevItem, ...event.item }
@@ -1029,6 +1049,16 @@ export class AgentHub {
     } else if (event.type === 'item.delta') {
       if (live) {
         const turn = this._ensureTurn(live, event.turnId, now)
+        for (const prev of turn.items) {
+          if (
+            prev &&
+            prev.id !== event.itemId &&
+            prev.streaming &&
+            (prev.type === 'reasoning' || prev.type === 'assistant_message')
+          ) {
+            prev.streaming = false
+          }
+        }
         let item = turn.items.find((it) => it.id === event.itemId)
         if (!item) {
           item = {
@@ -1073,8 +1103,13 @@ export class AgentHub {
         if (event.usage) turn.usage = event.usage
         if (event.error) turn.error = event.error
         if (typeof event.durationMs === 'number') turn.durationMs = event.durationMs
-        for (const it of turn.items) {
-          if (it.streaming) it.streaming = false
+        turn.items = settleTurnItems(turn.items, turn.status)
+        for (const other of live.turns) {
+          if (other && other !== turn && other.status === 'running') {
+            other.status = 'completed'
+            other.completedAt = other.completedAt || now
+            other.items = settleTurnItems(other.items, other.status)
+          }
         }
         live._loadedAt = Date.now()
         live._loadedSummaryUpdatedAt = now
@@ -2910,6 +2945,14 @@ export class AgentHub {
       const parsed = JSON.parse(raw)
       if (!parsed || parsed.version !== SESSION_DISK_CACHE_VERSION || parsed.sessionKey !== sessionKey || !parsed.detail) return null
       if (!Array.isArray(parsed.detail.turns)) return null
+      const isLiveActive = this.activeRuns.has(sessionKey)
+      const isIdleDetail = !isLiveActive && parsed.detail.status !== 'running'
+      parsed.detail = {
+        ...parsed.detail,
+        turns: parsed.detail.turns.map((t) =>
+          normalizeTurn(isIdleDetail && t?.status === 'running' ? { ...t, status: 'completed' } : t),
+        ),
+      }
       return parsed
     } catch {
       return null

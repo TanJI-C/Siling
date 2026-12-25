@@ -120,6 +120,11 @@ export function UawArtifactsPanel({
 
   const inboxCount = pendingRequests.length + openItems.length
   const pct = plan && plan.total > 0 ? Math.round((plan.completed / plan.total) * 100) : 0
+  const isSessionRunning =
+    session?.status === 'running' ||
+    (Array.isArray(session?.turns) &&
+      session.turns.length > 0 &&
+      session.turns[session.turns.length - 1]?.status === 'running')
 
   return (
     <div className="uaw-art-panel" data-uaw-artifacts-panel>
@@ -236,7 +241,7 @@ export function UawArtifactsPanel({
                     <span className="uaw-art-step-mark">
                       {st.status === 'completed' ? (
                         <CheckCircleIcon size={13} />
-                      ) : st.status === 'in_progress' ? (
+                      ) : st.status === 'in_progress' && isSessionRunning ? (
                         <span className="uaw-spin-xs" />
                       ) : (
                         <span className="uaw-art-step-dot" />

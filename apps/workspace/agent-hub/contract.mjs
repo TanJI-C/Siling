@@ -125,16 +125,51 @@ export function validateProvider(provider) {
  * - image_output:      { id, type, path?, dataUrl?, prompt?, caption? }
  * - system_notice:     { id, type, level: 'info'|'warning'|'error', title?, text, meta? }
  */
+const ACTIVE_ITEM_STATUSES = new Set(['running', 'in_progress', 'pending'])
+
+export function isActiveItemStatus(status) {
+  if (typeof status !== 'string') return false
+  return ACTIVE_ITEM_STATUSES.has(status.trim().toLowerCase())
+}
+
+/**
+ * Settle any still-streaming or running items once their enclosing turn is no
+ * longer running (completed / interrupted / failed). Preserves explicit failure
+ * states and returns the original array/item references when nothing changed.
+ */
+export function settleTurnItems(items = [], turnStatus = 'completed') {
+  const list = Array.isArray(items) ? items : []
+  if (turnStatus === 'running' || list.length === 0) return list
+  const settledStatus = turnStatus === 'interrupted' ? 'interrupted' : 'completed'
+  let changed = false
+  const next = list.map((it) => {
+    if (!it || typeof it !== 'object') return it
+    const hasStreaming = Boolean(it.streaming)
+    const hasActiveStatus = isActiveItemStatus(it.status)
+    const hasOpt = Boolean(it.__optimisticItem)
+    if (!hasStreaming && !hasActiveStatus && !hasOpt) return it
+    changed = true
+    const copy = { ...it }
+    if (hasOpt) delete copy.__optimisticItem
+    if (hasStreaming) copy.streaming = false
+    if (hasActiveStatus) copy.status = settledStatus
+    return copy
+  })
+  return changed ? next : list
+}
+
 export function normalizeTurn(turn = {}) {
+  const status = turn.status || 'completed' // 'running' | 'completed' | 'interrupted' | 'failed'
+  const rawItems = Array.isArray(turn.items) ? turn.items : []
   return {
     id: String(turn.id || `turn-${Date.now()}`),
-    status: turn.status || 'completed', // 'running' | 'completed' | 'interrupted' | 'failed'
+    status,
     startedAt: turn.startedAt || null,
     completedAt: turn.completedAt || null,
     durationMs: typeof turn.durationMs === 'number' ? turn.durationMs : null,
     usage: turn.usage || null,
     error: turn.error || null,
-    items: Array.isArray(turn.items) ? turn.items : [],
+    items: status === 'running' ? rawItems : settleTurnItems(rawItems, status),
   }
 }
 

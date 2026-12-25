@@ -18,7 +18,7 @@ import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { gunzipSync } from 'node:zlib'
-import { cleanSessionSnippet, normalizeQuotaBucket, normalizeTurn } from '../../agent-hub/contract.mjs'
+import { cleanSessionSnippet, isActiveItemStatus, normalizeQuotaBucket, normalizeTurn } from '../../agent-hub/contract.mjs'
 import {
   hydrateAcpTurnsWithTranscriptQuotes,
   normalizeQuoteList,
@@ -1784,6 +1784,23 @@ export class AntigravityProvider {
     }
   }
 
+  _settleOpenToolCalls(targetId, sessionId, state, turnId) {
+    if (!state?.toolCalls || state.toolCalls.size === 0) return
+    const pendingAskId = state.pendingAskQuestion?.toolCallId || ''
+    for (const [callId, item] of state.toolCalls.entries()) {
+      if (!item || (pendingAskId && callId === pendingAskId)) continue
+      if (isActiveItemStatus(item.status)) {
+        const settled = { ...item, status: 'completed' }
+        state.toolCalls.set(callId, settled)
+        this.hostApi?.emitSessionEvent(targetId, sessionId, {
+          type: 'item.upsert',
+          turnId,
+          item: settled,
+        })
+      }
+    }
+  }
+
   _handleNotification(targetId, method, params = {}) {
     this._touchConnection(targetId)
     if (method !== 'session/update') return
@@ -1824,6 +1841,8 @@ export class AntigravityProvider {
       case 'agent_message_chunk': {
         const delta = extractAcpContentText(update.content)
         if (!delta) return
+        state.activeThoughtItemId = null
+        this._settleOpenToolCalls(targetId, sessionId, state, turnId)
         if (!state.activeMsgItemId) state.activeMsgItemId = `${turnId}-msg-${Date.now()}`
         this.hostApi?.emitSessionEvent(targetId, sessionId, {
           type: 'item.delta',
@@ -1838,6 +1857,8 @@ export class AntigravityProvider {
       case 'agent_thought_chunk': {
         const delta = extractAcpContentText(update.content)
         if (!delta) return
+        state.activeMsgItemId = null
+        this._settleOpenToolCalls(targetId, sessionId, state, turnId)
         if (!state.activeThoughtItemId) state.activeThoughtItemId = `${turnId}-thought-${Date.now()}`
         this.hostApi?.emitSessionEvent(targetId, sessionId, {
           type: 'item.delta',
@@ -1855,23 +1876,40 @@ export class AntigravityProvider {
         state.activeMsgItemId = null
         state.activeThoughtItemId = null
         const callId = String(update.toolCallId || `tool-${Date.now()}`)
+        const prev = state.toolCalls?.get(callId) || {}
         const diffs = extractAcpToolDiffs(update.content)
         const textOut = extractAcpContentText(update.content)
-        const isBash = update.kind === 'execute' || /run_command|bash|shell/i.test(String(update.title || ''))
+        const hasExplicitStatus =
+          update.status !== undefined && update.status !== null && String(update.status).trim() !== ''
+        const isBash =
+          prev.type === 'command_execution' ||
+          update.kind === 'execute' ||
+          /run_command|bash|shell/i.test(String(update.title || prev.title || ''))
+        const nextStatus = hasExplicitStatus
+          ? normalizeAcpStatus(update.status)
+          : kind === 'tool_call_update' && update.rawOutput !== undefined
+            ? 'completed'
+            : normalizeAcpStatus(prev.status || 'in_progress')
 
-        if (diffs.length > 0) {
+        if (diffs.length > 0 || (prev.type === 'file_change' && !isBash)) {
+          const item = {
+            id: callId,
+            type: 'file_change',
+            status: hasExplicitStatus
+              ? normalizeAcpStatus(update.status)
+              : kind === 'tool_call_update'
+                ? 'completed'
+                : normalizeAcpStatus(prev.status || 'completed'),
+            changes: diffs.length > 0 ? diffs : prev.changes || [],
+          }
+          if (!state.toolCalls) state.toolCalls = new Map()
+          state.toolCalls.set(callId, item)
           this.hostApi?.emitSessionEvent(targetId, sessionId, {
             type: 'item.upsert',
             turnId,
-            item: {
-              id: callId,
-              type: 'file_change',
-              status: normalizeAcpStatus(update.status),
-              changes: diffs,
-            },
+            item,
           })
         } else if (isBash) {
-          const prev = state.toolCalls?.get(callId) || {}
           const cmd =
             update.rawInput?.CommandLine ||
             update.rawInput?.command ||
@@ -1883,7 +1921,7 @@ export class AntigravityProvider {
             type: 'command_execution',
             command: String(cmd),
             cwd: update.rawInput?.Cwd || state.cwd || '',
-            status: normalizeAcpStatus(update.status || prev.status || 'in_progress'),
+            status: nextStatus,
             exitCode: typeof update.rawOutput?.exitCode === 'number' ? update.rawOutput.exitCode : prev.exitCode ?? null,
             output: textOut || (typeof update.rawOutput === 'string' ? update.rawOutput : prev.output || ''),
           }
@@ -1895,13 +1933,12 @@ export class AntigravityProvider {
             item,
           })
         } else {
-          const prev = state.toolCalls?.get(callId) || {}
           const item = {
             id: callId,
             type: 'tool_call',
             name: update.name || update.kind || prev.name || 'tool',
             title: update.title || prev.title || 'Tool Call',
-            status: normalizeAcpStatus(update.status || prev.status || 'in_progress'),
+            status: nextStatus,
             arguments: update.rawInput ?? update.args ?? prev.arguments ?? null,
             output: textOut || (update.rawOutput ? JSON.stringify(update.rawOutput, null, 2) : prev.output || ''),
             locations: Array.isArray(update.locations) ? update.locations : prev.locations || [],
@@ -3368,6 +3405,7 @@ export class AntigravityProvider {
     state.activeMsgItemId = null
     state.activeThoughtItemId = null
     state.pendingAskQuestion = null
+    state.toolCalls?.clear()
 
     const promptBlocks = await this._buildAcpPrompt(input)
     const startedAt = Date.now()
@@ -3408,6 +3446,7 @@ export class AntigravityProvider {
         state.activeTurnId = null
         state.activeMsgItemId = null
         state.activeThoughtItemId = null
+        state.toolCalls?.clear()
         const stopReason = res?.stopReason || 'end_turn'
         const status = stopReason === 'cancelled' ? 'interrupted' : 'completed'
         const u = res?.usage || null
@@ -3438,6 +3477,7 @@ export class AntigravityProvider {
         state.activeMsgItemId = null
         state.activeThoughtItemId = null
         state.pendingAskQuestion = null
+        state.toolCalls?.clear()
         this.hostApi?.emitSessionEvent(targetId, nativeSessionId, {
           type: 'turn.completed',
           turnId,

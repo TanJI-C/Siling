@@ -490,6 +490,7 @@ function AssistantMessageItem({
   isInherited = false,
   isReadOnly = false,
   isTurnRunning = false,
+  isStreaming = false,
   branchingTurnId = '',
   providerMeta = null,
   session = null,
@@ -514,8 +515,9 @@ function AssistantMessageItem({
         ? '从本轮回复开启新分支会话（继承至此轮的上下文）'
         : '从本轮回复开启新分支会话（保留原会话不变）'
 
+  const effectiveStreaming = Boolean(isStreaming)
   const showActions = shouldShowAssistantActions({
-    item,
+    item: effectiveStreaming === Boolean(item?.streaming) ? item : { ...item, streaming: effectiveStreaming },
     isLastAssistantInTurn,
     isTurnRunning,
     canBranch,
@@ -529,7 +531,7 @@ function AssistantMessageItem({
         showActions ? (isLatestTurn && isLastAssistantInTurn && !isInherited ? 'always' : 'hover') : undefined
       }
     >
-      <UawMarkdown text={item.text} streaming={item.streaming} onOpenFile={onOpenFile} />
+      <UawMarkdown text={item.text} streaming={effectiveStreaming} onOpenFile={onOpenFile} />
       {showActions && (
         <div className="uaw-msg-actions is-assistant" role="group" aria-label="Agent 回复操作">
           {hasText && <CopyActionButton text={item.text} label="复制回复内容" />}
@@ -612,10 +614,10 @@ function DisclosureRow({ icon, title, summary, meta, open, onToggle, streaming =
   )
 }
 
-function ReasoningBlock({ item, findQuery = '', findCaseSensitive = false }) {
-  const [open, setOpen] = useState(Boolean(item.streaming))
+function ReasoningBlock({ item, isRunning = false, findQuery = '', findCaseSensitive = false }) {
+  const [open, setOpen] = useState(Boolean(isRunning))
   const text = [item.summary, item.text].filter(Boolean).join('\n\n')
-  if (!text.trim() && !item.streaming) return null
+  if (!text.trim() && !isRunning) return null
   const preview = (item.summary || item.text || '').replace(/\s+/g, ' ').trim().slice(0, 90)
   const searchOpen = Boolean(findQuery && itemMatchesFindQuery(item, findQuery, findCaseSensitive))
   const effectiveOpen = open || searchOpen
@@ -623,26 +625,25 @@ function ReasoningBlock({ item, findQuery = '', findCaseSensitive = false }) {
     <div className="uaw-disc-block">
       <DisclosureRow
         icon={<SparkleIcon size={14} />}
-        title={item.streaming ? '正在思考…' : '思考过程'}
+        title={isRunning ? '正在思考…' : '思考过程'}
         summary={!effectiveOpen ? preview : ''}
         open={effectiveOpen}
-        streaming={Boolean(item.streaming)}
+        streaming={Boolean(isRunning)}
         onToggle={() => setOpen((v) => !v)}
       />
       {effectiveOpen && (
         <div className="uaw-disc-body uaw-reasoning-body">
-          <UawMarkdown text={text || '…'} streaming={item.streaming} />
+          <UawMarkdown text={text || '…'} streaming={Boolean(isRunning)} />
         </div>
       )}
     </div>
   )
 }
 
-function CommandRow({ item, findQuery = '', findCaseSensitive = false }) {
-  const [open, setOpen] = useState(item.status === 'running' || (item.exitCode != null && item.exitCode !== 0))
+function CommandRow({ item, isRunning = false, findQuery = '', findCaseSensitive = false }) {
+  const [open, setOpen] = useState(Boolean(isRunning) || (item.exitCode != null && item.exitCode !== 0))
   const [copied, setCopied] = useState(false)
   const cleanedOutput = stripAnsi(item.output || '')
-  const isRunning = item.status === 'running'
   const searchOpen = Boolean(findQuery && itemMatchesFindQuery(item, findQuery, findCaseSensitive))
   const effectiveOpen = open || searchOpen
   const meta = (
@@ -661,7 +662,7 @@ function CommandRow({ item, findQuery = '', findCaseSensitive = false }) {
         summary={item.command || 'command'}
         meta={meta}
         open={effectiveOpen}
-        streaming={isRunning}
+        streaming={Boolean(isRunning)}
         onToggle={() => setOpen((v) => !v)}
       />
       {effectiveOpen && (
@@ -756,7 +757,7 @@ function FileChangeDetail({ ch, defaultOpen, onOpenFile, findQuery = '', findCas
   )
 }
 
-function FileChangeRow({ item, onOpenFile, findQuery = '', findCaseSensitive = false }) {
+function FileChangeRow({ item, isRunning = false, onOpenFile, findQuery = '', findCaseSensitive = false }) {
   const [open, setOpen] = useState(true)
   const changes = Array.isArray(item.changes) ? item.changes : []
   const totalAdd = changes.reduce((sum, c) => sum + (c.additions || 0), 0)
@@ -779,7 +780,7 @@ function FileChangeRow({ item, onOpenFile, findQuery = '', findCaseSensitive = f
         summary={summary}
         meta={meta}
         open={effectiveOpen}
-        streaming={item.status === 'running'}
+        streaming={Boolean(isRunning)}
         onToggle={() => setOpen((v) => !v)}
       />
       {effectiveOpen && (
@@ -800,7 +801,7 @@ function FileChangeRow({ item, onOpenFile, findQuery = '', findCaseSensitive = f
   )
 }
 
-function ToolCallRow({ item, onOpenFile, findQuery = '', findCaseSensitive = false }) {
+function ToolCallRow({ item, isRunning = false, onOpenFile, findQuery = '', findCaseSensitive = false }) {
   const [open, setOpen] = useState(item.status === 'failed')
   const argsStr =
     item.arguments == null
@@ -825,7 +826,7 @@ function ToolCallRow({ item, onOpenFile, findQuery = '', findCaseSensitive = fal
         summary={summary}
         meta={meta}
         open={effectiveOpen}
-        streaming={item.status === 'running'}
+        streaming={Boolean(isRunning)}
         onToggle={() => setOpen((v) => !v)}
       />
       {effectiveOpen && (
@@ -906,13 +907,14 @@ function PlanRow({ item, findQuery = '', findCaseSensitive = false }) {
   )
 }
 
-function WebSearchRow({ item }) {
+function WebSearchRow({ item, isRunning = false }) {
   return (
     <div className="uaw-disc-block">
       <DisclosureRow
         icon={<GlobeIcon size={14} />}
         title="网络检索"
         summary={item.query || ''}
+        streaming={Boolean(isRunning)}
         expandable={false}
       />
     </div>
@@ -1228,6 +1230,7 @@ function renderSingleItem(item, ctx) {
     isReadOnly,
     isSessionRunning,
     isTurnRunning,
+    isItemRunning = false,
     editingKey,
     onStartEdit,
     onCancelEdit,
@@ -1281,6 +1284,7 @@ function renderSingleItem(item, ctx) {
         isInherited={Boolean(isInherited)}
         isReadOnly={Boolean(isReadOnly)}
         isTurnRunning={Boolean(isTurnRunning)}
+        isStreaming={Boolean(isItemRunning)}
         branchingTurnId={branchingTurnId}
         providerMeta={providerMeta}
         session={session}
@@ -1293,16 +1297,33 @@ function renderSingleItem(item, ctx) {
     )
   }
   if (item.type === 'reasoning') {
-    return <ReasoningBlock key={item.id} item={item} findQuery={findQuery} findCaseSensitive={findCaseSensitive} />
+    return (
+      <ReasoningBlock
+        key={item.id}
+        item={item}
+        isRunning={Boolean(isItemRunning)}
+        findQuery={findQuery}
+        findCaseSensitive={findCaseSensitive}
+      />
+    )
   }
   if (item.type === 'command_execution') {
-    return <CommandRow key={item.id} item={item} findQuery={findQuery} findCaseSensitive={findCaseSensitive} />
+    return (
+      <CommandRow
+        key={item.id}
+        item={item}
+        isRunning={Boolean(isItemRunning)}
+        findQuery={findQuery}
+        findCaseSensitive={findCaseSensitive}
+      />
+    )
   }
   if (item.type === 'file_change') {
     return (
       <FileChangeRow
         key={item.id}
         item={item}
+        isRunning={Boolean(isItemRunning)}
         onOpenFile={onOpenFile}
         findQuery={findQuery}
         findCaseSensitive={findCaseSensitive}
@@ -1314,6 +1335,7 @@ function renderSingleItem(item, ctx) {
       <ToolCallRow
         key={item.id}
         item={item}
+        isRunning={Boolean(isItemRunning)}
         onOpenFile={onOpenFile}
         findQuery={findQuery}
         findCaseSensitive={findCaseSensitive}
@@ -1323,7 +1345,7 @@ function renderSingleItem(item, ctx) {
   if (item.type === 'plan') {
     return <PlanRow key={item.id} item={item} findQuery={findQuery} findCaseSensitive={findCaseSensitive} />
   }
-  if (item.type === 'web_search') return <WebSearchRow key={item.id} item={item} />
+  if (item.type === 'web_search') return <WebSearchRow key={item.id} item={item} isRunning={Boolean(isItemRunning)} />
   if (item.type === 'image_output') {
     return (
       <div key={item.id} className="uaw-disc-block">
@@ -1393,8 +1415,13 @@ function ProcessRunGroup({ segment, onOpenFile, findQuery = '', findCaseSensitiv
 
       {effectiveOpen && (
         <div className="uaw-step-group-body">
-          {items.map((item) =>
-            renderSingleItem(item, { onOpenFile, findQuery, findCaseSensitive }),
+          {items.map((item, idx) =>
+            renderSingleItem(item, {
+              onOpenFile,
+              findQuery,
+              findCaseSensitive,
+              isItemRunning: Boolean(segment.runningFlags?.[idx]),
+            }),
           )}
         </div>
       )}
@@ -1431,7 +1458,7 @@ const TimelineTurnSection = React.memo(function TimelineTurnSection({
   findQuery = '',
   findCaseSensitive = false,
 }) {
-  const isTurnRunning = !isInherited && turnSource === 'live' && turn.status === 'running'
+  const isTurnRunning = !isInherited && turnSource === 'live' && isLatestTurn && turn.status === 'running'
   const items = Array.isArray(turn.items) ? turn.items : []
   const segments = segmentTurnItems(items, {
     detailMode,
@@ -1506,6 +1533,7 @@ const TimelineTurnSection = React.memo(function TimelineTurnSection({
             isReadOnly,
             isSessionRunning,
             isTurnRunning,
+            isItemRunning: Boolean(seg.running),
             editingKey,
             onStartEdit,
             onCancelEdit,
@@ -1707,16 +1735,17 @@ export const UawTimeline = React.memo(function UawTimeline({
   }
 
   const isReadOnly = Boolean(session?.readOnly || providerMeta?.capabilities?.readOnly)
+  const lastTurnRunning = Boolean(lastTurn && lastTurn.status === 'running')
   const hasOnlyNextTurnInput =
     session?.status === 'waiting_input' &&
     pendingRequests.length > 0 &&
     pendingRequests.every((r) => r.nextTurnReply) &&
-    !turns.some((t) => t.status === 'running')
+    !lastTurnRunning
   const isSessionRunning =
     session?.status === 'running' ||
     session?.status === 'waiting_approval' ||
     (session?.status === 'waiting_input' && !hasOnlyNextTurnInput) ||
-    turns.some((t) => t.status === 'running')
+    lastTurnRunning
 
   // Identify the latest user message in live turns so its action row stays persistently visible
   let latestUserKey = ''

@@ -3,6 +3,7 @@
  * for Unified Agent Workspace.
  */
 
+import { settleTurnItems } from '../../agent-hub/contract.mjs'
 import { reportClientError } from '../shell/client-log.mjs'
 
 let _bootstrapCache = null
@@ -968,8 +969,36 @@ export function applyLiveEventToSession(session, event) {
     return idx
   }
 
+  const settleStreamingTextItems = (items, keepId = '') => {
+    for (let i = 0; i < items.length; i++) {
+      const prev = items[i]
+      if (
+        prev &&
+        prev.id !== keepId &&
+        prev.streaming &&
+        (prev.type === 'reasoning' || prev.type === 'assistant_message')
+      ) {
+        items[i] = { ...prev, streaming: false }
+      }
+    }
+  }
+
+  const settleOtherRunningTurns = (keepIdx = -1) => {
+    for (let i = 0; i < turns.length; i++) {
+      if (i === keepIdx || turns[i]?.status !== 'running') continue
+      const { __optimistic: _o, __optimisticStage: _s, ...rest } = turns[i]
+      turns[i] = {
+        ...rest,
+        status: 'completed',
+        completedAt: rest.completedAt || now,
+        items: settleTurnItems(rest.items, 'completed'),
+      }
+    }
+  }
+
   if (event.type === 'turn.started') {
     const idx = ensureTurn(event.turnId, { adoptOptimistic: true })
+    settleOtherRunningTurns(idx)
     if (Array.isArray(event.initialItems) && event.initialItems.length) {
       const items = turns[idx].items
       for (const it of event.initialItems) {
@@ -999,6 +1028,9 @@ export function applyLiveEventToSession(session, event) {
           ? { streaming: false }
           : {}
     const nextItem = { ...event.item, ...streamingOverride }
+    if (nextItem.type !== 'plan' && nextItem.type !== 'system_notice') {
+      settleStreamingTextItems(items, nextItem.id)
+    }
     const pos = items.findIndex((x) => x.id === nextItem.id)
     if (pos >= 0) {
       const prevItem = items[pos]
@@ -1026,6 +1058,7 @@ export function applyLiveEventToSession(session, event) {
   if (event.type === 'item.delta') {
     const idx = ensureTurn(event.turnId, { adoptOptimistic: true })
     const items = turns[idx].items
+    settleStreamingTextItems(items, event.itemId)
     const pos = items.findIndex((x) => x.id === event.itemId)
     const field = event.field || 'text'
     if (pos >= 0) {
@@ -1052,19 +1085,17 @@ export function applyLiveEventToSession(session, event) {
   if (event.type === 'turn.completed') {
     const idx = ensureTurn(event.turnId, { adoptOptimistic: true })
     const { __optimistic: _o, __optimisticStage: _s, ...turnRest } = turns[idx]
+    const completedStatus = event.status || 'completed'
     turns[idx] = {
       ...turnRest,
-      status: event.status || 'completed',
+      status: completedStatus,
       completedAt: now,
       durationMs: typeof event.durationMs === 'number' ? event.durationMs : turns[idx].durationMs,
       usage: event.usage || turns[idx].usage,
       error: event.error || null,
-      items: turns[idx].items.map((it) => {
-        if (!it?.streaming && !it?.__optimisticItem) return it
-        const { __optimisticItem: _oi, ...clean } = it
-        return { ...clean, streaming: false }
-      }),
+      items: settleTurnItems(turns[idx].items, completedStatus),
     }
+    settleOtherRunningTurns(idx)
     return {
       ...session,
       status: event.status === 'failed' ? 'error' : 'idle',

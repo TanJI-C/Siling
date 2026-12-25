@@ -3,6 +3,8 @@
  * Kept JSX-free so Node's native test runner (`node --test`) can verify them directly.
  */
 
+import { isItemEffectivelyRunning } from './uaw-timeline-groups.mjs'
+
 const DOC_EXTS = new Set(['.md', '.markdown', '.mdx', '.txt', '.rst', '.html', '.htm', '.pdf'])
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg'])
 const DATA_EXTS = new Set(['.json', '.yaml', '.yml', '.toml', '.csv', '.tsv'])
@@ -114,14 +116,30 @@ function normalizeRelPath(rawPath = '', repoRoot = '', cwd = '') {
 export function extractSessionCommands(session = null) {
   const list = []
   const turns = Array.isArray(session?.turns) ? session.turns : []
+  const sessionExplicitlyIdle = session?.status === 'idle' || session?.status === 'error'
   for (let ti = 0; ti < turns.length; ti++) {
     const turn = turns[ti]
-    for (const item of turn?.items || []) {
+    const turnItems = Array.isArray(turn?.items) ? turn.items : []
+    const isTurnRunning = !sessionExplicitlyIdle && ti === turns.length - 1 && turn?.status === 'running'
+    for (let ii = 0; ii < turnItems.length; ii++) {
+      const item = turnItems[ii]
       if (item?.type !== 'command_execution') continue
       const exitCode = typeof item.exitCode === 'number' ? item.exitCode : null
-      const status = String(item.status || (exitCode === 0 ? 'completed' : exitCode !== null ? 'failed' : 'running'))
+      const rawStatus = String(
+        item.status || (exitCode === 0 ? 'completed' : exitCode !== null ? 'failed' : isTurnRunning ? 'running' : 'completed'),
+      )
+      const effectiveItems =
+        !item.status && rawStatus === 'running'
+          ? turnItems.map((it, idx) => (idx === ii ? { ...it, status: rawStatus } : it))
+          : turnItems
+      const running = isItemEffectivelyRunning(effectiveItems, ii, isTurnRunning)
+      const status =
+        !running && (rawStatus === 'running' || rawStatus === 'in_progress' || rawStatus === 'pending')
+          ? turn?.status === 'interrupted'
+            ? 'interrupted'
+            : 'completed'
+          : rawStatus
       const failed = status === 'failed' || status === 'error' || (exitCode !== null && exitCode !== 0)
-      const running = status === 'running' || status === 'in_progress' || status === 'pending'
       list.push({
         id: item.id || `cmd-${ti}-${list.length}`,
         turnIndex: ti,
