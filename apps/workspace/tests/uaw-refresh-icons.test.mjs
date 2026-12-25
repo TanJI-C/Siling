@@ -100,7 +100,7 @@ test('refresh buttons across Bot Studio, Git, Inspector, and Desktop Assistant w
   const botStudio = fs.readFileSync(path.join(WS_DIR, 'agents/uaw-bot-studio.jsx'), 'utf8')
   const gitGraph = fs.readFileSync(path.join(WS_DIR, 'agents/uaw-git-graph.jsx'), 'utf8')
   const inspector = fs.readFileSync(path.join(WS_DIR, 'agents/uaw-inspector.jsx'), 'utf8')
-  const settingsPanels = fs.readFileSync(path.join(WS_DIR, 'shell/unified-settings-panels.jsx'), 'utf8')
+  const settingsPanels = fs.readFileSync(path.join(WS_DIR, 'shell/settings-desktop-panel.jsx'), 'utf8')
 
   assert.match(
     botStudio,
