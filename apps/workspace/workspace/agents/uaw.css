@@ -1708,6 +1708,36 @@ body[data-ds-dark-theme] .uaw-menu-pop {
   width: calc(100% - 48px);
   margin: 10px auto 0;
 }
+.uaw-alert-dismissible {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.uaw-alert-dismissible > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  word-break: break-word;
+}
+.uaw-alert-close {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  opacity: 0.78;
+}
+.uaw-alert-close:hover {
+  opacity: 1;
+  background: rgba(239, 68, 68, 0.14);
+}
 
 .uaw-timeline-wrap {
   position: relative;

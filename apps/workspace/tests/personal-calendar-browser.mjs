@@ -17,21 +17,9 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { library } from './library-root.mjs'
 import { addDays, todayInShanghai } from '../workspace/personal/personal-parser.mjs'
+import { resolveDshDir } from './helpers/siling-browser-harness.mjs'
 
 const pluginDir = fileURLToPath(new URL('..', import.meta.url))
-const worktreeRoot = fileURLToPath(new URL('../../..', import.meta.url))
-
-function resolveDshDir() {
-  if (process.env.SILING_DSH_CHECKOUT) return process.env.SILING_DSH_CHECKOUT
-  const direct = join(library, 'code', 'deepseek-harness')
-  if (existsSync(join(direct, 'apps/web/package.json'))) return direct
-  const common = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
-    cwd: worktreeRoot,
-    encoding: 'utf8',
-  }).trim()
-  return join(dirname(common), 'code', 'deepseek-harness')
-}
-
 const dshDir = resolveDshDir()
 const { chromium } = createRequire(join(dshDir, 'apps/web/package.json'))('playwright')
 

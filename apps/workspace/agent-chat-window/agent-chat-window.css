@@ -493,9 +493,14 @@
   cursor: pointer;
 }
 
-.acw-strip-btn:hover {
+.acw-strip-btn:hover,
+.acw-strip-btn.is-active {
   background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.14));
   color: var(--dsw-alias-label-primary, #0f1115);
+}
+
+.acw-strip-btn.is-active {
+  color: var(--dsw-alias-state-business-primary, #3b82f6);
 }
 
 /* --- Workspace Origin Badges (Shared in ACW Drawer & Agent Base Sidebar!) --- */
@@ -769,12 +774,32 @@
 
 /* --- Timeline & Compact Embedded Tweaks --- */
 .acw-timeline-area {
+  position: relative;
   flex: 1 1 auto;
   min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
   background: var(--dsw-alias-bg-base, #ffffff);
+}
+
+.acw-timeline-area .uaw-find-bar,
+.qchat-body .uaw-find-bar {
+  top: 6px;
+  left: 8px;
+  right: 8px;
+  width: auto;
+  height: 32px;
+  padding: 3px 5px 3px 8px;
+  box-sizing: border-box;
+}
+
+.acw-timeline-area .uaw-find-input,
+.qchat-body .uaw-find-input {
+  min-width: 48px;
+  height: 24px;
+  font-size: 12.5px;
+  line-height: 24px;
 }
 
 .acw-loading {

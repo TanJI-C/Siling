@@ -22,23 +22,9 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { library } from './library-root.mjs'
+import { resolveDshDir } from './helpers/siling-browser-harness.mjs'
 
 const pluginDir = fileURLToPath(new URL('..', import.meta.url))
-const worktreeRoot = fileURLToPath(new URL('../../..', import.meta.url))
-
-function resolveDshDir() {
-  if (process.env.SILING_DSH_CHECKOUT) return process.env.SILING_DSH_CHECKOUT
-  const direct = join(library, 'code', 'deepseek-harness')
-  if (existsSync(join(direct, 'apps/web/package.json'))) return direct
-  const vendor = join(worktreeRoot, 'vendor', 'deepseek-harness')
-  if (existsSync(join(vendor, 'apps/web/package.json'))) return vendor
-  const common = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
-    cwd: worktreeRoot,
-    encoding: 'utf8',
-  }).trim()
-  return join(dirname(common), 'code', 'deepseek-harness')
-}
-
 const dshDir = resolveDshDir()
 const { chromium } = createRequire(join(dshDir, 'apps/web/package.json'))('playwright')
 
@@ -206,6 +192,7 @@ export async function apply(ctx) {
       ],
     },
   ]
+  ctx.agentHub.liveSessions.delete(seeded.sessionKey)
 }
 `
 
@@ -321,6 +308,8 @@ try {
   await composerInput.press('Enter')
   await page.waitForFunction(() => document.querySelectorAll('.uaw-turn').length === 2, { timeout: 8000 })
   await page.waitForFunction(() => document.querySelectorAll('[data-uaw-user-quote]').length === 2, { timeout: 8000 })
+  await page.waitForFunction(() => document.querySelectorAll('.uaw-msg-assistant').length === 2, { timeout: 8000 })
+  await page.waitForTimeout(120)
 
   // 4. Select text -> Click Side Question -> Right Inspector opens on the `追问` tab (docked, not floating),
   //    answers without polluting main turns, and preserves thread when switching inspector tabs

@@ -897,7 +897,9 @@ export const UawComposer = forwardRef(function UawComposer(
       }
     } catch (err) {
       if (mountedRef.current) {
-        setUploadError(err?.message || '发送失败')
+        if (!err?.__errorDisplayed) {
+          setUploadError(err?.message || '发送失败')
+        }
         if (
           instantClear &&
           !err?.__handledRollback &&

@@ -3489,7 +3489,8 @@ body[data-ds-dark-theme] .uaw-ws-field select {
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 1px;
+  padding: 2px;
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -3501,8 +3502,8 @@ body[data-ds-dark-theme] .uaw-ws-field select {
 .uaw-insp-header-v2 .uaw-insp-tab {
   flex: 1 0 auto;
   justify-content: center;
-  padding: 0 5px;
-  gap: 3px;
+  padding: 0 4px;
+  gap: 2px;
   font-size: 11.5px;
   min-width: 0;
 }

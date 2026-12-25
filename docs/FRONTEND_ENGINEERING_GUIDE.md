@@ -225,6 +225,7 @@ retrieval_questions:
 
 - **技术栈与构建**：React JSX（`react` / `react-dom` 由 DeepSeek Harness 宿主提供为 external）+ 语义化 CSS，通过 `cd apps/workspace && npm run build`（`build.mjs` / `esbuild`）打包到 `workspace/dist/client.js`（完成代码需求后按 `skills/workspace-update/SKILL.md` 执行 `npm run update:notify` 写入 `workspace/dist/update.js`）。**严禁侵入修改 `vendor/deepseek-harness/` 子模块**（见 [UNIFIED_AGENT_WORKSPACE_DESIGN.md](UNIFIED_AGENT_WORKSPACE_DESIGN.md) 与 [AGENT_BASE_WORKSPACE_SPEC.md](AGENT_BASE_WORKSPACE_SPEC.md)）。
 - **必须优先复用的仓库已有组件（禁止另起炉灶）**：
+  - **统一聊天会话引擎与页内查找 Hook（单一真源）**：`workspace/agents/uaw-chat-session-core.mjs`（纯状态/SSE 归约与请求构造）、`workspace/agents/use-uaw-chat-session.mjs`（统一会话生命周期、发送/排队/插队、划词引用、编辑重发、分支 Fork、配置竞态保护与审批处理）、`workspace/agents/use-uaw-find.mjs`（统一 `⌘F` 页内查找）。主窗、浮窗与「随心聊」均须共享此套引擎，禁止再手写分叉的会话收发与 SSE 副本。
   - **跨工作区 Agent Chat 浮窗**：`apps/workspace/agent-chat-window/`（`AgentChatWindowPlugin`、`WindowFrame`、`ChatSessionView`、`QuickActionsBar`、`WorkspaceSessionDrawer`）——所有扩展工作区必须接入该插件，严禁自建浮窗/停靠/Composer/Picker（见 `docs/AGENT_BASE_WORKSPACE_SPEC.md` §4.1）。
   - **基础交互原语**：`workspace/agents/uaw-menu-select.jsx`（下拉菜单/选择器）、`uaw-context-menu.jsx`（右键菜单）、`uaw-model-effort.jsx`（模型/推理强度/权限选择器）、`uaw-composer.jsx` & `uaw-timeline.jsx`（对话输入与时间线）、`uaw-icons.jsx`（统一图标）、`uaw-markdown.jsx` / `workspace/shell/markdown.jsx`（Markdown + KaTeX 渲染）、`workspace/shell/ime-guard.mjs`（IME 组合态保护）。
   - **专业视图组件**：`workspace/notes/journal-editor.jsx`（基于 `@milkdown/crepe` + `@codemirror/*`）、`workspace/library/pdf-reader.jsx`（基于 `pdfjs-dist`）、`workspace/mail/mail-reader.jsx`（基于 `DOMPurify` + `<iframe sandbox>`）、`workspace/personal/personal-calendar.jsx`（基于 `fullcalendar`）。
@@ -274,7 +275,10 @@ retrieval_questions:
   npm run build
   npm test
   ```
-  按改动范围运行对应 Playwright 真实浏览器测试（复用 `vendor/deepseek-harness/apps/web` 中的 Playwright Chromium）：
+  按改动范围运行对应 Playwright 真实浏览器测试（复用 `tests/helpers/siling-browser-harness.mjs` 统一底座与 `assertUxHealth()` 布局/溢出/运行时错检查）：
+  - **三端聊天体验一致性与 UX 巡检（首选，覆盖主窗 + 浮窗 + 随心聊）**：`npm run test:parity`（支持 `-- --shots <dir>`）
+  - **浮窗高并发与几何压力测试**：`npm run test:floating`
+  - **统一浏览器套件入口**：`npm run test:browser -- --list` / `npm run test:browser -- parity floating` / `npm run test:browser -- --all`
   - Agent 工作台：`node tests/uaw-browser.mjs`（支持 `--shots <dir>` 保存验收截图）
   - 邮件工作台：`node tests/mail-browser.mjs`
   - Library / 日志 / 个人管家 / 资讯 / 待读 / PDF：`node tests/browser-smoke.mjs --research | --journal | --personal | --news | --queue | --pdf`

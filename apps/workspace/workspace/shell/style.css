@@ -8016,11 +8016,41 @@ body[data-ds-dark-theme] .qchat-notice {
 }
 
 .qchat-body {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+.qchat-head-btn.is-icon {
+  padding: 0 6px;
+  min-width: 24px;
+  justify-content: center;
+}
+
+.qchat-head-btn.is-active {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82f6) 45%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82f6) 14%, transparent);
+  color: var(--dsw-alias-state-business-primary, #3b82f6);
+}
+
+@media (max-width: 560px) {
+  .qchat-brand > span,
+  .qchat-head-btn > span {
+    display: none;
+  }
+
+  .qchat-head-btn {
+    padding: 0 6px;
+    min-width: 24px;
+    justify-content: center;
+  }
+
+  .qchat-header-actions {
+    gap: 3px;
+  }
 }
 
 .qchat-body .uaw-timeline {

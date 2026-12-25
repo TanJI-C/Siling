@@ -15,9 +15,10 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { resolveDshDir } from './helpers/siling-browser-harness.mjs'
 
 const plugin = fileURLToPath(new URL('..', import.meta.url))
-const dsh = process.env.SILING_DSH_CHECKOUT || join(library, 'code', 'deepseek-harness')
+const dsh = resolveDshDir()
 const { chromium } = createRequire(join(dsh, 'apps/web/package.json'))('playwright')
 const temp = await mkdtemp(join(tmpdir(), 'siling-browser-'))
 const research = process.argv.includes('--research')

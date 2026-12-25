@@ -25,6 +25,7 @@ import {
   getCachedSessionDetail,
   getInFlightSessionPrefetch,
   mergeOptimisticTurnsIntoSession,
+  mergeSessionSnapshotSafely,
   patchCachedBootstrap,
   prefetchUawBootstrap,
   removeOptimisticTurn,
@@ -49,14 +50,8 @@ import {
 import { UawSidebar } from './uaw-sidebar.jsx'
 import { UawTimeline } from './uaw-timeline.jsx'
 import { UawFindBar } from './uaw-find-bar.jsx'
-import {
-  applyCssHighlights,
-  clearCssHighlights,
-  computeNextMatchIndex,
-  findTextRangesInContainer,
-  normalizeFindQuery,
-  scrollRangeIntoView,
-} from './uaw-find.mjs'
+import { appendUniqueQuote, removeQuoteByIdOrIndex } from './uaw-chat-session-core.mjs'
+import { useUawFind } from './use-uaw-find.mjs'
 import { UawComposer } from './uaw-composer.jsx'
 import { UawFileDropOverlay, useFileDropZone } from './uaw-file-drop-zone.jsx'
 import { UawConsultModal } from './uaw-consult-modal.jsx'
@@ -262,18 +257,6 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   const sessionComposerRef = useRef(null)
   const stageRef = useRef(null)
   const bodyRef = useRef(null)
-
-  // In-page keyword search (`⌘F` / `Ctrl+F`) state
-  const [findOpen, setFindOpen] = useState(false)
-  const [findQuery, setFindQuery] = useState('')
-  const [findCaseSensitive, setFindCaseSensitive] = useState(false)
-  const [findFocusNonce, setFindFocusNonce] = useState(0)
-  const [findStats, setFindStats] = useState({ activeIndex: -1, totalCount: 0, capped: false })
-  const findRangesRef = useRef([])
-  const findActiveIndexRef = useRef(-1)
-  const findRestoreFocusRef = useRef(null)
-  const findShouldScrollRef = useRef(false)
-  const findScanKeyRef = useRef('')
 
   // Panels, resizable sidebar/inspector widths, and timeline verbosity mode
   // On mobile viewports (<= 768px), start with the sidebar drawer closed so the chat stage is full-width.
@@ -937,7 +920,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
             if (activeSessionKeyRef.current === payload.sessionKey) {
               setActiveSession((prev) =>
                 prev && prev.sessionKey === payload.sessionKey
-                  ? mergeOptimisticTurnsIntoSession(payload.session, prev)
+                  ? mergeSessionSnapshotSafely(prev, payload.session, { allowCompletion: true })
                   : payload.session,
               )
             }
@@ -957,7 +940,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                   if (activeSessionKeyRef.current === curKey) {
                     setActiveSession((prev) =>
                       prev && prev.sessionKey === curKey
-                        ? mergeOptimisticTurnsIntoSession(fresh, prev)
+                        ? mergeSessionSnapshotSafely(prev, fresh, { allowCompletion: true })
                         : fresh,
                     )
                   }
@@ -1990,14 +1973,9 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
       if (!key || !text) return
       setQuotesBySession((prev) => {
         const list = Array.isArray(prev[key]) ? prev[key] : []
-        if (list.some((q) => q.text === text)) return prev
-        const nextQuote = {
-          id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          text,
-          ...(sel?.source ? { source: sel.source } : {}),
-          ...(sel?.turnId ? { turnId: sel.turnId } : {}),
-        }
-        return { ...prev, [key]: [...list, nextQuote].slice(-12) }
+        const nextList = appendUniqueQuote(list, sel)
+        if (nextList === list) return prev
+        return { ...prev, [key]: nextList }
       })
       focusComposerInput()
     },
@@ -2217,9 +2195,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     },
   })
 
-  // In-page keyword search (`⌘F` / `Ctrl+F`) orchestration
-  const activeFindQuery = findOpen && _isActive ? normalizeFindQuery(findQuery) : ''
-
+  // In-page keyword search (`⌘F` / `Ctrl+F`) via shared `useUawFind` hook
   const hasBlockingModalOpen = useCallback(() => {
     if (isAnyLocalModalOpen) return true
     if (typeof document === 'undefined') return false
@@ -2230,180 +2206,22 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     )
   }, [isAnyLocalModalOpen])
 
-  const openFindBar = useCallback(() => {
-    if (!findOpen && typeof document !== 'undefined') {
-      const activeEl = document.activeElement
-      findRestoreFocusRef.current = activeEl instanceof HTMLElement ? activeEl : null
-    }
-    if (typeof window !== 'undefined' && stageRef.current) {
-      const sel = window.getSelection?.()
-      const rawSel = sel && !sel.isCollapsed ? String(sel.toString() || '').trim() : ''
-      if (rawSel && rawSel.length <= 120 && !/[\r\n]/.test(rawSel)) {
-        const anchorNode = sel.anchorNode
-        const anchorEl = anchorNode?.nodeType === 1 ? anchorNode : anchorNode?.parentElement
-        if (
-          anchorEl &&
-          stageRef.current.contains(anchorEl) &&
-          !anchorEl.closest('[data-uaw-find-bar], .uaw-stage-composer, textarea, input')
-        ) {
-          setFindQuery(rawSel)
-        }
-      }
-    }
-    findShouldScrollRef.current = true
-    setFindOpen(true)
-    setFindFocusNonce((n) => n + 1)
-  }, [findOpen])
-
-  const closeFindBar = useCallback(() => {
-    setFindOpen(false)
-    findRangesRef.current = []
-    findActiveIndexRef.current = -1
-    findShouldScrollRef.current = false
-    findScanKeyRef.current = ''
-    setFindStats({ activeIndex: -1, totalCount: 0, capped: false })
-    clearCssHighlights()
-    const prevEl = findRestoreFocusRef.current
-    findRestoreFocusRef.current = null
-    if (prevEl && prevEl.isConnected && typeof prevEl.focus === 'function') {
-      try {
-        prevEl.focus({ preventScroll: true })
-      } catch {
-        prevEl.focus()
-      }
-    }
-  }, [])
-
-  const handleFindQueryChange = useCallback((nextVal) => {
-    findShouldScrollRef.current = true
-    setFindQuery(nextVal)
-  }, [])
-
-  const handleToggleFindCase = useCallback(() => {
-    findShouldScrollRef.current = true
-    setFindCaseSensitive((v) => !v)
-  }, [])
-
-  const stepFindMatch = useCallback((delta) => {
-    const ranges = findRangesRef.current
-    if (!ranges.length) return
-    const nextIdx = computeNextMatchIndex(findActiveIndexRef.current, ranges.length, delta)
-    findActiveIndexRef.current = nextIdx
-    setFindStats((prev) => (prev.activeIndex === nextIdx ? prev : { ...prev, activeIndex: nextIdx }))
-    applyCssHighlights(ranges, nextIdx)
-    if (nextIdx >= 0 && ranges[nextIdx]) {
-      scrollRangeIntoView(ranges[nextIdx], stageRef.current)
-    }
-  }, [])
-
-  const scanStageMatches = useCallback(
-    ({ resetIndex = false, scrollToActive = false } = {}) => {
-      const stageEl = stageRef.current
-      if (!findOpen || !_isActive || !stageEl || !activeFindQuery) {
-        findRangesRef.current = []
-        findActiveIndexRef.current = -1
-        setFindStats((prev) =>
-          prev.totalCount === 0 && prev.activeIndex === -1 && !prev.capped
-            ? prev
-            : { activeIndex: -1, totalCount: 0, capped: false },
-        )
-        clearCssHighlights()
-        return
-      }
-
-      const { ranges, totalCount, capped } = findTextRangesInContainer(stageEl, activeFindQuery, {
-        caseSensitive: findCaseSensitive,
-      })
-      findRangesRef.current = ranges
-
-      let nextIdx = -1
-      if (ranges.length > 0) {
-        if (resetIndex || findActiveIndexRef.current < 0) {
-          nextIdx = 0
-        } else {
-          nextIdx = Math.min(findActiveIndexRef.current, ranges.length - 1)
-        }
-      }
-      findActiveIndexRef.current = nextIdx
-      setFindStats((prev) =>
-        prev.activeIndex === nextIdx && prev.totalCount === totalCount && prev.capped === capped
-          ? prev
-          : { activeIndex: nextIdx, totalCount, capped },
-      )
-      applyCssHighlights(ranges, nextIdx)
-
-      if (scrollToActive && nextIdx >= 0 && ranges[nextIdx]) {
-        scrollRangeIntoView(ranges[nextIdx], stageEl)
-      }
-    },
-    [findOpen, _isActive, activeFindQuery, findCaseSensitive],
-  )
-
-  useEffect(() => {
-    if (!_isActive || !findOpen) {
-      clearCssHighlights()
-      if (!findOpen) {
-        findRangesRef.current = []
-        findActiveIndexRef.current = -1
-        findScanKeyRef.current = ''
-      }
-      return undefined
-    }
-
-    const scanKey = `${activeSessionKey}|${activeFindQuery}|${findCaseSensitive ? '1' : '0'}|${automationsOpen ? '1' : '0'}|${activeBotStudioId}`
-    const scanKeyChanged = scanKey !== findScanKeyRef.current
-    const shouldScroll = scanKeyChanged || findShouldScrollRef.current
-    findScanKeyRef.current = scanKey
-
-    scanStageMatches({
-      resetIndex: scanKeyChanged,
-      scrollToActive: shouldScroll,
-    })
-
-    if (!sessionLoading && (findRangesRef.current.length > 0 || !activeFindQuery)) {
-      findShouldScrollRef.current = false
-    }
-    return undefined
-  }, [
-    _isActive,
+  const {
     findOpen,
-    activeFindQuery,
     findCaseSensitive,
-    activeSessionKey,
-    activeSession,
-    sessionLoading,
-    detailMode,
-    automationsOpen,
-    activeBotStudioId,
-    bootLoading,
-    scanStageMatches,
-  ])
-
-  useEffect(() => {
-    const stageEl = stageRef.current
-    if (!_isActive || !findOpen || !activeFindQuery || !stageEl || typeof MutationObserver === 'undefined') {
-      return undefined
-    }
-    let timer = null
-    const observer = new MutationObserver((mutations) => {
-      const relevant = mutations.some((m) => {
-        const targetEl = m.target?.nodeType === 1 ? m.target : m.target?.parentElement
-        return !targetEl?.closest?.('[data-uaw-find-bar]')
-      })
-      if (!relevant) return
-      clearTimeout(timer)
-      timer = setTimeout(() => {
-        scanStageMatches({ resetIndex: false, scrollToActive: false })
-      }, 80)
-    })
-    observer.observe(stageEl, { childList: true, subtree: true, characterData: true })
-    return () => {
-      clearTimeout(timer)
-      observer.disconnect()
-    }
-  }, [_isActive, findOpen, activeFindQuery, scanStageMatches])
-
-  useEffect(() => () => clearCssHighlights(), [])
+    activeFindQuery,
+    openFindBar,
+    closeFindBar,
+    stepFindMatch,
+    findBarProps,
+  } = useUawFind({
+    containerRef: stageRef,
+    active: _isActive,
+    scopeKey: `${activeSessionKey}|${automationsOpen ? '1' : '0'}|${activeBotStudioId}`,
+    contentDeps: [activeSession, sessionLoading, detailMode, bootLoading],
+    isBlocked: hasBlockingModalOpen,
+    enableShortcut: false,
+  })
 
   const handleOpenGlobalSearch = useCallback(
     (prefill = '') => {
@@ -3041,20 +2859,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
           ref={stageRef}
           aria-hidden={inspectorOpen && inspectorFocusMode ? true : undefined}
         >
-          <UawFindBar
-            open={findOpen && _isActive}
-            query={findQuery}
-            caseSensitive={findCaseSensitive}
-            activeIndex={findStats.activeIndex}
-            totalCount={findStats.totalCount}
-            capped={findStats.capped}
-            focusNonce={findFocusNonce}
-            onQueryChange={handleFindQueryChange}
-            onToggleCaseSensitive={handleToggleFindCase}
-            onPrev={() => stepFindMatch(-1)}
-            onNext={() => stepFindMatch(1)}
-            onClose={closeFindBar}
-          />
+          <UawFindBar {...findBarProps} />
           <UawFileDropOverlay
             active={isWorkspaceFileDrag}
             unsupportedReason={workspaceUnsupportedDropReason}
@@ -3474,7 +3279,19 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                   )}
                 </div>
 
-                {sessionError && <div className="uaw-notice is-error uaw-hero-alert">{sessionError}</div>}
+                {sessionError && (
+                  <div className="uaw-notice is-error uaw-hero-alert uaw-alert-dismissible" role="alert">
+                    <span>{sessionError}</span>
+                    <button
+                      type="button"
+                      className="uaw-alert-close"
+                      aria-label="关闭错误提示"
+                      onClick={() => setSessionError('')}
+                    >
+                      <CloseIcon size={12} />
+                    </button>
+                  </div>
+                )}
 
                 {/* Exact DSH Rounded-28px Elevated Composer Card */}
                 <UawComposer
@@ -3574,8 +3391,16 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                 )}
 
               {sessionError && (
-                <div className="uaw-notice is-error uaw-stage-alert" role="alert">
-                  {sessionError}
+                <div className="uaw-notice is-error uaw-stage-alert uaw-alert-dismissible" role="alert">
+                  <span>{sessionError}</span>
+                  <button
+                    type="button"
+                    className="uaw-alert-close"
+                    aria-label="关闭错误提示"
+                    onClick={() => setSessionError('')}
+                  >
+                    <CloseIcon size={12} />
+                  </button>
                 </div>
               )}
 
@@ -3643,8 +3468,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                     onRemoveQuote={(idOrIdx, idx) =>
                       setQuotesBySession((prev) => {
                         const list = Array.isArray(prev[activeSessionKey]) ? prev[activeSessionKey] : []
-                        const next = list.filter((q, i) => (q.id ? q.id !== idOrIdx : i !== idx))
-                        return { ...prev, [activeSessionKey]: next }
+                        return { ...prev, [activeSessionKey]: removeQuoteByIdOrIndex(list, idOrIdx, idx) }
                       })
                     }
                     onClearQuotes={() =>
@@ -3701,6 +3525,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                           ),
                         )
                         setSessionError(err.message)
+                        if (err && typeof err === 'object') err.__errorDisplayed = true
                         throw err
                       }
                     }}
@@ -3720,6 +3545,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                         }
                       } catch (err) {
                         setSessionError(err.message)
+                        if (err && typeof err === 'object') err.__errorDisplayed = true
                         throw err
                       }
                     }}
@@ -3739,6 +3565,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                         }
                       } catch (err) {
                         setSessionError(err.message)
+                        if (err && typeof err === 'object') err.__errorDisplayed = true
                         throw err
                       }
                     }}

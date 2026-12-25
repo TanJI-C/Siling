@@ -396,9 +396,36 @@ export const AgentChatWindow = forwardRef(function AgentChatWindow(
         placeholder={effectivePlaceholder}
         providers={providers}
         pendingRequests={pendingRequests}
-        onSessionResolved={(created) => {
-          setOverrideSessionByTab((prev) => ({ ...prev, [tabScopeKey]: created.sessionKey }))
+        onSessionResolved={(created, meta) => {
+          if (created?.sessionKey) {
+            setOverrideSessionByTab((prev) => ({ ...prev, [tabScopeKey]: created.sessionKey }))
+            setHistorySelectionByTab((prev) => {
+              if (!(tabScopeKey in prev) && meta?.reason !== 'branch' && meta?.reason !== 'edit_resend') {
+                return prev
+              }
+              return {
+                ...prev,
+                [tabScopeKey]: {
+                  sessionKey: created.sessionKey,
+                  providerId: created.providerId || activeProviderId,
+                  cwd: created.cwd || cwd,
+                  title: created.title || '',
+                  workspaceOrigin: created.workspaceOrigin || effectiveOrigin,
+                },
+              }
+            })
+          }
           onSessionResolved?.(created, tabKey)
+        }}
+        onJumpSession={(key) => {
+          if (!key) return
+          const match = sessions.find((s) => s.sessionKey === key)
+          if (match) {
+            handleSelectHistory(match)
+            return
+          }
+          const resolvedProvider = key.split(':')[0] || activeProviderId
+          handleSelectHistory({ sessionKey: key, providerId: resolvedProvider, cwd })
         }}
         onProviderChange={handleProviderChange}
         onBeforeSend={onBeforeSend}

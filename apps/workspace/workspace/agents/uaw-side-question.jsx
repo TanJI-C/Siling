@@ -651,7 +651,7 @@ export function UawSideQuestionPanel({
       <div className="uaw-sq-head">
         <div className="uaw-sq-head-left">
           <SideQuestionIcon size={14} className="uaw-sq-head-ic" />
-          <strong className="uaw-sq-title">{isDocked ? '侧边追问' : 'Side Question'}</strong>
+          <strong className="uaw-sq-title">侧边追问</strong>
           <span className="uaw-sq-badge">不写入主对话</span>
         </div>
         <div className="uaw-sq-head-actions">
