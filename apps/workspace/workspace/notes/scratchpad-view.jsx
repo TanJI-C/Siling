@@ -34,6 +34,9 @@ import {
 import { Markdown } from '../shell/markdown.jsx'
 import { createImeCompositionTracker } from '../shell/ime-guard.mjs'
 import { subscribeWorkspaceUpdates } from '../agents/uaw-api.mjs'
+import { scratchpadApi } from './scratchpad-api.mjs'
+
+export { scratchpadApi }
 
 const DEFAULT_LANGUAGES = [
   { id: 'markdown', label: 'Markdown', short: 'MD' },
@@ -110,17 +113,6 @@ function suggestLocalTitle(page, content) {
   }).formatToParts(now)
   const get = (t) => parts.find((p) => p.type === t)?.value || ''
   return `随手记 ${get('year')}-${get('month')}-${get('day')} ${get('hour')}${get('minute')}`
-}
-
-export async function scratchpadApi(session, op, payload = {}) {
-  const res = await fetch('api/siling.scratchpad', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ session, op, ...payload }),
-  })
-  const data = await res.json().catch(() => ({}))
-  if (!res.ok) throw new Error(data.error || '随手记服务不可用')
-  return data
 }
 
 function postNativeQuickNote(payload) {

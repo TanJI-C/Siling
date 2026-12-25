@@ -1,7 +1,12 @@
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { StorageHost } from './personal/storage-host.mjs'
 import { registerPwaAssets } from './shell/pwa-host.mjs'
 import { registerWorkspaceUpdate } from './shell/workspace-update-host.mjs'
+
+const chunksDir = fileURLToPath(new URL('./dist/chunks', import.meta.url))
+const SAFE_CHUNK_NAME_RE = /^chunk-[a-z0-9-]+\.[0-9a-f]{12}\.js$/
 
 export const name = 'siling-workspace'
 export const inject = [
@@ -21,6 +26,30 @@ export function apply(ctx) {
   const papers = ctx.libraryPapers
   const viewsDir = join(process.env.DSH_HOME || join(papers.root, 'data/runtime/dsh-siling'), 'library-views')
   registerPwaAssets(ctx)
+  ctx.connection.fetch.register({
+    path: '/api/siling.chunk',
+    methods: ['GET'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      const name = new URL(request.url, 'http://127.0.0.1').searchParams.get('name') || ''
+      if (!SAFE_CHUNK_NAME_RE.test(name)) {
+        return new Response('Invalid chunk name', { status: 400 })
+      }
+      try {
+        const body = await readFile(join(chunksDir, name), 'utf8')
+        return new Response(body, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/javascript; charset=utf-8',
+            'Cache-Control': 'public, max-age=31536000, immutable',
+          },
+        })
+      } catch (err) {
+        if (err?.code === 'ENOENT') return new Response('Chunk not found', { status: 404 })
+        return new Response('Chunk load error', { status: 500 })
+      }
+    },
+  })
   const storage = new StorageHost(papers.root)
   storage.start(ctx)
   ctx.inject?.(['clientModules'], (webCtx) => registerWorkspaceUpdate(webCtx))

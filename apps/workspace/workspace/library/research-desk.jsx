@@ -2,7 +2,12 @@ import React, { useState, useRef, useEffect, useLayoutEffect, useCallback } from
 import { diffLines } from 'diff'
 import { ClipView, clipApi } from '../capture/clip-view.jsx'
 import { JournalView, NOTES_SPACE, PaperJournalLinks } from '../notes/journal-view.jsx'
-import { ScratchpadView, scratchpadApi } from '../notes/scratchpad-view.jsx'
+import { scratchpadApi } from '../notes/scratchpad-api.mjs'
+import { createLazyChunkComponent } from '../shared/lazy-chunk.mjs'
+
+const ScratchpadView = createLazyChunkComponent('editors', 'ScratchpadView', { label: '随手记编辑器' })
+const PdfReader = createLazyChunkComponent('pdf', 'PdfReader', { label: 'PDF 阅读器' })
+const PdfBindDialog = createLazyChunkComponent('pdf', 'PdfBindDialog', { label: 'PDF 绑定对话框' })
 import { MeetingView, meetingApi } from '../capture/meeting-view.jsx'
 import { NewsView } from './news-view.jsx'
 import { PromptsView } from './prompts-view.jsx'
@@ -13,7 +18,6 @@ import { AgentConversation, PrimaryConversation, useAgentPage } from '../shell/a
 import { CatalogIcon, Library, useCatalogSearch } from './catalog-view.jsx'
 import { stages } from './catalog-query.mjs'
 import { WorkspaceFrame, DocumentDialog, WorkspaceSwitcher, WorkspaceToolbarActions } from '../shell/workbench.jsx'
-import { PdfBindDialog, PdfReader } from './pdf-reader.jsx'
 import { parseCitationHref } from './pdf-match.mjs'
 import { subscribeWorkspaceUpdates } from '../agents/uaw-api.mjs'
 const tabs = ['PDF', '速览', '原文', '笔记', '洞察', '相关工作', '比较', '讨论', '历史']

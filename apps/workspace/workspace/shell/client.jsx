@@ -1,11 +1,11 @@
 import React, { useState, useEffect, useRef } from 'react'
 import { ClipView } from '../capture/clip-view.jsx'
 import { QuickChatView } from './quick-chat-view.jsx'
-import { ScratchpadView } from '../notes/scratchpad-view.jsx'
 import { PersonalDesk } from '../personal/personal-view.jsx'
 import { ResearchDesk } from '../library/research-desk.jsx'
 import { AgentWorkspace, libraryChatKind } from './agent-workspace.jsx'
 import { PromptInspectorProvider } from '../library/prompt-inspector.jsx'
+import * as workbenchMod from './workbench.jsx'
 import {
   WorkspaceIcon,
   WorkspaceSwitcher,
@@ -14,12 +14,30 @@ import {
 import { WorkspaceUpdateButton } from './workspace-update.jsx'
 import { UnifiedSettingsHost } from './unified-settings-host.jsx'
 import { UnifiedAgentWorkspace } from '../agents/uaw-workspace.jsx'
+import * as uawApiMod from '../agents/uaw-api.mjs'
 import { prefetchUawBootstrap } from '../agents/uaw-api.mjs'
+import * as imeGuardMod from './ime-guard.mjs'
+import * as markdownMod from './markdown.jsx'
+import * as uawIconsMod from '../agents/uaw-icons.jsx'
+import { createLazyChunkComponent, registerChunkHostRuntime } from '../shared/lazy-chunk.mjs'
 import { MailWorkspace } from '../mail/mail-workspace.jsx'
 import { prefetchMailBootstrap } from '../mail/mail-api.mjs'
 import { applySilingAccent, installSilingFavicon, readSilingAccent } from './siling-brand.jsx'
 import { WorkspaceErrorBoundary } from './error-boundary.jsx'
 import { installGlobalClientErrorLogging } from './client-log.mjs'
+
+registerChunkHostRuntime({
+  hostRequire: typeof window !== 'undefined' ? window.__SILING_HOST_REQUIRE__ : null,
+  modules: {
+    '@siling/uaw-api': uawApiMod,
+    '@siling/ime-guard': imeGuardMod,
+    '@siling/markdown': markdownMod,
+    '@siling/uaw-icons': uawIconsMod,
+    '@siling/workbench': workbenchMod,
+  },
+})
+
+const ScratchpadView = createLazyChunkComponent('editors', 'ScratchpadView', { label: '随手记编辑器' })
 
 const browserId = () => {
   let id = sessionStorage.getItem('siling.browse')

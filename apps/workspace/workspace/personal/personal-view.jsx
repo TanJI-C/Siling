@@ -13,7 +13,9 @@ import {
   weekdayLabel,
 } from './personal-parser.mjs'
 import { StorageView } from './storage-view.jsx'
-import { PersonalCalendar } from './personal-calendar.jsx'
+import { createLazyChunkComponent } from '../shared/lazy-chunk.mjs'
+
+const PersonalCalendar = createLazyChunkComponent('calendar', 'PersonalCalendar', { label: '交互日历' })
 
 export async function personalApi(session, op, payload = {}, signal) {
   const res = await fetch('api/siling.personal', {

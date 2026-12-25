@@ -5,7 +5,9 @@ import { Markdown } from '../shell/markdown.jsx'
 import { AgentConversation, PrimaryConversation } from '../shell/agent-workspace.jsx'
 import { subscribeWorkspaceUpdates } from '../agents/uaw-api.mjs'
 import { PromptPin } from '../library/prompt-inspector.jsx'
-import { JournalEditor } from './journal-editor.jsx'
+import { createLazyChunkComponent } from '../shared/lazy-chunk.mjs'
+
+const JournalEditor = createLazyChunkComponent('editors', 'JournalEditor', { label: 'Markdown 编辑器' })
 import { dropJournalBuffer, journalBuffer } from './journal-buffer.mjs'
 import { validateExcerpts, excerptLimit } from './journal-excerpts.mjs'
 

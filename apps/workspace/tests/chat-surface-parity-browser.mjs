@@ -270,6 +270,8 @@ try {
     viewport: { width: 460, height: 640 },
   })
   await qcPage.locator('[data-quick-chat="true"]').waitFor({ state: 'visible', timeout: 20_000 })
+  const qcChunks = await qcPage.evaluate(() => Object.keys(window.__SilingChunks__?.loaded || {}))
+  assert.deepEqual(qcChunks, [], `Quick Chat must not eagerly load heavy chunks: ${JSON.stringify(qcChunks)}`)
   await qcPage.locator('[data-qchat-runtime="codex"]').click()
 
   await runCoreParityJourney(qcPage, env, {

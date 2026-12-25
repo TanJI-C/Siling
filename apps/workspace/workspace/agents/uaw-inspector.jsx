@@ -65,7 +65,9 @@ import {
   formatDisplayPath,
   normalizeStatusPill,
 } from './uaw-git-graph.jsx'
-import { UawTerminalPanel } from './uaw-inspector-terminal.jsx'
+import { createLazyChunkComponent } from '../shared/lazy-chunk.mjs'
+
+const UawTerminalPanel = createLazyChunkComponent('terminal', 'UawTerminalPanel', { label: '终端面板' })
 import { UawArtifactsPanel } from './uaw-inspector-artifacts.jsx'
 import { UawSideQuestionPanel } from './uaw-side-question.jsx'
 
