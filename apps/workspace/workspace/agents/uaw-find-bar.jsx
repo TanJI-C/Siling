@@ -7,7 +7,7 @@
  */
 
 import React, { useEffect, useRef } from 'react'
-import { createImeCompositionTracker } from '../shell/ime-guard.mjs'
+import { createImeCompositionTracker } from '../shared/ime-guard.mjs'
 import { ChevronDownIcon, ChevronUpIcon, CloseIcon, SearchIcon } from './uaw-icons.jsx'
 import { normalizeFindQuery } from './uaw-find.mjs'
 

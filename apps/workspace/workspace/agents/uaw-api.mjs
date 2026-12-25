@@ -4,7 +4,7 @@
  */
 
 import { settleTurnItems } from '../../agent-hub/contract.mjs'
-import { reportClientError } from '../shell/client-log.mjs'
+import { reportClientError } from '../shared/client-log.mjs'
 
 let _bootstrapCache = null
 let _bootstrapInFlight = null

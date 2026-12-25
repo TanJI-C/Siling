@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { isLinkedGitWorktree, resolveCodeRoot } from '../../siling-paths.mjs'
-import { sanitizeHotKeyBindings } from './hotkey-bindings.mjs'
+import { sanitizeHotKeyBindings } from '../shared/hotkey-bindings.mjs'
 
 const execFileAsync = promisify(execFile)
 

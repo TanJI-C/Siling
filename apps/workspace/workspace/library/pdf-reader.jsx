@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { getDocument, PDFWorker, TextLayer } from 'pdfjs-dist/legacy/build/pdf.mjs'
 import { DocumentDialog } from '../shell/workbench.jsx'
-import { createImeCompositionTracker } from '../shell/ime-guard.mjs'
+import { createImeCompositionTracker } from '../shared/ime-guard.mjs'
 import {
   findBestBlockForSelection,
   findMatchingBlocks,

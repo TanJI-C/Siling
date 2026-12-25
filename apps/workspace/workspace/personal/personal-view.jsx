@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { subscribeWorkspaceUpdates, uawRpc } from '../agents/uaw-api.mjs'
 import { AgentConversation, PrimaryConversation, useAgentPage } from '../shell/agent-workspace.jsx'
-import { createImeCompositionTracker } from '../shell/ime-guard.mjs'
+import { createImeCompositionTracker } from '../shared/ime-guard.mjs'
 import { PromptInspectBanner, PromptPin, usePromptInspector } from '../library/prompt-inspector.jsx'
 import { SearchField, WorkspaceFrame, WorkspaceToolbarActions, WorkspaceSwitcher, openWorkspaceSettings } from '../shell/workbench.jsx'
 import {

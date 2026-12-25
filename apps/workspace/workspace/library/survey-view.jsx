@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AgentConversation, PrimaryConversation } from '../shell/agent-workspace.jsx'
-import { Markdown } from '../shell/markdown.jsx'
+import { Markdown } from '../shared/markdown.jsx'
 import { PromptPin } from './prompt-inspector.jsx'
 import { subscribeWorkspaceUpdates } from '../agents/uaw-api.mjs'
 import { SearchField } from '../shell/workbench.jsx'

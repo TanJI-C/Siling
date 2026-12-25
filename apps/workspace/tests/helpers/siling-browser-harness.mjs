@@ -508,13 +508,14 @@ export async function launchSilingBrowserEnv({
 
 /**
  * Automated UX & Layout Health Audit helper.
- * Call after any interaction to verify geometry, visibility, overflow, and controls.
+ * Call after any interaction to verify geometry, visibility, overflow, single-alert discipline,
+ * image integrity, and header/control bounds across main, floating, and quick-chat surfaces.
  */
 export async function assertUxHealth(
   page,
   scopeSelector,
   label,
-  { expectBubble = true, minTimelineHeight = 120, expectFindBar = false } = {},
+  { expectBubble = true, minTimelineHeight = 120, expectFindBar = false, maxVisibleAlerts = 1 } = {},
 ) {
   const metrics = await page.locator(scopeSelector).first().evaluate(
     (el, opts) => {
@@ -527,6 +528,18 @@ export async function assertUxHealth(
       const fRect = findBar?.getBoundingClientRect() || null
       const pillBar = el.querySelector('.qchat-runtime-pills, .acw-runtime-pills')
       const pillBarOverflowX = pillBar ? Math.round(pillBar.scrollWidth - pillBar.clientWidth) : 0
+      const header = el.querySelector('.uaw-topbar, .qchat-header, .acw-header')
+      const headerOverflowX = header ? Math.round(header.scrollWidth - header.clientWidth) : 0
+      const visibleAlerts = [...el.querySelectorAll('[role="alert"]')].filter((a) => {
+        const r = a.getBoundingClientRect()
+        return r.width > 0 && r.height > 0
+      }).length
+      const brokenImages = [...el.querySelectorAll('img')]
+        .filter((img) => {
+          const r = img.getBoundingClientRect()
+          return r.width > 0 && r.height > 0 && img.complete && img.naturalWidth === 0
+        })
+        .map((img) => img.getAttribute('src') || img.alt || '(img)')
       const bubbles = [...el.querySelectorAll('.uaw-msg-bubble')]
       const clippedBubbles = bubbles
         .map((b) => {
@@ -556,6 +569,9 @@ export async function assertUxHealth(
         findBarOverflowRight: fRect && scopeRect ? Math.round(fRect.right - scopeRect.right) : 0,
         findBarOverflowLeft: fRect && scopeRect ? Math.round(scopeRect.left - fRect.left) : 0,
         pillBarOverflowX,
+        headerOverflowX,
+        visibleAlerts,
+        brokenImages,
         expectFindBar: opts.expectFindBar,
       }
     },
@@ -565,6 +581,12 @@ export async function assertUxHealth(
   assert.ok(metrics.scopeW > 200 && metrics.scopeH > 200, `${label}: container collapsed (${metrics.scopeW}x${metrics.scopeH})`)
   assert.ok(metrics.scopeOverflowX <= 2, `${label}: container horizontal overflow (${metrics.scopeOverflowX}px)`)
   assert.ok(metrics.pillBarOverflowX <= 2, `${label}: runtime pills clipped/overflowed (${metrics.pillBarOverflowX}px)`)
+  assert.ok(metrics.headerOverflowX <= 2, `${label}: header horizontal overflow (${metrics.headerOverflowX}px)`)
+  assert.ok(
+    metrics.visibleAlerts <= maxVisibleAlerts,
+    `${label}: duplicate error banners detected (${metrics.visibleAlerts} > ${maxVisibleAlerts})`,
+  )
+  assert.deepEqual(metrics.brokenImages, [], `${label}: broken images detected`)
   assert.ok(metrics.composerVisible, `${label}: composer input is not visible`)
   assert.ok(metrics.composerClippedBottom <= 2, `${label}: composer clipped below viewport by ${metrics.composerClippedBottom}px`)
 

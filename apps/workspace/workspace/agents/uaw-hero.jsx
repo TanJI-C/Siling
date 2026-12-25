@@ -5,8 +5,8 @@
  */
 
 import React, { useEffect, useRef, useState } from 'react'
-import { SilingMark } from '../shell/siling-brand.jsx'
-import { createImeCompositionTracker } from '../shell/ime-guard.mjs'
+import { SilingMark } from '../shared/siling-brand.jsx'
+import { createImeCompositionTracker } from '../shared/ime-guard.mjs'
 import { writeSharedRuntime } from '../../agent-chat-window/contract.mjs'
 import { uawRpc } from './uaw-api.mjs'
 import { UawComposer } from './uaw-composer.jsx'

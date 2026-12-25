@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { diffLines } from 'diff'
-import { Markdown } from '../shell/markdown.jsx'
+import { Markdown } from '../shared/markdown.jsx'
 import { SearchField } from '../shell/workbench.jsx'
 import { InjectionDetails, WorkspaceVisualMap } from './prompt-visuals.jsx'
 

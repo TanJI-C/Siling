@@ -6,8 +6,8 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import DOMPurify from 'dompurify'
-import { readSilingAccent } from '../shell/siling-brand.jsx'
-import { Markdown } from '../shell/markdown.jsx'
+import { readSilingAccent } from '../shared/siling-brand.jsx'
+import { Markdown } from '../shared/markdown.jsx'
 import {
   formatAddr,
   formatAddrShort,

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { createImeCompositionTracker, isImeComposingEvent } from '../shell/ime-guard.mjs'
+import { createImeCompositionTracker, isImeComposingEvent } from '../shared/ime-guard.mjs'
 import { Calendar } from 'fullcalendar'
 import dayGridPlugin from 'fullcalendar/daygrid'
 import timeGridPlugin from 'fullcalendar/timegrid'

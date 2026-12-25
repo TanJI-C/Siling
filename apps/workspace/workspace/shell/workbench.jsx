@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef } from 'react'
 import { flushSync } from 'react-dom'
-import { SilingMark } from './siling-brand.jsx'
+import { SilingMark } from '../shared/siling-brand.jsx'
 import { WorkspaceUpdateButton } from './workspace-update.jsx'
 
 export function WorkspaceFrame({ className, children }) {

@@ -17,7 +17,7 @@ import {
   parseKeyboardEventToHotKey,
   resolveEffectiveBinding,
   sanitizeHotKeyBindings,
-} from './hotkey-bindings.mjs'
+} from '../shared/hotkey-bindings.mjs'
 
 export function ShortcutsSettingsPanel({
   status,

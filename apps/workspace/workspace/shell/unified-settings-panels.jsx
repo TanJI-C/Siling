@@ -18,7 +18,7 @@ import {
 } from '../agents/uaw-icons.jsx'
 import { TargetsManagerPanel } from '../agents/uaw-modals.jsx'
 import { MailAccountEditor } from '../mail/mail-modals.jsx'
-import { applySilingAccent, readSilingAccent, SILING_ACCENT_EVENT } from './siling-brand.jsx'
+import { applySilingAccent, readSilingAccent, SILING_ACCENT_EVENT } from '../shared/siling-brand.jsx'
 import { SwitchControl } from './settings-controls.jsx'
 
 export { DesktopAssistantPanel } from './settings-desktop-panel.jsx'

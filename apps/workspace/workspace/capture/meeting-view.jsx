@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { diffLines } from 'diff'
 import { AgentConversation, PrimaryConversation } from '../shell/agent-workspace.jsx'
-import { Markdown } from '../shell/markdown.jsx'
+import { Markdown } from '../shared/markdown.jsx'
 import { PromptPin } from '../library/prompt-inspector.jsx'
 import { subscribeWorkspaceUpdates } from '../agents/uaw-api.mjs'
 import { openWorkspaceSettings } from '../shell/workbench.jsx'

@@ -10,7 +10,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { createImeCompositionTracker } from '../shell/ime-guard.mjs'
+import { createImeCompositionTracker } from '../shared/ime-guard.mjs'
 import { shortCwd, uawRpc } from './uaw-api.mjs'
 import { UawMarkdown } from './uaw-markdown.jsx'
 import {

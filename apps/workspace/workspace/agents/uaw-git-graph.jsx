@@ -20,7 +20,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { createImeCompositionTracker, isImeComposingEvent } from '../shell/ime-guard.mjs'
+import { createImeCompositionTracker, isImeComposingEvent } from '../shared/ime-guard.mjs'
 import { formatRelativeTime, uawRpc } from './uaw-api.mjs'
 import {
   buildChangedFilesTree,

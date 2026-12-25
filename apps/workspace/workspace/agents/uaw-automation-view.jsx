@@ -8,7 +8,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { isImeComposingEvent } from '../shell/ime-guard.mjs'
+import { isImeComposingEvent } from '../shared/ime-guard.mjs'
 import { formatRelativeTime, shortCwd, uawRpc } from './uaw-api.mjs'
 import { BotAvatar } from './uaw-bot-studio.jsx'
 import {

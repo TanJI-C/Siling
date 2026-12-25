@@ -10,7 +10,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { createImeCompositionTracker, isImeComposingEvent } from '../shell/ime-guard.mjs'
+import { createImeCompositionTracker, isImeComposingEvent } from '../shared/ime-guard.mjs'
 import { formatDuration, subscribeUawStream, uawRpc } from './uaw-api.mjs'
 import { UawMarkdown } from './uaw-markdown.jsx'
 import {

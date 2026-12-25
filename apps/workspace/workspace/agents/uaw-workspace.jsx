@@ -12,7 +12,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { openWorkspaceSettings } from '../shell/workbench.jsx'
-import { WorkspaceErrorBoundary } from '../shell/error-boundary.jsx'
+import { WorkspaceErrorBoundary } from '../shared/error-boundary.jsx'
 import {
   appendOptimisticTurn,
   applyLiveEventToSession,

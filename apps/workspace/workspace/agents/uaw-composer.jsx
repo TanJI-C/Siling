@@ -12,7 +12,7 @@
 
 import React, { forwardRef, useCallback, useEffect, useId, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import { normalizeQuoteList } from '../../agent-hub/quotes.mjs'
-import { createImeCompositionTracker, isImeComposingEvent } from '../shell/ime-guard.mjs'
+import { createImeCompositionTracker, isImeComposingEvent } from '../shared/ime-guard.mjs'
 import { prewarmUawSession, uawRpc, uawUploadFile } from './uaw-api.mjs'
 import { formatFileSize, validateFilesForUpload } from './uaw-file-drop.mjs'
 import { useFileDropZone } from './uaw-file-drop-zone.jsx'

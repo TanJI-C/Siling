@@ -4,7 +4,7 @@
  */
 
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { createImeCompositionTracker } from '../shell/ime-guard.mjs'
+import { createImeCompositionTracker } from '../shared/ime-guard.mjs'
 import { uawRpc } from './uaw-api.mjs'
 import { formatDisplayPath } from './uaw-git-graph.jsx'
 import { parseQuickOpenQuery, resolveCodeFileBadge } from './uaw-inspector-helpers.mjs'

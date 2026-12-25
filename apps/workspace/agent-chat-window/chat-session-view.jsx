@@ -10,7 +10,7 @@
  */
 
 import React, { forwardRef, useImperativeHandle, useRef } from 'react'
-import { WorkspaceErrorBoundary } from '../workspace/shell/error-boundary.jsx'
+import { WorkspaceErrorBoundary } from '../workspace/shared/error-boundary.jsx'
 import { UawComposer } from '../workspace/agents/uaw-composer.jsx'
 import { UawFileDropOverlay, useFileDropZone } from '../workspace/agents/uaw-file-drop-zone.jsx'
 import { UawFindBar } from '../workspace/agents/uaw-find-bar.jsx'

@@ -12,7 +12,7 @@
 
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { formatPromptWithQuotes, normalizeQuoteList } from '../../agent-hub/quotes.mjs'
-import { createImeCompositionTracker } from '../shell/ime-guard.mjs'
+import { createImeCompositionTracker } from '../shared/ime-guard.mjs'
 import { UawMarkdown } from './uaw-markdown.jsx'
 import { UawSelectionToolbar, UawSideQuestionPanel } from './uaw-side-question.jsx'
 import { formatDuration, formatRelativeTime, formatTokens, stripAnsi } from './uaw-api.mjs'

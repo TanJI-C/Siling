@@ -11,8 +11,8 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { extractClipContent } from '../capture/clip-markdown.mjs'
-import { Markdown } from './markdown.jsx'
-import { WorkspaceErrorBoundary } from './error-boundary.jsx'
+import { Markdown } from '../shared/markdown.jsx'
+import { WorkspaceErrorBoundary } from '../shared/error-boundary.jsx'
 import { getCachedBootstrap, prefetchUawBootstrap } from '../agents/uaw-api.mjs'
 import { UawComposer } from '../agents/uaw-composer.jsx'
 import { UawFileDropOverlay, useFileDropZone } from '../agents/uaw-file-drop-zone.jsx'

@@ -31,8 +31,8 @@ import {
   syncExternalContent,
   wrapCompartment,
 } from './scratchpad-editor.mjs'
-import { Markdown } from '../shell/markdown.jsx'
-import { createImeCompositionTracker } from '../shell/ime-guard.mjs'
+import { Markdown } from '../shared/markdown.jsx'
+import { createImeCompositionTracker } from '../shared/ime-guard.mjs'
 import { subscribeWorkspaceUpdates } from '../agents/uaw-api.mjs'
 import { scratchpadApi } from './scratchpad-api.mjs'
 
