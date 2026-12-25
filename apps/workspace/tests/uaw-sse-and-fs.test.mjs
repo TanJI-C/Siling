@@ -1135,9 +1135,10 @@ test('uaw-inspector-helpers extract commands, plans, artifacts, and format revie
 
 test('remote server source badge is rendered after the project name in sidebar, cleanup modal, and hero picker', async () => {
   const agentsDir = resolve(dirname(fileURLToPath(import.meta.url)), '../workspace/agents')
-  const [sidebarSrc, workspaceSrc, sidebarCss] = await Promise.all([
+  const [sidebarSrc, cleanupSrc, heroSrc, sidebarCss] = await Promise.all([
     readFile(join(agentsDir, 'uaw-sidebar.jsx'), 'utf8'),
-    readFile(join(agentsDir, 'uaw-workspace.jsx'), 'utf8'),
+    readFile(join(agentsDir, 'uaw-workspace-cleanup-modal.jsx'), 'utf8'),
+    readFile(join(agentsDir, 'uaw-hero.jsx'), 'utf8'),
     readFile(join(agentsDir, 'uaw-sidebar-v2.css'), 'utf8'),
   ])
 
@@ -1151,7 +1152,7 @@ test('remote server source badge is rendered after the project name in sidebar, 
   assert.ok(nameIdx >= 0 && pillIdx >= 0, 'expected both .uaw-project-name and .uaw-project-host-pill')
   assert.ok(nameIdx < pillIdx, 'remote server host pill must appear after project name in sidebar')
 
-  const cleanupMatches = [...sidebarSrc.matchAll(/<div className="uaw-cleanup-row-head">[\s\S]*?<\/div>/g)]
+  const cleanupMatches = [...cleanupSrc.matchAll(/<div className="uaw-cleanup-row-head">[\s\S]*?<\/div>/g)]
   assert.equal(cleanupMatches.length, 2, 'expected active and hidden cleanup row headers')
   for (const m of cleanupMatches) {
     assert.match(m[0], /w\.isRemote && w\.projectName \? w\.projectName : w\.label/)
@@ -1162,10 +1163,10 @@ test('remote server source badge is rendered after the project name in sidebar, 
     )
   }
 
-  const heroTriggerMatch = workspaceSrc.match(
+  const heroTriggerMatch = heroSrc.match(
     /data-uaw-picker="workspace"[\s\S]*?<ChevronDownIcon/,
   )
-  assert.ok(heroTriggerMatch, 'expected hero workspace trigger in uaw-workspace.jsx')
+  assert.ok(heroTriggerMatch, 'expected hero workspace trigger in uaw-hero.jsx')
   assert.ok(
     heroTriggerMatch[0].indexOf('className="uaw-trigger-trunc"') <
       heroTriggerMatch[0].indexOf('className="uaw-project-host-pill"'),

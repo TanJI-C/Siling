@@ -178,7 +178,7 @@ test('workspace-update host endpoint triggers single restart on host fingerprint
 
 test('all workspace navbars mount WorkspaceToolbarActions/WorkspaceUpdateButton and client.js bundles update UI', () => {
   for (const rel of [
-    'agents/uaw-workspace.jsx',
+    'agents/uaw-topbar.jsx',
     'library/research-desk.jsx',
     'personal/personal-view.jsx',
     'mail/mail-workspace.jsx',

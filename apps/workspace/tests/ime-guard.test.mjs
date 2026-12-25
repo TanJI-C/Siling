@@ -143,7 +143,7 @@ test('UawComposer and primary Enter-submitting inputs wire up shared IME composi
     'workspace/agents/uaw-sidebar.jsx',
     'agent-chat-window/workspace-session-drawer.jsx',
     'workspace/agents/uaw-git-graph.jsx',
-    'workspace/agents/uaw-workspace.jsx',
+    'workspace/agents/uaw-hero.jsx',
     'workspace/library/pdf-reader.jsx',
     'workspace/notes/journal-view.jsx',
   ]

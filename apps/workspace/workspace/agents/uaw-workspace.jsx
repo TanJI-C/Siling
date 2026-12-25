@@ -11,10 +11,8 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { WorkspaceSwitcher, WorkspaceToolbarActions, openWorkspaceSettings } from '../shell/workbench.jsx'
-import { SilingMark } from '../shell/siling-brand.jsx'
+import { openWorkspaceSettings } from '../shell/workbench.jsx'
 import { WorkspaceErrorBoundary } from '../shell/error-boundary.jsx'
-import { createImeCompositionTracker } from '../shell/ime-guard.mjs'
 import {
   appendOptimisticTurn,
   applyLiveEventToSession,
@@ -39,15 +37,14 @@ import {
   uawRpc,
 } from './uaw-api.mjs'
 import {
-  formatWorkspaceOriginBadge,
-  readSharedDetailMode,
   readSharedRuntime,
-  subscribeSharedDetailMode,
   subscribeSharedRuntime,
-  writeSharedDetailMode,
   writeSharedRuntime,
 } from '../../agent-chat-window/contract.mjs'
 import { UawSidebar } from './uaw-sidebar.jsx'
+import { UawTopbar } from './uaw-topbar.jsx'
+import { UawHero } from './uaw-hero.jsx'
+import { useUawPanelLayout } from './use-uaw-panel-layout.mjs'
 import { UawTimeline } from './uaw-timeline.jsx'
 import { UawFindBar } from './uaw-find-bar.jsx'
 import { appendUniqueQuote, removeQuoteByIdOrIndex } from './uaw-chat-session-core.mjs'
@@ -57,67 +54,15 @@ import { UawFileDropOverlay, useFileDropZone } from './uaw-file-drop-zone.jsx'
 import { UawConsultModal } from './uaw-consult-modal.jsx'
 import { UawInspector } from './uaw-inspector.jsx'
 import { UawQuickOpenModal } from './uaw-quick-open.jsx'
-import { computeInspectorResizeOutcome, INSPECTOR_WIDE_THRESHOLD } from './uaw-inspector-helpers.mjs'
+import { INSPECTOR_WIDE_THRESHOLD } from './uaw-inspector-helpers.mjs'
 import { HandoffModal } from './uaw-modals.jsx'
 import { CreateWorktreeModal, DeleteWorktreeModal } from './uaw-worktree-modals.jsx'
 import { CreateSubtopicModal } from './uaw-subtopic-modal.jsx'
-import { BotAvatar, BotStudioView, CreateBotModal } from './uaw-bot-studio.jsx'
+import { BotStudioView, CreateBotModal } from './uaw-bot-studio.jsx'
 import { UawAutomationView } from './uaw-automation-view.jsx'
-import { DshMenuSelect } from './uaw-menu-select.jsx'
-import { DETAIL_MODES } from './uaw-timeline-groups.mjs'
-import {
-  ArrowLeftIcon,
-  CalendarClockIcon,
-  CheckIcon,
-  ChevronDownIcon,
-  CloseIcon,
-  CornerDownRightIcon,
-  FolderIcon,
-  ForkIcon,
-  GitBranchIcon,
-  GlobeIcon,
-  ListChecksIcon,
-  MessageSquareIcon,
-  PanelLeftIcon,
-  PanelRightIcon,
-  RuntimeMark,
-  SearchIcon,
-  ServerIcon,
-  SwapIcon,
-  WandIcon,
-} from './uaw-icons.jsx'
+import { CloseIcon, GitBranchIcon } from './uaw-icons.jsx'
 
-const SIDEBAR_WIDTH_KEY = 'uaw.sidebar.width.v1'
-const INSPECTOR_WIDTH_KEY = 'uaw.inspector.width.v1'
-const INSPECTOR_TAB_KEY = 'uaw.inspector.tab.v1'
-const DETAIL_MODE_KEY = 'uaw.timeline.detailMode.v1'
-const DEFAULT_SIDEBAR_WIDTH = 272
-const MIN_SIDEBAR_WIDTH = 210
-const MAX_SIDEBAR_WIDTH = 460
-const DEFAULT_INSPECTOR_WIDTH = 400
-const EXPANDED_INSPECTOR_WIDTH = 780
-const MIN_INSPECTOR_WIDTH = 320
-const MAX_INSPECTOR_WIDTH = 2400
 const EMPTY_ATTACHMENTS = Object.freeze([])
-
-function readStoredNumber(key, fallback, min, max) {
-  try {
-    const val = Number(localStorage.getItem(key))
-    if (Number.isFinite(val) && val >= min && val <= max) return val
-  } catch {
-    // ignore
-  }
-  return fallback
-}
-
-function readStoredDetailMode() {
-  return readSharedDetailMode()
-}
-
-function primaryQuotaPct(provider) {
-  const b = provider?.quota?.buckets?.[0]
-  return typeof b?.remainingPercent === 'number' ? Math.round(b.remainingPercent) : null
-}
 
 function baseFolderName(p = '') {
   const parts = String(p || '').split('/').filter(Boolean)
@@ -232,9 +177,6 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   const sessionConfigPendingRef = useRef(new Map())
   const [launchCwd, setLaunchCwd] = useState(() => initialBoot?.defaultCwd || '')
   const launchCwdClearedRef = useRef(false)
-  const launchCwdImeRef = useRef(null)
-  if (!launchCwdImeRef.current) launchCwdImeRef.current = createImeCompositionTracker()
-  const launchCwdIme = launchCwdImeRef.current
   const [webDraftConfig, setWebDraftConfig] = useState(null)
   const [launchConfig, setLaunchConfig] = useState(null)
   const [launchModel, setLaunchModel] = useState('')
@@ -245,10 +187,6 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   const [launchAttachments, setLaunchAttachments] = useState([])
   const [creating, setCreating] = useState(false)
 
-  // Hero ghost picker popovers
-  const [heroPicker, setHeroPicker] = useState('') // '' | 'agent' | 'workspace'
-  const heroPickerRef = useRef(null)
-
   // Drafts & unsent attachments per sessionKey so switching sessions never loses work or leaks across sessions
   const [drafts, setDrafts] = useState({})
   const [attachmentsBySession, setAttachmentsBySession] = useState({})
@@ -258,45 +196,33 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   const stageRef = useRef(null)
   const bodyRef = useRef(null)
 
-  // Panels, resizable sidebar/inspector widths, and timeline verbosity mode
-  // On mobile viewports (<= 768px), start with the sidebar drawer closed so the chat stage is full-width.
-  const [sidebarOpen, setSidebarOpen] = useState(() =>
-    typeof window === 'undefined' ? true : window.innerWidth > 768,
-  )
-  const closeDrawerOnMobile = useCallback(() => {
-    if (typeof window !== 'undefined' && window.innerWidth <= 768) {
-      setSidebarOpen(false)
-    }
-  }, [])
-  const [sidebarWidth, setSidebarWidth] = useState(() =>
-    readStoredNumber(SIDEBAR_WIDTH_KEY, DEFAULT_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH),
-  )
-  const [resizingSidebar, setResizingSidebar] = useState(false)
-  const [detailMode, setDetailMode] = useState(() => readStoredDetailMode())
+  const {
+    sidebarOpen,
+    setSidebarOpen,
+    closeDrawerOnMobile,
+    sidebarWidth,
+    resizingSidebar,
+    startSidebarResize,
+    resetSidebarWidth,
+    detailMode,
+    updateDetailMode,
+    inspectorOpen,
+    setInspectorOpen,
+    inspectorTab,
+    setInspectorTab,
+    handleInspectorTabChange,
+    inspectorWidth,
+    inspectorFocusMode,
+    setInspectorFocusMode,
+    resizingInspector,
+    startInspectorResize,
+    resetInspectorWidth,
+    handleToggleInspectorExpand,
+    handleToggleInspectorFocus,
+  } = useUawPanelLayout({ bodyRef })
 
-  const [inspectorOpen, setInspectorOpen] = useState(false)
-  const [inspectorTab, setInspectorTab] = useState(() => {
-    try {
-      const saved = localStorage.getItem(INSPECTOR_TAB_KEY)
-      if (
-        saved === 'git' ||
-        saved === 'files' ||
-        saved === 'terminal' ||
-        saved === 'artifacts' ||
-        saved === 'side-question'
-      ) {
-        return saved
-      }
-    } catch {}
-    return 'git'
-  })
   const [sideQuestion, setSideQuestion] = useState({ quote: '', turnId: '', nonce: 0 })
   const sideQuestionReturnRef = useRef(null)
-  const [inspectorWidth, setInspectorWidth] = useState(() =>
-    readStoredNumber(INSPECTOR_WIDTH_KEY, DEFAULT_INSPECTOR_WIDTH, MIN_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH),
-  )
-  const [inspectorFocusMode, setInspectorFocusMode] = useState(false)
-  const [resizingInspector, setResizingInspector] = useState(false)
   const [gitInfo, setGitInfo] = useState(null)
   const [gitLoading, setGitLoading] = useState(false)
   const [gitRefreshTick, setGitRefreshTick] = useState(0)
@@ -360,116 +286,6 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     setHandoffTargetProvider(preferredTargetId || '')
     setHandoffSource(sessionObj || null)
   }, [])
-
-  const updateDetailMode = useCallback((nextMode) => {
-    const clean = writeSharedDetailMode(nextMode)
-    setDetailMode(clean)
-  }, [])
-
-  useEffect(() => subscribeSharedDetailMode(setDetailMode), [])
-
-  // Sidebar width pointer-drag handler
-  const startSidebarResize = useCallback(
-    (event) => {
-      event.preventDefault()
-      const startX = event.clientX
-      const startWidth = sidebarWidth
-      setResizingSidebar(true)
-      let latest = startWidth
-
-      const onMove = (e) => {
-        latest = Math.round(Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, startWidth + (e.clientX - startX))))
-        setSidebarWidth(latest)
-      }
-      const onUp = () => {
-        setResizingSidebar(false)
-        try {
-          localStorage.setItem(SIDEBAR_WIDTH_KEY, String(latest))
-        } catch {
-          // ignore
-        }
-        window.removeEventListener('pointermove', onMove)
-        window.removeEventListener('pointerup', onUp)
-      }
-      window.addEventListener('pointermove', onMove)
-      window.addEventListener('pointerup', onUp)
-    },
-    [sidebarWidth],
-  )
-
-  const getAvailableInspectorArea = useCallback(() => {
-    const bodyWidth =
-      bodyRef.current?.clientWidth ||
-      (typeof window !== 'undefined' ? window.innerWidth : 1440)
-    const leftUsed = sidebarOpen ? sidebarWidth + 6 : 0
-    return Math.max(480, bodyWidth - leftUsed)
-  }, [sidebarOpen, sidebarWidth])
-
-  // Right Inspector width pointer-drag handler (dragging left widens inspector;
-  // dragging past the chat-collapse threshold hides the conversation stage for full-canvas code reading)
-  const startInspectorResize = useCallback(
-    (event) => {
-      event.preventDefault()
-      const startX = event.clientX
-      const avail = getAvailableInspectorArea()
-      const startWidth = inspectorFocusMode ? avail : Math.min(inspectorWidth, avail)
-      setResizingInspector(true)
-      let latestWidth = inspectorWidth
-      let latestFocus = inspectorFocusMode
-
-      const onMove = (e) => {
-        const curAvail = getAvailableInspectorArea()
-        const desired = startWidth + (startX - e.clientX)
-        const outcome = computeInspectorResizeOutcome({
-          desiredWidth: desired,
-          availableBodyWidth: curAvail,
-          minWidth: MIN_INSPECTOR_WIDTH,
-        })
-        latestFocus = outcome.focusMode
-        if (outcome.focusMode) {
-          setInspectorFocusMode(true)
-        } else {
-          latestWidth = outcome.width
-          setInspectorFocusMode(false)
-          setInspectorWidth(outcome.width)
-        }
-      }
-      const onUp = () => {
-        setResizingInspector(false)
-        if (!latestFocus) {
-          try {
-            localStorage.setItem(INSPECTOR_WIDTH_KEY, String(latestWidth))
-          } catch {
-            // ignore
-          }
-        }
-        window.removeEventListener('pointermove', onMove)
-        window.removeEventListener('pointerup', onUp)
-      }
-      window.addEventListener('pointermove', onMove)
-      window.addEventListener('pointerup', onUp)
-    },
-    [inspectorWidth, inspectorFocusMode, getAvailableInspectorArea],
-  )
-
-  // Close hero popovers on outside click / Esc
-  useEffect(() => {
-    if (!heroPicker) return
-    const onDown = (e) => {
-      if (heroPickerRef.current && !heroPickerRef.current.contains(e.target)) {
-        setHeroPicker('')
-      }
-    }
-    const onKey = (e) => {
-      if (e.key === 'Escape') setHeroPicker('')
-    }
-    document.addEventListener('mousedown', onDown)
-    document.addEventListener('keydown', onKey)
-    return () => {
-      document.removeEventListener('mousedown', onDown)
-      document.removeEventListener('keydown', onKey)
-    }
-  }, [heroPicker])
 
   const applyBootstrapData = useCallback((data) => {
     if (!data) return
@@ -1305,11 +1121,6 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     [sessions],
   )
 
-  const handleInspectorTabChange = useCallback((nextTab) => {
-    setInspectorTab(nextTab)
-    try { localStorage.setItem(INSPECTOR_TAB_KEY, nextTab) } catch {}
-  }, [])
-
   useEffect(() => {
     setSideQuestion({ quote: '', turnId: '', nonce: 0 })
     sideQuestionReturnRef.current = null
@@ -1357,30 +1168,6 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
 
   const handleClearSideQuestionQuote = useCallback(() => {
     setSideQuestion((prev) => ({ ...prev, quote: '', turnId: '' }))
-  }, [])
-
-  const handleToggleInspectorExpand = useCallback(() => {
-    const avail = getAvailableInspectorArea()
-    const targetWide = Math.max(
-      INSPECTOR_WIDE_THRESHOLD + 80,
-      Math.min(Math.round(avail * 0.64), Math.max(EXPANDED_INSPECTOR_WIDTH, avail - 300)),
-    )
-    if (inspectorFocusMode) {
-      setInspectorFocusMode(false)
-      setInspectorWidth(targetWide)
-      try { localStorage.setItem(INSPECTOR_WIDTH_KEY, String(targetWide)) } catch {}
-      return
-    }
-    setInspectorWidth((cur) => {
-      const next = cur >= INSPECTOR_WIDE_THRESHOLD ? DEFAULT_INSPECTOR_WIDTH : targetWide
-      try { localStorage.setItem(INSPECTOR_WIDTH_KEY, String(next)) } catch {}
-      return next
-    })
-  }, [inspectorFocusMode, getAvailableInspectorArea])
-
-  const handleToggleInspectorFocus = useCallback(() => {
-    setInspectorOpen(true)
-    setInspectorFocusMode((v) => !v)
   }, [])
 
   const handleInsertToComposer = useCallback(
@@ -2404,272 +2191,66 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
       data-uaw-workspace
       {...workspaceDropProps}
     >
-      {/* Fixed Full-Width 44px Top Bar — Matches Library's `.rd-catalog-bar.lw-top` Pixel-for-Pixel! */}
-      <header className="uaw-topbar">
-        <div className="uaw-topbar-left">
-          <WorkspaceSwitcher
-            active="agents"
-            onOrdinary={onOrdinary}
-            onLibrary={onLibrary}
-            onAgents={() => {}}
-            onMail={onMail}
-            onPersonal={onPersonal}
-            compact
-          />
-          <span className="uaw-topbar-sep" aria-hidden="true" />
-          <button
-            type="button"
-            className={'uaw-ghost-icon' + (sidebarOpen ? ' is-active' : '')}
-            title={sidebarOpen ? '收起左侧工作区栏' : '展开左侧工作区栏'}
-            aria-label={sidebarOpen ? '收起左侧工作区栏' : '展开左侧工作区栏'}
-            onClick={() => setSidebarOpen((v) => !v)}
-          >
-            <PanelLeftIcon size={16} />
-          </button>
-        </div>
-
-        <div className="uaw-topbar-center">
-          {automationsOpen ? (
-            <div className="uaw-chat-heading">
-              <CalendarClockIcon size={16} className="uaw-chat-heading-ic" />
-              <span className="uaw-topbar-title">自动化</span>
-              <span className="uaw-branch-pill">跨 Agent 定时任务</span>
-            </div>
-          ) : activeBotStudioId ? (
-            (() => {
-              const studioBot = bots.find((b) => b.id === activeBotStudioId)
-              return studioBot ? (
-                <div className="uaw-chat-heading">
-                  <BotAvatar icon={studioBot.icon} accent={studioBot.accent} size={18} paused={studioBot.paused} />
-                  <span className="uaw-topbar-title">{studioBot.name}</span>
-                  <span className="uaw-branch-pill">常驻 Bot 工作室</span>
-                </div>
-              ) : null
-            })()
-          ) : activeSession ? (
-            <div className="uaw-chat-heading">
-              {activeSession.botId && (() => {
-                const ownerBot = bots.find((b) => b.id === activeSession.botId)
-                return ownerBot ? (
-                  <button
-                    type="button"
-                    className="uaw-ctx-crumb-btn"
-                    title={`返回 Bot「${ownerBot.name}」工作室`}
-                    onClick={() => setActiveBotStudioId(ownerBot.id)}
-                  >
-                    <BotAvatar icon={ownerBot.icon} accent={ownerBot.accent} size={15} paused={ownerBot.paused} />
-                    <span>{ownerBot.name}</span>
-                  </button>
-                ) : null
-              })()}
-              {activeSession.parentSessionKey && (
-                <button
-                  type="button"
-                  className="uaw-ctx-crumb-btn"
-                  title={activeSession.topicKind === 'branch' ? '返回原会话' : '返回父话题'}
-                  onClick={() => void openSession(activeSession.parentSessionKey)}
-                >
-                  <ArrowLeftIcon size={11} />
-                  <span>{activeSession.topicKind === 'branch' ? '原会话' : '父话题'}</span>
-                </button>
-              )}
-              <RuntimeMark providerId={activeSession.providerId} size={15} className="uaw-chat-heading-ic" />
-              <span className="uaw-topbar-title" title={activeSession.title}>
-                {activeSession.title}
-              </span>
-              {activeSession.workspaceOrigin && (() => {
-                const ob = formatWorkspaceOriginBadge(activeSession.workspaceOrigin)
-                return ob ? (
-                  <span className={`uaw-origin-badge is-${ob.tone}`} title={`来自工作区：${ob.label}`}>
-                    {ob.label}
-                  </span>
-                ) : null
-              })()}
-              {gitInfo?.branch && (
-                <button
-                  type="button"
-                  className={
-                    'uaw-branch-pill is-clickable' +
-                    (activeSession.worktreePath && activeSession.worktreePath !== activeSession.cwd ? ' is-bound-wt' : '')
-                  }
-                  title={
-                    activeSession.worktreePath && activeSession.worktreePath !== activeSession.cwd
-                      ? `已关联工作树 ${gitInfo.branch} (${activeSession.worktreePath}) — 点击打开 Git 与 Worktree 面板`
-                      : `Git 分支 ${gitInfo.branch} — 点击打开 Git 与 Worktree 面板`
-                  }
-                  onClick={() => {
-                    setInspectorTab('git')
-                    setInspectorOpen(true)
-                  }}
-                >
-                  <GitBranchIcon size={11} />
-                  <span>{gitInfo.branch}</span>
-                </button>
-              )}
-            </div>
-          ) : null}
-        </div>
-
-        <div className="uaw-topbar-right">
-          {sseStatus !== 'connected' && (
-            <button
-              type="button"
-              className="uaw-sse-pill"
-              onClick={() => streamRef.current?.reconnect()}
-              title="点击重新建立实时事件流连接"
-            >
-              <span className="uaw-dot is-auth_required" />
-              <span>{sseStatus === 'reconnecting' ? '重连中' : '连接中'}</span>
-            </button>
-          )}
-
-          {parallelActiveSessions.length > 0 && (
-            <label className="uaw-parallel-pill" title="跳转到正在运行的会话">
-              <span className="uaw-spin-xs" aria-hidden="true" />
-              <span>{parallelActiveSessions.length} 运行中</span>
-              <select
-                aria-label="跳转到运行中会话"
-                value=""
-                onChange={(e) => {
-                  if (e.target.value) void openSession(e.target.value)
-                }}
-              >
-                <option value="">跳转…</option>
-                {parallelActiveSessions.map((s) => (
-                  <option key={s.sessionKey} value={s.sessionKey}>
-                    [{s.providerId}] {s.title}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
-
-          {/* Timeline Tool-Step Verbosity Control (Compact / Standard / Detailed / Verbose) */}
-          <DshMenuSelect
-            icon={<ListChecksIcon size={14} className="uaw-ghost-select-ic" />}
-            ariaLabel="工具与步骤展示详细程度"
-            dataKey="detail-mode"
-            heading="工作细节展示"
-            title="设置思考过程与连续工具调用的折叠详略"
-            placement="bottom"
-            align="end"
-            compact={false}
-            value={detailMode}
-            options={DETAIL_MODES}
-            onChange={updateDetailMode}
-          />
-
-          <button
-            type="button"
-            className={'uaw-ghost-icon' + (findOpen ? ' is-active' : '')}
-            data-uaw-find-toggle=""
-            title={findOpen ? '关闭页内查找 (Esc)' : '在当前页面查找关键词 (⌘F)'}
-            aria-label="在当前页面查找关键词"
-            aria-pressed={findOpen}
-            onClick={() => (findOpen ? closeFindBar() : openFindBar())}
-          >
-            <SearchIcon size={15} />
-          </button>
-
-          {runnableProviders.length > 0 && (
-            <button
-              type="button"
-              className="uaw-ghost-icon"
-              data-uaw-topbar-consult
-              title="跨 Agent 优化 Prompt / 咨询（支持引用 ChatGPT 网页讨论）"
-              aria-label="跨 Agent 优化 Prompt / 咨询"
-              onClick={() => setConsultModalOpen(true)}
-            >
-              <WandIcon size={15} />
-            </button>
-          )}
-
-          {activeSession && !activeBotStudioId && !automationsOpen && activeProviderMeta?.capabilities?.sessionFork && (
-            <button
-              type="button"
-              className="uaw-ghost-icon"
-              title="在当前 Agent 中原生 Fork 此会话"
-              aria-label="Fork 会话"
-              onClick={async () => {
-                try {
-                  setSessionError('')
-                  const forked = await uawRpc('sessions.fork', { sessionKey: activeSession.sessionKey })
-                  setActiveSessionKey(forked.sessionKey)
-                  setActiveSession(forked)
-                  setSessions((prev) => [forked, ...prev.filter((s) => s.sessionKey !== forked.sessionKey)])
-                  try { sessionStorage.setItem('uaw.activeSession', forked.sessionKey) } catch {}
-                } catch (err) {
-                  setSessionError(err.message)
-                }
-              }}
-            >
-              <ForkIcon size={15} />
-            </button>
-          )}
-
-          {activeSession && !activeBotStudioId && !automationsOpen && (
-            <button
-              type="button"
-              className="uaw-ghost-btn"
-              data-uaw-new-subtopic-btn=""
-              title="从当前会话开启子话题或派发独立 Worktree 子任务"
-              onClick={() =>
-                setSubtopicModalState({
-                  parentSession: activeSession,
-                  bot: activeSession.botId ? bots.find((b) => b.id === activeSession.botId) || null : null,
-                })
-              }
-            >
-              <CornerDownRightIcon size={13} />
-              <span>子话题</span>
-            </button>
-          )}
-
-          {activeSession && !activeBotStudioId && !automationsOpen && (
-            <button
-              type="button"
-              className="uaw-ghost-btn"
-              title="保持原会话不变，将上下文交接到另一个 Agent 运行时"
-              onClick={() => openHandoffFor(activeSession, '')}
-            >
-              <SwapIcon size={14} />
-              <span>迁移 Agent</span>
-            </button>
-          )}
-
-          {inspectorOpen && inspectorFocusMode && (
-            <button
-              type="button"
-              className="uaw-ghost-btn uaw-restore-chat-btn"
-              data-uaw-restore-chat-btn=""
-              title="恢复显示中间对话区域"
-              onClick={() => setInspectorFocusMode(false)}
-            >
-              <MessageSquareIcon size={13} />
-              <span>显示对话</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            className={'uaw-ghost-icon' + (inspectorOpen ? ' is-active' : '')}
-            data-uaw-inspector-toggle
-            title={inspectorOpen ? '收起右侧检视器' : '打开右侧检视器（Git · 文件 · 终端 · 产出 · 追问）'}
-            aria-label="切换右侧检视器"
-            aria-pressed={inspectorOpen}
-            onClick={() =>
-              setInspectorOpen((v) => {
-                if (v) setInspectorFocusMode(false)
-                return !v
-              })
-            }
-          >
-            <PanelRightIcon size={16} />
-          </button>
-
-          <WorkspaceToolbarActions workspace="agents" className="uaw-ghost-icon" />
-        </div>
-      </header>
+      {/* Fixed Full-Width 44px Top Bar */}
+      <UawTopbar
+        onOrdinary={onOrdinary}
+        onLibrary={onLibrary}
+        onMail={onMail}
+        onPersonal={onPersonal}
+        sidebarOpen={sidebarOpen}
+        onToggleSidebar={() => setSidebarOpen((v) => !v)}
+        automationsOpen={automationsOpen}
+        activeBotStudioId={activeBotStudioId}
+        bots={bots}
+        onOpenBotStudio={setActiveBotStudioId}
+        activeSession={activeSession}
+        activeProviderMeta={activeProviderMeta}
+        gitInfo={gitInfo}
+        onOpenSession={(key) => void openSession(key)}
+        onOpenGitInspector={() => {
+          setInspectorTab('git')
+          setInspectorOpen(true)
+        }}
+        sseStatus={sseStatus}
+        onReconnectStream={() => streamRef.current?.reconnect()}
+        parallelActiveSessions={parallelActiveSessions}
+        detailMode={detailMode}
+        onDetailModeChange={updateDetailMode}
+        findOpen={findOpen}
+        onToggleFind={() => (findOpen ? closeFindBar() : openFindBar())}
+        runnableProvidersCount={runnableProviders.length}
+        onOpenConsult={() => setConsultModalOpen(true)}
+        onForkSession={async () => {
+          if (!activeSession) return
+          try {
+            setSessionError('')
+            const forked = await uawRpc('sessions.fork', { sessionKey: activeSession.sessionKey })
+            setActiveSessionKey(forked.sessionKey)
+            setActiveSession(forked)
+            setSessions((prev) => [forked, ...prev.filter((s) => s.sessionKey !== forked.sessionKey)])
+            try { sessionStorage.setItem('uaw.activeSession', forked.sessionKey) } catch {}
+          } catch (err) {
+            setSessionError(err.message)
+          }
+        }}
+        onOpenSubtopic={() => {
+          if (!activeSession) return
+          setSubtopicModalState({
+            parentSession: activeSession,
+            bot: activeSession.botId ? bots.find((b) => b.id === activeSession.botId) || null : null,
+          })
+        }}
+        onOpenHandoff={() => openHandoffFor(activeSession, '')}
+        inspectorOpen={inspectorOpen}
+        inspectorFocusMode={inspectorFocusMode}
+        onRestoreChat={() => setInspectorFocusMode(false)}
+        onToggleInspector={() =>
+          setInspectorOpen((v) => {
+            if (v) setInspectorFocusMode(false)
+            return !v
+          })
+        }
+      />
 
       {/* Main Horizontal Workspace Body: Resizable Sidebar + Stage + Optional Inspector */}
       <div
@@ -2845,10 +2426,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               aria-label="拖拽调整侧边栏宽度"
               title="拖拽调整侧边栏宽度（双击恢复默认）"
               onPointerDown={startSidebarResize}
-              onDoubleClick={() => {
-                setSidebarWidth(DEFAULT_SIDEBAR_WIDTH)
-                try { localStorage.setItem(SIDEBAR_WIDTH_KEY, String(DEFAULT_SIDEBAR_WIDTH)) } catch {}
-              }}
+              onDoubleClick={resetSidebarWidth}
             />
           </>
         )}
@@ -2927,419 +2505,54 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               onCloseStudio={() => setActiveBotStudioId('')}
             />
           ) : !activeSessionKey ? (
-            /* Exact DeepSeek Harness Centered Hero */
-            <div className="uaw-hero">
-              <div className="uaw-hero-inner">
-                <div className="uaw-hero-heading">
-                  {launchProviderId === 'dsh' ? (
-                    <SilingMark size={30} className="uaw-hero-mark is-siling" />
-                  ) : (
-                    <RuntimeMark providerId={launchProviderId} size={30} className="uaw-hero-mark" />
-                  )}
-                  <h1 className="uaw-hero-title">{activeProviderMeta?.name || 'Unified Agent'}</h1>
-                  <span className="uaw-hero-badge">{heroBadgeText}</span>
-                </div>
-
-                {/* First-Class Horizontal Coding Agent Switcher (replaces cluttered sidebar agent chips) */}
-                {orderedProviders.length > 0 && (
-                  <div
-                    className="uaw-hero-agent-bar"
-                    role="radiogroup"
-                    aria-label="选择 Coding Agent"
-                    data-uaw-hero-agent-switcher=""
-                  >
-                    {orderedProviders.map((p, idx) => {
-                      const selected = launchProviderId === p.id
-                      const isRemoteTarget = launchTargetId !== 'local'
-                      const supportedOnTarget = !isRemoteTarget || providerSupportsTargetObj(p, heroTarget)
-                      const remoteRt = isRemoteTarget ? targetRuntimes?.[launchTargetId]?.[p.id] : null
-                      const effectiveMeta = isRemoteTarget && remoteRt ? { ...p, ...remoteRt } : p
-                      const pct = primaryQuotaPct(effectiveMeta)
-                      const st = isRemoteTarget
-                        ? supportedOnTarget
-                          ? remoteRt?.status?.state || 'unknown'
-                          : 'local_only'
-                        : p.status?.state || 'unavailable'
-                      const isWeb = p.id === 'chatgpt-web'
-                      const webOnline = Boolean(p.status?.bridgeConnected)
-                      const shortName = String(p.name || p.id).replace(/\s+CLI$/i, '')
-                      const selectAgent = (pid) => {
-                        const clean = writeSharedRuntime(pid)
-                        setLaunchProviderId(clean)
-                        const chosen = providerMap.get(clean)
-                        if (launchTargetId !== 'local' && !providerSupportsTargetObj(chosen, heroTarget)) {
-                          setLaunchTargetId('local')
-                          const isLocalKnown =
-                            !launchCwd ||
-                            customWorkspaces.includes(launchCwd) ||
-                            recentCwds.includes(launchCwd) ||
-                            launchCwd === defaultCwd
-                          if (!isLocalKnown) {
-                            launchCwdClearedRef.current = !defaultCwd
-                            setLaunchCwd(defaultCwd || '')
-                          }
-                        }
-                        setHeroPicker('')
-                        uawRpc('preferences.update', { patch: { defaultProviderId: clean } }).catch(() => {})
-                      }
-                      const tooltip = isRemoteTarget
-                        ? !supportedOnTarget
-                          ? `${p.name} · 仅支持本机运行（点击将切回本机）`
-                          : `${p.name}（${heroTarget?.name || launchTargetId}）· ${
-                              st === 'ready' ? '远程已就绪' : st === 'unavailable' ? '远程未检测到 CLI' : '点击可连接远程探测'
-                            }${pct !== null ? ` · 剩余配额 ${pct}%` : ''}`
-                        : isWeb
-                          ? webOnline
-                            ? `${p.name} · Chrome 双向桥接在线`
-                            : `${p.name} · 等待 Chrome 伴随扩展连接`
-                          : `${p.name} · ${p.status?.account?.planType || (st === 'ready' ? '已就绪' : '未连接')}${pct !== null ? ` · 剩余配额 ${pct}%` : ''}`
-                      return (
-                        <button
-                          key={p.id}
-                          type="button"
-                          role="radio"
-                          aria-checked={selected}
-                          data-agent-option={p.id}
-                          data-runtime-id={p.id}
-                          tabIndex={selected ? 0 : -1}
-                          title={tooltip}
-                          className={
-                            'uaw-hero-agent-pill uaw-agent-option' +
-                            (selected ? ' is-active' : '') +
-                            (isWeb ? ' is-web-companion' : '') +
-                            ((st === 'unavailable' && !isWeb) || st === 'local_only' ? ' is-offline' : '')
-                          }
-                          onClick={() => selectAgent(p.id)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
-                              e.preventDefault()
-                              const next = orderedProviders[(idx + 1) % orderedProviders.length]
-                              if (next) {
-                                selectAgent(next.id)
-                                e.currentTarget.parentElement
-                                  ?.querySelector(`[data-agent-option="${next.id}"]`)
-                                  ?.focus()
-                              }
-                            } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
-                              e.preventDefault()
-                              const prev = orderedProviders[(idx - 1 + orderedProviders.length) % orderedProviders.length]
-                              if (prev) {
-                                selectAgent(prev.id)
-                                e.currentTarget.parentElement
-                                  ?.querySelector(`[data-agent-option="${prev.id}"]`)
-                                  ?.focus()
-                              }
-                            }
-                          }}
-                        >
-                          <RuntimeMark providerId={p.id} size={14} className="uaw-hero-agent-ic" />
-                          <span className="uaw-hero-agent-name">{shortName}</span>
-                          <span className="uaw-hero-agent-meta">
-                            {isRemoteTarget ? (
-                              !supportedOnTarget ? (
-                                <span>仅本机</span>
-                              ) : (
-                                <>
-                                  <span
-                                    className={
-                                      'uaw-dot is-' +
-                                      (st === 'ready' ? 'ready' : st === 'unavailable' ? 'unavailable' : 'degraded')
-                                    }
-                                    aria-hidden="true"
-                                  />
-                                  {pct !== null ? (
-                                    <span>{pct}%</span>
-                                  ) : st === 'unavailable' ? (
-                                    <span>离线</span>
-                                  ) : st === 'unknown' ? (
-                                    <span>远程</span>
-                                  ) : null}
-                                </>
-                              )
-                            ) : (
-                              <>
-                                <span
-                                  className={'uaw-dot is-' + (isWeb ? (webOnline ? 'ready' : 'degraded') : st)}
-                                  aria-hidden="true"
-                                />
-                                {isWeb ? (
-                                  <span>{webOnline ? '在线' : '未连'}</span>
-                                ) : pct !== null ? (
-                                  <span>{pct}%</span>
-                                ) : st !== 'ready' ? (
-                                  <span>离线</span>
-                                ) : null}
-                              </>
-                            )}
-                          </span>
-                        </button>
-                      )
-                    })}
-                  </div>
-                )}
-
-                {/* Borderless Ghost Control Row directly above Composer (Workspace / Bridge Context) */}
-                <div className="uaw-hero-controls" ref={heroPickerRef}>
-                  {/* Workspace Directory Picker OR Chrome Web Bridge Status Pill for ChatGPT Web */}
-                  {isHeroChatGptWeb ? (
-                    <>
-                      <span className="uaw-hero-web-pill" data-uaw-hero-web-context>
-                        <GlobeIcon size={13} />
-                        <span>Chrome 网页会话（无需本地目录）</span>
-                      </span>
-                      <button
-                        type="button"
-                        className={
-                          'uaw-hero-web-pill is-clickable ' +
-                          (heroChatGptOnline ? 'is-online' : 'is-offline')
-                        }
-                        data-uaw-hero-bridge-status={heroChatGptOnline ? 'online' : 'offline'}
-                        title="点击打开「协作与扩展」设置查看连接状态与配置"
-                        onClick={() => openSettings('bridge')}
-                      >
-                        <span className={'uaw-dot ' + (heroChatGptOnline ? 'is-ready' : 'is-degraded')} />
-                        <span>
-                          {heroChatGptOnline
-                            ? heroChatGptTabs > 0
-                              ? `扩展已在线 · ${heroChatGptTabs} 个标签页`
-                              : '扩展已在线 · 发送时自动打开'
-                            : '扩展未连接 · 点此配置'}
-                        </span>
-                      </button>
-                    </>
-                  ) : (
-                  <div className="uaw-picker-wrap uaw-hero-ws-group">
-                    <button
-                      type="button"
-                      className={
-                        'uaw-hero-trigger' +
-                        (heroPicker === 'workspace' ? ' is-open' : '') +
-                        (!launchCwd ? ' is-empty-ws' : '')
-                      }
-                      data-uaw-picker="workspace"
-                      title={launchCwd || '无工作区（通用对话）— 点击选择目录'}
-                      onClick={() => setHeroPicker((p) => (p === 'workspace' ? '' : 'workspace'))}
-                    >
-                      {launchTargetId !== 'local' ? (
-                        <ServerIcon size={14} />
-                      ) : launchCwd ? (
-                        <FolderIcon size={14} />
-                      ) : (
-                        <MessageSquareIcon size={14} />
-                      )}
-                      <span className="uaw-trigger-trunc">
-                        {launchCwd ? baseFolderName(launchCwd) : '无工作区'}
-                      </span>
-                      {launchTargetId !== 'local' && (
-                        <span className="uaw-project-host-pill">
-                          {heroTarget?.name || launchTargetId}
-                        </span>
-                      )}
-                      <ChevronDownIcon size={13} className="uaw-chev" />
-                    </button>
-
-                    {launchCwd && (
-                      <button
-                        type="button"
-                        className="uaw-hero-ws-clear"
-                        data-uaw-clear-workspace
-                        title="移除工作区，开启无工作区通用对话"
-                        aria-label="清除工作区目录"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          launchCwdClearedRef.current = true
-                          setLaunchCwd('')
-                          setHeroPicker('')
-                        }}
-                      >
-                        <CloseIcon size={12} />
-                      </button>
-                    )}
-
-                    {heroPicker === 'workspace' && (
-                      <div className="uaw-menu-pop uaw-picker-pop is-wide" role="dialog" aria-label="工作目录与执行主机">
-                        <div className="uaw-menu-group-label">工作目录</div>
-                        <button
-                          type="button"
-                          className={'uaw-menu-item uaw-ws-none-opt' + (!launchCwd ? ' is-selected' : '')}
-                          data-uaw-workspace-none
-                          onClick={() => {
-                            launchCwdClearedRef.current = true
-                            setLaunchCwd('')
-                            setHeroPicker('')
-                          }}
-                        >
-                          <MessageSquareIcon size={14} />
-                          <div className="uaw-menu-item-copy">
-                            <strong>无工作区（通用对话）</strong>
-                            <small>不绑定项目目录，适合日常问答与通用对话</small>
-                          </div>
-                          {!launchCwd && <CheckIcon size={14} className="uaw-menu-check" />}
-                        </button>
-
-                        <div className="uaw-picker-input-row">
-                          <input
-                            className="uaw-input"
-                            value={launchCwd}
-                            placeholder="/path/to/workspace（留空为无工作区）"
-                            onChange={(e) => {
-                              const next = e.target.value
-                              launchCwdClearedRef.current = !next.trim()
-                              setLaunchCwd(next)
-                            }}
-                            onCompositionStart={launchCwdIme.onCompositionStart}
-                            onCompositionUpdate={launchCwdIme.onCompositionUpdate}
-                            onCompositionEnd={launchCwdIme.onCompositionEnd}
-                            onBlur={launchCwdIme.reset}
-                            onKeyDown={(e) => {
-                              if (launchCwdIme.shouldIgnoreKeyDown(e)) return
-                              if (e.key === 'Enter') setHeroPicker('')
-                            }}
-                          />
-                        </div>
-
-                        {launchCwdChoices.length > 0 && (
-                          <div className="uaw-picker-scroll">
-                            {launchCwdChoices.slice(0, 8).map((c) => (
-                              <button
-                                key={c.path}
-                                type="button"
-                                className={'uaw-menu-item' + (launchCwd === c.path ? ' is-selected' : '')}
-                                onClick={() => {
-                                  launchCwdClearedRef.current = false
-                                  setLaunchCwd(c.path)
-                                  setHeroPicker('')
-                                }}
-                              >
-                                {c.isWorktree ? <GitBranchIcon size={14} /> : <FolderIcon size={14} />}
-                                <div className="uaw-menu-item-copy">
-                                  <strong>{c.label}</strong>
-                                  <small>{c.sub}</small>
-                                </div>
-                                {launchCwd === c.path && <CheckIcon size={14} className="uaw-menu-check" />}
-                              </button>
-                            ))}
-                          </div>
-                        )}
-
-                        <div className="uaw-menu-sep" />
-                        <div className="uaw-menu-group-label">执行主机</div>
-                        {targets.map((t) => (
-                          <button
-                            key={t.id}
-                            type="button"
-                            className={'uaw-menu-item' + (launchTargetId === t.id ? ' is-selected' : '')}
-                            onClick={() => {
-                              setLaunchTargetId(t.id)
-                              if (t.id !== 'local') {
-                                const currentP = providerMap.get(launchProviderId)
-                                if (!providerSupportsTargetObj(currentP, t)) {
-                                  const nextPid = pickBestRemoteProvider(orderedProviders, t, targetRuntimes)
-                                  if (nextPid) setLaunchProviderId(nextPid)
-                                }
-                                const firstRemoteWs = customRemoteWorkspaces.find((r) => r.targetId === t.id)?.path
-                                const nextCwd = t.remoteCwd || firstRemoteWs || ''
-                                launchCwdClearedRef.current = !nextCwd
-                                setLaunchCwd(nextCwd)
-                              } else {
-                                const isLocalKnown =
-                                  !launchCwd ||
-                                  customWorkspaces.includes(launchCwd) ||
-                                  recentCwds.includes(launchCwd) ||
-                                  launchCwd === defaultCwd
-                                if (!isLocalKnown) {
-                                  launchCwdClearedRef.current = !defaultCwd
-                                  setLaunchCwd(defaultCwd || '')
-                                }
-                              }
-                              setHeroPicker('')
-                            }}
-                          >
-                            <ServerIcon size={14} />
-                            <div className="uaw-menu-item-copy">
-                              <strong>{t.name}</strong>
-                              <small>{t.kind === 'local' ? '本机原生进程' : `${t.kind} · ${t.host || t.wsUrl || ''}`}</small>
-                            </div>
-                            {launchTargetId === t.id && <CheckIcon size={14} className="uaw-menu-check" />}
-                          </button>
-                        ))}
-                        <button
-                          type="button"
-                          className="uaw-menu-item uaw-menu-action"
-                          onClick={() => {
-                            setHeroPicker('')
-                            openSettings('ws-agents', 'targets')
-                          }}
-                        >
-                          <span>管理远程服务器 CLI…</span>
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                  )}
-                </div>
-
-                {sessionError && (
-                  <div className="uaw-notice is-error uaw-hero-alert uaw-alert-dismissible" role="alert">
-                    <span>{sessionError}</span>
-                    <button
-                      type="button"
-                      className="uaw-alert-close"
-                      aria-label="关闭错误提示"
-                      onClick={() => setSessionError('')}
-                    >
-                      <CloseIcon size={12} />
-                    </button>
-                  </div>
-                )}
-
-                {/* Exact DSH Rounded-28px Elevated Composer Card */}
-                <UawComposer
-                  ref={heroComposerRef}
-                  variant="hero"
-                  providerMeta={activeProviderMeta}
-                  session={{
-                    providerId: launchProviderId,
-                    cwd: isHeroChatGptWeb ? '' : launchCwd,
-                    targetId: isHeroChatGptWeb ? 'local' : launchTargetId,
-                    status: creating ? 'running' : 'idle',
-                    model: launchModel,
-                    effort: launchEffort,
-                    mode: launchMode,
-                    commands: [],
-                  }}
-                  config={isHeroChatGptWeb ? webDraftConfig : launchConfig}
-                  onWebConfigApplied={setWebDraftConfig}
-                  selectedModel={launchModel}
-                  selectedEffort={launchEffort}
-                  selectedMode={launchMode}
-                  selectedSandbox={launchSandbox}
-                  onSelectModel={(nextModel) => handleLaunchConfigChange({ model: nextModel })}
-                  onSelectEffort={(nextEffort) => handleLaunchConfigChange({ effort: nextEffort })}
-                  onSelectMode={(nextMode) =>
-                    handleLaunchConfigChange({ mode: nextMode, permissionProfile: nextMode })
-                  }
-                  onSelectSandbox={(nextSandbox) => handleLaunchConfigChange({ sandbox: nextSandbox })}
-                  onPermissionChange={({ sandbox, mode, permissionProfile } = {}) => {
-                    const nextProfile = permissionProfile || mode
-                    handleLaunchConfigChange({
-                      ...(sandbox !== undefined ? { sandbox } : {}),
-                      ...(nextProfile !== undefined ? { mode: nextProfile, permissionProfile: nextProfile } : {}),
-                    })
-                  }}
-                  onOpenConsult={() => setConsultModalOpen(true)}
-                  onOpenBridgeSettings={() => openSettings('bridge')}
-                  consultAvailable={runnableProviders.length > 0}
-                  draftText={launchPrompt}
-                  onDraftChange={setLaunchPrompt}
-                  attachments={launchAttachments}
-                  onAttachmentsChange={setLaunchAttachments}
-                  externalDragActive={isWorkspaceFileDrag}
-                  disabled={heroComposerDisabled}
-                  onSend={(payload) => handleLaunchNewSession(payload)}
-                />
-              </div>
-            </div>
+            <UawHero
+              launchProviderId={launchProviderId}
+              setLaunchProviderId={setLaunchProviderId}
+              launchTargetId={launchTargetId}
+              setLaunchTargetId={setLaunchTargetId}
+              launchCwd={launchCwd}
+              setLaunchCwd={setLaunchCwd}
+              launchCwdClearedRef={launchCwdClearedRef}
+              activeProviderMeta={activeProviderMeta}
+              heroBadgeText={heroBadgeText}
+              orderedProviders={orderedProviders}
+              providerMap={providerMap}
+              heroTarget={heroTarget}
+              targetRuntimes={targetRuntimes}
+              targets={targets}
+              customWorkspaces={customWorkspaces}
+              customRemoteWorkspaces={customRemoteWorkspaces}
+              recentCwds={recentCwds}
+              defaultCwd={defaultCwd}
+              launchCwdChoices={launchCwdChoices}
+              providerSupportsTargetObj={providerSupportsTargetObj}
+              pickBestRemoteProvider={pickBestRemoteProvider}
+              isHeroChatGptWeb={isHeroChatGptWeb}
+              heroChatGptOnline={heroChatGptOnline}
+              heroChatGptTabs={heroChatGptTabs}
+              openSettings={openSettings}
+              sessionError={sessionError}
+              onClearSessionError={() => setSessionError('')}
+              heroComposerRef={heroComposerRef}
+              creating={creating}
+              launchModel={launchModel}
+              launchEffort={launchEffort}
+              launchMode={launchMode}
+              launchSandbox={launchSandbox}
+              launchConfig={launchConfig}
+              webDraftConfig={webDraftConfig}
+              setWebDraftConfig={setWebDraftConfig}
+              onLaunchConfigChange={handleLaunchConfigChange}
+              onOpenConsult={() => setConsultModalOpen(true)}
+              consultAvailable={runnableProviders.length > 0}
+              launchPrompt={launchPrompt}
+              setLaunchPrompt={setLaunchPrompt}
+              launchAttachments={launchAttachments}
+              setLaunchAttachments={setLaunchAttachments}
+              isWorkspaceFileDrag={isWorkspaceFileDrag}
+              heroComposerDisabled={heroComposerDisabled}
+              onLaunchNewSession={handleLaunchNewSession}
+            />
           ) : (
             /* Clean Single-Column Conversation Stage */
             <div className="uaw-session-stage">
@@ -3704,11 +2917,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                   : '向左拖拽加宽至左右分栏，拉至最左自动隐藏对话（双击恢复默认）'
               }
               onPointerDown={startInspectorResize}
-              onDoubleClick={() => {
-                setInspectorFocusMode(false)
-                setInspectorWidth(DEFAULT_INSPECTOR_WIDTH)
-                try { localStorage.setItem(INSPECTOR_WIDTH_KEY, String(DEFAULT_INSPECTOR_WIDTH)) } catch {}
-              }}
+              onDoubleClick={resetInspectorWidth}
             />
             <WorkspaceErrorBoundary title="右侧检视器渲染出错" resetKey={[inspectorTab, activeSessionKey]} compact>
               <UawInspector
