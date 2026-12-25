@@ -7,9 +7,9 @@
  * - Places empty / home-directory conversations into a clean `未指定项目` bucket at bottom
  * - Supports explicit `customWorkspaces` (shown even with 0 sessions) and `hiddenWorkspaces`
  *   (filtered out of the main active workspace tree)
- * - Strictly pins `pinned === true` sessions at the top of every project & flat view (even with
- *   manual drag ordering) and ensures pinned sessions are never hidden behind the 5-item watermark
- * - Surfaces projects containing pinned sessions clearly
+ * - Displays pinned Agent 工作台 sessions as quick-access pins above the projects while keeping
+ *   them in their original project / parent-child subtopic tree so forked sub-sessions stay visible
+ * - Keeps pins ahead of other sessions in group and flat lists, including with manual ordering
  * - Disambiguates duplicate folder basenames with their shortest differing parent suffix
  * - Classifies noisy/temporary/single-session workspaces for batch cleanup
  */
@@ -661,6 +661,7 @@ function buildDirectoryGroupTree(
   }
 
   const bucketMap = new Map()
+  const directSessions = []
   const createBucket = ({
     key,
     label,
@@ -831,21 +832,29 @@ function buildDirectoryGroupTree(
         isCustom: isRemote ? customRemoteKeySet.has(rawKey) : customSet.has(cwd),
       })
 
-    g.sessions.push(s)
     const ts = sessionTimestamp(s)
     if (ts > g.latestAt) g.latestAt = ts
+    const isActivePin = isPinnedSession(s) && !s.archived
+    if (workspaceId === AGENT_WORKSPACE_ID && isActivePin) {
+      directSessions.push(s)
+    }
+    g.sessions.push(s)
     if (s.sessionKey === activeSessionKey) g.containsCurrent = true
     if (isAttentionSession(s)) g.hasAttention = true
-    if (isPinnedSession(s)) {
+    if (isActivePin) {
       g.pinnedCount += 1
       g.hasPinned = true
     }
   }
 
-  const allGroups = [...bucketMap.values()]
-  for (const g of allGroups) {
-    g.sessions = sortSessionsInGroup(g.sessions, sessionOrderMap[g.key] || [])
+  for (const [key, g] of bucketMap) {
+    if (!g.sessions.length && !(showEmptyWorkspaces && g.isCustom)) {
+      bucketMap.delete(key)
+    } else {
+      g.sessions = sortSessionsInGroup(g.sessions, sessionOrderMap[key] || [])
+    }
   }
+  const allGroups = [...bucketMap.values()]
 
   // Disambiguate duplicate folder basenames (exact DSH path-suffix UX)
   const byLabel = new Map()
@@ -953,7 +962,7 @@ function buildDirectoryGroupTree(
   }
 
   sortGroups(roots)
-  return { roots, byKey: bucketMap, parentOf }
+  return { roots, byKey: bucketMap, parentOf, directSessions }
 }
 
 /**
@@ -1041,7 +1050,7 @@ function buildFeatureGroupTree(
 /**
  * Derive collapsible sidebar groups:
  * - `workspace` (default): Level 1 = Siling Workspaces (`Agent 工作台`, `Library`, `个人管家`, `邮件`, `随心聊`);
- *   - Inside `Agent 工作台`: Level 2 = local projects + remote SSH/WS server projects (flat).
+ *   - Inside `Agent 工作台`: pinned quick-access sessions first, followed by local and remote SSH/WS projects (which also retain their pinned sessions and parent-child subtopics).
  *   - Inside `Library`, `个人管家`, `邮件`: Level 2 = feature/module groups where each session was started
  *     (e.g. `随手剪藏`, `论文阅读`, `具身日志`, `当前邮件`, `全邮箱助手`).
  *   - Inside `随心聊`: direct sessions under `随心聊`.
@@ -1158,7 +1167,7 @@ export function deriveProjectGroups(
   }
 
   if (groupBy === 'directory-tree') {
-    const dirTree = buildDirectoryGroupTree(effectiveInputSessions, {
+    const { roots, byKey, parentOf } = buildDirectoryGroupTree(effectiveInputSessions, {
       homeDir,
       nestSubdirs: true,
       rollUpToAllowedRoot: false,
@@ -1179,7 +1188,7 @@ export function deriveProjectGroups(
       workspaceId: '',
       keyPrefix: '',
     })
-    return { ...dirTree, flat: null }
+    return { roots, byKey, parentOf, flat: null }
   }
 
   // Two-tier workspace-first grouping (`workspace` | `workspace-tree`):
@@ -1214,93 +1223,62 @@ export function deriveProjectGroups(
     const wsKey = workspaceSectionKey(wsId)
     const wsMeta = getWorkspaceSectionMeta(wsId, wsSessions[0] || null)
 
-    if (isSingleFeatureWs) {
-      if (wsSessions.length === 0) continue
-      const sorted = sortSessionsInGroup(wsSessions, sessionOrderMap[wsKey] || [])
-      let latestAt = 0
-      let containsCurrent = false
-      let hasAttention = false
-      let pinnedCount = 0
-      for (const s of sorted) {
-        const ts = sessionTimestamp(s)
-        if (ts > latestAt) latestAt = ts
-        if (s.sessionKey === activeSessionKey) containsCurrent = true
-        if (isAttentionSession(s)) hasAttention = true
-        if (isPinnedSession(s)) pinnedCount += 1
-      }
-      const wsNode = {
-        key: wsKey,
-        label: wsMeta.label,
-        tone: wsMeta.tone,
-        workspaceOrder: wsMeta.order,
+    let subTree
+    if (isAgentBase) {
+      subTree = buildDirectoryGroupTree(wsSessions, {
+        homeDir,
+        nestSubdirs,
+        rollUpToAllowedRoot: !nestSubdirs,
+        providerMap,
+        targetMap: effectiveTargetMap,
+        activeSessionKey,
+        projectOrder,
+        sessionOrderMap,
+        customWorkspaces,
+        defaultCwd,
+        hiddenWorkspaces,
+        customRemoteWorkspaces,
+        hiddenRemoteWorkspaces,
+        includeHidden,
+        explicitWorkspacesOnly,
+        showEmptyWorkspaces,
         workspaceId: wsId,
-        disambiguator: '',
-        cwd: '',
-        displayPath: '',
-        targetId: 'local',
-        isRemote: false,
-        isWorkspaceGroup: true,
-        isFeatureGroup: false,
-        isUngrouped: false,
-        isWebCompanion: false,
-        isQuickChat: true,
-        isCustom: false,
-        sessions: sorted,
-        children: [],
-        latestAt,
-        containsCurrent,
-        containsCurrentDescendant: containsCurrent,
-        hasAttention,
-        pinnedCount,
-        hasPinned: pinnedCount > 0,
-        hasPinnedDescendant: pinnedCount > 0,
-      }
-      byKey.set(wsKey, wsNode)
-      workspaceRoots.push(wsNode)
-      continue
+      })
+    } else if (isSingleFeatureWs) {
+      subTree = { roots: [], byKey: new Map(), parentOf: new Map(), directSessions: wsSessions }
+    } else {
+      subTree = buildFeatureGroupTree(wsSessions, {
+        workspaceId: wsId,
+        activeSessionKey,
+        projectOrder,
+        sessionOrderMap,
+      })
     }
 
-    const subTree = isAgentBase
-      ? buildDirectoryGroupTree(wsSessions, {
-          homeDir,
-          nestSubdirs,
-          rollUpToAllowedRoot: !nestSubdirs,
-          splitQuickChat: false,
-          providerMap,
-          targetMap: effectiveTargetMap,
-          activeSessionKey,
-          projectOrder,
-          sessionOrderMap,
-          customWorkspaces,
-          defaultCwd,
-          hiddenWorkspaces,
-          customRemoteWorkspaces,
-          hiddenRemoteWorkspaces,
-          includeHidden,
-          explicitWorkspacesOnly,
-          showEmptyWorkspaces,
-          workspaceId: wsId,
-          keyPrefix: '',
-        })
-      : buildFeatureGroupTree(wsSessions, {
-          workspaceId: wsId,
-          activeSessionKey,
-          projectOrder,
-          sessionOrderMap,
-        })
-
-    if (subTree.roots.length === 0) continue
+    const directSessions = sortSessionsInGroup(subTree.directSessions, sessionOrderMap[wsKey])
+    if (!subTree.roots.length && !directSessions.length) continue
 
     let latestAt = 0
-    let containsCurrentDescendant = false
+    let containsCurrent = false
     let hasAttention = false
-    let hasPinnedDescendant = false
-    let pinnedCount = 0
+    const pinnedKeys = new Set()
+    for (const s of directSessions) {
+      latestAt = Math.max(latestAt, sessionTimestamp(s))
+      if (s.sessionKey === activeSessionKey) containsCurrent = true
+      if (isAttentionSession(s)) hasAttention = true
+      if (isPinnedSession(s) && !s.archived) pinnedKeys.add(s.sessionKey)
+    }
+    const hasPinned = pinnedKeys.size > 0
+    let containsCurrentDescendant = containsCurrent
+    let hasPinnedDescendant = hasPinned
 
     for (const [k, node] of subTree.byKey.entries()) {
       byKey.set(k, node)
-      pinnedCount += node.pinnedCount || 0
+      for (const s of node.sessions || []) {
+        if (isPinnedSession(s) && !s.archived) pinnedKeys.add(s.sessionKey)
+      }
     }
+    const pinnedCount = pinnedKeys.size
     for (const [childKey, pKey] of subTree.parentOf.entries()) {
       parentOf.set(childKey, pKey)
     }
@@ -1327,16 +1305,16 @@ export function deriveProjectGroups(
       isFeatureGroup: false,
       isUngrouped: false,
       isWebCompanion: false,
-      isQuickChat: false,
+      isQuickChat: isSingleFeatureWs,
       isCustom: false,
-      sessions: [],
+      sessions: directSessions,
       children: subTree.roots,
       latestAt,
-      containsCurrent: false,
+      containsCurrent,
       containsCurrentDescendant,
       hasAttention,
       pinnedCount,
-      hasPinned: false,
+      hasPinned,
       hasPinnedDescendant,
     }
     byKey.set(wsKey, wsNode)
@@ -1369,19 +1347,53 @@ export function watermarkRows(sessions = [], watermark = SESSION_WATERMARK_BASE)
 }
 
 /**
+ * Check whether a subtopic forest node has any descendant matching `activeSessionKey`.
+ */
+export function hasActiveSubtopicDescendant(node, activeSessionKey = '') {
+  if (!activeSessionKey || !node?.children?.length) return false
+  for (const child of node.children) {
+    if (child.session?.sessionKey === activeSessionKey) return true
+    if (hasActiveSubtopicDescendant(child, activeSessionKey)) return true
+  }
+  return false
+}
+
+/**
  * Smallest watermark covering all pinned sessions plus active/running/waiting sessions
  * within the first 50 rows, matching DSH `WorkspaceBrowser.tsx#requiredWatermark`.
+ * Supports both flat `Session[]` lists and `SubtopicForestNode[]` arrays from `buildSessionSubtopicForest`.
  */
 export function requiredWatermark(sessions = [], activeSessionKey = '') {
+  const isForestNode = (row) => Boolean(row && typeof row === 'object' && row.session && Array.isArray(row.children))
+  const rowHasPin = (row) => {
+    if (isForestNode(row)) {
+      return (isPinnedSession(row.session) && !row.session.archived) || (row.pinnedChildren || 0) > 0
+    }
+    return isPinnedSession(row)
+  }
+  const rowNeedsVisible = (row) => {
+    if (isForestNode(row)) {
+      const s = row.session
+      return (
+        rowHasPin(row) ||
+        s?.sessionKey === activeSessionKey ||
+        hasActiveSubtopicDescendant(row, activeSessionKey) ||
+        isAttentionSession(s) ||
+        (row.runningChildren || 0) > 0 ||
+        (row.waitingChildren || 0) > 0
+      )
+    }
+    return isPinnedSession(row) || row?.sessionKey === activeSessionKey || isAttentionSession(row)
+  }
+
   let req = 0
   let pinnedPrefix = 0
-  while (pinnedPrefix < sessions.length && isPinnedSession(sessions[pinnedPrefix])) {
+  while (pinnedPrefix < sessions.length && rowHasPin(sessions[pinnedPrefix])) {
     pinnedPrefix += 1
   }
   const cap = Math.min(sessions.length, SESSION_WATERMARK_AUTO_MAX)
   for (let i = 0; i < cap; i++) {
-    const s = sessions[i]
-    if (isPinnedSession(s) || s.sessionKey === activeSessionKey || isAttentionSession(s)) {
+    if (rowNeedsVisible(sessions[i])) {
       req = i + 1
     }
   }
@@ -1400,56 +1412,86 @@ export function extractWorktreePath(cwd = '') {
 }
 
 /**
- * Group a list of sessions into a parent -> child sub-topic forest based on `parentSessionKey`.
- * Preserves input ordering at the root level and attaches `{ children, runningChildren, waitingChildren }`.
+ * Group a list of sessions into a 2-level root -> flat-children forest based on `parentSessionKey`.
+ * Any transitive descendants (e.g. root -> branch -> sub-branch) are flattened directly under
+ * their top-most visible ancestor so sidebar nesting never exceeds two levels.
+ * Preserves input ordering at both root and child levels and attaches
+ * `{ children, runningChildren, waitingChildren, pinnedChildren, totalDescendants }`.
  */
 export function buildSessionSubtopicForest(sessions = []) {
+  const list = Array.isArray(sessions) ? sessions : []
   const byKey = new Map()
-  for (const s of sessions || []) {
+  for (const s of list) {
     if (s?.sessionKey) byKey.set(s.sessionKey, s)
   }
 
-  const childrenMap = new Map()
+  const rootSet = new Set()
   const roots = []
-  for (const s of sessions || []) {
+  const childrenMap = new Map()
+
+  for (const s of list) {
     const parentKey = s?.parentSessionKey
-    if (parentKey && parentKey !== s.sessionKey && byKey.has(parentKey)) {
-      if (!childrenMap.has(parentKey)) childrenMap.set(parentKey, [])
-      childrenMap.get(parentKey).push(s)
-    } else {
+    if (!parentKey || parentKey === s.sessionKey || !byKey.has(parentKey)) {
+      if (s?.sessionKey) rootSet.add(s.sessionKey)
       roots.push(s)
     }
   }
 
-  const decorate = (s, visited = new Set()) => {
-    if (visited.has(s.sessionKey)) {
-      return { session: s, children: [], runningChildren: 0, waitingChildren: 0, totalDescendants: 0 }
+  for (const s of list) {
+    if (!s?.sessionKey || rootSet.has(s.sessionKey)) continue
+    const visited = new Set([s.sessionKey])
+    let cur = s.parentSessionKey
+    let resolvedRoot = ''
+    while (cur && byKey.has(cur)) {
+      if (rootSet.has(cur)) {
+        resolvedRoot = cur
+        break
+      }
+      if (visited.has(cur)) break
+      visited.add(cur)
+      cur = byKey.get(cur)?.parentSessionKey
     }
-    const nextVisited = new Set(visited)
-    nextVisited.add(s.sessionKey)
-    const kids = (childrenMap.get(s.sessionKey) || []).map((k) => decorate(k, nextVisited))
+    if (resolvedRoot) {
+      if (!childrenMap.has(resolvedRoot)) childrenMap.set(resolvedRoot, [])
+      childrenMap.get(resolvedRoot).push(s)
+    } else {
+      rootSet.add(s.sessionKey)
+      roots.push(s)
+    }
+  }
+
+  const makeLeaf = (s) => ({
+    session: s,
+    children: [],
+    runningChildren: 0,
+    waitingChildren: 0,
+    pinnedChildren: 0,
+    totalDescendants: 0,
+  })
+
+  return roots.map((r) => {
+    const kids = (childrenMap.get(r?.sessionKey) || []).map(makeLeaf)
     let runningChildren = 0
     let waitingChildren = 0
-    let totalDescendants = kids.length
+    let pinnedChildren = 0
     for (const k of kids) {
       if (k.session.status === 'running') runningChildren += 1
       if (k.session.status === 'waiting_approval' || k.session.status === 'waiting_input') {
         waitingChildren += 1
       }
-      runningChildren += k.runningChildren
-      waitingChildren += k.waitingChildren
-      totalDescendants += k.totalDescendants
+      if (isPinnedSession(k.session) && !k.session.archived) {
+        pinnedChildren += 1
+      }
     }
     return {
-      session: s,
+      session: r,
       children: kids,
       runningChildren,
       waitingChildren,
-      totalDescendants,
+      pinnedChildren,
+      totalDescendants: kids.length,
     }
-  }
-
-  return roots.map((r) => decorate(r))
+  })
 }
 
 /**

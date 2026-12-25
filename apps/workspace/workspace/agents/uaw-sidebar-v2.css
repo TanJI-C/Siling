@@ -1180,6 +1180,37 @@ body[data-ds-dark-theme] .uaw-ws-section-count {
   padding-left: 12px;
 }
 
+.uaw-workspace-pins {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.uaw-workspace-pins:has(+ .uaw-project-group) {
+  margin-bottom: 2px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.2));
+}
+
+.uaw-pin-project-tag {
+  max-width: 82px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 5px;
+  height: 16px;
+  line-height: 16px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-secondary, #61666b);
+  background: var(--dsw-alias-bg-hover-weak, rgba(127, 127, 127, 0.1));
+}
+body[data-ds-dark-theme] .uaw-pin-project-tag {
+  color: rgba(255, 255, 255, 0.68);
+  background: rgba(255, 255, 255, 0.08);
+}
+
 .uaw-search-result-meta {
   flex-wrap: wrap;
 }

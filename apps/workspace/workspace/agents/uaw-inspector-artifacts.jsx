@@ -12,6 +12,7 @@
 import React, { useMemo, useState } from 'react'
 import { formatRelativeTime } from './uaw-api.mjs'
 import { extractSessionArtifacts, extractSessionPlan } from './uaw-inspector-helpers.mjs'
+import { buildSessionSubtopicForest } from './uaw-project-tree.mjs'
 import {
   AtSignIcon,
   BellIcon,
@@ -111,9 +112,10 @@ export function UawArtifactsPanel({
 
   const childSubtopics = useMemo(() => {
     if (!session?.sessionKey) return []
-    return (Array.isArray(sessions) ? sessions : []).filter(
-      (s) => !s.archived && s.parentSessionKey === session.sessionKey,
-    )
+    const activeSessions = (Array.isArray(sessions) ? sessions : []).filter((s) => !s.archived)
+    const forest = buildSessionSubtopicForest(activeSessions)
+    const rootNode = forest.find((n) => n.session?.sessionKey === session.sessionKey)
+    return rootNode ? rootNode.children.map((c) => c.session) : []
   }, [sessions, session?.sessionKey])
 
   const inboxCount = pendingRequests.length + openItems.length

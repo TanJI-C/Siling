@@ -24,6 +24,7 @@ import {
   CpuIcon,
   FolderIcon,
   GlobeIcon,
+  KeyboardIcon,
   LayersIcon,
   RefreshIcon,
   RestoreIcon,
@@ -40,11 +41,13 @@ import { WorkspaceIcon } from '../shell/workbench.jsx'
 import {
   AppearanceSection,
   DesktopAssistantPanel,
+  ShortcutsSettingsPanel,
   AgentsWorkspaceSettingsPanel,
   LibraryWorkspaceSettingsPanel,
   PersonalWorkspaceSettingsPanel,
   MailWorkspaceSettingsPanel,
 } from '../shell/unified-settings-panels.jsx'
+import { RemoteRelayPanel } from '../shell/remote-relay-panel.jsx'
 
 const SYNC_MODE_LABELS = {
   read_only: { text: '原生只读', cls: 'is-ro' },
@@ -239,6 +242,12 @@ const GLOBAL_NAV_TABS = [
     Icon: DesktopDockIcon,
   },
   {
+    id: 'shortcuts',
+    label: '快捷键',
+    subtitle: '一览全部全局与内置快捷键，支持自定义录制、删除解绑、冲突检测与恢复默认',
+    Icon: KeyboardIcon,
+  },
+  {
     id: 'dsh-native',
     label: '模型与底层设置',
     subtitle: '配置 DeepSeek Harness 模型提供商与 API Key、底层快捷键、会话默认权限与插件',
@@ -278,7 +287,8 @@ const GLOBAL_NAV_TABS = [
 
 function normalizeTabId(tab, workspaceTabId) {
   if (!tab || tab === 'display') return 'general'
-  if (tab === 'models' || tab === 'dsh' || tab === 'shortcuts') return 'dsh-native'
+  if (tab === 'models' || tab === 'dsh') return 'dsh-native'
+  if (tab === 'hotkeys' || tab === 'keybindings') return 'shortcuts'
   if (tab === 'remote' || tab === 'pairing') return 'remote-connection'
   if (tab === 'targets') return 'ws-agents'
   if (tab === 'clip' || tab === 'meeting') return 'ws-library'
@@ -1128,6 +1138,28 @@ export function UawSettingsModal({
                 onUpdateConfig={onUpdateClipperConfig}
                 onAction={onClipperAction}
                 onBuild={onBuildClipper}
+                onOpenShortcutsTab={() => setActiveTab('shortcuts')}
+              />
+            )}
+
+            {/* TAB: Global & Built-in Shortcuts Management */}
+            {activeTab === 'shortcuts' && (
+              <ShortcutsSettingsPanel
+                status={clipperStatus}
+                loading={Boolean(clipperState?.loading)}
+                busy={Boolean(clipperState?.busy)}
+                error={clipperState?.error || ''}
+                notice={clipperState?.notice || ''}
+                onRefresh={onRefreshClipper}
+                onUpdateConfig={onUpdateClipperConfig}
+                onAction={onClipperAction}
+                onOpenDshShortcuts={() => {
+                  setActiveTab('dsh-native')
+                  const shortcutSec = Array.isArray(dshSections)
+                    ? dshSections.find((s) => /shortcut|hotkey|keybind/i.test(String(s.id || '') + String(s.label || '')))
+                    : null
+                  if (shortcutSec) setActiveDshSection(shortcutSec.id)
+                }}
               />
             )}
 
@@ -1174,23 +1206,26 @@ export function UawSettingsModal({
               </div>
             )}
 
-            {/* TAB: DSH Native Remote Connection (Token Link, QR Login & Device Pairing Approvals) */}
+            {/* TAB: Siling Built-in frp Public Relay + DSH Native Remote Connection */}
             {activeTab === 'remote-connection' && (
-              <div className="uaw-remote-connection-host" data-remote-connection-panel="">
-                {remoteConnectionAvailable && typeof renderRemoteConnection === 'function' ? (
-                  renderRemoteConnection()
-                ) : (
-                  <section className="uaw-settings-card">
-                    <div className="uaw-settings-sec-header">
-                      <div className="uaw-settings-sec-row">
-                        <strong>远程连接暂不可用</strong>
+              <div className="uaw-settings-stack">
+                <RemoteRelayPanel />
+                <div className="uaw-remote-connection-host" data-remote-connection-panel="">
+                  {remoteConnectionAvailable && typeof renderRemoteConnection === 'function' ? (
+                    renderRemoteConnection()
+                  ) : (
+                    <section className="uaw-settings-card">
+                      <div className="uaw-settings-sec-header">
+                        <div className="uaw-settings-sec-row">
+                          <strong>远程连接暂不可用</strong>
+                        </div>
+                        <p>
+                          DSH 远程连接模块仅在 Web Host 模式下提供登录链接、二维码和设备配对审批；如刚刚启动，请稍候片刻或检查宿主连接状态。
+                        </p>
                       </div>
-                      <p>
-                        DSH 远程连接模块仅在 Web Host 模式下提供登录链接、二维码和设备配对审批；如刚刚启动，请稍候片刻或检查宿主连接状态。
-                      </p>
-                    </div>
-                  </section>
-                )}
+                    </section>
+                  )}
+                </div>
               </div>
             )}
 

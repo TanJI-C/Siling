@@ -719,6 +719,68 @@ export function BellIcon(props) {
   )
 }
 
+export function QuoteIcon(props) {
+  return (
+    <Svg {...props}>
+      <path d="M10 11H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v6a4 4 0 0 1-4 4" />
+      <path d="M20 11h-4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v6a4 4 0 0 1-4 4" />
+    </Svg>
+  )
+}
+
+export function SideQuestionIcon(props) {
+  return (
+    <Svg {...props}>
+      <path d="M21 12a8.5 8.5 0 0 1-8.5 8.5c-1.4 0-2.7-.3-3.9-.9L4 21l1.4-4.2A8.5 8.5 0 1 1 21 12Z" />
+      <path d="M9.6 9.4a2.4 2.4 0 1 1 3.7 2c-.7.5-1.3 1-1.3 1.9" />
+      <path d="M12 16.5h.01" />
+    </Svg>
+  )
+}
+
+export function ColumnsIcon(props) {
+  return (
+    <Svg {...props}>
+      <rect x="3" y="4" width="18" height="16" rx="2.5" />
+      <path d="M12 4v16" />
+    </Svg>
+  )
+}
+
+export function MaximizeIcon(props) {
+  return (
+    <Svg {...props}>
+      <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />
+    </Svg>
+  )
+}
+
+export function MinimizeIcon(props) {
+  return (
+    <Svg {...props}>
+      <path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7" />
+    </Svg>
+  )
+}
+
+export function WrapTextIcon(props) {
+  return (
+    <Svg {...props}>
+      <path d="M3 6h18M3 12h15a3 3 0 1 1 0 6h-4" />
+      <path d="m16 15-3 3 3 3M3 18h6" />
+    </Svg>
+  )
+}
+
+export function KeyboardIcon(props) {
+  return (
+    <Svg {...props}>
+      <rect x="2.5" y="5.5" width="19" height="13" rx="2.5" />
+      <path d="M6.5 9.5h.01M10 9.5h.01M13.5 9.5h.01M17 9.5h.01M7.5 13h.01M11 13h.01M14.5 13h.01M17.5 13h.01M8 16h8" />
+    </Svg>
+  )
+}
+
 export function RuntimeMark({ providerId = '', size = 16, className = '' }) {
   if (providerId === 'dsh') {
     return (

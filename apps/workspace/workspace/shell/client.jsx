@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react'
 import { ClipView } from '../capture/clip-view.jsx'
 import { QuickChatView } from './quick-chat-view.jsx'
+import { ScratchpadView } from '../notes/scratchpad-view.jsx'
 import { PersonalDesk } from '../personal/personal-view.jsx'
 import { ResearchDesk } from '../library/research-desk.jsx'
 import { AgentWorkspace, libraryChatKind } from './agent-workspace.jsx'
@@ -17,6 +18,8 @@ import { prefetchUawBootstrap } from '../agents/uaw-api.mjs'
 import { MailWorkspace } from '../mail/mail-workspace.jsx'
 import { prefetchMailBootstrap } from '../mail/mail-api.mjs'
 import { applySilingAccent, installSilingFavicon, readSilingAccent } from './siling-brand.jsx'
+import { WorkspaceErrorBoundary } from './error-boundary.jsx'
+import { installGlobalClientErrorLogging } from './client-log.mjs'
 
 const browserId = () => {
   let id = sessionStorage.getItem('siling.browse')
@@ -42,7 +45,15 @@ const isQuickChatPopup = () => {
     return false
   }
 }
-const isStandalonePopup = () => isClipPopup() || isQuickChatPopup()
+const isScratchpadPopup = () => {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    return params.get('view') === 'scratchpad'
+  } catch {
+    return false
+  }
+}
+const isStandalonePopup = () => isClipPopup() || isQuickChatPopup() || isScratchpadPopup()
 const isClipSectionRequest = () => {
   try {
     const params = new URLSearchParams(window.location.search)
@@ -55,6 +66,14 @@ const isMeetingSectionRequest = () => {
   try {
     const params = new URLSearchParams(window.location.search)
     return params.get('section') === 'meeting' || window.location.hash === '#section=meeting'
+  } catch {
+    return false
+  }
+}
+const isScratchpadSectionRequest = () => {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    return params.get('section') === 'scratchpad' || window.location.hash === '#section=scratchpad'
   } catch {
     return false
   }
@@ -128,6 +147,7 @@ const isMailWorkspaceRequest = () => {
 }
 export const inject = ['slots', 'uiWorkspace', 'workspaces', 'layout', 'sessions', 'modelDirectories']
 export function apply(ctx) {
+  installGlobalClientErrorLogging()
   applySilingAccent(readSilingAccent())
   installSilingFavicon()
   const guest = browserId()
@@ -164,6 +184,10 @@ export function apply(ctx) {
       document.title = 'Siling · 随心聊'
       return
     }
+    if (isScratchpadPopup()) {
+      document.title = 'Siling · 随手记'
+      return
+    }
     if (isClipPopup()) {
       document.title = 'Siling · 随手剪藏'
       return
@@ -189,6 +213,7 @@ export function apply(ctx) {
           curHash === '#library-clip' ||
           curHash === '#section=meeting' ||
           curHash === '#library-meeting' ||
+          curHash === '#section=scratchpad' ||
           curHash.startsWith('#workspace=library&'))
       )
         return
@@ -229,7 +254,11 @@ export function apply(ctx) {
   const storedLastMode = readLastMode()
   const initialMode = isOrdinaryWorkspaceRequest()
     ? 'ordinary'
-    : isStandalonePopup() || isClipSectionRequest() || isMeetingSectionRequest() || isLibraryWorkspaceRequest()
+    : isStandalonePopup() ||
+        isClipSectionRequest() ||
+        isMeetingSectionRequest() ||
+        isScratchpadSectionRequest() ||
+        isLibraryWorkspaceRequest()
       ? 'library'
       : isPersonalWorkspaceRequest()
         ? 'personal'
@@ -440,6 +469,11 @@ export function apply(ctx) {
         if (current !== panel || activeWorkspace !== 'library') {
           openDesk(null, { restore: true })
         }
+      } else if (isScratchpadSectionRequest()) {
+        sessionStorage.setItem('siling.pendingSection', 'scratchpad')
+        if (current !== panel || activeWorkspace !== 'library') {
+          openDesk(null, { restore: true })
+        }
       } else if (isLibraryWorkspaceRequest() && (current !== panel || activeWorkspace !== 'library')) {
         openDesk(null, { restore: true })
       }
@@ -465,6 +499,8 @@ export function apply(ctx) {
       sessionStorage.setItem('siling.pendingSection', 'clip')
     } else if (isMeetingSectionRequest()) {
       sessionStorage.setItem('siling.pendingSection', 'meeting')
+    } else if (isScratchpadSectionRequest()) {
+      sessionStorage.setItem('siling.pendingSection', 'scratchpad')
     }
     const targetPanel = initialMode === 'agents' ? agentsPanel : initialMode === 'mail' ? mailPanel : panel
     const initialTargetWorkspace = initialMode === 'personal' ? 'personal' : 'library'
@@ -649,9 +685,10 @@ export function apply(ctx) {
             if (sessionId) localStorage.setItem(modeKey(sessionId), 'chat')
             return
           }
-          if (isStandalonePopup() || isClipSectionRequest() || isMeetingSectionRequest()) {
+          if (isStandalonePopup() || isClipSectionRequest() || isMeetingSectionRequest() || isScratchpadSectionRequest()) {
             if (isClipSectionRequest()) sessionStorage.setItem('siling.pendingSection', 'clip')
             else if (isMeetingSectionRequest()) sessionStorage.setItem('siling.pendingSection', 'meeting')
+            else if (isScratchpadSectionRequest()) sessionStorage.setItem('siling.pendingSection', 'scratchpad')
             openDesk(sessionId, { restore: true })
             return
           }
@@ -715,6 +752,28 @@ export function apply(ctx) {
       ),
     )
   }
+  if (isScratchpadPopup()) {
+    ctx.slots.inject('shell.overlay', () =>
+      ctx.slots.register(
+        {
+          name: 'shell.overlay',
+          id: 'siling-scratchpad-standalone',
+          order: 200,
+        },
+        function ScratchpadStandaloneOverlay() {
+          useEffect(() => {
+            syncShellChrome(true)
+            return () => syncShellChrome(false)
+          }, [])
+          return (
+            <div className="lw-root sp-popup-root" data-library-workspace data-scratchpad-popup="true">
+              <ScratchpadView binding={guest} compact />
+            </div>
+          )
+        },
+      ),
+    )
+  }
   ctx.slots.inject('main', () =>
     ctx.slots.register(
       {
@@ -737,7 +796,7 @@ export function apply(ctx) {
         useEffect(() => {
           sessionStorage.setItem(resumeKey, (wsKind === 'personal' ? 'personal:' : '') + (sessionId || guest))
         }, [sessionId, wsKind])
-        if (isQuickChatPopup()) {
+        if (isQuickChatPopup() || isScratchpadPopup()) {
           return null
         }
         if (isClipPopup()) {
@@ -769,29 +828,33 @@ export function apply(ctx) {
               onOpenSettings={() => openUnifiedSettings('runtimes', wsKind === 'personal' ? 'personal' : 'library')}
             >
               {wsKind === 'personal' ? (
-                <PersonalDesk
-                  binding={guest}
-                  ctx={ctx}
-                  ordinary={() => ordinary(sessionId)}
-                  onLibrary={() => openDesk(sessionId, { restore: true })}
-                  onAgents={() => openAgents()}
-                  onMail={() => openMail()}
-                  SessionProvider={props.SessionProvider}
-                  renderSlot={props.renderSlot}
-                />
+                <WorkspaceErrorBoundary title="个人管家渲染出错" resetKey={wsKind}>
+                  <PersonalDesk
+                    binding={guest}
+                    ctx={ctx}
+                    ordinary={() => ordinary(sessionId)}
+                    onLibrary={() => openDesk(sessionId, { restore: true })}
+                    onAgents={() => openAgents()}
+                    onMail={() => openMail()}
+                    SessionProvider={props.SessionProvider}
+                    renderSlot={props.renderSlot}
+                  />
+                </WorkspaceErrorBoundary>
               ) : (
-                <ResearchDesk
-                  key={sessionId || guest}
-                  workspaceSession={sessionId || guest}
-                  binding={guest}
-                  ctx={ctx}
-                  ordinary={() => ordinary(sessionId)}
-                  onAgents={() => openAgents()}
-                  onMail={() => openMail()}
-                  onPersonal={() => openPersonal(sessionId)}
-                  SessionProvider={props.SessionProvider}
-                  renderSlot={props.renderSlot}
-                />
+                <WorkspaceErrorBoundary title="Library 工作台渲染出错" resetKey={[wsKind, sessionId || guest]}>
+                  <ResearchDesk
+                    key={sessionId || guest}
+                    workspaceSession={sessionId || guest}
+                    binding={guest}
+                    ctx={ctx}
+                    ordinary={() => ordinary(sessionId)}
+                    onAgents={() => openAgents()}
+                    onMail={() => openMail()}
+                    onPersonal={() => openPersonal(sessionId)}
+                    SessionProvider={props.SessionProvider}
+                    renderSlot={props.renderSlot}
+                  />
+                </WorkspaceErrorBoundary>
               )}
             </AgentWorkspace>
           </PromptInspectorProvider>
@@ -887,14 +950,16 @@ export function apply(ctx) {
               pointerEvents: isActive ? 'auto' : 'none',
             }}
           >
-            <UnifiedAgentWorkspace
-              ctx={ctx}
-              isActive={isActive}
-              onOrdinary={() => ordinary(sessionId)}
-              onLibrary={() => openDesk(sessionId, { restore: true })}
-              onMail={() => openMail()}
-              onPersonal={() => openPersonal(sessionId)}
-            />
+            <WorkspaceErrorBoundary title="Agent 工作台渲染出错" resetKey={isActive}>
+              <UnifiedAgentWorkspace
+                ctx={ctx}
+                isActive={isActive}
+                onOrdinary={() => ordinary(sessionId)}
+                onLibrary={() => openDesk(sessionId, { restore: true })}
+                onMail={() => openMail()}
+                onPersonal={() => openPersonal(sessionId)}
+              />
+            </WorkspaceErrorBoundary>
           </div>
         )
       },
@@ -989,16 +1054,18 @@ export function apply(ctx) {
               pointerEvents: isActive ? 'auto' : 'none',
             }}
           >
-            <MailWorkspace
-              ctx={ctx}
-              isActive={isActive}
-              onOrdinary={() => ordinary(sessionId)}
-              onLibrary={() => openDesk(sessionId, { restore: true })}
-              onAgents={() => openAgents()}
-              onPersonal={() => openPersonal(sessionId)}
-              onOpenInAgentBase={(sessionKey) => openAgents({ sessionKey })}
-              onOpenSettings={() => openUnifiedSettings('runtimes', 'mail')}
-            />
+            <WorkspaceErrorBoundary title="邮件工作台渲染出错" resetKey={isActive}>
+              <MailWorkspace
+                ctx={ctx}
+                isActive={isActive}
+                onOrdinary={() => ordinary(sessionId)}
+                onLibrary={() => openDesk(sessionId, { restore: true })}
+                onAgents={() => openAgents()}
+                onPersonal={() => openPersonal(sessionId)}
+                onOpenInAgentBase={(sessionKey) => openAgents({ sessionKey })}
+                onOpenSettings={() => openUnifiedSettings('runtimes', 'mail')}
+              />
+            </WorkspaceErrorBoundary>
           </div>
         )
       },

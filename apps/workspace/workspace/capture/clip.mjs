@@ -1050,7 +1050,7 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
     Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } })
 
   function authorize(session) {
-    if (session === 'native-clipper') return 'native-clipper'
+    if (session === 'native-clipper' || session === 'quick-chat') return session
     return scope(session)
   }
 
@@ -1276,20 +1276,40 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
     }
   }
 
-  function buildBasketContextPayload(basket) {
-    return {
-      basketId: basket.id,
-      title: basket.title || '',
-      preferredTarget: basket.target,
-      preferredGroup: basket.group,
-      clipCount: basket.items.length,
-      clips: basket.items.map((item, index) => ({
+  function buildBasketContextPayload(basket, { compact = false } = {}) {
+    const prune = (obj) => {
+      const out = {}
+      for (const [k, v] of Object.entries(obj || {})) {
+        if (v === '' || v === null || v === undefined || v === false) continue
+        if (Array.isArray(v) && v.length === 0) continue
+        out[k] = v
+      }
+      return out
+    }
+    const maxItems = compact ? 10 : basket.items.length
+    const perItemMdCap = compact ? 700 : Infinity
+    let mdBudget = compact ? 3600 : Infinity
+    let truncatedAny = false
+    const clips = basket.items.slice(0, maxItems).map((item, index) => {
+      const rawMd = String(item.markdown || '')
+      let mdOut = rawMd
+      let mdTruncated = false
+      if (compact && rawMd.length > 0) {
+        const allow = Math.max(0, Math.min(perItemMdCap, mdBudget))
+        if (rawMd.length > allow) {
+          mdOut = allow > 0 ? rawMd.slice(0, allow) + '…' : ''
+          mdTruncated = true
+          truncatedAny = true
+        }
+        mdBudget = Math.max(0, mdBudget - mdOut.length)
+      }
+      return prune({
         index: index + 1,
         id: item.id,
-        source: item.source,
+        source: item.source && Object.keys(item.source).length ? prune(item.source) : undefined,
         ...(item.attachment
           ? {
-              attachment: {
+              attachment: prune({
                 kind: item.attachment.kind,
                 fileName: item.attachment.fileName,
                 ext: item.attachment.ext,
@@ -1301,25 +1321,37 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
                 lineEnd: item.attachment.lineEnd ?? null,
                 lineRange: item.attachment.lineRange || '',
                 truncated: Boolean(item.attachment.truncated),
-              },
+              }),
             }
           : {}),
-        features: item.features,
-        note: item.note,
-        createdAt: item.createdAt,
-        markdown: item.markdown,
-      })),
+        features: Array.isArray(item.features) && item.features.length ? item.features : undefined,
+        note: item.note || '',
+        createdAt: compact ? '' : item.createdAt,
+        markdown: mdOut,
+        ...(mdTruncated ? { markdownTruncated: true, fullLength: rawMd.length } : {}),
+      })
+    })
+    const out = prune({
+      basketId: basket.id,
+      title: basket.title || '',
+      preferredTarget: basket.target,
+      preferredGroup: basket.group,
+      clipCount: basket.items.length,
+      clips,
+      ...(basket.items.length > maxItems ? { omittedClips: basket.items.length - maxItems } : {}),
+      ...(truncatedAny || basket.items.length > maxItems ? { fullContextHint: '调用 clip.context 获取完整片段原文' } : {}),
       pendingProposal: basket.proposal
-        ? {
+        ? prune({
             id: basket.proposal.id,
             mode: basket.proposal.mode,
             target: basket.proposal.target,
             targetId: basket.proposal.targetId,
             title: basket.proposal.title,
-          }
+          })
         : null,
       savedLinks: basket.savedLinks?.slice(0, 5) || [],
-    }
+    })
+    return out
   }
 
   async function resolveBasketForAction(args = {}, sessionId = '') {
@@ -1511,14 +1543,14 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
     throw Error('未知操作')
   }
 
-  async function getBridgeContext({ entityId = '', sessionId = '' } = {}) {
+  async function getBridgeContext({ entityId = '', sessionId = '', extra = {} } = {}) {
     await store.ensureLoaded()
     const basket =
       (entityId ? store.baskets.find((b) => b.id === entityId) : null) ||
       (sessionId ? store.findBasketByChat(sessionId) : null) ||
       store.activeBasket()
     const guide = prompts ? prompts.getTextSyncFallback('clip.chat') : getDefaultPromptText('clip.chat')
-    const payload = buildBasketContextPayload(basket)
+    const payload = buildBasketContextPayload(basket, { compact: Boolean(extra?.promptCompact) })
     return {
       promptGuide: guide,
       summaryText: JSON.stringify(payload),

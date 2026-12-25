@@ -30,6 +30,8 @@ Read only the relevant authority, following its references as needed:
 
 ## Development only
 
+This is a hardware-resource-sensitive project: prioritize user experience (speed/responsiveness and UI quality) first, and within that constraint keep memory usage as low as possible. Avoid unnecessary resident processes, unbounded caches or buffers, duplicate state, and eager loading of heavy views/assets, without trading away speed or UI polish.
+
 Before editing, inspect `git status --short --branch` and relevant `git diff`. For cross-module changes read `README.md`, `docs/ARCHITECTURE.md`, `docs/INTERFACES.md`, `docs/DIRECTORY_STRUCTURE.md` and the relevant workspace specification. Prefer existing boundaries; update code, tests and interface docs together. Frontends must not access SQLite directly; preserve page/section/chunk provenance. Do not edit the upstream submodule `vendor/deepseek-harness/`.
 
 From the root, set `PYTHONPATH=services/library-api`; discover commands with `python3 -m backend.cli --help`. Test changes with focused tests and the relevant full suite (backend: `python3 -m unittest discover -s services/library-api/tests -p 'test_*.py'`; workspace: `cd apps/workspace && npm run build && npm test`; desktop: `cd apps/desktop-macos && bash test_core.sh`); for workspace changes follow `docs/AGENT_BASE_WORKSPACE_SPEC.md`. Review final diff/status.

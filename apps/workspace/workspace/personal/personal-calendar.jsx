@@ -9,7 +9,6 @@ import breezyThemePlugin from 'fullcalendar/themes/breezy'
 import zhCnLocale from 'fullcalendar/locales/zh-cn'
 import {
   addDays,
-  computeEventSpan,
   CURRENCY_SYMBOLS,
   CYCLE_LABELS,
   detectTimeConflicts,
@@ -31,10 +30,10 @@ const KIND_COLORS = {
 }
 
 const VIEW_OPTIONS = [
-  { id: 'timeGridDay', label: '日' },
-  { id: 'timeGridWeek', label: '周' },
-  { id: 'dayGridMonth', label: '月' },
-  { id: 'listWeek', label: '列表' },
+  { id: 'dayGridDay', timeline: 'timeGridDay', label: '日', period: '当日' },
+  { id: 'dayGridWeek', timeline: 'timeGridWeek', label: '周', period: '当周' },
+  { id: 'dayGridMonth', label: '月', period: '当月' },
+  { id: 'listWeek', label: '列表', period: '当周' },
 ]
 
 const DURATION_PRESETS = [
@@ -702,9 +701,35 @@ function SubscriptionDetailModal({ sub, onClose, onJumpSubs }) {
   )
 }
 
+function DayTimeStrip({ events, date }) {
+  return (
+    <div className="pmw-day-strip" aria-hidden="true">
+      <div className="pmw-day-strip-track">
+        {events.map((event) => {
+          if (event.allDay) return null
+          const start = event.dueDate < date ? 0 : timeToMinutes(event.dueTime)
+          const end = event.end.slice(0, 10) > date ? 1440 : timeToMinutes(event.endTime)
+          return (
+            <i
+              key={event.id}
+              style={{
+                left: `${(start / 1440) * 100}%`,
+                width: `${((end - start) / 1440) * 100}%`,
+                backgroundColor: KIND_COLORS[event.kind],
+              }}
+            />
+          )
+        })}
+      </div>
+      <div className="pmw-day-strip-labels">
+        {['00:00', '06:00', '12:00', '18:00', '24:00'].map((time) => <span key={time}>{time}</span>)}
+      </div>
+    </div>
+  )
+}
+
 export function PersonalCalendar({
   mode = 'compact',
-  todayEventCount = 0,
   items = [],
   subscriptions = [],
   goals = [],
@@ -722,15 +747,21 @@ export function PersonalCalendar({
   onDelete,
 }) {
   const storageViewKey = mode === 'full' ? 'personal.calendar.fullView' : 'personal.calendar.todayView'
-  const defaultView = mode === 'full' ? 'timeGridWeek' : 'timeGridDay'
-
-  const [viewType, setViewType] = useState(() => sessionStorage.getItem(storageViewKey) || defaultView)
+  const [viewType, setViewType] = useState(() => {
+    const saved = sessionStorage.getItem(storageViewKey)
+    // Earlier versions stored timeGridDay/Week for the day/week tabs.
+    return VIEW_OPTIONS.find((v) => v.id === saved || v.timeline === saved)?.id
+      || (mode === 'full' ? 'dayGridWeek' : 'dayGridDay')
+  })
+  const [showTimeline, setShowTimeline] = useState(false)
+  const selectedView = VIEW_OPTIONS.find((v) => v.id === viewType)
+  const activeView = (showTimeline && selectedView.timeline) || viewType
   const [layers, setLayers] = useState(loadSavedLayers)
   const [titleText, setTitleText] = useState('')
-  const [visibleRange, setVisibleRange] = useState(() => ({
-    from: addDays(today || '2026-12-07', -7),
-    to: addDays(today || '2026-12-07', 35),
-  }))
+  const [visibleRange, setVisibleRange] = useState(() => {
+    const date = today || formatLocalDate(new Date())
+    return { from: date, to: date }
+  })
   const [showTray, setShowTray] = useState(mode === 'full')
   const [trayFilter, setTrayFilter] = useState('all')
   const [modalDraft, setModalDraft] = useState(null)
@@ -781,11 +812,11 @@ export function PersonalCalendar({
     setStatusNotice,
   }
 
-  // Notify parent when view changes (e.g., Today tab expands full-width for week/month views)
+  // Store the period separately from the temporary time-grid editor.
   useEffect(() => {
-    onViewChange?.(viewType)
+    onViewChange?.(activeView)
     sessionStorage.setItem(storageViewKey, viewType)
-  }, [viewType, onViewChange, storageViewKey])
+  }, [activeView, viewType, onViewChange, storageViewKey])
 
   // Persist layer filters
   const toggleLayer = useCallback((key) => {
@@ -912,15 +943,36 @@ export function PersonalCalendar({
       locale: zhCnLocale,
       firstDay: 1,
       headerToolbar: false,
-      initialView: viewType,
+      initialView: activeView,
       initialDate: callbacksRef.current.today || undefined,
       now: () => buildNowWithToday(callbacksRef.current.today),
       nowIndicator: true,
+      disallowAmbigTitle: true,
       editable: true,
       selectable: true,
       selectMirror: true,
       droppable: true,
       dayMaxEvents: 3,
+      views: {
+        dayGrid: {
+          dayMaxEvents: true,
+          eventOrder: '-allDay,start,title',
+          eventOrderStrict: true,
+          nextDayThreshold: '00:00:00',
+          dayHeaderInnerClass: 'pmw-overview-header',
+        },
+        dayGridDay: { dayHeaders: false },
+        dayGridMonth: {
+          fixedWeekCount: false,
+          showNonCurrentDates: false,
+          dayCellTopClass: 'pmw-month-date',
+          dayCellTopInnerClass: 'pmw-month-date-label',
+          dayCellFormat: { day: 'numeric' },
+        },
+      },
+      moreLinkText: (n) => `+${n} 项`,
+      popoverClass: 'pmw-cal-day-popover',
+      eventInteractive: true,
       allDaySlot: true,
       slotDuration: '00:30:00',
       snapDuration: '00:15:00',
@@ -952,7 +1004,8 @@ export function PersonalCalendar({
       },
       eventContent(info) {
         const props = info.event.extendedProps || {}
-        const isTimeGridTimed = info.view.type.startsWith('timeGrid') && !info.event.allDay
+        const view = info.view.type
+        const isTimeGridTimed = view.startsWith('timeGrid') && !info.event.allDay
         if (isTimeGridTimed) {
           const box = document.createElement('div')
           box.className = 'pmw-fc-tg-card'
@@ -976,25 +1029,52 @@ export function PersonalCalendar({
         }
         const row = document.createElement('div')
         row.className = 'pmw-fc-chip-card'
+        const isDay = view === 'dayGridDay'
+        const isWeek = view === 'dayGridWeek'
+        const shortTime = info.isStart ? props.dueTime : `至 ${props.endTime}`
+        if (isDay || isWeek) {
+          row.classList.add(isDay ? 'pmw-entry-day' : 'pmw-entry-week')
+          row.style.setProperty('--pmw-entry-color', info.color)
+          const startDay = info.event.startStr.slice(0, 10)
+          const endDay = info.event.endStr.slice(0, 10)
+          const continues = isDay && startDay < formatLocalDate(info.view.currentStart)
+          const start = (continues ? '前一日 ' : '') + props.dueTime
+          const end = (endDay > startDay && !continues ? '次日 ' : '') + props.endTime
+          const range = info.event.allDay ? '全天' : `${start}–${end}`
+          const time = document.createElement('span')
+          time.className = 'pmw-fc-chip-time'
+          time.textContent = isDay || info.event.allDay ? range : shortTime
+          row.title = [range, info.event.title, props.location].filter(Boolean).join(' · ')
+          row.append(time)
+        } else if (view === 'dayGridMonth') {
+          row.title = [info.event.allDay ? '全天' : shortTime, info.event.title].join(' · ')
+        }
         const titleEl = document.createElement('span')
         titleEl.className = 'pmw-fc-chip-title'
         titleEl.textContent = info.event.title
         row.append(titleEl)
-        if (!info.event.allDay && props.dueTime) {
+        if (isDay && props.location) {
+          const location = document.createElement('span')
+          location.className = 'pmw-entry-location'
+          location.textContent = props.location
+          row.append(location)
+        }
+        if (view === 'dayGridMonth' && !info.isNarrow && !info.event.allDay && props.dueTime) {
           const tEl = document.createElement('span')
           tEl.className = 'pmw-fc-chip-time'
-          tEl.textContent = props.dueTime
+          tEl.textContent = shortTime
           row.append(tEl)
         }
         return { domNodes: [row] }
       },
       colorScheme: readDarkScheme() ? 'dark' : 'light',
-      height: mode === 'full' ? '100%' : 340,
+      height: '100%',
       events: fcEvents,
       datesSet(info) {
         callbacksRef.current.setTitleText(info.view.title || '')
-        const fromStr = formatLocalDate(info.start)
-        const endDate = new Date(info.end.getFullYear(), info.end.getMonth(), info.end.getDate() - 1)
+        const fromStr = formatLocalDate(info.view.currentStart)
+        const end = info.view.currentEnd
+        const endDate = new Date(end.getFullYear(), end.getMonth(), end.getDate() - 1)
         const toStr = formatLocalDate(endDate)
         if (fromStr && toStr) {
           callbacksRef.current.setVisibleRange((prev) =>
@@ -1145,10 +1225,10 @@ export function PersonalCalendar({
   useEffect(() => {
     const cal = calApiRef.current
     if (!cal) return
-    if (cal.view?.type !== viewType) {
-      cal.changeView(viewType)
+    if (cal.view?.type !== activeView) {
+      cal.changeView(activeView)
     }
-  }, [viewType])
+  }, [activeView])
 
   // Auto-collapse unscheduled tray when container narrows (e.g. docked Agent Chat on 1024px)
   useEffect(() => {
@@ -1251,6 +1331,7 @@ export function PersonalCalendar({
   }
 
   const conflictCount = calendarWindow.conflicts.length
+  const emptyDay = activeView === 'dayGridDay' && !fcEvents.length
 
   return (
     <div
@@ -1327,7 +1408,10 @@ export function PersonalCalendar({
                 key={v.id}
                 type="button"
                 aria-pressed={viewType === v.id}
-                onClick={() => setViewType(v.id)}
+                onClick={() => {
+                  setShowTimeline(false)
+                  setViewType(v.id)
+                }}
               >
                 {v.label}
               </button>
@@ -1409,16 +1493,20 @@ export function PersonalCalendar({
               ⚠ {conflictCount} 处时间冲突
             </span>
           )}
-          {mode === 'full' ? (
-            <span className="pmw-cal-hint">
-              {statusNotice || '点击或拖选时段新建 · 拖拽移动改期 · 拖底边调时长'}
+          {(statusNotice || !emptyDay) && (
+            <span className="pmw-cal-hint" role="status">
+              {statusNotice || `${selectedView.period} ${fcEvents.length} 项安排`}
             </span>
-          ) : statusNotice ? (
-            <span className="pmw-cal-hint">{statusNotice}</span>
-          ) : (
-            <span className="pmw-cal-hint" title="点击或拖选时段新建 · 拖拽移动改期 · 拖底边调时长">
-              今日 {todayEventCount} 项日程
-            </span>
+          )}
+          {selectedView.timeline && (
+            <button
+              type="button"
+              className="pmw-mini-btn pmw-cal-timeline-toggle"
+              onClick={() => setShowTimeline((shown) => !shown)}
+              title={showTimeline ? '查看整个时段的安排' : '按时间格拖选、移动或调整日程时长'}
+            >
+              {showTimeline ? '返回概览' : '时间轴'}
+            </button>
           )}
         </div>
       </div>
@@ -1452,7 +1540,10 @@ export function PersonalCalendar({
                 </button>
               </div>
             </div>
-            <p className="pmw-cal-tray-tip">拖动事项到右侧时间格，或点「排期」直接安排时段</p>
+            <p className="pmw-cal-tray-tip">
+              点「排期」选择时间{activeView.startsWith('timeGrid') && '，或拖动事项到时间格'}
+              {activeView.startsWith('dayGrid') && '，或拖到日期安排全天事项'}
+            </p>
             <div className="pmw-cal-unscheduled-list" ref={trayRef}>
               {unscheduledItems.length ? (
                 unscheduledItems.slice(0, 40).map((it) => (
@@ -1503,7 +1594,17 @@ export function PersonalCalendar({
         )}
 
         <div className="pmw-cal-surface">
-          <div className="pmw-fc-host" ref={calHostRef} />
+          {activeView === 'dayGridDay' && visibleRange.from === visibleRange.to && (
+            <DayTimeStrip events={calendarWindow.events} date={visibleRange.from} />
+          )}
+          <div className="pmw-cal-canvas">
+            <div className="pmw-fc-host" ref={calHostRef} />
+            {emptyDay && (
+              <p className="pmw-day-empty" role="status">
+                {layers.events && layers.tasks && layers.lifeAndSubs ? '当天暂无安排' : '当前筛选下暂无安排'}
+              </p>
+            )}
+          </div>
         </div>
       </div>
 

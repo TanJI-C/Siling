@@ -121,7 +121,7 @@ private final class ScreenshotOverlayPanel: NSPanel {
     var onKeyEvent: ((NSEvent) -> Bool)?
 
     override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { true }
+    override var canBecomeMain: Bool { false }
 
     override func keyDown(with event: NSEvent) {
         if let tv = firstResponder as? InlineAnnotationTextView {
@@ -273,6 +273,13 @@ private final class ScreenshotCanvasView: NSView {
     private let loupeColorDot = CALayer()
     private var trackingArea: NSTrackingArea?
     private(set) var currentHexColor: String = ""
+    var preferredCursor: NSCursor = .crosshair {
+        didSet {
+            if oldValue !== preferredCursor {
+                window?.invalidateCursorRects(for: self)
+            }
+        }
+    }
 
     private static let silingAccent = NSColor(srgbRed: 224.0 / 255.0, green: 36.0 / 255.0, blue: 36.0 / 255.0, alpha: 1.0)
     private static let snapCyan = NSColor(srgbRed: 0.16, green: 0.78, blue: 0.96, alpha: 1.0)
@@ -362,6 +369,14 @@ private final class ScreenshotCanvasView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not implemented") }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: preferredCursor)
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        preferredCursor.set()
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -926,8 +941,9 @@ final class ScreenshotCaptureController: NSObject {
         )
 
         if makeKey {
+            canvas.preferredCursor = .crosshair
             panel.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            panel.invalidateCursorRects(for: canvas)
             NSCursor.crosshair.set()
         } else {
             panel.orderFrontRegardless()
@@ -962,6 +978,7 @@ final class ScreenshotCaptureController: NSObject {
             activeDisplayID = displayID
             session.panel.makeKeyAndOrderFront(nil)
         }
+        session.canvas.preferredCursor = .crosshair
         NSCursor.crosshair.set()
         lastHoverGlobalPoint = globalPt
 
@@ -1716,30 +1733,29 @@ final class ScreenshotCaptureController: NSObject {
     }
 
     private func updateCursorForSelection(at local: NSPoint, in session: DisplaySession) {
+        let target: NSCursor
         if actionBar?.frame.contains(local) == true || styleBar?.frame.contains(local) == true {
-            NSCursor.arrow.set()
-            return
-        }
-        if activeTextBoxContainer?.frame.contains(local) == true {
-            NSCursor.iBeam.set()
-            return
-        }
-        if let handle = session.canvas.hitTestHandle(at: local) {
-            handle.cursor.set()
+            target = .arrow
+        } else if activeTextBoxContainer?.frame.contains(local) == true {
+            target = .iBeam
+        } else if let handle = session.canvas.hitTestHandle(at: local) {
+            target = handle.cursor
         } else if let sel = session.canvas.activeRectLocal, sel.contains(local) {
             switch activeTool {
             case .none:
-                NSCursor.openHand.set()
+                target = .openHand
             case .text:
-                NSCursor.iBeam.set()
+                target = .iBeam
             case .eraser:
-                NSCursor.pointingHand.set()
+                target = .pointingHand
             default:
-                NSCursor.crosshair.set()
+                target = .crosshair
             }
         } else {
-            NSCursor.crosshair.set()
+            target = .crosshair
         }
+        session.canvas.preferredCursor = target
+        target.set()
     }
 
     private func updateSelectionBadgeHint(in session: DisplaySession) {
@@ -2914,15 +2930,17 @@ final class ScreenshotCaptureController: NSObject {
 
             // 3b. Dual-polarity VNDetectContoursRequest (Light + Dark mode, eSearch OpenCV findContours equivalent)
             // + VNDetectRectanglesRequest in a single GPU/ANE Vision pass!
+            // Keep maximumImageDimension at 512 (instead of 960) to avoid quadratic EPolygonList::verifyList
+            // CPU spikes on text-dense displays while preserving >= 24x18pt card/chart box precision.
             let contourLight = VNDetectContoursRequest()
-            contourLight.contrastAdjustment = 2.0
+            contourLight.contrastAdjustment = 1.5
             contourLight.detectsDarkOnLight = true
-            contourLight.maximumImageDimension = 960
+            contourLight.maximumImageDimension = 512
 
             let contourDark = VNDetectContoursRequest()
-            contourDark.contrastAdjustment = 2.0
+            contourDark.contrastAdjustment = 1.5
             contourDark.detectsDarkOnLight = false
-            contourDark.maximumImageDimension = 960
+            contourDark.maximumImageDimension = 512
 
             let rectReq = VNDetectRectanglesRequest()
             rectReq.maximumObservations = 28

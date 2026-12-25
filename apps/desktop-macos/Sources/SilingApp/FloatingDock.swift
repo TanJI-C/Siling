@@ -16,6 +16,13 @@ private final class DockPanel: NSPanel {
     override var canBecomeKey: Bool { allowsKeyFocus }
     override var canBecomeMain: Bool { false }
 
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if allowsKeyFocus && handleStandardEditKeyEquivalent(event) {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
     override func sendEvent(_ event: NSEvent) {
         if event.type == .leftMouseDown,
            let handler = onLeftMouseDown,
@@ -674,6 +681,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         let onDropContent: (DockDropContent) -> Void
         let onOpenMeetingTab: () -> Void
         let onOpenQuickChat: () -> Void
+        let onOpenQuickNote: () -> Void
         let onOpenLauncher: () -> Void
         let onOpenClipboardHistory: () -> Void
         let onCaptureScreenshot: () -> Void
@@ -821,6 +829,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     // Compact pet hover micro-controls (shown cleanly under pet feet on hover when collapsed)
     private let petQuickLauncherBtn = DockPillButton()
     private let petQuickChatBtn = DockPillButton()
+    private let petQuickNoteBtn = DockPillButton()
     private let petQuickRecBtn = DockPillButton()
     private let petQuickMailBtn = DockPillButton()
     private let petQuickRestBtn = DockPillButton()
@@ -841,11 +850,13 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     // Navigation + Quick Launcher + Quick Chat + Mail controls
     private let collapsedLauncherBtn = DockPillButton()
     private let collapsedQuickChatBtn = DockPillButton()
+    private let collapsedQuickNoteBtn = DockPillButton()
     private let collapsedMailBtn = DockPillButton()
     private let openMeetingBtn = DockPillButton()
     private let dividerA = NSView()
     private let launcherBtn = DockPillButton()
     private let quickChatBtn = DockPillButton()
+    private let quickNoteBtn = DockPillButton()
     private let restTimerBtn = DockPillButton()
     private let mailBtn = DockPillButton()
 
@@ -1222,6 +1233,18 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         petQuickChatBtn.target = self
         petQuickChatBtn.action = #selector(openQuickChatAction)
 
+        petQuickNoteBtn.configure(
+            title: "",
+            symbol: "square.and.pencil",
+            symbolSize: 11,
+            tooltip: "打开随手记浮窗（⌥N）：多标签临时草稿，热退出自动保存",
+            style: .softAccent(.systemOrange),
+            height: 24,
+            horizontalPadding: 5
+        )
+        petQuickNoteBtn.target = self
+        petQuickNoteBtn.action = #selector(openQuickNoteAction)
+
         petQuickRecBtn.configure(
             title: "",
             symbol: "record.circle.fill",
@@ -1320,6 +1343,30 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         )
         collapsedQuickChatBtn.target = self
         collapsedQuickChatBtn.action = #selector(openQuickChatAction)
+
+        quickNoteBtn.configure(
+            title: "随手记",
+            symbol: "square.and.pencil",
+            symbolSize: 11.5,
+            tooltip: "打开随手记浮窗（⌥N）：类似 VS Code 临时页，热退出自动保存",
+            style: .softAccent(.systemOrange),
+            height: 26,
+            horizontalPadding: 8
+        )
+        quickNoteBtn.target = self
+        quickNoteBtn.action = #selector(openQuickNoteAction)
+
+        collapsedQuickNoteBtn.configure(
+            title: "",
+            symbol: "square.and.pencil",
+            symbolSize: 11.5,
+            tooltip: "打开随手记浮窗（⌥N）：类似 VS Code 临时页，热退出自动保存",
+            style: .softAccent(.systemOrange),
+            height: 24,
+            horizontalPadding: 5
+        )
+        collapsedQuickNoteBtn.target = self
+        collapsedQuickNoteBtn.action = #selector(openQuickNoteAction)
 
         // Recording idle buttons
         startRecBtn.configure(
@@ -1464,17 +1511,20 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             classicBrandBadge,
             collapsedLauncherBtn,
             collapsedQuickChatBtn,
+            collapsedQuickNoteBtn,
             collapsedMailBtn,
             // Pet hover compact micro-bar cluster
             petQuickLauncherBtn,
             petQuickChatBtn,
+            petQuickNoteBtn,
             petQuickRecBtn,
             petQuickMailBtn,
             petQuickRestBtn,
             petQuickExpandBtn,
-            // Expanded bar: Hero Launcher & Chat -> Recording -> Rest Timer -> Mail -> Collapse
+            // Expanded bar: Hero Launcher & Chat & Note -> Recording -> Rest Timer -> Mail -> Collapse
             launcherBtn,
             quickChatBtn,
+            quickNoteBtn,
             dividerA,
             startRecBtn,
             modeBtn,
@@ -2469,9 +2519,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             closeMarkerInput(restoreFocus: false)
         }
         let front = NSWorkspace.shared.frontmostApplication
-        if let front, front.bundleIdentifier != Bundle.main.bundleIdentifier {
-            previousApp = front
-        }
+        previousApp = (front?.bundleIdentifier != Bundle.main.bundleIdentifier) ? front : nil
         restTimerDrawerOpen = true
         restTimerField.stringValue = "\(petPref.restReminderIntervalMinutes)"
         updateRestTimerControlsAppearance(force: true)
@@ -2479,7 +2527,6 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         let host = speechBubbleHostPanel
         host.allowsKeyFocus = true
         host.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
         host.makeFirstResponder(restTimerField)
     }
 
@@ -2491,7 +2538,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
             bubblePanel.allowsKeyFocus = false
         }
         refreshLayout()
-        if restoreFocus, let prev = previousApp, !prev.isTerminated {
+        if restoreFocus, NSApp.isActive, let prev = previousApp, !prev.isTerminated {
             prev.activate(options: [])
         }
     }
@@ -3375,11 +3422,13 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         }
         collapsedLauncherBtn.isHidden = !showClassicCollapsed
         collapsedQuickChatBtn.isHidden = !showClassicCollapsed
+        collapsedQuickNoteBtn.isHidden = !showClassicCollapsed
         collapsedMailBtn.isHidden = !(showClassicCollapsed && (mailUnreadCount > 0 || activeMailAlert != nil))
 
         // Pet hover dialogue quick-controls (auto-positioned around her without ever pushing her off edges)
         petQuickLauncherBtn.isHidden = !showPetHoverMicroBar
         petQuickChatBtn.isHidden = !showPetHoverMicroBar
+        petQuickNoteBtn.isHidden = !showPetHoverMicroBar
         petQuickRecBtn.isHidden = !showPetHoverMicroBar
         petQuickMailBtn.isHidden = !showPetHoverMicroBar
         petQuickRestBtn.isHidden = !showPetHoverMicroBar
@@ -3388,6 +3437,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         // Expanded primary controls
         launcherBtn.isHidden = !showExpanded
         quickChatBtn.isHidden = !showExpanded
+        quickNoteBtn.isHidden = !showExpanded
         dividerA.isHidden = !showExpanded
 
         // Recording controls (idle vs active)
@@ -3638,16 +3688,13 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
 
     private func openMarkerInput() {
         let front = NSWorkspace.shared.frontmostApplication
-        if let front, front.bundleIdentifier != Bundle.main.bundleIdentifier {
-            previousApp = front
-        }
+        previousApp = (front?.bundleIdentifier != Bundle.main.bundleIdentifier) ? front : nil
         collapsed = false
         markerInputOpen = true
         refreshLayout()
         let host = speechBubbleHostPanel
         host.allowsKeyFocus = true
         host.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
         host.makeFirstResponder(markerField)
     }
 
@@ -3657,7 +3704,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         panel.allowsKeyFocus = false
         bubblePanel.allowsKeyFocus = false
         refreshLayout()
-        if restoreFocus, let prev = previousApp, !prev.isTerminated {
+        if restoreFocus, NSApp.isActive, let prev = previousApp, !prev.isTerminated {
             prev.activate(options: [])
         }
     }
@@ -3740,6 +3787,7 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
     @objc private func clipClipboardAction() { callbacks.onClipClipboard() }
     @objc private func openMeetingTabAction() { callbacks.onOpenMeetingTab() }
     @objc private func openQuickChatAction() { callbacks.onOpenQuickChat() }
+    @objc private func openQuickNoteAction() { callbacks.onOpenQuickNote() }
     @objc private func openLauncherAction() { callbacks.onOpenLauncher() }
     @objc private func openClipboardHistoryAction() { callbacks.onOpenClipboardHistory() }
     @objc private func captureScreenshotAction() { callbacks.onCaptureScreenshot() }
@@ -4124,6 +4172,10 @@ final class FloatingDockController: NSObject, NSTextFieldDelegate, NSWindowDeleg
         let chatItem = NSMenuItem(title: "打开随心聊浮窗（⌥S）", action: #selector(openQuickChatAction), keyEquivalent: "")
         chatItem.target = self
         menu.addItem(chatItem)
+
+        let noteItem = NSMenuItem(title: "打开随手记浮窗（⌥N）", action: #selector(openQuickNoteAction), keyEquivalent: "")
+        noteItem.target = self
+        menu.addItem(noteItem)
 
         let screenshotItem = NSMenuItem(title: "截屏直问 / 贴图置顶（F1）", action: #selector(captureScreenshotAction), keyEquivalent: "")
         screenshotItem.target = self

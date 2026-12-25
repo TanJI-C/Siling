@@ -9,7 +9,7 @@ import { access, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/p
 import { homedir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import { enrichedEnv, shellQuote } from './jsonrpc.mjs'
+import { buildSshControlArgs, enrichedEnv, shellQuote } from './jsonrpc.mjs'
 
 const execFileAsync = promisify(execFile)
 
@@ -71,6 +71,7 @@ async function runRemoteShell(target, script, timeoutMs = 10_000, maxBuffer = 2 
     '-T',
     '-o', 'BatchMode=yes',
     '-o', 'ConnectTimeout=8',
+    ...buildSshControlArgs(),
   ]
   if (target.port) sshArgs.push('-p', String(target.port))
   if (target.identityFile) sshArgs.push('-i', String(target.identityFile))
@@ -280,7 +281,7 @@ export async function inspectGitWorkspace(cwd, target = null, { commitLimit = 45
         () => ({ stdout: '' }),
       ),
     ])
-    return parseGitBundle(
+    const bundle = parseGitBundle(
       cwd,
       [
         top.stdout,
@@ -292,9 +293,92 @@ export async function inspectGitWorkspace(cwd, target = null, { commitLimit = 45
         branchesRes.stdout,
       ].join('\n---UAW_SEP---\n'),
     )
+    if (bundle.isGitRepo && Array.isArray(bundle.worktrees) && bundle.worktrees.length > 0) {
+      bundle.worktrees = await enrichLocalWorktreeSummaries(bundle.worktrees, {
+        repoRoot: bundle.repoRoot,
+        ahead: bundle.ahead,
+        behind: bundle.behind,
+        stagedCount: bundle.stagedFiles.length,
+        unstagedCount: bundle.unstagedFiles.length,
+        untrackedCount: bundle.untrackedFiles.length,
+        dirtyCount: bundle.dirtyCount,
+      })
+    }
+    return bundle
   } catch {
     return emptyGitWorkspace(cwd)
   }
+}
+
+function parsePorcelainSummary(raw = '') {
+  const lines = String(raw || '').split(/\r?\n/).filter((l) => l.length > 0)
+  const header = lines[0] || ''
+  let ahead = 0
+  let behind = 0
+  if (header.startsWith('## ')) {
+    const bracketMatch = /\[([^\]]+)\]/.exec(header)
+    if (bracketMatch) {
+      const aheadMatch = /ahead\s+(\d+)/.exec(bracketMatch[1])
+      const behindMatch = /behind\s+(\d+)/.exec(bracketMatch[1])
+      if (aheadMatch) ahead = Number.parseInt(aheadMatch[1], 10) || 0
+      if (behindMatch) behind = Number.parseInt(behindMatch[1], 10) || 0
+    }
+  }
+  let dirtyCount = 0
+  let stagedCount = 0
+  let unstagedCount = 0
+  let untrackedCount = 0
+  for (const line of lines.slice(1)) {
+    if (line.length < 4) continue
+    const x = line[0]
+    const y = line[1]
+    dirtyCount++
+    if (x === '?' && y === '?') {
+      untrackedCount++
+      continue
+    }
+    if (x !== ' ' && x !== '?') stagedCount++
+    if (y !== ' ' && y !== '?') unstagedCount++
+  }
+  return { ahead, behind, dirtyCount, stagedCount, unstagedCount, untrackedCount }
+}
+
+async function enrichLocalWorktreeSummaries(worktrees = [], currentSummary = {}) {
+  const maxProbe = 12
+  return Promise.all(
+    worktrees.map(async (wt, idx) => {
+      const base = {
+        ...wt,
+        isPrimary: Boolean(wt.isPrimary) || idx === 0,
+      }
+      if (wt.bare || !wt.path) return base
+      if (wt.isCurrent) {
+        return {
+          ...base,
+          ahead: currentSummary.ahead || 0,
+          behind: currentSummary.behind || 0,
+          dirtyCount: currentSummary.dirtyCount || 0,
+          stagedCount: currentSummary.stagedCount || 0,
+          unstagedCount: currentSummary.unstagedCount || 0,
+          untrackedCount: currentSummary.untrackedCount || 0,
+        }
+      }
+      if (idx >= maxProbe) return base
+      try {
+        const { stdout } = await runCmd(
+          'git',
+          ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '--branch', '--untracked-files=all'],
+          { cwd: wt.path, timeoutMs: 3000, maxBuffer: 1024 * 1024 },
+        )
+        return {
+          ...base,
+          ...parsePorcelainSummary(stdout),
+        }
+      } catch {
+        return base
+      }
+    }),
+  )
 }
 
 function parseGitBundle(cwd, raw) {
@@ -418,13 +502,13 @@ function parseGitBundle(cwd, raw) {
     ahead,
     behind,
     dirtyCount: dirtyFiles.length,
-    dirtyFiles: dirtyFiles.slice(0, 60),
-    stagedFiles: stagedFiles.slice(0, 120),
-    unstagedFiles: unstagedFiles.slice(0, 120),
-    untrackedFiles: untrackedFiles.slice(0, 120),
+    dirtyFiles: dirtyFiles.slice(0, 120),
+    stagedFiles: stagedFiles.slice(0, 300),
+    unstagedFiles: unstagedFiles.slice(0, 300),
+    untrackedFiles: untrackedFiles.slice(0, 300),
     commits: parseCommitsOutput(logPart),
     branches: parseBranchesOutput(branchesPart),
-    worktrees,
+    worktrees: worktrees.map((w, idx) => ({ ...w, isPrimary: idx === 0 })),
   }
 }
 
@@ -1040,8 +1124,31 @@ const ASSET_EXT_MIME = Object.freeze({
   '.avif': 'image/avif',
   '.pdf': 'application/pdf',
   '.txt': 'text/plain; charset=utf-8',
+  '.log': 'text/plain; charset=utf-8',
   '.md': 'text/markdown; charset=utf-8',
+  '.markdown': 'text/markdown; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.yaml': 'application/yaml; charset=utf-8',
+  '.yml': 'application/yaml; charset=utf-8',
+  '.toml': 'application/toml; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.cjs': 'text/javascript; charset=utf-8',
+  '.jsx': 'text/javascript; charset=utf-8',
+  '.ts': 'text/typescript; charset=utf-8',
+  '.tsx': 'text/typescript; charset=utf-8',
+  '.py': 'text/x-python; charset=utf-8',
+  '.sh': 'text/x-shellscript; charset=utf-8',
+  '.sql': 'application/sql; charset=utf-8',
+  '.zip': 'application/zip',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 })
 
 const MIME_DEFAULT_EXT = Object.freeze({
@@ -1081,7 +1188,9 @@ export async function saveUploadedAttachment(uploadRoot, { name, mimeType, dataB
   if (typeof dataBase64 !== 'string' || !dataBase64) {
     throw new Error('附件数据为空')
   }
-  const cleanB64 = dataBase64.replace(/^data:[^;]+;base64,/, '')
+  const cleanB64 = dataBase64.startsWith('data:')
+    ? (dataBase64.includes(',') ? dataBase64.slice(dataBase64.indexOf(',') + 1) : '')
+    : dataBase64
   const buffer = Buffer.from(cleanB64, 'base64')
   if (buffer.length > MAX_UPLOAD_BYTES) {
     throw new Error(`附件超过最大限制 (${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024)} MB)`)
@@ -1172,6 +1281,9 @@ export async function probeRemoteTarget(target) {
       'echo "UNAME=$(uname -sm)"',
       `echo "CODEX=$(command -v ${checkCodex} 2>/dev/null || true)"`,
       `echo "AGY=$(command -v ${checkAgy} 2>/dev/null || true)"`,
+      '([ -d "$HOME/.gemini/antigravity/conversations" ] || [ -d "$HOME/.gemini/antigravity/brain" ]) && echo "AGY_SHARED_EXISTS=1" || echo "AGY_SHARED_EXISTS=0"',
+      '[ -s "$HOME/.gemini/antigravity/antigravity-oauth-token" ] && echo "AGY_SHARED_AUTH=1" || echo "AGY_SHARED_AUTH=0"',
+      '[ -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ] && echo "AGY_CLI_AUTH=1" || echo "AGY_CLI_AUTH=0"',
       target.remoteCwd ? `test -d ${shellQuote(target.remoteCwd)} && echo "CWD_OK=1" || echo "CWD_OK=0"` : 'echo "CWD_OK=1"',
     ].join('; ')
     try {
@@ -1181,6 +1293,10 @@ export async function probeRemoteTarget(target) {
         const idx = line.indexOf('=')
         if (idx > 0) map[line.slice(0, idx)] = line.slice(idx + 1).trim()
       }
+      const isDarwin = /^Darwin\b/i.test(map.UNAME || '')
+      const agySharedDirExists = map.AGY_SHARED_EXISTS === '1'
+      const agySharedAuth = isDarwin || map.AGY_SHARED_AUTH === '1'
+      const agyCliAuth = isDarwin || map.AGY_CLI_AUTH === '1'
       return {
         reachable: true,
         kind: 'ssh',
@@ -1189,6 +1305,10 @@ export async function probeRemoteTarget(target) {
         platform: map.UNAME || '',
         codexPath: map.CODEX || '',
         agyPath: map.AGY || '',
+        agySharedDirExists,
+        agySharedAuth,
+        agyCliAuth,
+        agyRecommendedAppDataDir: agySharedDirExists ? 'antigravity' : 'antigravity-cli',
         cwdExists: map.CWD_OK === '1',
       }
     } catch (err) {
@@ -1559,25 +1679,165 @@ export async function listWorkspaceEntries(dirPath = '', { showHidden = false, t
   }
 }
 
+function escapeRegexLiteralForGrep(str = '') {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function normalizeRegexForPosixEre(pattern = '') {
+  // Translate common JS/PCRE shorthand classes (`\s`, `\d`, `\w`) for BSD/POSIX `git grep -E`
+  let out = ''
+  let inBracket = false
+  const s = String(pattern || '')
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
+    if (ch === '\\' && i + 1 < s.length) {
+      const next = s[i + 1]
+      if (next === 's') {
+        out += inBracket ? '[:space:]' : '[[:space:]]'
+        i++
+        continue
+      }
+      if (next === 'd') {
+        out += inBracket ? '[:digit:]' : '[[:digit:]]'
+        i++
+        continue
+      }
+      if (next === 'w') {
+        out += inBracket ? '[:alnum:]_' : '[[:alnum:]_]'
+        i++
+        continue
+      }
+      if (!inBracket && next === 'S') {
+        out += '[^[:space:]]'
+        i++
+        continue
+      }
+      if (!inBracket && next === 'D') {
+        out += '[^[:digit:]]'
+        i++
+        continue
+      }
+      if (!inBracket && next === 'W') {
+        out += '[^[:alnum:]_]'
+        i++
+        continue
+      }
+      out += ch + next
+      i++
+      continue
+    }
+    if (ch === '[' && !inBracket) inBracket = true
+    else if (ch === ']' && inBracket) inBracket = false
+    out += ch
+  }
+  return out
+}
+
+function buildGrepMatcher(query = '', { caseSensitive = false, wholeWord = false, regex = false } = {}) {
+  let source = regex ? String(query) : escapeRegexLiteralForGrep(String(query))
+  if (wholeWord) source = `\\b(?:${source})\\b`
+  const flags = caseSensitive ? 'g' : 'gi'
+  try {
+    return new RegExp(source, flags)
+  } catch (err) {
+    throw new Error(`正则表达式无效: ${err?.message || query}`)
+  }
+}
+
+function findMatchRangesInSnippet(text = '', rx = null) {
+  if (!rx || !text) return []
+  rx.lastIndex = 0
+  const ranges = []
+  let m
+  while ((m = rx.exec(text)) !== null) {
+    if (m[0].length === 0) {
+      rx.lastIndex = m.index + 1
+      if (rx.lastIndex > text.length) break
+      continue
+    }
+    ranges.push({ start: m.index, end: m.index + m[0].length })
+    if (ranges.length >= 24) break
+  }
+  return ranges
+}
+
+function compileGlobListForGrep(raw = '') {
+  return String(raw || '')
+    .split(/[,;\n]/)
+    .map((s) => s.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, ''))
+    .filter(Boolean)
+    .map((p) => {
+      const hasSlash = p.includes('/')
+      const hasWildcard = /[*?]/.test(p)
+      if (!hasWildcard) {
+        const trimmed = p.replace(/\/+$/, '')
+        const esc = escapeRegexLiteralForGrep(trimmed)
+        return hasSlash
+          ? new RegExp(`^(?:.*/)?${esc}(?:/.*)?$`, 'i')
+          : new RegExp(`(?:^|/)${esc}(?:/|$)`, 'i')
+      }
+      const pat = !hasSlash && !p.startsWith('**/') ? `**/${p}` : p
+      let out = ''
+      for (let i = 0; i < pat.length; i++) {
+        const ch = pat[i]
+        if (ch === '*') {
+          if (pat[i + 1] === '*') {
+            if (pat[i + 2] === '/') {
+              out += '(?:.*/)?'
+              i += 2
+            } else {
+              out += '.*'
+              i += 1
+            }
+          } else {
+            out += '[^/]*'
+          }
+        } else if (ch === '?') {
+          out += '[^/]'
+        } else {
+          out += escapeRegexLiteralForGrep(ch)
+        }
+      }
+      return new RegExp(`^${out}$`, 'i')
+    })
+}
+
 /**
- * Search text content across workspace files (literal fixed-string grep).
- * Uses fast `git grep` inside Git repos and falls back to bounded JS scan otherwise.
+ * Search text content across workspace files (supports literal, regex, whole-word,
+ * case sensitivity, and comma-separated include/exclude file globs).
+ * Uses fast `git grep --untracked` inside Git repos and falls back to bounded JS scan otherwise.
  */
 export async function grepWorkspaceFiles({
   cwd = '',
   query = '',
   caseSensitive = false,
-  limit = 120,
+  wholeWord = false,
+  regex = false,
+  include = '',
+  exclude = '',
+  limit = 400,
   target = null,
 } = {}) {
   const q = String(query || '').trim()
-  const maxMatches = Math.max(1, Math.min(300, Number(limit) || 120))
-  if (!cwd || q.length < 2) {
-    return { query: q, matches: [], truncated: false }
+  const maxMatches = Math.max(1, Math.min(1000, Number(limit) || 400))
+  const minLen = regex ? 1 : 2
+  if (!cwd || q.length < minLen) {
+    return { query: q, matches: [], totalMatches: 0, fileCount: 0, truncated: false }
+  }
+
+  const matcher = buildGrepMatcher(q, { caseSensitive, wholeWord, regex })
+  const includeRxs = compileGlobListForGrep(include)
+  const excludeRxs = compileGlobListForGrep(exclude)
+  const pathAllowed = (relPath = '') => {
+    const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '')
+    if (includeRxs.length > 0 && !includeRxs.some((rx) => rx.test(norm))) return false
+    if (excludeRxs.length > 0 && excludeRxs.some((rx) => rx.test(norm))) return false
+    return true
   }
 
   const parseGrepLines = (raw = '', baseDir = cwd) => {
     const matches = []
+    const fileSet = new Set()
     let truncated = false
     for (const line of String(raw || '').split(/\r?\n/)) {
       if (!line) continue
@@ -1586,56 +1846,71 @@ export async function grepWorkspaceFiles({
       const secondColon = line.indexOf(':', firstColon + 1)
       if (secondColon <= firstColon + 1) continue
       const relPath = line.slice(0, firstColon)
+      if (!pathAllowed(relPath)) continue
       const lineNo = Number.parseInt(line.slice(firstColon + 1, secondColon), 10)
       if (!Number.isFinite(lineNo)) continue
-      const text = line.slice(secondColon + 1).slice(0, 260)
+      const rawText = line.slice(secondColon + 1)
+      const text = rawText.slice(0, 320)
       if (matches.length >= maxMatches) {
         truncated = true
         break
       }
+      fileSet.add(relPath)
       matches.push({
         path: relPath,
         absolutePath: isAbsolute(relPath) ? relPath : join(baseDir, relPath),
         line: lineNo,
         text,
+        ranges: findMatchRangesInSnippet(text, matcher),
       })
     }
-    return { query: q, matches, truncated }
+    return { query: q, matches, totalMatches: matches.length, fileCount: fileSet.size, truncated }
   }
 
+  const gitQuery = regex ? normalizeRegexForPosixEre(q) : q
+
   if (target && target.kind === 'ssh') {
-    const iFlag = caseSensitive ? '' : '-i'
-    const cmd = `cd ${shellQuote(cwd)} && (git -c core.quotepath=false grep -n -I -F ${iFlag} --max-count=8 -e ${shellQuote(q)} 2>/dev/null || grep -rnIF ${iFlag} --exclude-dir=.git --exclude-dir=node_modules -m 8 -e ${shellQuote(q)} . 2>/dev/null | sed 's|^\\./||') | head -n ${maxMatches + 1}`
+    const flags = [
+      '-n',
+      '-I',
+      regex ? '-E' : '-F',
+      ...(caseSensitive ? [] : ['-i']),
+      ...(wholeWord ? ['-w'] : []),
+    ].join(' ')
+    const rawLimit = includeRxs.length > 0 || excludeRxs.length > 0 ? maxMatches * 8 : maxMatches + 1
+    const cmd = `cd ${shellQuote(cwd)} && (git -c core.quotepath=false grep ${flags} --untracked --max-count=50 -e ${shellQuote(gitQuery)} 2>/dev/null || grep -rn ${regex ? '-E' : '-F'} ${caseSensitive ? '' : '-i'} ${wholeWord ? '-w' : ''} -I --exclude-dir=.git --exclude-dir=node_modules -m 50 -e ${shellQuote(gitQuery)} . 2>/dev/null | sed 's|^\\./||') | head -n ${rawLimit}`
     try {
-      const { stdout } = await runRemoteShell(target, cmd, 10_000)
+      const { stdout } = await runRemoteShell(target, cmd, 12_000, 6 * 1024 * 1024)
       return parseGrepLines(stdout, cwd)
     } catch {
-      return { query: q, matches: [], truncated: false }
+      return { query: q, matches: [], totalMatches: 0, fileCount: 0, truncated: false }
     }
   }
 
-  // Fast path: `git grep`
+  // Fast path: `git grep` (includes untracked non-ignored files)
   try {
-    const args = ['-c', 'core.quotepath=false', 'grep', '-n', '-I', '-F', '--max-count=8']
+    const args = ['-c', 'core.quotepath=false', 'grep', '-n', '-I', '--untracked', '--max-count=50']
+    args.push(regex ? '-E' : '-F')
     if (!caseSensitive) args.push('-i')
-    args.push('-e', q)
-    const { stdout } = await runCmd('git', args, { cwd, timeoutMs: 6000, maxBuffer: 4 * 1024 * 1024 })
+    if (wholeWord) args.push('-w')
+    args.push('-e', gitQuery)
+    const { stdout } = await runCmd('git', args, { cwd, timeoutMs: 8000, maxBuffer: 8 * 1024 * 1024 })
     return parseGrepLines(stdout, cwd)
   } catch (err) {
     // Exit code 1 from git grep means zero matches inside a valid git repo
     if (err?.code === 1 && !/not a git repository/i.test(String(err?.stderr || ''))) {
-      return { query: q, matches: [], truncated: false }
+      return { query: q, matches: [], totalMatches: 0, fileCount: 0, truncated: false }
     }
   }
 
   // Fallback bounded scan for non-Git workspaces
-  const needle = caseSensitive ? q : q.toLowerCase()
   const matches = []
+  const fileSet = new Set()
   let truncated = false
   let filesScanned = 0
 
   async function scanDir(dir, depth) {
-    if (depth > 5 || truncated || filesScanned >= 500) return
+    if (depth > 6 || truncated || filesScanned >= 800) return
     let entries
     try {
       entries = await readdir(dir, { withFileTypes: true })
@@ -1643,13 +1918,15 @@ export async function grepWorkspaceFiles({
       return
     }
     for (const entry of entries) {
-      if (truncated || filesScanned >= 500) break
+      if (truncated || filesScanned >= 800) break
       if (entry.name.startsWith('.') && entry.name !== '.env.example') continue
       const fullPath = join(dir, entry.name)
       if (entry.isDirectory()) {
         if (IGNORED_DIRS.has(entry.name)) continue
         await scanDir(fullPath, depth + 1)
       } else if (entry.isFile()) {
+        const relPath = relative(cwd, fullPath).replace(/\\/g, '/')
+        if (!pathAllowed(relPath)) continue
         filesScanned++
         try {
           const st = await stat(fullPath)
@@ -1657,23 +1934,25 @@ export async function grepWorkspaceFiles({
           const buf = await readFile(fullPath)
           if (buf.subarray(0, Math.min(2048, buf.length)).includes(0)) continue
           const lines = buf.toString('utf8').split(/\r?\n/)
-          const relPath = relative(cwd, fullPath).replace(/\\/g, '/')
           let perFile = 0
           for (let i = 0; i < lines.length; i++) {
-            const hay = caseSensitive ? lines[i] : lines[i].toLowerCase()
-            if (hay.includes(needle)) {
+            const text = lines[i].slice(0, 320)
+            const ranges = findMatchRangesInSnippet(text, matcher)
+            if (ranges.length > 0) {
               if (matches.length >= maxMatches) {
                 truncated = true
                 break
               }
+              fileSet.add(relPath)
               matches.push({
                 path: relPath,
                 absolutePath: fullPath,
                 line: i + 1,
-                text: lines[i].slice(0, 260),
+                text,
+                ranges,
               })
               perFile++
-              if (perFile >= 8) break
+              if (perFile >= 50) break
             }
           }
         } catch {
@@ -1684,7 +1963,7 @@ export async function grepWorkspaceFiles({
   }
 
   await scanDir(resolve(cwd), 0)
-  return { query: q, matches, truncated }
+  return { query: q, matches, totalMatches: matches.length, fileCount: fileSet.size, truncated }
 }
 
 /**

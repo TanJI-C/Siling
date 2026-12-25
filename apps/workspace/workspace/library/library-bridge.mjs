@@ -473,27 +473,35 @@ export const LIBRARY_ACTION_SPECS = Object.freeze([
 
 function specsForModule(moduleName = '') {
   const mod = String(moduleName || '').trim().toLowerCase()
-  if (!mod || mod === 'general' || mod === 'catalog' || mod === 'search') {
-    // Catalog / general sessions get cross-module + note creation actions
+  if (mod === 'general') return []
+  if (!mod || mod === 'catalog' || mod === 'search') {
     return LIBRARY_ACTION_SPECS.filter(
       (s) =>
         s.module === '*' ||
         s.name === 'notes.search' ||
         s.name === 'notes.create' ||
         s.name === 'journal.search' ||
-        s.name === 'journal.create' ||
-        s.name === 'paper.context' ||
-        s.name === 'paper.source' ||
-        s.name === 'paper.note',
+        s.name === 'journal.create',
     )
   }
   if (mod === 'add') {
-    return LIBRARY_ACTION_SPECS.filter((s) => s.name.startsWith('queue.') || s.name === 'catalog')
+    return LIBRARY_ACTION_SPECS.filter((s) => s.name === 'queue.list' || s.name === 'queue.add' || s.name === 'queue.mark' || s.name === 'catalog')
   }
   if (mod === 'organize') {
     return LIBRARY_ACTION_SPECS.filter((s) => s.name.startsWith('queue.') || s.name === 'catalog' || s.name === 'paper_preview')
   }
-  return LIBRARY_ACTION_SPECS.filter((s) => s.module === mod || s.module === '*')
+  const modSpecs = LIBRARY_ACTION_SPECS.filter((s) => s.module === mod)
+  return modSpecs.length > 0 ? modSpecs : LIBRARY_ACTION_SPECS.filter((s) => s.module === '*')
+}
+
+function prunePaperSummary(summaryObj) {
+  const out = {}
+  for (const [k, v] of Object.entries(summaryObj || {})) {
+    if (v === '' || v === null || v === undefined || v === false) continue
+    if (Array.isArray(v) && v.length === 0) continue
+    out[k] = v
+  }
+  return out
 }
 
 export function createLibraryWorkspaceAdapter({
@@ -510,11 +518,14 @@ export function createLibraryWorkspaceAdapter({
 }) {
   async function getContext({ module = '', entityId = '', entityTitle = '', sessionId = '', extra = {} } = {}) {
     const mod = String(module || '').trim().toLowerCase()
+    // Free-chat tab inside Library explicitly opts out of workspace context & tool injection
+    if (mod === 'general') return null
     const availableActions = specsForModule(mod)
+    const compact = Boolean(extra?.promptCompact)
 
     if (mod === 'clip') {
       const clipMod = await ensureClip()
-      const ctxData = await clipMod.getBridgeContext({ entityId, sessionId })
+      const ctxData = await clipMod.getBridgeContext({ entityId, sessionId, extra })
       return { ...ctxData, availableActions }
     }
     if (mod === 'journal') {
@@ -529,7 +540,7 @@ export function createLibraryWorkspaceAdapter({
     }
     if (mod === 'meeting') {
       const meetingMod = await ensureMeeting()
-      const ctxData = await meetingMod.getBridgeContext({ entityId, sessionId })
+      const ctxData = await meetingMod.getBridgeContext({ entityId, sessionId, extra })
       return { ...ctxData, availableActions }
     }
     if (mod === 'news') {
@@ -539,23 +550,49 @@ export function createLibraryWorkspaceAdapter({
     }
     if (mod === 'survey') {
       const surveyMod = await ensureSurvey()
-      const ctxData = await surveyMod.getBridgeContext({ entityId, sessionId })
+      const ctxData = await surveyMod.getBridgeContext({ entityId, sessionId, extra })
       return { ...ctxData, availableActions }
     }
     if (mod === 'paper') {
       const [prompts, work] = await Promise.all([ensurePrompts(), ensureResearch()])
       const paperId = entityId || paperIdFromSession(sessionId) || ''
       const guide = prompts.getTextSyncFallback?.('paper.session') || ''
-      let summaryObj = { root: papers.root, paperId, title: entityTitle || '' }
+      let summaryObj = prunePaperSummary({ paperId, title: entityTitle || '' })
       if (paperId) {
         try {
           const ctxSnapshot = await work.apply({ op: 'context', paper: paperId }, true)
-          summaryObj = {
-            paperId,
-            ...ctxSnapshot,
-            ...(extra?.view ? { activeView: extra.view } : {}),
-            ...(extra?.page ? { pdfPage: extra.page } : {}),
-            ...(extra?.selection ? { activeSelection: extra.selection } : {}),
+          if (compact) {
+            const card = ctxSnapshot?.card || {}
+            const src = ctxSnapshot?.src || {}
+            const st = ctxSnapshot?.state || {}
+            const cur = ctxSnapshot?.current || {}
+            summaryObj = prunePaperSummary({
+              paperId,
+              title: card.title || entityTitle || cur.title || '',
+              status: card.status || '',
+              year: card.year || '',
+              tags: Array.isArray(card.tags) && card.tags.length ? card.tags.slice(0, 8) : undefined,
+              activeView: extra?.view || cur.view || '',
+              pdfPage: extra?.page || cur.page || undefined,
+              activeSelection: extra?.selection || cur.selection || '',
+              ...(!extra?.hasTopLevelExcerpts && Array.isArray(cur.excerpts) && cur.excerpts.length
+                ? { excerpts: cur.excerpts.slice(0, 6) }
+                : {}),
+              hasPdf: Boolean(src.pdf || src.pdfRelPath),
+              hasMarkdown: Boolean(src.markdown || src.md),
+              hasNote: Boolean(ctxSnapshot?.latest),
+              draftPending: st.draft ? { id: st.draft.id, kind: st.draft.kind } : undefined,
+              insightCount: Array.isArray(st.insights) && st.insights.length ? st.insights.length : undefined,
+              relatedCount: Array.isArray(st.related) && st.related.length ? st.related.length : undefined,
+            })
+          } else {
+            summaryObj = {
+              paperId,
+              ...ctxSnapshot,
+              ...(extra?.view ? { activeView: extra.view } : {}),
+              ...(extra?.page ? { pdfPage: extra.page } : {}),
+              ...(extra?.selection ? { activeSelection: extra.selection } : {}),
+            }
           }
         } catch {}
       }
@@ -570,20 +607,27 @@ export function createLibraryWorkspaceAdapter({
       const [prompts, queueMod] = await Promise.all([ensurePrompts(), ensureQueue()])
       const guide = prompts.getTextSyncFallback?.(`queue.${mod}`) || ''
       const items = await queueMod.queueCommand(papers.root, { op: 'list' }).catch(() => [])
+      const unread = items.filter((r) => !r.done)
+      const listSample = compact ? (unread.length ? unread : items).slice(0, 8) : items.slice(0, 15)
       return {
         promptGuide: guide,
-        summaryText: JSON.stringify({
-          root: papers.root,
-          module: mod,
-          queueCount: items.length,
-          unreadCount: items.filter((r) => !r.done).length,
-          recentItems: items.slice(0, 15).map((r) => ({ id: r.id, title: r.title, done: r.done, date: r.date })),
-        }),
+        summaryText: JSON.stringify(
+          prunePaperSummary({
+            ...(compact ? {} : { root: papers.root }),
+            module: mod,
+            queueCount: items.length,
+            unreadCount: unread.length,
+            recentItems: listSample.map((r) =>
+              prunePaperSummary({ id: r.id, title: r.title, done: r.done, date: r.date }),
+            ),
+          }),
+        ),
         availableActions,
       }
     }
 
-    const summaryLines = [`Library 根目录：${papers.root}`]
+    const summaryLines = []
+    if (!compact) summaryLines.push(`Library 根目录：${papers.root}`)
     if (mod) summaryLines.push(`当前模块：${mod}`)
     if (entityTitle || entityId) summaryLines.push(`当前对象：${entityTitle || entityId}`)
     return {

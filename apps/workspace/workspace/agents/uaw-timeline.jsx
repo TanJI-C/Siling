@@ -10,11 +10,23 @@
  * - Floating elevated Approval / Ask-User card above the docked composer
  */
 
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { formatPromptWithQuotes, normalizeQuoteList } from '../../agent-hub/quotes.mjs'
 import { createImeCompositionTracker } from '../shell/ime-guard.mjs'
 import { UawMarkdown } from './uaw-markdown.jsx'
+import { UawSelectionToolbar, UawSideQuestionPanel } from './uaw-side-question.jsx'
 import { formatDuration, formatRelativeTime, formatTokens, stripAnsi } from './uaw-api.mjs'
-import { segmentTurnItems } from './uaw-timeline-groups.mjs'
+import {
+  findLastAssistantItemId,
+  segmentTurnItems,
+  shouldShowAssistantActions,
+} from './uaw-timeline-groups.mjs'
+import {
+  itemMatchesFindQuery,
+  normalizeFindQuery,
+  textContainsFindQuery,
+  turnMatchesFindQuery,
+} from './uaw-find.mjs'
 import {
   ArchiveIcon,
   CheckIcon,
@@ -30,6 +42,7 @@ import {
   ImageIcon,
   ListChecksIcon,
   PaperclipIcon,
+  QuoteIcon,
   RuntimeMark,
   ShieldIcon,
   SparkleIcon,
@@ -164,10 +177,43 @@ export function resolveRenderableImageSrc(att) {
   return ''
 }
 
+function UserQuoteBlock({ quote, findQuery = '', findCaseSensitive = false }) {
+  const [expanded, setExpanded] = useState(false)
+  const text = String(quote?.text || '').trim()
+  if (!text) return null
+  const isLong = text.length > 220 || text.split('\n').length > 4
+  const searchExpanded = Boolean(findQuery && textContainsFindQuery(text, findQuery, findCaseSensitive))
+  const effectiveExpanded = expanded || searchExpanded
+  return (
+    <div
+      className={'uaw-user-quote' + (effectiveExpanded ? ' is-expanded' : '') + (isLong ? ' is-collapsible' : '')}
+      data-uaw-user-quote=""
+    >
+      <div className="uaw-user-quote-head">
+        <span className="uaw-user-quote-label">
+          <QuoteIcon size={11} />
+          <span>{quote?.label && quote.label !== 'Quote' ? quote.label : '引用'}</span>
+        </span>
+        {isLong && (
+          <button
+            type="button"
+            className="uaw-user-quote-toggle"
+            onClick={() => setExpanded((v) => !v)}
+          >
+            {effectiveExpanded ? '收起' : '展开全部'}
+          </button>
+        )}
+      </div>
+      <div className="uaw-user-quote-text">{text}</div>
+    </div>
+  )
+}
+
 function UserMessageItem({
   item,
   turn,
   turnIndex,
+  turnSource = 'live',
   isLatestUser = false,
   isInherited = false,
   isReadOnly = false,
@@ -179,9 +225,12 @@ function UserMessageItem({
   onSubmitEdit,
   onOpenFile,
   onPreviewImage,
+  findQuery = '',
+  findCaseSensitive = false,
 }) {
   const [draftText, setDraftText] = useState(item.text || '')
   const [draftAtts, setDraftAtts] = useState(() => (Array.isArray(item.attachments) ? item.attachments : []))
+  const [draftQuotes, setDraftQuotes] = useState(() => normalizeQuoteList(item.quotes))
   const [submitting, setSubmitting] = useState(false)
   const [editError, setEditError] = useState('')
   const textareaRef = useRef(null)
@@ -197,6 +246,7 @@ function UserMessageItem({
     const latest = itemRef.current
     setDraftText(latest.text || '')
     setDraftAtts(Array.isArray(latest.attachments) ? latest.attachments : [])
+    setDraftQuotes(normalizeQuoteList(latest.quotes))
     setEditError('')
     setSubmitting(false)
     const el = textareaRef.current
@@ -217,7 +267,7 @@ function UserMessageItem({
     el.style.height = `${Math.max(44, Math.min(el.scrollHeight, 320))}px`
   }, [draftText, editing])
 
-  const canSubmit = Boolean(draftText.trim() || draftAtts.length > 0) && !submitting
+  const canSubmit = Boolean(draftText.trim() || draftAtts.length > 0 || draftQuotes.length > 0) && !submitting
 
   const handleSubmit = async () => {
     if (!canSubmit || !onSubmitEdit) return
@@ -227,8 +277,10 @@ function UserMessageItem({
       await onSubmitEdit({
         turnId: turn.id,
         turnIndex,
+        turnSource: turnSource === 'inherited' ? 'inherited' : null,
         text: draftText.trim(),
         attachments: draftAtts,
+        quotes: draftQuotes,
       })
       onCancelEdit?.()
     } catch (err) {
@@ -242,6 +294,26 @@ function UserMessageItem({
     return (
       <div className="uaw-msg uaw-msg-user is-editing" data-uaw-user-editing="">
         <div className="uaw-msg-edit-card">
+          {draftQuotes.length > 0 && (
+            <div className="uaw-msg-edit-quotes">
+              {draftQuotes.map((q, idx) => (
+                <div key={q.id || idx} className="uaw-msg-edit-quote">
+                  <QuoteIcon size={11} className="uaw-msg-edit-quote-ic" />
+                  <span className="uaw-msg-edit-quote-text" title={q.text}>
+                    {q.text}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="移除引用"
+                    disabled={submitting}
+                    onClick={() => setDraftQuotes((prev) => prev.filter((_, i) => i !== idx))}
+                  >
+                    <CloseIcon size={11} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
           <textarea
             ref={textareaRef}
             className="uaw-msg-edit-input"
@@ -301,9 +373,7 @@ function UserMessageItem({
 
           <div className="uaw-msg-edit-foot">
             <span className="uaw-msg-edit-hint">
-              {supportsInPlaceRevert
-                ? '将回退至此轮并重新发送（不撤销本地文件改动）'
-                : '将在当前会话中作为新消息重新发送'}
+              将覆盖此轮及后续对话并重新发送（不撤销本地文件改动）
             </span>
             <div className="uaw-msg-edit-acts">
               <button
@@ -333,7 +403,10 @@ function UserMessageItem({
   }
 
   const showEdit = !isInherited && !isReadOnly && Boolean(onStartEdit)
+  const itemQuotes = normalizeQuoteList(item.quotes)
+  const hasQuotes = itemQuotes.length > 0
   const hasText = Boolean(String(item.text || '').trim())
+  const copyText = hasQuotes ? formatPromptWithQuotes(item.text || '', itemQuotes) : item.text || ''
 
   return (
     <div
@@ -341,6 +414,18 @@ function UserMessageItem({
       data-actions-reveal={isLatestUser ? 'always' : 'hover'}
     >
       <div className="uaw-msg-bubble">
+        {hasQuotes && (
+          <div className="uaw-user-quotes" data-uaw-user-quotes="">
+            {itemQuotes.map((q, idx) => (
+              <UserQuoteBlock
+                key={q.id || idx}
+                quote={q}
+                findQuery={findQuery}
+                findCaseSensitive={findCaseSensitive}
+              />
+            ))}
+          </div>
+        )}
         {hasText && <div className="uaw-user-text">{item.text}</div>}
         {Array.isArray(item.attachments) && item.attachments.length > 0 && (
           <div className="uaw-msg-atts">
@@ -374,9 +459,9 @@ function UserMessageItem({
         )}
       </div>
 
-      {(hasText || showEdit) && (
+      {(hasText || hasQuotes || showEdit) && (
         <div className="uaw-msg-actions is-user" role="group" aria-label="用户消息操作">
-          {hasText && <CopyActionButton text={item.text} label="复制消息内容" />}
+          {(hasText || hasQuotes) && <CopyActionButton text={copyText} label="复制消息内容" />}
           {showEdit && (
             <button
               type="button"
@@ -429,12 +514,20 @@ function AssistantMessageItem({
         ? '从本轮回复开启新分支会话（继承至此轮的上下文）'
         : '从本轮回复开启新分支会话（保留原会话不变）'
 
-  const showActions = !item.streaming && (hasText || canBranch || Boolean(turnFooterMeta))
+  const showActions = shouldShowAssistantActions({
+    item,
+    isLastAssistantInTurn,
+    isTurnRunning,
+    canBranch,
+    hasFooterMeta: Boolean(turnFooterMeta),
+  })
 
   return (
     <div
       className="uaw-msg uaw-msg-assistant"
-      data-actions-reveal={isLatestTurn && isLastAssistantInTurn && !isInherited ? 'always' : 'hover'}
+      data-actions-reveal={
+        showActions ? (isLatestTurn && isLastAssistantInTurn && !isInherited ? 'always' : 'hover') : undefined
+      }
     >
       <UawMarkdown text={item.text} streaming={item.streaming} onOpenFile={onOpenFile} />
       {showActions && (
@@ -519,22 +612,24 @@ function DisclosureRow({ icon, title, summary, meta, open, onToggle, streaming =
   )
 }
 
-function ReasoningBlock({ item }) {
+function ReasoningBlock({ item, findQuery = '', findCaseSensitive = false }) {
   const [open, setOpen] = useState(Boolean(item.streaming))
   const text = [item.summary, item.text].filter(Boolean).join('\n\n')
   if (!text.trim() && !item.streaming) return null
   const preview = (item.summary || item.text || '').replace(/\s+/g, ' ').trim().slice(0, 90)
+  const searchOpen = Boolean(findQuery && itemMatchesFindQuery(item, findQuery, findCaseSensitive))
+  const effectiveOpen = open || searchOpen
   return (
     <div className="uaw-disc-block">
       <DisclosureRow
         icon={<SparkleIcon size={14} />}
         title={item.streaming ? '正在思考…' : '思考过程'}
-        summary={!open ? preview : ''}
-        open={open}
+        summary={!effectiveOpen ? preview : ''}
+        open={effectiveOpen}
         streaming={Boolean(item.streaming)}
         onToggle={() => setOpen((v) => !v)}
       />
-      {open && (
+      {effectiveOpen && (
         <div className="uaw-disc-body uaw-reasoning-body">
           <UawMarkdown text={text || '…'} streaming={item.streaming} />
         </div>
@@ -543,11 +638,13 @@ function ReasoningBlock({ item }) {
   )
 }
 
-function CommandRow({ item }) {
+function CommandRow({ item, findQuery = '', findCaseSensitive = false }) {
   const [open, setOpen] = useState(item.status === 'running' || (item.exitCode != null && item.exitCode !== 0))
   const [copied, setCopied] = useState(false)
   const cleanedOutput = stripAnsi(item.output || '')
   const isRunning = item.status === 'running'
+  const searchOpen = Boolean(findQuery && itemMatchesFindQuery(item, findQuery, findCaseSensitive))
+  const effectiveOpen = open || searchOpen
   const meta = (
     <>
       {item.durationMs != null && <span>{formatDuration(item.durationMs)}</span>}
@@ -563,11 +660,11 @@ function CommandRow({ item }) {
         title={isRunning ? '执行命令中' : '执行命令'}
         summary={item.command || 'command'}
         meta={meta}
-        open={open}
+        open={effectiveOpen}
         streaming={isRunning}
         onToggle={() => setOpen((v) => !v)}
       />
-      {open && (
+      {effectiveOpen && (
         <div className="uaw-disc-body">
           <div className="uaw-term-box">
             <div className="uaw-term-head">
@@ -619,13 +716,55 @@ function DiffLinesView({ diff = '' }) {
   )
 }
 
-function FileChangeRow({ item, onOpenFile }) {
+function FileChangeDetail({ ch, defaultOpen, onOpenFile, findQuery = '', findCaseSensitive = false }) {
+  const [open, setOpen] = useState(defaultOpen)
+  const searchOpen = Boolean(
+    findQuery &&
+      (textContainsFindQuery(ch?.diff, findQuery, findCaseSensitive) ||
+        textContainsFindQuery(ch?.path, findQuery, findCaseSensitive)),
+  )
+  const effectiveOpen = open || searchOpen
+  return (
+    <details
+      className="uaw-filechange-item"
+      open={effectiveOpen}
+      onToggle={(e) => {
+        if (!searchOpen) setOpen(e.currentTarget.open)
+      }}
+    >
+      <summary className="uaw-filechange-row">
+        <span className={'uaw-change-kind uaw-kind-' + (ch.kind || 'modify')}>{ch.kind || 'modify'}</span>
+        <button
+          type="button"
+          className="uaw-file-jump"
+          onClick={(e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            onOpenFile?.({ filePath: ch.path })
+          }}
+          title="在右侧预览文件"
+        >
+          {ch.path}
+        </button>
+        <span className="uaw-filechange-stats">
+          {ch.additions > 0 && <span className="uaw-stat-add">+{ch.additions}</span>}
+          {ch.deletions > 0 && <span className="uaw-stat-del">-{ch.deletions}</span>}
+        </span>
+      </summary>
+      {ch.diff && <DiffLinesView diff={ch.diff} />}
+    </details>
+  )
+}
+
+function FileChangeRow({ item, onOpenFile, findQuery = '', findCaseSensitive = false }) {
   const [open, setOpen] = useState(true)
   const changes = Array.isArray(item.changes) ? item.changes : []
   const totalAdd = changes.reduce((sum, c) => sum + (c.additions || 0), 0)
   const totalDel = changes.reduce((sum, c) => sum + (c.deletions || 0), 0)
   const summary =
     changes.length === 1 ? changes[0].path : `${changes.length} 个文件`
+  const searchOpen = Boolean(findQuery && itemMatchesFindQuery(item, findQuery, findCaseSensitive))
+  const effectiveOpen = open || searchOpen
   const meta = (
     <>
       {totalAdd > 0 && <span className="uaw-stat-add">+{totalAdd}</span>}
@@ -639,35 +778,21 @@ function FileChangeRow({ item, onOpenFile }) {
         title="修改文件"
         summary={summary}
         meta={meta}
-        open={open}
+        open={effectiveOpen}
         streaming={item.status === 'running'}
         onToggle={() => setOpen((v) => !v)}
       />
-      {open && (
+      {effectiveOpen && (
         <div className="uaw-disc-body uaw-filechange-list">
           {changes.map((ch, idx) => (
-            <details key={`${ch.path}-${idx}`} className="uaw-filechange-item" open={changes.length <= 2}>
-              <summary className="uaw-filechange-row">
-                <span className={'uaw-change-kind uaw-kind-' + (ch.kind || 'modify')}>{ch.kind || 'modify'}</span>
-                <button
-                  type="button"
-                  className="uaw-file-jump"
-                  onClick={(e) => {
-                    e.preventDefault()
-                    e.stopPropagation()
-                    onOpenFile?.({ filePath: ch.path })
-                  }}
-                  title="在右侧预览文件"
-                >
-                  {ch.path}
-                </button>
-                <span className="uaw-filechange-stats">
-                  {ch.additions > 0 && <span className="uaw-stat-add">+{ch.additions}</span>}
-                  {ch.deletions > 0 && <span className="uaw-stat-del">-{ch.deletions}</span>}
-                </span>
-              </summary>
-              {ch.diff && <DiffLinesView diff={ch.diff} />}
-            </details>
+            <FileChangeDetail
+              key={`${ch.path}-${idx}`}
+              ch={ch}
+              defaultOpen={changes.length <= 2}
+              onOpenFile={onOpenFile}
+              findQuery={findQuery}
+              findCaseSensitive={findCaseSensitive}
+            />
           ))}
         </div>
       )}
@@ -675,7 +800,7 @@ function FileChangeRow({ item, onOpenFile }) {
   )
 }
 
-function ToolCallRow({ item, onOpenFile }) {
+function ToolCallRow({ item, onOpenFile, findQuery = '', findCaseSensitive = false }) {
   const [open, setOpen] = useState(item.status === 'failed')
   const argsStr =
     item.arguments == null
@@ -684,6 +809,8 @@ function ToolCallRow({ item, onOpenFile }) {
         ? item.arguments
         : JSON.stringify(item.arguments, null, 2)
   const summary = item.server ? `${item.server} · ${item.name || ''}` : item.name && item.name !== item.title ? item.name : ''
+  const searchOpen = Boolean(findQuery && itemMatchesFindQuery(item, findQuery, findCaseSensitive))
+  const effectiveOpen = open || searchOpen
   const meta = (
     <>
       {item.durationMs != null && <span>{formatDuration(item.durationMs)}</span>}
@@ -697,11 +824,11 @@ function ToolCallRow({ item, onOpenFile }) {
         title={item.title || item.name || '调用工具'}
         summary={summary}
         meta={meta}
-        open={open}
+        open={effectiveOpen}
         streaming={item.status === 'running'}
         onToggle={() => setOpen((v) => !v)}
       />
-      {open && (
+      {effectiveOpen && (
         <div className="uaw-disc-body uaw-tool-body">
           {Array.isArray(item.locations) && item.locations.length > 0 && (
             <div className="uaw-tool-locs">
@@ -721,7 +848,7 @@ function ToolCallRow({ item, onOpenFile }) {
           {argsStr && (
             <div className="uaw-tool-section">
               <div className="uaw-tool-label">参数</div>
-              <pre className="uaw-tool-pre">{argsStr.slice(0, 4000)}</pre>
+              <pre className="uaw-tool-pre">{argsStr}</pre>
             </div>
           )}
           {item.error && (
@@ -733,7 +860,7 @@ function ToolCallRow({ item, onOpenFile }) {
           {item.output && (
             <div className="uaw-tool-section">
               <div className="uaw-tool-label">结果</div>
-              <pre className="uaw-tool-pre">{stripAnsi(item.output).slice(0, 6000)}</pre>
+              <pre className="uaw-tool-pre">{stripAnsi(item.output)}</pre>
             </div>
           )}
         </div>
@@ -742,20 +869,22 @@ function ToolCallRow({ item, onOpenFile }) {
   )
 }
 
-function PlanRow({ item }) {
+function PlanRow({ item, findQuery = '', findCaseSensitive = false }) {
   const [open, setOpen] = useState(true)
   const entries = Array.isArray(item.entries) ? item.entries : []
   const doneCount = entries.filter((e) => e.status === 'completed').length
+  const searchOpen = Boolean(findQuery && itemMatchesFindQuery(item, findQuery, findCaseSensitive))
+  const effectiveOpen = open || searchOpen
   return (
     <div className="uaw-disc-block">
       <DisclosureRow
         icon={<ListChecksIcon size={14} />}
         title="执行计划"
         summary={entries.length ? `${doneCount}/${entries.length} 已完成` : ''}
-        open={open}
+        open={effectiveOpen}
         onToggle={() => setOpen((v) => !v)}
       />
-      {open && (
+      {effectiveOpen && (
         <div className="uaw-disc-body">
           {entries.length > 0 ? (
             <ul className="uaw-plan-list">
@@ -1091,6 +1220,7 @@ function renderSingleItem(item, ctx) {
     onOpenFile,
     turn,
     turnIndex,
+    turnSource = 'live',
     isLatestTurn,
     isLatestUserItem,
     isLastAssistantInTurn,
@@ -1110,16 +1240,19 @@ function renderSingleItem(item, ctx) {
     session,
     providerMeta,
     turnFooterMeta,
+    findQuery = '',
+    findCaseSensitive = false,
   } = ctx
 
   if (item.type === 'user_message') {
-    const itemEditKey = `${turn?.id || turnIndex}:${item.id}`
+    const itemEditKey = `${turnSource}:${turn?.id || turnIndex}:${item.id}`
     return (
       <UserMessageItem
         key={item.id}
         item={item}
         turn={turn}
         turnIndex={turnIndex}
+        turnSource={turnSource}
         isLatestUser={Boolean(isLatestUserItem)}
         isInherited={Boolean(isInherited)}
         isReadOnly={Boolean(isReadOnly)}
@@ -1131,6 +1264,8 @@ function renderSingleItem(item, ctx) {
         onSubmitEdit={onSubmitEdit}
         onOpenFile={onOpenFile}
         onPreviewImage={onPreviewImage}
+        findQuery={findQuery}
+        findCaseSensitive={findCaseSensitive}
       />
     )
   }
@@ -1157,11 +1292,37 @@ function renderSingleItem(item, ctx) {
       />
     )
   }
-  if (item.type === 'reasoning') return <ReasoningBlock key={item.id} item={item} />
-  if (item.type === 'command_execution') return <CommandRow key={item.id} item={item} />
-  if (item.type === 'file_change') return <FileChangeRow key={item.id} item={item} onOpenFile={onOpenFile} />
-  if (item.type === 'tool_call') return <ToolCallRow key={item.id} item={item} onOpenFile={onOpenFile} />
-  if (item.type === 'plan') return <PlanRow key={item.id} item={item} />
+  if (item.type === 'reasoning') {
+    return <ReasoningBlock key={item.id} item={item} findQuery={findQuery} findCaseSensitive={findCaseSensitive} />
+  }
+  if (item.type === 'command_execution') {
+    return <CommandRow key={item.id} item={item} findQuery={findQuery} findCaseSensitive={findCaseSensitive} />
+  }
+  if (item.type === 'file_change') {
+    return (
+      <FileChangeRow
+        key={item.id}
+        item={item}
+        onOpenFile={onOpenFile}
+        findQuery={findQuery}
+        findCaseSensitive={findCaseSensitive}
+      />
+    )
+  }
+  if (item.type === 'tool_call') {
+    return (
+      <ToolCallRow
+        key={item.id}
+        item={item}
+        onOpenFile={onOpenFile}
+        findQuery={findQuery}
+        findCaseSensitive={findCaseSensitive}
+      />
+    )
+  }
+  if (item.type === 'plan') {
+    return <PlanRow key={item.id} item={item} findQuery={findQuery} findCaseSensitive={findCaseSensitive} />
+  }
   if (item.type === 'web_search') return <WebSearchRow key={item.id} item={item} />
   if (item.type === 'image_output') {
     return (
@@ -1187,9 +1348,13 @@ function renderSingleItem(item, ctx) {
   return null
 }
 
-function ProcessRunGroup({ segment, onOpenFile }) {
+function ProcessRunGroup({ segment, onOpenFile, findQuery = '', findCaseSensitive = false }) {
   const [open, setOpen] = useState(false)
   const { summary, items, running, runningLabel } = segment
+  const searchOpen = Boolean(
+    findQuery && items.some((it) => itemMatchesFindQuery(it, findQuery, findCaseSensitive)),
+  )
+  const effectiveOpen = open || searchOpen
   const primaryIcon =
     summary.primaryKind === 'command_execution' ? (
       <TerminalIcon size={14} />
@@ -1207,14 +1372,14 @@ function ProcessRunGroup({ segment, onOpenFile }) {
     <div className="uaw-step-group" data-step-group>
       <button
         type="button"
-        className={'uaw-step-group-head' + (open ? ' is-open' : '') + (running ? ' is-running' : '')}
-        aria-expanded={open}
+        className={'uaw-step-group-head' + (effectiveOpen ? ' is-open' : '') + (running ? ' is-running' : '')}
+        aria-expanded={effectiveOpen}
         onClick={() => setOpen((v) => !v)}
       >
         <span className="uaw-step-group-lead" aria-hidden="true">
           <span className="uaw-step-group-ic">{running ? <span className="uaw-spin-xs" /> : primaryIcon}</span>
           <span className="uaw-step-group-chev">
-            {open ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
+            {effectiveOpen ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
           </span>
         </span>
         <span className="uaw-step-group-title">{running ? runningLabel || summary.title : summary.title}</span>
@@ -1226,16 +1391,180 @@ function ProcessRunGroup({ segment, onOpenFile }) {
         )}
       </button>
 
-      {open && (
+      {effectiveOpen && (
         <div className="uaw-step-group-body">
-          {items.map((item) => renderSingleItem(item, { onOpenFile }))}
+          {items.map((item) =>
+            renderSingleItem(item, { onOpenFile, findQuery, findCaseSensitive }),
+          )}
         </div>
       )}
     </div>
   )
 }
 
-export function UawTimeline({
+const INITIAL_VISIBLE_TURNS = 16
+const LONG_SESSION_THRESHOLD = 20
+const LOAD_MORE_TURNS_STEP = 20
+
+const TimelineTurnSection = React.memo(function TimelineTurnSection({
+  turn,
+  turnIdx,
+  isInherited,
+  turnSource,
+  isLatestTurn,
+  latestUserKey,
+  detailMode,
+  isReadOnly,
+  isSessionRunning,
+  editingKey,
+  branchingTurnId,
+  session,
+  providerMeta,
+  onOpenFile,
+  onStartEdit,
+  onCancelEdit,
+  onSubmitEdit,
+  onPreviewImage,
+  onBranchTurn,
+  onOpenHandoff,
+  onClipTurn,
+  findQuery = '',
+  findCaseSensitive = false,
+}) {
+  const isTurnRunning = !isInherited && turnSource === 'live' && turn.status === 'running'
+  const items = Array.isArray(turn.items) ? turn.items : []
+  const segments = segmentTurnItems(items, {
+    detailMode,
+    isTurnRunning,
+    isLatestTurn,
+  })
+
+  const lastAssistantItemId = findLastAssistantItemId(items)
+  const hasCompletedFooterMeta =
+    !isTurnRunning && (turn.status === 'interrupted' || turn.durationMs != null || turn.usage?.totalTokens > 0)
+  const turnFooterMeta = hasCompletedFooterMeta ? (
+    <>
+      {turn.status === 'interrupted' && <span className="uaw-pill-muted">已中断</span>}
+      {turn.durationMs != null && <span>{formatDuration(turn.durationMs)}</span>}
+      {turn.usage?.totalTokens > 0 && (
+        <span>
+          {formatTokens(turn.usage.totalTokens)} tokens
+          {turn.usage.inputTokens
+            ? ` (${formatTokens(turn.usage.inputTokens)} in / ${formatTokens(turn.usage.outputTokens)} out)`
+            : ''}
+        </span>
+      )}
+    </>
+  ) : null
+
+  const showStandaloneTurnFoot =
+    isTurnRunning ||
+    (!lastAssistantItemId &&
+      (hasCompletedFooterMeta || (!isInherited && (isReadOnly ? Boolean(onOpenHandoff) : Boolean(onBranchTurn)))))
+
+  const isOptimisticTurn = Boolean(turn.__optimistic)
+  const optimisticStage = turn.__optimisticStage || ''
+  const agentShortName = providerMeta?.shortName || 'Agent'
+  const runningStatusLabel = isOptimisticTurn
+    ? optimisticStage === 'creating'
+      ? `正在创建会话并连接 ${agentShortName}…`
+      : `正在发送到 ${agentShortName}…`
+    : `${agentShortName} 正在思考与执行…`
+
+  return (
+    <section
+      className={
+        'uaw-turn is-' +
+        (turn.status || 'completed') +
+        (isInherited ? ' is-inherited' : '') +
+        (isOptimisticTurn ? ' is-optimistic' : '')
+      }
+      data-uaw-turn-id={turn.id}
+      data-uaw-turn-index={turnIdx}
+      data-uaw-turn-source={turnSource}
+      data-uaw-turn-optimistic={isOptimisticTurn ? 'true' : undefined}
+    >
+      {segments.map((seg) =>
+        seg.kind === 'process_group' ? (
+          <ProcessRunGroup
+            key={seg.id}
+            segment={seg}
+            onOpenFile={onOpenFile}
+            findQuery={findQuery}
+            findCaseSensitive={findCaseSensitive}
+          />
+        ) : (
+          renderSingleItem(seg.item, {
+            onOpenFile,
+            turn,
+            turnIndex: turnIdx,
+            turnSource,
+            isLatestTurn,
+            isLatestUserItem: !isInherited && turnSource === 'live' && `${turn.id}:${seg.item.id}` === latestUserKey,
+            isLastAssistantInTurn: seg.item.type === 'assistant_message' && seg.item.id === lastAssistantItemId,
+            isInherited,
+            isReadOnly,
+            isSessionRunning,
+            isTurnRunning,
+            editingKey,
+            onStartEdit,
+            onCancelEdit,
+            onSubmitEdit,
+            onPreviewImage,
+            branchingTurnId,
+            onBranchTurn,
+            onOpenHandoff,
+            onClipTurn,
+            session,
+            providerMeta,
+            turnFooterMeta: seg.item.id === lastAssistantItemId ? turnFooterMeta : null,
+            findQuery,
+            findCaseSensitive,
+          })
+        ),
+      )}
+
+      {turn.error && (
+        <div className="uaw-notice is-error" role="alert">
+          <strong>执行异常：</strong> {turn.error}
+        </div>
+      )}
+
+      {showStandaloneTurnFoot && (
+        <div className="uaw-turn-foot">
+          {isTurnRunning ? (
+            <span className="uaw-running-text" data-uaw-turn-status={isOptimisticTurn ? optimisticStage || 'sending' : 'running'}>
+              <span className="uaw-spin-xs" aria-hidden="true" />
+              <span>{runningStatusLabel}</span>
+            </span>
+          ) : (
+            <>
+              {!lastAssistantItemId && !isInherited && (isReadOnly ? Boolean(onOpenHandoff) : Boolean(onBranchTurn)) && (
+                <button
+                  type="button"
+                  className="uaw-msg-act"
+                  data-uaw-msg-action="branch"
+                  disabled={Boolean(branchingTurnId)}
+                  aria-label="从此回复分支"
+                  title={isReadOnly ? '提取上下文交给 Codex / Antigravity 分支继续' : '从本轮开启新分支会话'}
+                  onClick={() => {
+                    if (isReadOnly) onOpenHandoff?.(session)
+                    else void onBranchTurn?.({ turnId: turn.id, turnIndex: turnIdx })
+                  }}
+                >
+                  {branchingTurnId === turn.id ? <span className="uaw-spin-xs" /> : <ForkIcon size={14} />}
+                </button>
+              )}
+              {turnFooterMeta}
+            </>
+          )}
+        </div>
+      )}
+    </section>
+  )
+})
+
+export const UawTimeline = React.memo(function UawTimeline({
   session,
   providerMeta,
   detailMode = 'standard',
@@ -1250,20 +1579,58 @@ export function UawTimeline({
   onRespondApproval,
   onRespondUserInput,
   onClipTurn,
+  onQuoteSelection,
+  onOpenSideQuestion = null,
+  findQuery = '',
+  findCaseSensitive = false,
 }) {
   const bottomRef = useRef(null)
   const containerRef = useRef(null)
   const stickBottomRef = useRef(true)
+  const prevTurnCountRef = useRef(0)
+  const pendingScrollAdjustRef = useRef(null)
   const [editingKey, setEditingKey] = useState('')
   const [branchingTurnId, setBranchingTurnId] = useState('')
   const [previewImage, setPreviewImage] = useState(null)
+  const [visibleTailCount, setVisibleTailCount] = useState(INITIAL_VISIBLE_TURNS)
+  const [sideQuestion, setSideQuestion] = useState({ open: false, quote: '', turnId: '', nonce: 0 })
 
   useEffect(() => {
     stickBottomRef.current = true
+    prevTurnCountRef.current = 0
+    pendingScrollAdjustRef.current = null
     setEditingKey('')
     setBranchingTurnId('')
     setPreviewImage(null)
+    setVisibleTailCount(INITIAL_VISIBLE_TURNS)
+    setSideQuestion((prev) => (prev.open ? { open: false, quote: '', turnId: '', nonce: prev.nonce } : prev))
   }, [session?.sessionKey])
+
+  const handleOpenSideQuestion = useCallback(
+    (sel) => {
+      const clean = String(sel?.text || '').trim()
+      if (!clean) return
+      if (onOpenSideQuestion) {
+        onOpenSideQuestion({
+          text: clean,
+          turnId: sel?.turnId || '',
+          source: sel?.source || 'timeline',
+        })
+        return
+      }
+      setSideQuestion((prev) => ({
+        open: true,
+        quote: clean,
+        turnId: sel?.turnId || '',
+        nonce: prev.nonce + 1,
+      }))
+    },
+    [onOpenSideQuestion],
+  )
+
+  const handleCloseSideQuestion = useCallback(() => {
+    setSideQuestion((prev) => ({ ...prev, open: false }))
+  }, [])
 
   useEffect(() => {
     if (!previewImage) return undefined
@@ -1274,21 +1641,69 @@ export function UawTimeline({
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [previewImage])
 
+  const activeFindQuery = normalizeFindQuery(findQuery)
   const inheritedTurns = Array.isArray(session?.inheritedTurns) ? session.inheritedTurns : []
+  const isRewoundHistory = session?.inheritedTurnsKind === 'rewound' && !session?.branchedFrom
   const turns = Array.isArray(session?.turns) ? session.turns : []
+  const isWindowed = turns.length > LONG_SESSION_THRESHOLD && visibleTailCount < turns.length
+  const rawVisibleStartIdx = isWindowed ? Math.max(0, turns.length - visibleTailCount) : 0
+  const searchNeedsEarlierTurns =
+    Boolean(activeFindQuery) &&
+    rawVisibleStartIdx > 0 &&
+    (turns.slice(0, rawVisibleStartIdx).some((t) => turnMatchesFindQuery(t, activeFindQuery, findCaseSensitive)) ||
+      inheritedTurns.some((t) => turnMatchesFindQuery(t, activeFindQuery, findCaseSensitive)))
+  const visibleStartIdx = searchNeedsEarlierTurns ? 0 : rawVisibleStartIdx
+  const visibleTurns = visibleStartIdx > 0 ? turns.slice(visibleStartIdx) : turns
+  const hiddenEarlierCount = visibleStartIdx + (visibleStartIdx > 0 ? inheritedTurns.length : 0)
+
   const lastTurn = turns[turns.length - 1]
   const lastItem = lastTurn?.items?.[lastTurn.items.length - 1]
   const streamSignature = `${inheritedTurns.length}:${turns.length}:${lastTurn?.items?.length || 0}:${lastItem?.text?.length || 0}:${lastItem?.output?.length || 0}:${pendingRequests.length}`
 
+  useLayoutEffect(() => {
+    const adj = pendingScrollAdjustRef.current
+    const el = containerRef.current
+    if (adj && el) {
+      pendingScrollAdjustRef.current = null
+      const delta = el.scrollHeight - adj.prevScrollHeight
+      if (delta > 0) {
+        el.scrollTop = adj.prevScrollTop + delta
+      }
+    }
+  }, [visibleStartIdx])
+
   useEffect(() => {
+    if (activeFindQuery) return
+    const prevCount = prevTurnCountRef.current
+    prevTurnCountRef.current = turns.length
+    // When a brand-new running or optimistic turn is appended (user just sent a message),
+    // re-engage stick-to-bottom so the user always sees their newly sent bubble even if they scrolled up earlier.
+    if (turns.length > prevCount && (lastTurn?.status === 'running' || lastTurn?.__optimistic)) {
+      stickBottomRef.current = true
+    }
     if (stickBottomRef.current) {
       bottomRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' })
     }
-  }, [streamSignature, session?.sessionKey])
+  }, [streamSignature, session?.sessionKey, activeFindQuery, turns.length, lastTurn?.status, lastTurn?.__optimistic])
+
+  const loadEarlierTurns = useCallback(() => {
+    const el = containerRef.current
+    if (el) {
+      pendingScrollAdjustRef.current = {
+        prevScrollHeight: el.scrollHeight,
+        prevScrollTop: el.scrollTop,
+      }
+    }
+    stickBottomRef.current = false
+    setVisibleTailCount((prev) => prev + LOAD_MORE_TURNS_STEP)
+  }, [])
 
   const handleScroll = (e) => {
     const el = e.currentTarget
     stickBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 96
+    if (visibleStartIdx > 0 && el.scrollTop < 120 && !pendingScrollAdjustRef.current) {
+      loadEarlierTurns()
+    }
   }
 
   const isReadOnly = Boolean(session?.readOnly || providerMeta?.capabilities?.readOnly)
@@ -1315,132 +1730,22 @@ export function UawTimeline({
     }
   }
 
-  const triggerBranchTurn = async (payload) => {
-    if (!onBranchTurn || branchingTurnId) return
-    setBranchingTurnId(payload.turnId || `idx-${payload.turnIndex}`)
-    try {
-      await onBranchTurn(payload)
-    } finally {
-      setBranchingTurnId('')
-    }
-  }
+  const cancelEdit = useCallback(() => setEditingKey(''), [])
+  const branchingRef = useRef(branchingTurnId)
+  branchingRef.current = branchingTurnId
 
-  const renderTurnSection = (turn, turnIdx, { isInherited = false, listLength = 0 } = {}) => {
-    const isLatestTurn = !isInherited && turnIdx === listLength - 1
-    const isTurnRunning = !isInherited && turn.status === 'running'
-    const items = Array.isArray(turn.items) ? turn.items : []
-    const segments = segmentTurnItems(items, {
-      detailMode,
-      isTurnRunning,
-      isLatestTurn,
-    })
-
-    let lastAssistantItemId = null
-    for (let i = items.length - 1; i >= 0; i--) {
-      if (items[i]?.type === 'assistant_message') {
-        lastAssistantItemId = items[i].id
-        break
+  const triggerBranchTurn = useCallback(
+    async (payload) => {
+      if (!onBranchTurn || branchingRef.current) return
+      setBranchingTurnId(payload.turnId || `idx-${payload.turnIndex}`)
+      try {
+        await onBranchTurn(payload)
+      } finally {
+        setBranchingTurnId('')
       }
-    }
-    const hasCompletedFooterMeta =
-      !isTurnRunning && (turn.status === 'interrupted' || turn.durationMs != null || turn.usage?.totalTokens > 0)
-    const turnFooterMeta = hasCompletedFooterMeta ? (
-      <>
-        {turn.status === 'interrupted' && <span className="uaw-pill-muted">已中断</span>}
-        {turn.durationMs != null && <span>{formatDuration(turn.durationMs)}</span>}
-        {turn.usage?.totalTokens > 0 && (
-          <span>
-            {formatTokens(turn.usage.totalTokens)} tokens
-            {turn.usage.inputTokens
-              ? ` (${formatTokens(turn.usage.inputTokens)} in / ${formatTokens(turn.usage.outputTokens)} out)`
-              : ''}
-          </span>
-        )}
-      </>
-    ) : null
-
-    const showStandaloneTurnFoot =
-      isTurnRunning ||
-      (!lastAssistantItemId &&
-        (hasCompletedFooterMeta || (!isInherited && (isReadOnly ? Boolean(onOpenHandoff) : Boolean(onBranchTurn)))))
-
-    return (
-      <section
-        key={(isInherited ? 'inh-' : '') + turn.id}
-        className={'uaw-turn is-' + (turn.status || 'completed') + (isInherited ? ' is-inherited' : '')}
-        data-uaw-turn-id={turn.id}
-        data-uaw-turn-index={turnIdx}
-      >
-        {segments.map((seg) =>
-          seg.kind === 'process_group' ? (
-            <ProcessRunGroup key={seg.id} segment={seg} onOpenFile={onOpenFile} />
-          ) : (
-            renderSingleItem(seg.item, {
-              onOpenFile,
-              turn,
-              turnIndex: turnIdx,
-              isLatestTurn,
-              isLatestUserItem: !isInherited && `${turn.id}:${seg.item.id}` === latestUserKey,
-              isLastAssistantInTurn: seg.item.type === 'assistant_message' && seg.item.id === lastAssistantItemId,
-              isInherited,
-              isReadOnly,
-              isSessionRunning,
-              isTurnRunning,
-              editingKey,
-              onStartEdit: setEditingKey,
-              onCancelEdit: () => setEditingKey(''),
-              onSubmitEdit: onEditResendTurn,
-              onPreviewImage: setPreviewImage,
-              branchingTurnId,
-              onBranchTurn: onBranchTurn ? triggerBranchTurn : null,
-              onOpenHandoff,
-              onClipTurn,
-              session,
-              providerMeta,
-              turnFooterMeta: seg.item.id === lastAssistantItemId ? turnFooterMeta : null,
-            })
-          ),
-        )}
-
-        {turn.error && (
-          <div className="uaw-notice is-error" role="alert">
-            <strong>执行异常：</strong> {turn.error}
-          </div>
-        )}
-
-        {showStandaloneTurnFoot && (
-          <div className="uaw-turn-foot">
-            {isTurnRunning ? (
-              <span className="uaw-running-text">
-                <span className="uaw-spin-xs" aria-hidden="true" />
-                <span>{providerMeta?.shortName || 'Agent'} 正在思考与执行…</span>
-              </span>
-            ) : (
-              <>
-                {!lastAssistantItemId && !isInherited && (isReadOnly ? Boolean(onOpenHandoff) : Boolean(onBranchTurn)) && (
-                  <button
-                    type="button"
-                    className="uaw-msg-act"
-                    data-uaw-msg-action="branch"
-                    disabled={Boolean(branchingTurnId)}
-                    aria-label="从此回复分支"
-                    title={isReadOnly ? '提取上下文交给 Codex / Antigravity 分支继续' : '从本轮开启新分支会话'}
-                    onClick={() => {
-                      if (isReadOnly) onOpenHandoff?.(session)
-                      else void triggerBranchTurn({ turnId: turn.id, turnIndex: turnIdx })
-                    }}
-                  >
-                    {branchingTurnId === turn.id ? <span className="uaw-spin-xs" /> : <ForkIcon size={14} />}
-                  </button>
-                )}
-                {turnFooterMeta}
-              </>
-            )}
-          </div>
-        )}
-      </section>
-    )
-  }
+    },
+    [onBranchTurn],
+  )
 
   const nativeBranchSplitIdx =
     inheritedTurns.length === 0 &&
@@ -1588,34 +1893,124 @@ export function UawTimeline({
             </div>
           ) : (
             <>
-              {inheritedTurns.length > 0 && (
+              {hiddenEarlierCount > 0 && (
+                <div className="uaw-load-earlier-wrap">
+                  <button
+                    type="button"
+                    className="uaw-load-earlier-btn"
+                    data-uaw-load-earlier=""
+                    onClick={loadEarlierTurns}
+                  >
+                    显示更早的 {hiddenEarlierCount} 轮对话
+                  </button>
+                </div>
+              )}
+
+              {visibleStartIdx === 0 && inheritedTurns.length > 0 && (
                 <>
-                  {inheritedTurns.map((turn, idx) =>
-                    renderTurnSection(turn, idx, { isInherited: true, listLength: inheritedTurns.length }),
+                  {inheritedTurns.map((turn, idx) => (
+                    <TimelineTurnSection
+                      key={'inh-' + turn.id}
+                      turn={turn}
+                      turnIdx={idx}
+                      isInherited={!isRewoundHistory}
+                      turnSource="inherited"
+                      isLatestTurn={false}
+                      latestUserKey=""
+                      detailMode={detailMode}
+                      isReadOnly={isReadOnly}
+                      isSessionRunning={isSessionRunning}
+                      editingKey={editingKey}
+                      branchingTurnId={branchingTurnId}
+                      session={session}
+                      providerMeta={providerMeta}
+                      onOpenFile={onOpenFile}
+                      onStartEdit={setEditingKey}
+                      onCancelEdit={cancelEdit}
+                      onSubmitEdit={onEditResendTurn}
+                      onPreviewImage={setPreviewImage}
+                      onBranchTurn={onBranchTurn ? triggerBranchTurn : null}
+                      onOpenHandoff={onOpenHandoff}
+                      onClipTurn={onClipTurn}
+                      findQuery={activeFindQuery}
+                      findCaseSensitive={findCaseSensitive}
+                    />
+                  ))}
+                  {!isRewoundHistory && (
+                    <InheritedHistoryDivider
+                      count={inheritedTurns.length}
+                      reason={session?.branchedFrom?.reason}
+                    />
                   )}
-                  <InheritedHistoryDivider
-                    count={inheritedTurns.length}
-                    reason={session?.branchedFrom?.reason}
-                  />
                 </>
               )}
 
-              {turns.map((turn, turnIdx) => (
-                <React.Fragment key={turn.id}>
-                  {renderTurnSection(turn, turnIdx, { isInherited: false, listLength: turns.length })}
-                  {turnIdx === nativeBranchSplitIdx && (
-                    <InheritedHistoryDivider
-                      count={session.branchedFrom.inheritedTurnCount}
-                      reason={session.branchedFrom.reason}
+              {visibleTurns.map((turn, sliceIdx) => {
+                const turnIdx = visibleStartIdx + sliceIdx
+                return (
+                  <React.Fragment key={turn.id}>
+                    <TimelineTurnSection
+                      turn={turn}
+                      turnIdx={turnIdx}
+                      isInherited={false}
+                      turnSource="live"
+                      isLatestTurn={turnIdx === turns.length - 1}
+                      latestUserKey={latestUserKey}
+                      detailMode={detailMode}
+                      isReadOnly={isReadOnly}
+                      isSessionRunning={isSessionRunning}
+                      editingKey={editingKey}
+                      branchingTurnId={branchingTurnId}
+                      session={session}
+                      providerMeta={providerMeta}
+                      onOpenFile={onOpenFile}
+                      onStartEdit={setEditingKey}
+                      onCancelEdit={cancelEdit}
+                      onSubmitEdit={onEditResendTurn}
+                      onPreviewImage={setPreviewImage}
+                      onBranchTurn={onBranchTurn ? triggerBranchTurn : null}
+                      onOpenHandoff={onOpenHandoff}
+                      onClipTurn={onClipTurn}
+                      findQuery={activeFindQuery}
+                      findCaseSensitive={findCaseSensitive}
                     />
-                  )}
-                </React.Fragment>
-              ))}
+                    {turnIdx === nativeBranchSplitIdx && (
+                      <InheritedHistoryDivider
+                        count={session.branchedFrom.inheritedTurnCount}
+                        reason={session.branchedFrom.reason}
+                      />
+                    )}
+                  </React.Fragment>
+                )
+              })}
             </>
           )}
           <div ref={bottomRef} />
         </div>
       </div>
+
+      <UawSelectionToolbar
+        containerRef={containerRef}
+        canQuote={Boolean(onQuoteSelection)}
+        canSideQuestion={true}
+        onQuote={onQuoteSelection}
+        onSideQuestion={handleOpenSideQuestion}
+      />
+
+      {!onOpenSideQuestion && (
+        <UawSideQuestionPanel
+          open={sideQuestion.open}
+          quote={sideQuestion.quote}
+          turnId={sideQuestion.turnId}
+          nonce={sideQuestion.nonce}
+          session={session}
+          providerMeta={providerMeta}
+          compact={compact}
+          onClose={handleCloseSideQuestion}
+          onQuoteToComposer={onQuoteSelection}
+          onOpenFile={onOpenFile}
+        />
+      )}
 
       <ApprovalDock
         requests={pendingRequests}
@@ -1647,4 +2042,4 @@ export function UawTimeline({
       )}
     </div>
   )
-}
+})

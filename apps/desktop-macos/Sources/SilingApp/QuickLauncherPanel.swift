@@ -18,7 +18,7 @@ enum LauncherTab: Int, CaseIterable {
 
     var placeholder: String {
         switch self {
-        case .all: return "检索应用、文件、剪贴板或 Siling 动作…（f 找文件 · c 剪贴板）"
+        case .all: return "检索应用、文件、剪贴板、计算或动作…（f 找文件 · c 剪贴板）"
         case .apps: return "检索本机应用（支持中英文与拼音首字母）…"
         case .files: return "检索本地文件（Spotlight 实时索引）…"
         case .clipboard: return "检索剪贴板历史（文本、链接、图片、文件）…"
@@ -43,6 +43,7 @@ struct LauncherQuickAction: Equatable {
 
 private enum LauncherRowItem {
     case section(String)
+    case calculator(QuickCalculatorResult)
     case app(IndexedApp)
     case file(FileSearchResult)
     case clipboard(ClipboardHistoryItem)
@@ -56,6 +57,7 @@ private enum LauncherRowItem {
 
 private final class LauncherTableView: NSTableView {
     var onHoverRow: ((Int) -> Void)?
+    var onContextMenuForRow: ((Int) -> NSMenu?)?
     private var hoverTrackingArea: NSTrackingArea?
     private var lastHoverPoint: NSPoint = .zero
     private var lastHoverRow: Int = -1
@@ -91,11 +93,38 @@ private final class LauncherTableView: NSTableView {
         super.mouseExited(with: event)
         lastHoverRow = -1
     }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let loc = convert(event.locationInWindow, from: nil)
+        let row = self.row(at: loc)
+        guard row >= 0 else { return nil }
+        return onContextMenuForRow?(row)
+    }
+}
+
+private final class LauncherMenuActionBox: NSObject {
+    let handler: () -> Void
+    init(_ handler: @escaping () -> Void) {
+        self.handler = handler
+    }
 }
 
 private final class LauncherNSPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if handleStandardEditKeyEquivalent(event) {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
+private final class ConstrainedPreviewImageView: NSImageView {
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
+    }
 }
 
 private final class LauncherBorderOverlayView: NSView {
@@ -136,16 +165,16 @@ private final class LauncherTableRowView: NSTableRowView {
         let path = NSBezierPath(roundedRect: inset, xRadius: 8, yRadius: 8)
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         if isDark {
-            Self.silingCrimson.withAlphaComponent(0.24).setFill()
+            Self.silingCrimson.withAlphaComponent(0.30).setFill()
             path.fill()
-            Self.silingCrimson.withAlphaComponent(0.42).setStroke()
-            path.lineWidth = 0.75
+            Self.silingCrimson.withAlphaComponent(0.56).setStroke()
+            path.lineWidth = 1.0
             path.stroke()
         } else {
-            Self.silingCrimson.withAlphaComponent(0.12).setFill()
+            Self.silingCrimson.withAlphaComponent(0.17).setFill()
             path.fill()
-            Self.silingCrimson.withAlphaComponent(0.28).setStroke()
-            path.lineWidth = 0.75
+            Self.silingCrimson.withAlphaComponent(0.38).setStroke()
+            path.lineWidth = 1.0
             path.stroke()
         }
     }
@@ -211,7 +240,7 @@ private final class LauncherTabButton: NSButton {
 /// 2) Local File Search (Spotlight NSMetadataQuery + recent files)
 /// 3) Clipboard History (split-pane text/link/image/file preview + pin/delete/auto-paste)
 /// 4) Deep Siling integration (Quick Clip, Quick Chat, Workspace tabs, Meeting Markers)
-final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
+final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
     struct Callbacks {
         let getConfig: () -> ClipperConfig
         let isRecordingActive: () -> Bool
@@ -234,10 +263,32 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
     }
 
     private static let silingCrimson = NSColor(srgbRed: 224.0 / 255.0, green: 36.0 / 255.0, blue: 36.0 / 255.0, alpha: 1.0)
+    private static let silingCaretColor = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 1.0, green: 100.0 / 255.0, blue: 100.0 / 255.0, alpha: 1.0)
+            : NSColor(srgbRed: 224.0 / 255.0, green: 36.0 / 255.0, blue: 36.0 / 255.0, alpha: 1.0)
+    }
+    private static let silingSelectionBackground = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 1.0, green: 77.0 / 255.0, blue: 79.0 / 255.0, alpha: 0.54)
+            : NSColor(srgbRed: 224.0 / 255.0, green: 36.0 / 255.0, blue: 36.0 / 255.0, alpha: 0.42)
+    }
+    private static let silingSelectionForeground = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor.white
+            : NSColor(srgbRed: 15.0 / 255.0, green: 17.0 / 255.0, blue: 21.0 / 255.0, alpha: 1.0)
+    }
+    private static var silingSelectedTextAttributes: [NSAttributedString.Key: Any] {
+        [
+            .backgroundColor: silingSelectionBackground,
+            .foregroundColor: silingSelectionForeground,
+        ]
+    }
     private static let panelWidth: CGFloat = 740
     private static let panelHeight: CGFloat = 490
     private static let rowCellID = NSUserInterfaceItemIdentifier("LauncherItemCell")
     private static let sectionCellID = NSUserInterfaceItemIdentifier("LauncherSectionCell")
+    private static let calculatorCellID = NSUserInterfaceItemIdentifier("LauncherCalculatorCell")
 
     private let appIndex: AppSearchIndex
     private let fileEngine: FileSearchEngine
@@ -269,7 +320,7 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
     private let previewTextScroll = NSScrollView()
     private let previewTextView = NSTextView()
     private let previewImageBackdrop = NSView()
-    private let previewImageView = NSImageView()
+    private let previewImageView = ConstrainedPreviewImageView()
     private let previewActionBar = NSStackView()
     private let previewPasteBtn = NSButton(title: "粘贴 ↩", target: nil, action: nil)
     private let previewPlainBtn = NSButton(title: "纯文本 ⇧↩", target: nil, action: nil)
@@ -310,6 +361,14 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
             symbol: "pin.fill",
             shortcutHint: "F3",
             keywords: ["pin", "tietu", "tt", "snipaste", "f3", "贴图", "置顶", "图片"]
+        ),
+        LauncherQuickAction(
+            id: "quick-note",
+            title: "打开随手记",
+            subtitle: "弹出置顶多标签临时便签（类 VS Code 临时页，热退出自动保存，一键转存笔记）",
+            symbol: "square.and.pencil",
+            shortcutHint: "⌥N",
+            keywords: ["suishouji", "ssj", "note", "scratch", "scratchpad", "draft", "memo", "untitled", "随手记", "便签", "草稿", "临时", "记一下"]
         ),
         LauncherQuickAction(
             id: "quick-chat",
@@ -413,6 +472,9 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
         panel.hasShadow = true
         panel.isMovableByWindowBackground = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        let fixedSize = NSSize(width: Self.panelWidth, height: Self.panelHeight)
+        panel.minSize = fixedSize
+        panel.maxSize = fixedSize
         panel.delegate = self
 
         buildUI()
@@ -473,8 +535,8 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
 
         panel.level = .floating
         panel.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
         panel.makeFirstResponder(searchField)
+        styleSearchFieldEditor()
 
         refreshResults(triggerFileSearch: true)
     }
@@ -488,7 +550,7 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
         if restoreFocus {
             if let silingWin = previousSilingWindow, silingWin.isVisible {
                 silingWin.makeKeyAndOrderFront(nil)
-            } else if let prev = previousApp, !prev.isTerminated {
+            } else if NSApp.isActive, let prev = previousApp, !prev.isTerminated {
                 if #available(macOS 14.0, *) {
                     NSApp.yieldActivation(to: prev)
                 }
@@ -577,6 +639,8 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
             glassView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             glassView.topAnchor.constraint(equalTo: root.topAnchor),
             glassView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            glassView.widthAnchor.constraint(equalToConstant: Self.panelWidth),
+            glassView.heightAnchor.constraint(equalToConstant: Self.panelHeight),
 
             borderView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             borderView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
@@ -605,6 +669,7 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
         searchField.textColor = .labelColor
         searchField.placeholderString = activeTab.placeholder
         searchField.delegate = self
+        searchField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         searchField.translatesAutoresizingMaskIntoConstraints = false
         headerView.addSubview(searchField)
 
@@ -655,6 +720,9 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
         tableView.onHoverRow = { [weak self] row in
             self?.handleHoverRow(row)
         }
+        tableView.onContextMenuForRow = { [weak self] row in
+            self?.buildContextMenu(forRow: row)
+        }
 
         listScrollView.documentView = tableView
         listScrollView.drawsBackground = false
@@ -692,6 +760,7 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
         footerStatusLabel.font = .systemFont(ofSize: 11)
         footerStatusLabel.textColor = .secondaryLabelColor
         footerStatusLabel.lineBreakMode = .byTruncatingTail
+        footerStatusLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(400), for: .horizontal)
         footerStatusLabel.translatesAutoresizingMaskIntoConstraints = false
         footerView.addSubview(footerStatusLabel)
 
@@ -699,6 +768,7 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
         footerHintsLabel.textColor = .secondaryLabelColor
         footerHintsLabel.alignment = .right
         footerHintsLabel.lineBreakMode = .byTruncatingHead
+        footerHintsLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         footerHintsLabel.translatesAutoresizingMaskIntoConstraints = false
         footerView.addSubview(footerHintsLabel)
 
@@ -787,12 +857,15 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
 
         previewKindBadge.font = .systemFont(ofSize: 10.5, weight: .semibold)
         previewKindBadge.textColor = Self.silingCrimson
+        previewKindBadge.setContentHuggingPriority(.required, for: .horizontal)
+        previewKindBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
         previewKindBadge.translatesAutoresizingMaskIntoConstraints = false
         metaRow.addSubview(previewKindBadge)
 
         previewMetaLabel.font = .systemFont(ofSize: 11)
         previewMetaLabel.textColor = .secondaryLabelColor
         previewMetaLabel.lineBreakMode = .byTruncatingMiddle
+        previewMetaLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         previewMetaLabel.translatesAutoresizingMaskIntoConstraints = false
         metaRow.addSubview(previewMetaLabel)
 
@@ -820,6 +893,8 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
         previewTextView.textContainerInset = NSSize(width: 10, height: 10)
         previewTextView.font = .systemFont(ofSize: 12.5)
         previewTextView.textColor = .labelColor
+        previewTextView.insertionPointColor = Self.silingCaretColor
+        previewTextView.selectedTextAttributes = Self.silingSelectedTextAttributes
         previewTextView.isVerticallyResizable = true
         previewTextView.isHorizontallyResizable = false
         previewTextView.autoresizingMask = [.width]
@@ -838,13 +913,19 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
 
         previewImageBackdrop.wantsLayer = true
         previewImageBackdrop.layer?.cornerRadius = 10
+        previewImageBackdrop.layer?.masksToBounds = true
         previewImageBackdrop.layer?.backgroundColor = NSColor.textBackgroundColor.withAlphaComponent(0.35).cgColor
+        previewImageBackdrop.clipsToBounds = true
         previewImageBackdrop.translatesAutoresizingMaskIntoConstraints = false
         previewImageBackdrop.isHidden = true
         previewContainer.addSubview(previewImageBackdrop)
 
         previewImageView.imageScaling = .scaleProportionallyDown
         previewImageView.imageAlignment = .alignCenter
+        previewImageView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        previewImageView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        previewImageView.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        previewImageView.setContentHuggingPriority(.defaultLow, for: .vertical)
         previewImageView.translatesAutoresizingMaskIntoConstraints = false
         previewImageBackdrop.addSubview(previewImageView)
 
@@ -1038,6 +1119,11 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
                 )))
             }
 
+            if !query.isEmpty, let calcResult = QuickCalculatorEngine.evaluate(query) {
+                nextRows.append(.section("计算器"))
+                nextRows.append(.calculator(calcResult))
+            }
+
             let apps = appIndex.search(
                 query: query,
                 frecency: frecency,
@@ -1193,10 +1279,12 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
         switch item {
         case .section:
             footerHintsLabel.stringValue = "Tab 切换 · Esc 关闭"
+        case .calculator:
+            footerHintsLabel.stringValue = "↩ 复制结果 · ⇧↩ 复制算式 · ⌘↩ 继续计算 · Esc 关闭"
         case .app:
             footerHintsLabel.stringValue = "↩ 打开应用 · ⌘↩ 访达显示 · Esc 关闭"
         case .file:
-            footerHintsLabel.stringValue = "↩ 打开 · ⌘↩ 访达 · ⌥↩ 入随手剪藏 · ⌘C 复制路径"
+            footerHintsLabel.stringValue = "↩ 打开 · ⌘↩ 访达 · ⌥↩ 入剪藏 · ⌘C 复制路径 · 右键更多"
         case .clipboard:
             let autoPaste = callbacks.getConfig().clipboardAutoPaste
             let primary = autoPaste ? "单击/↩ 贴入光标" : "单击/↩ 复制"
@@ -1275,6 +1363,7 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
             }
         case .files:
             previewImageBackdrop.isHidden = true
+            previewImageView.image = nil
             previewTextScroll.isHidden = false
             previewTextView.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
             let lines = item.filePaths.map { path -> String in
@@ -1285,6 +1374,7 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
             previewTextView.string = lines.joined(separator: "\n")
         case .link, .text:
             previewImageBackdrop.isHidden = true
+            previewImageView.image = nil
             previewTextScroll.isHidden = false
             let looksLikeCode = item.plainText.contains("\n") && (
                 item.plainText.contains("{") || item.plainText.contains("func ") || item.plainText.contains("import ") || item.plainText.contains("const ")
@@ -1300,7 +1390,7 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
 
     private func installKeyMonitor() {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.panel.isVisible, self.panel.isKeyWindow else { return event }
+            guard let self, self.panel.isVisible, self.panel.isKeyWindow, !self.suppressResignHide else { return event }
             return self.handleLocalKeyEvent(event)
         }
     }
@@ -1419,6 +1509,9 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
     private func handleCopyShortcut() -> Bool {
         guard let item = selectedItem() else { return false }
         switch item {
+        case .calculator(let calc):
+            copyStringToPasteboard(calc.rawValue, toast: "已复制计算结果：\(calc.formattedValue)")
+            return true
         case .file(let f):
             ClipboardTransientGuard.shared.suppress(for: 0.5)
             NSPasteboard.general.clearContents()
@@ -1445,6 +1538,16 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
         switch item {
         case .section:
             return
+        case .calculator(let calc):
+            if modifier.contains(.command) {
+                continueCalculating(with: calc)
+            } else if modifier.contains(.shift) {
+                copyStringToPasteboard(calc.equationText, toast: "已复制完整算式：\(calc.equationText)")
+                hide(restoreFocus: true)
+            } else {
+                copyStringToPasteboard(calc.rawValue, toast: "已复制计算结果：\(calc.formattedValue)")
+                hide(restoreFocus: true)
+            }
         case .app(let app):
             frecency.recordUse(key: app.frecencyKey)
             hide(restoreFocus: false)
@@ -1500,7 +1603,8 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
     }
 
     private func handleHoverRow(_ row: Int) {
-        guard !previewContainer.isHidden,
+        guard !suppressResignHide,
+              !previewContainer.isHidden,
               row >= 0, row < rows.count,
               rows[row].isSelectable,
               tableView.selectedRow != row else {
@@ -1510,22 +1614,431 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
         updateFooterAndPreview()
     }
 
+    // MARK: - Context Menu
+
+    func menuWillOpen(_ menu: NSMenu) {
+        suppressResignHide = true
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        suppressResignHide = false
+    }
+
+    @objc private func handleContextMenuItem(_ sender: NSMenuItem) {
+        guard let box = sender.representedObject as? LauncherMenuActionBox else { return }
+        box.handler()
+    }
+
+    private func makeContextMenuItem(
+        title: String,
+        symbol: String? = nil,
+        keyEquivalent: String = "",
+        modifiers: NSEvent.ModifierFlags = [],
+        enabled: Bool = true,
+        action: @escaping () -> Void
+    ) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: #selector(handleContextMenuItem(_:)), keyEquivalent: keyEquivalent)
+        item.keyEquivalentModifierMask = modifiers
+        item.target = self
+        item.isEnabled = enabled
+        item.representedObject = LauncherMenuActionBox(action)
+        if let symbol,
+           let img = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)) {
+            item.image = img
+        }
+        return item
+    }
+
+    func buildContextMenu(forRow row: Int) -> NSMenu? {
+        guard row >= 0, row < rows.count, rows[row].isSelectable else { return nil }
+        if tableView.selectedRow != row {
+            tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            updateFooterAndPreview()
+        }
+
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.delegate = self
+
+        switch rows[row] {
+        case .section, .action:
+            return nil
+
+        case .calculator(let calc):
+            menu.addItem(makeContextMenuItem(
+                title: "复制结果（\(calc.rawValue)）",
+                symbol: "doc.on.doc",
+                keyEquivalent: "\r"
+            ) { [weak self] in
+                guard let self else { return }
+                self.copyStringToPasteboard(calc.rawValue, toast: "已复制计算结果：\(calc.formattedValue)")
+                self.hide(restoreFocus: true)
+            })
+            if calc.formattedValue != calc.rawValue {
+                menu.addItem(makeContextMenuItem(
+                    title: "复制千分位格式（\(calc.formattedValue)）",
+                    symbol: "number"
+                ) { [weak self] in
+                    guard let self else { return }
+                    self.copyStringToPasteboard(calc.formattedValue, toast: "已复制：\(calc.formattedValue)")
+                    self.hide(restoreFocus: true)
+                })
+            }
+            menu.addItem(makeContextMenuItem(
+                title: "复制完整算式",
+                symbol: "equal.square",
+                keyEquivalent: "\r",
+                modifiers: [.shift]
+            ) { [weak self] in
+                guard let self else { return }
+                self.copyStringToPasteboard(calc.equationText, toast: "已复制完整算式：\(calc.equationText)")
+                self.hide(restoreFocus: true)
+            })
+            menu.addItem(.separator())
+            menu.addItem(makeContextMenuItem(
+                title: "以结果继续计算",
+                symbol: "plus.forwardslash.minus",
+                keyEquivalent: "\r",
+                modifiers: [.command]
+            ) { [weak self] in
+                self?.continueCalculating(with: calc)
+            })
+
+        case .file(let file):
+            populateFileContextMenu(menu, for: file)
+
+        case .app(let app):
+            menu.addItem(makeContextMenuItem(
+                title: "打开应用",
+                symbol: "arrow.up.forward.app",
+                keyEquivalent: "\r"
+            ) { [weak self] in
+                guard let self else { return }
+                self.frecency.recordUse(key: app.frecencyKey)
+                self.hide(restoreFocus: false)
+                self.callbacks.onLaunchApp(app)
+            })
+            menu.addItem(makeContextMenuItem(
+                title: "在访达中显示",
+                symbol: "folder",
+                keyEquivalent: "\r",
+                modifiers: [.command]
+            ) { [weak self] in
+                guard let self else { return }
+                self.hide(restoreFocus: false)
+                self.callbacks.onRevealInFinder(app.path)
+            })
+            menu.addItem(.separator())
+            menu.addItem(makeContextMenuItem(
+                title: "复制应用路径",
+                symbol: "link"
+            ) { [weak self] in
+                guard let self else { return }
+                self.copyStringToPasteboard(app.path, toast: "已复制应用路径：\(app.displayName)")
+                self.hide(restoreFocus: true)
+            })
+
+        case .clipboard(let clip):
+            let targetApp = previousApp
+            let targetWin = previousSilingWindow
+            let autoPaste = callbacks.getConfig().clipboardAutoPaste
+            menu.addItem(makeContextMenuItem(
+                title: autoPaste ? "粘贴到当前应用" : "复制到剪贴板",
+                symbol: "doc.on.clipboard",
+                keyEquivalent: "\r"
+            ) { [weak self] in
+                guard let self else { return }
+                self.hide(restoreFocus: true)
+                self.callbacks.onPasteClipboardItem(clip, false, autoPaste, targetApp, targetWin)
+            })
+            if clip.kind != .image {
+                menu.addItem(makeContextMenuItem(
+                    title: "以纯文本粘贴",
+                    symbol: "text.alignleft",
+                    keyEquivalent: "\r",
+                    modifiers: [.shift]
+                ) { [weak self] in
+                    guard let self else { return }
+                    self.hide(restoreFocus: true)
+                    self.callbacks.onPasteClipboardItem(clip, true, autoPaste, targetApp, targetWin)
+                })
+            } else {
+                menu.addItem(makeContextMenuItem(
+                    title: "贴图置顶",
+                    symbol: "pin.circle"
+                ) { [weak self] in
+                    guard let self else { return }
+                    self.hide(restoreFocus: true)
+                    self.callbacks.onPinClipboardItemImage(clip)
+                })
+            }
+            if clip.kind == .files, let firstPath = clip.filePaths.first,
+               FileManager.default.fileExists(atPath: firstPath) {
+                menu.addItem(makeContextMenuItem(
+                    title: "在访达中显示",
+                    symbol: "folder"
+                ) { [weak self] in
+                    guard let self else { return }
+                    self.hide(restoreFocus: false)
+                    self.callbacks.onRevealInFinder(firstPath)
+                })
+            }
+            menu.addItem(makeContextMenuItem(
+                title: clip.isPinned ? "取消置顶" : "置顶记录",
+                symbol: clip.isPinned ? "pin.slash" : "pin",
+                keyEquivalent: "p",
+                modifiers: [.command]
+            ) { [weak self] in
+                self?.pinSelectedClipboardAction()
+            })
+            menu.addItem(makeContextMenuItem(
+                title: "发送到随手剪藏",
+                symbol: "scissors",
+                keyEquivalent: "\r",
+                modifiers: [.command]
+            ) { [weak self] in
+                guard let self else { return }
+                self.hide(restoreFocus: true)
+                self.callbacks.onSendClipboardToClip(clip)
+            })
+            menu.addItem(makeContextMenuItem(
+                title: "问随心聊",
+                symbol: "sparkles",
+                keyEquivalent: "\r",
+                modifiers: [.option]
+            ) { [weak self] in
+                guard let self else { return }
+                self.hide(restoreFocus: false)
+                self.callbacks.onSendClipboardToQuickChat(clip, targetApp)
+            })
+            menu.addItem(.separator())
+            menu.addItem(makeContextMenuItem(
+                title: "删除记录",
+                symbol: "trash"
+            ) { [weak self] in
+                self?.deleteSelectedClipboardAction()
+            })
+        }
+
+        return menu
+    }
+
+    func populateFileContextMenu(_ menu: NSMenu, for file: FileSearchResult) {
+        let fm = FileManager.default
+        let fileURL = URL(fileURLWithPath: file.path)
+        let parentURL = fileURL.deletingLastPathComponent()
+        let exists = fm.fileExists(atPath: file.path)
+        let parentExists = fm.fileExists(atPath: parentURL.path)
+        let dirForTerminal = file.isDirectory ? fileURL : parentURL
+        let dirForTerminalExists = fm.fileExists(atPath: dirForTerminal.path)
+        let terminalURL = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")
+
+        menu.addItem(makeContextMenuItem(
+            title: file.isDirectory ? "打开文件夹" : "打开",
+            symbol: file.isDirectory ? "folder.badge.plus" : "arrow.up.forward.app",
+            keyEquivalent: "\r",
+            enabled: exists
+        ) { [weak self] in
+            guard let self else { return }
+            self.frecency.recordUse(key: file.frecencyKey)
+            self.hide(restoreFocus: false)
+            self.callbacks.onOpenFile(file)
+        })
+
+        if !file.isDirectory && exists {
+            if let openWithMenu = buildOpenWithSubmenu(for: file) {
+                let openWithItem = NSMenuItem(title: "打开方式", action: nil, keyEquivalent: "")
+                if let img = NSImage(systemSymbolName: "app.badge", accessibilityDescription: "打开方式")?
+                    .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)) {
+                    openWithItem.image = img
+                }
+                openWithItem.submenu = openWithMenu
+                menu.addItem(openWithItem)
+            }
+        }
+
+        menu.addItem(makeContextMenuItem(
+            title: "在访达中显示",
+            symbol: "folder",
+            keyEquivalent: "\r",
+            modifiers: [.command],
+            enabled: exists || parentExists
+        ) { [weak self] in
+            guard let self else { return }
+            self.frecency.recordUse(key: file.frecencyKey)
+            self.hide(restoreFocus: false)
+            if fm.fileExists(atPath: file.path) {
+                self.callbacks.onRevealInFinder(file.path)
+            } else if fm.fileExists(atPath: parentURL.path) {
+                NSWorkspace.shared.open(parentURL)
+            } else {
+                self.callbacks.onToast("文件及所在目录不存在：\(file.name)", 2.0)
+            }
+        })
+
+        if fm.fileExists(atPath: terminalURL.path) {
+            menu.addItem(makeContextMenuItem(
+                title: "在终端中打开所在目录",
+                symbol: "terminal",
+                enabled: dirForTerminalExists
+            ) { [weak self] in
+                guard let self else { return }
+                self.frecency.recordUse(key: file.frecencyKey)
+                self.hide(restoreFocus: false)
+                let cfg = NSWorkspace.OpenConfiguration()
+                cfg.activates = true
+                NSWorkspace.shared.open([dirForTerminal], withApplicationAt: terminalURL, configuration: cfg) { _, _ in }
+            })
+        }
+
+        menu.addItem(.separator())
+
+        menu.addItem(makeContextMenuItem(
+            title: "复制文件",
+            symbol: "doc.on.doc",
+            enabled: exists
+        ) { [weak self] in
+            guard let self else { return }
+            self.copyFileToPasteboard(file)
+            self.hide(restoreFocus: true)
+        })
+
+        menu.addItem(makeContextMenuItem(
+            title: "复制路径",
+            symbol: "link",
+            keyEquivalent: "\r",
+            modifiers: [.shift]
+        ) { [weak self] in
+            guard let self else { return }
+            self.copyStringToPasteboard(file.path, toast: "已复制文件路径：\(file.name)")
+            self.hide(restoreFocus: true)
+        })
+
+        menu.addItem(makeContextMenuItem(
+            title: "复制文件名",
+            symbol: "character.cursor.ibeam"
+        ) { [weak self] in
+            guard let self else { return }
+            self.copyStringToPasteboard(file.name, toast: "已复制文件名：\(file.name)")
+            self.hide(restoreFocus: true)
+        })
+
+        menu.addItem(.separator())
+
+        menu.addItem(makeContextMenuItem(
+            title: "发送到随手剪藏",
+            symbol: "scissors",
+            keyEquivalent: "\r",
+            modifiers: [.option],
+            enabled: exists
+        ) { [weak self] in
+            guard let self else { return }
+            self.frecency.recordUse(key: file.frecencyKey)
+            self.hide(restoreFocus: true)
+            self.callbacks.onSendFileToClip(file)
+        })
+    }
+
+    private func buildOpenWithSubmenu(for file: FileSearchResult) -> NSMenu? {
+        let fileURL = URL(fileURLWithPath: file.path)
+        let defaultAppURL = NSWorkspace.shared.urlForApplication(toOpen: fileURL)?.standardizedFileURL
+        let rawApps = NSWorkspace.shared.urlsForApplications(toOpen: fileURL)
+        guard !rawApps.isEmpty else { return nil }
+
+        var seenPaths = Set<String>()
+        var orderedApps: [URL] = []
+        if let def = defaultAppURL {
+            seenPaths.insert(def.path)
+            orderedApps.append(def)
+        }
+        let sortedOthers = rawApps
+            .map(\.standardizedFileURL)
+            .filter { seenPaths.insert($0.path).inserted }
+            .sorted {
+                FileManager.default.displayName(atPath: $0.path)
+                    .localizedCaseInsensitiveCompare(FileManager.default.displayName(atPath: $1.path)) == .orderedAscending
+            }
+        orderedApps.append(contentsOf: sortedOthers.prefix(11))
+
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+        for (idx, appURL) in orderedApps.enumerated() {
+            let displayName = FileManager.default.displayName(atPath: appURL.path)
+            let isDefault = (appURL == defaultAppURL)
+            let title = isDefault ? "\(displayName)（默认）" : displayName
+            let item = makeContextMenuItem(title: title) { [weak self] in
+                guard let self else { return }
+                self.frecency.recordUse(key: file.frecencyKey)
+                self.hide(restoreFocus: false)
+                let cfg = NSWorkspace.OpenConfiguration()
+                cfg.activates = true
+                NSWorkspace.shared.open([fileURL], withApplicationAt: appURL, configuration: cfg) { _, _ in }
+            }
+            let icon = NSWorkspace.shared.icon(forFile: appURL.path)
+            if let copy = icon.copy() as? NSImage {
+                copy.size = NSSize(width: 16, height: 16)
+                item.image = copy
+            }
+            submenu.addItem(item)
+            if isDefault && idx == 0 && orderedApps.count > 1 {
+                submenu.addItem(.separator())
+            }
+        }
+        return submenu
+    }
+
+    private func copyStringToPasteboard(_ text: String, toast: String) {
+        ClipboardTransientGuard.shared.suppress(for: 0.5)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        callbacks.onToast(toast, 2.0)
+    }
+
+    private func copyFileToPasteboard(_ file: FileSearchResult) {
+        guard FileManager.default.fileExists(atPath: file.path) else {
+            callbacks.onToast("文件不存在：\(file.name)", 2.0)
+            return
+        }
+        let fileURL = URL(fileURLWithPath: file.path)
+        ClipboardTransientGuard.shared.suppress(for: 0.5)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.writeObjects([fileURL as NSURL])
+        callbacks.onToast("已复制文件：\(file.name)", 2.0)
+    }
+
+    private func continueCalculating(with calc: QuickCalculatorResult) {
+        searchField.stringValue = calc.rawValue
+        panel.makeFirstResponder(searchField)
+        if let editor = searchField.currentEditor() {
+            editor.selectedRange = NSRange(location: calc.rawValue.utf16.count, length: 0)
+        }
+        refreshResults(triggerFileSearch: false)
+        callbacks.onToast("已填入结果：\(calc.formattedValue)", 1.5)
+    }
+
     @objc private func tableSingleClicked() {
         let row = tableView.clickedRow
         guard row >= 0, row < rows.count else { return }
-        if case .clipboard = rows[row] {
+        switch rows[row] {
+        case .clipboard, .calculator:
             tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             let mods = NSApp.currentEvent?.modifierFlags.intersection([.command, .option, .shift]) ?? []
             executeSelected(modifier: mods)
+        default:
+            break
         }
     }
 
     @objc private func tableDoubleClicked() {
         let row = tableView.clickedRow
         guard row >= 0, row < rows.count, rows[row].isSelectable else { return }
-        if case .clipboard = rows[row] {
-            // Single-click already pasted clipboard items
+        switch rows[row] {
+        case .clipboard, .calculator:
+            // Single-click already executed clipboard / calculator items
             return
+        default:
+            break
         }
         tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         executeSelected(modifier: [])
@@ -1571,7 +2084,18 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
 
     // MARK: - NSTextFieldDelegate
 
+    private func styleSearchFieldEditor() {
+        guard let editor = searchField.currentEditor() as? NSTextView else { return }
+        editor.insertionPointColor = Self.silingCaretColor
+        editor.selectedTextAttributes = Self.silingSelectedTextAttributes
+    }
+
+    func controlTextDidBeginEditing(_ obj: Notification) {
+        styleSearchFieldEditor()
+    }
+
     func controlTextDidChange(_ obj: Notification) {
+        styleSearchFieldEditor()
         refreshResults(triggerFileSearch: true)
     }
 
@@ -1608,8 +2132,11 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         guard row >= 0, row < rows.count else { return 44 }
-        if case .section = rows[row] { return 26 }
-        return activeTab == .clipboard ? 48 : 44
+        switch rows[row] {
+        case .section: return 26
+        case .calculator: return 74
+        default: return activeTab == .clipboard ? 48 : 44
+        }
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
@@ -1627,11 +2154,18 @@ final class QuickLauncherPanelController: NSObject, NSWindowDelegate, NSTextFiel
             return cell
         }
 
+        if case .calculator(let calc) = item {
+            let cell = (tableView.makeView(withIdentifier: Self.calculatorCellID, owner: self) as? LauncherCalculatorCellView)
+                ?? LauncherCalculatorCellView(identifier: Self.calculatorCellID)
+            cell.configure(result: calc, accentColor: Self.silingCrimson)
+            return cell
+        }
+
         let cell = (tableView.makeView(withIdentifier: Self.rowCellID, owner: self) as? LauncherItemCellView)
             ?? LauncherItemCellView(identifier: Self.rowCellID)
 
         switch item {
-        case .section:
+        case .section, .calculator:
             break
         case .app(let app):
             let sub = app.englishName.caseInsensitiveCompare(app.displayName) == .orderedSame
@@ -1829,5 +2363,109 @@ private final class LauncherItemCellView: NSTableCellView {
         subtitleLabel.stringValue = subtitle
         badgeLabel.stringValue = trailingBadge
         badgeLabel.isHidden = trailingBadge.isEmpty
+    }
+}
+
+private final class LauncherCalculatorCellView: NSTableCellView {
+    private let iconContainer = NSView()
+    private let iconImgView = NSImageView()
+    private let expressionLabel = NSTextField(labelWithString: "")
+    private let subtitleLabel = NSTextField(labelWithString: "")
+    private let equalsLabel = NSTextField(labelWithString: "=")
+    private let resultLabel = NSTextField(labelWithString: "")
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+
+        iconContainer.wantsLayer = true
+        iconContainer.layer?.cornerRadius = 9
+        iconContainer.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(iconContainer)
+
+        let sym = NSImage(systemSymbolName: "plus.forwardslash.minus", accessibilityDescription: "计算器")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 15, weight: .semibold))
+        iconImgView.image = sym
+        iconImgView.imageScaling = .scaleProportionallyDown
+        iconImgView.translatesAutoresizingMaskIntoConstraints = false
+        iconContainer.addSubview(iconImgView)
+
+        expressionLabel.font = .systemFont(ofSize: 14, weight: .medium)
+        expressionLabel.textColor = .labelColor
+        expressionLabel.lineBreakMode = .byTruncatingMiddle
+        expressionLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        expressionLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(expressionLabel)
+
+        subtitleLabel.font = .systemFont(ofSize: 11)
+        subtitleLabel.textColor = .secondaryLabelColor
+        subtitleLabel.lineBreakMode = .byTruncatingTail
+        subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(subtitleLabel)
+
+        equalsLabel.font = .systemFont(ofSize: 18, weight: .regular)
+        equalsLabel.textColor = .tertiaryLabelColor
+        equalsLabel.setContentHuggingPriority(.required, for: .horizontal)
+        equalsLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        equalsLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(equalsLabel)
+
+        resultLabel.font = .monospacedDigitSystemFont(ofSize: 24, weight: .semibold)
+        resultLabel.textColor = .labelColor
+        resultLabel.alignment = .right
+        resultLabel.lineBreakMode = .byTruncatingTail
+        resultLabel.setContentHuggingPriority(.required, for: .horizontal)
+        resultLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(760), for: .horizontal)
+        resultLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(resultLabel)
+
+        NSLayoutConstraint.activate([
+            iconContainer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
+            iconContainer.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconContainer.widthAnchor.constraint(equalToConstant: 36),
+            iconContainer.heightAnchor.constraint(equalToConstant: 36),
+
+            iconImgView.centerXAnchor.constraint(equalTo: iconContainer.centerXAnchor),
+            iconImgView.centerYAnchor.constraint(equalTo: iconContainer.centerYAnchor),
+            iconImgView.widthAnchor.constraint(equalToConstant: 20),
+            iconImgView.heightAnchor.constraint(equalToConstant: 20),
+
+            expressionLabel.leadingAnchor.constraint(equalTo: iconContainer.trailingAnchor, constant: 12),
+            expressionLabel.topAnchor.constraint(equalTo: topAnchor, constant: 16),
+            expressionLabel.trailingAnchor.constraint(lessThanOrEqualTo: equalsLabel.leadingAnchor, constant: -14),
+
+            subtitleLabel.leadingAnchor.constraint(equalTo: expressionLabel.leadingAnchor),
+            subtitleLabel.topAnchor.constraint(equalTo: expressionLabel.bottomAnchor, constant: 5),
+            subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: equalsLabel.leadingAnchor, constant: -14),
+
+            equalsLabel.trailingAnchor.constraint(equalTo: resultLabel.leadingAnchor, constant: -8),
+            equalsLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            resultLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
+            resultLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            resultLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 320),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not implemented") }
+
+    func configure(result: QuickCalculatorResult, accentColor: NSColor) {
+        iconImgView.contentTintColor = accentColor
+        iconContainer.layer?.backgroundColor = accentColor.withAlphaComponent(0.16).cgColor
+        expressionLabel.stringValue = result.expression
+        subtitleLabel.stringValue = result.subtitleHint
+
+        let text = result.formattedValue
+        let fontSize: CGFloat
+        if text.count <= 12 {
+            fontSize = 24
+        } else if text.count <= 18 {
+            fontSize = 20
+        } else {
+            fontSize = 17
+        }
+        resultLabel.font = .monospacedDigitSystemFont(ofSize: fontSize, weight: .semibold)
+        resultLabel.stringValue = text
     }
 }

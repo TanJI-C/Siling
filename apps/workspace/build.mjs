@@ -69,6 +69,8 @@ const cssEntry = [
   "@import 'fullcalendar/themes/breezy/palettes/indigo.css';",
   "@import '@xterm/xterm/css/xterm.css';",
   "@import './workspace/shell/style.css';",
+  "@import './workspace/notes/scratchpad.css';",
+  "@import './workspace/personal/storage.css';",
   "@import './workspace/agents/uaw.css';",
   "@import './workspace/agents/uaw-composer-v2.css';",
   "@import './workspace/agents/uaw-sidebar-v2.css';",
@@ -77,6 +79,7 @@ const cssEntry = [
   "@import './workspace/mail/mail.css';",
   "@import './agent-chat-window/agent-chat-window.css';",
   "@import './workspace/shell/siling-theme.css';",
+  "@import './workspace/shell/mobile.css';",
 ].join('\n')
 
 // Follow the same host entry points as launch.py, including lazy imports and
@@ -92,7 +95,9 @@ async function hostFingerprint() {
     bundle: true, packages: 'external', platform: 'node', format: 'esm',
     outdir: 'out', write: false, metafile: true,
   })
-  const inputs = [...Object.keys(graph.metafile.inputs), 'launch.py', 'build-runtime-cache.mjs', 'package.json', 'package-lock.json', 'workspace/package.json', 'paper-index/package.json'].sort()
+  const inputs = [...Object.keys(graph.metafile.inputs),
+    'workspace/personal/storage.py', 'workspace/personal/storage_scan.py', 'workspace/personal/storage_files.py',
+    'launch.py', 'build-runtime-cache.mjs', 'package.json', 'package-lock.json', 'workspace/package.json', 'paper-index/package.json'].sort()
   const hash = createHash('sha256')
   for (const file of inputs) {
     hash.update(file).update('\0').update(await readFile(join(rootDir, file))).update('\0')

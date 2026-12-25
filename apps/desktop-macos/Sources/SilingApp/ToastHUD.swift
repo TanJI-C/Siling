@@ -63,6 +63,13 @@ private final class ToastPanel: NSPanel {
 
     override var canBecomeKey: Bool { allowsKeyFocus }
     override var canBecomeMain: Bool { false }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if allowsKeyFocus && handleStandardEditKeyEquivalent(event) {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
 private final class HoverTrackingEffectView: NSVisualEffectView {
@@ -1093,7 +1100,6 @@ final class ToastHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
 
         panel.allowsKeyFocus = true
         panel.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
         panel.makeFirstResponder(field)
     }
 
@@ -1109,7 +1115,7 @@ final class ToastHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         if restoreFocus {
             if let silingWin = previousSilingWindow, silingWin.isVisible {
                 silingWin.makeKeyAndOrderFront(nil)
-            } else if let prev = previousFrontApp, !prev.isTerminated {
+            } else if NSApp.isActive, let prev = previousFrontApp, !prev.isTerminated {
                 if #available(macOS 14.0, *) {
                     NSApp.yieldActivation(to: prev)
                 }

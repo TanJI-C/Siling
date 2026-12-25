@@ -8,12 +8,16 @@ import { CompanionServer } from '../agent-hub/companion-server.mjs'
 import { makeSessionKey, parseSessionKey, validateProvider } from '../agent-hub/contract.mjs'
 import { ChatGptWebProvider } from '../agent-plugins/chatgpt-web/index.mjs'
 import { CodexProvider, normalizeCodexItem } from '../agent-plugins/codex/index.mjs'
+import { PassThrough } from 'node:stream'
 import {
   AntigravityProvider,
+  chooseRemoteAgyAppDataDir,
   extractAskQuestionPayload,
   findUnansweredAskQuestion,
   formatAntigravityQuestionReply,
+  formatRemoteAgyLoginCommand,
   isAntigravitySubagentSession,
+  parseRemoteAgyProbeOutput,
 } from '../agent-plugins/antigravity/index.mjs'
 
 function createMockProvider(id, overrides = {}) {
@@ -1530,6 +1534,22 @@ test('AntigravityProvider ask_question registers interactive user_input, restore
     assert.equal(hub.pendingRequests.has(pendingReq.requestId), true)
     assert.equal(hub.activeRuns.has(sessionKey), false, 'Turn-boundary ask_question must not keep a fake activeRun')
 
+    // Regression: fast local transcript reload synthesizes `transcript-tool-55-0` for the same ask_question.
+    // Re-registering the identical questions under a synthetic toolCallId must reuse the live requestId
+    // instead of replacing/invalidating the card currently displayed in the UI.
+    const resolvedDuringReload = []
+    const unsubReloadCheck = hub.subscribe((ev) => {
+      if (ev.type === 'interaction.resolved') resolvedDuringReload.push(ev.payload)
+    })
+    const reusedReqId = agy._registerPendingAskQuestion('local', 'sess-ask-1', {
+      toolCallId: 'transcript-tool-55-0',
+      questions: pendingReq.questions,
+    })
+    unsubReloadCheck()
+    assert.equal(reusedReqId, pendingReq.requestId, 'Synthetic transcript toolCallId must reuse live requestId')
+    assert.equal(resolvedDuringReload.length, 0, 'Same ask_question content must not invalidate active request')
+    assert.equal(hub.pendingRequests.has(pendingReq.requestId), true)
+
     // Answer via respondUserInput -> resolves request and sends formatted next-turn prompt
     const secondTurnDone = new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('Timed out waiting for answer turn.completed')), 5000)
@@ -1561,11 +1581,16 @@ test('AntigravityProvider ask_question registers interactive user_input, restore
     assert.equal(reloaded.pendingRequests.length, 1)
     const restoredReqId = reloaded.pendingRequests[0].requestId
 
-    // Dismissing hides the card and prevents re-showing the same toolCallId on next reload
+    // Dismissing hides the card and prevents re-showing the same toolCallId OR synthetic transcript ID on next reload
     await hub.respondUserInput(restoredReqId, { __dismissed: true })
     assert.equal(hub.pendingRequests.has(restoredReqId), false)
     const reloadedAfterDismiss = await hub.loadSession(sessionKey)
     assert.equal(reloadedAfterDismiss.pendingRequests.length, 0)
+    const reRegSynthetic = agy._registerPendingAskQuestion('local', 'sess-ask-1', {
+      toolCallId: 'transcript-tool-99-0',
+      questions: pendingReq.questions,
+    })
+    assert.equal(reRegSynthetic, null, 'Dismissed ask_question signature must stay dismissed across synthetic IDs')
   } finally {
     dispose()
     await hub.dispose()
@@ -1783,6 +1808,517 @@ test('AgentHub multi-target SSH sync merges local + remote sessions, persists re
     dispose1()
     dispose2()
     await hub.dispose()
+    await rm(temp, { recursive: true, force: true })
+  }
+})
+
+test('AntigravityProvider remote SSH app-data-dir detection, safe fallback, auto-promotion, and auth isolation', async () => {
+  // 1. Pure probe parser & decision matrix
+  const linuxFallbackProbe = parseRemoteAgyProbeOutput(
+    ['UNAME=Linux', 'AGY_SHARED_EXISTS=1', 'AGY_SHARED_AUTH=0', 'AGY_CLI_AUTH=1'].join('\n'),
+  )
+  assert.deepEqual(linuxFallbackProbe, {
+    isDarwin: false,
+    sharedDirExists: true,
+    sharedAuth: false,
+    cliAuth: true,
+  })
+  assert.deepEqual(chooseRemoteAgyAppDataDir({ configured: '', ...linuxFallbackProbe }), {
+    appDataDir: '',
+    effectiveDirName: 'antigravity-cli',
+    explicit: false,
+    sharedNeedsAuth: true,
+    fallbackFromShared: true,
+  })
+
+  const linuxAuthedProbe = parseRemoteAgyProbeOutput(
+    ['UNAME=Linux', 'AGY_SHARED_EXISTS=1', 'AGY_SHARED_AUTH=1', 'AGY_CLI_AUTH=1'].join('\n'),
+  )
+  assert.deepEqual(chooseRemoteAgyAppDataDir({ configured: 'auto', ...linuxAuthedProbe }), {
+    appDataDir: 'antigravity',
+    effectiveDirName: 'antigravity',
+    explicit: false,
+    sharedNeedsAuth: false,
+    fallbackFromShared: false,
+  })
+
+  const darwinProbe = parseRemoteAgyProbeOutput(
+    ['UNAME=Darwin', 'AGY_SHARED_EXISTS=1', 'AGY_SHARED_AUTH=0', 'AGY_CLI_AUTH=0'].join('\n'),
+  )
+  assert.deepEqual(chooseRemoteAgyAppDataDir({ configured: '', ...darwinProbe }), {
+    appDataDir: 'antigravity',
+    effectiveDirName: 'antigravity',
+    explicit: false,
+    sharedNeedsAuth: false,
+    fallbackFromShared: false,
+  })
+
+  assert.deepEqual(chooseRemoteAgyAppDataDir({ configured: 'antigravity', ...linuxFallbackProbe }), {
+    appDataDir: 'antigravity',
+    effectiveDirName: 'antigravity',
+    explicit: true,
+    sharedNeedsAuth: true,
+    fallbackFromShared: false,
+  })
+  assert.deepEqual(chooseRemoteAgyAppDataDir({ configured: 'antigravity-cli', ...linuxAuthedProbe }), {
+    appDataDir: '',
+    effectiveDirName: 'antigravity-cli',
+    explicit: true,
+    sharedNeedsAuth: false,
+    fallbackFromShared: false,
+  })
+  assert.equal(
+    formatRemoteAgyLoginCommand({ agyBin: '/opt/bin/agy', appDataDir: 'antigravity' }),
+    '/opt/bin/agy acp --app-data-dir antigravity --login',
+  )
+  assert.equal(formatRemoteAgyLoginCommand({ agyBin: 'agy', appDataDir: 'antigravity-cli' }), 'agy login')
+
+  // 2. End-to-end SSH provider lifecycle with mock ACP JSON-RPC streams
+  const temp = await mkdtemp(join(tmpdir(), 'uaw-agy-remote-'))
+  const hub = new AgentHub({ defaultCwd: temp, dataDir: join(temp, 'uaw'), autoWarmup: false })
+  await hub.init()
+
+  const probeState = {
+    isDarwin: false,
+    sharedDirExists: true,
+    sharedAuth: false,
+    cliAuth: true,
+  }
+  const spawned = []
+
+  const spawnMockAcp = ({ args = [] }) => {
+    const idx = args.indexOf('--app-data-dir')
+    const appDataDir = idx >= 0 ? args[idx + 1] : 'antigravity-cli'
+    const stdin = new PassThrough()
+    const stdout = new PassThrough()
+    const stderr = new PassThrough()
+    let killed = false
+    let buf = ''
+    spawned.push({ args: [...args], appDataDir, isKilled: () => killed })
+
+    stdin.setEncoding('utf8')
+    stdin.on('data', (chunk) => {
+      buf += chunk
+      let nl
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim()
+        buf = buf.slice(nl + 1)
+        if (!line) continue
+        const msg = JSON.parse(line)
+        if (msg.method === 'initialize') {
+          stdout.write(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 1,
+                agentInfo: { name: 'Antigravity ACP Server', version: '1.5.30' },
+                authMethods: [{ id: 'oauth-personal', name: 'Continue with Google' }],
+              },
+            }) + '\n',
+          )
+        } else if (msg.method === 'session/list') {
+          if (appDataDir === 'antigravity' && !probeState.sharedAuth) {
+            stdout.write(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: msg.id,
+                error: { code: -32000, message: 'Authentication required' },
+              }) + '\n',
+            )
+          } else if (appDataDir === 'antigravity') {
+            stdout.write(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: {
+                  sessions: [
+                    { sessionId: 'ide-1', title: 'RL Training', cwd: '/srv/proj', updatedAt: '2026-12-13T04:18:00Z' },
+                    { sessionId: 'ide-2', title: 'DBAgent UI', cwd: '/srv/proj', updatedAt: '2026-12-13T04:07:00Z' },
+                  ],
+                },
+              }) + '\n',
+            )
+          } else {
+            stdout.write(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: {
+                  sessions: [
+                    { sessionId: 'cli-1', title: 'CLI Greeting', cwd: '/srv/proj', updatedAt: '2026-12-09T04:09:00Z' },
+                  ],
+                },
+              }) + '\n',
+            )
+          }
+        }
+      }
+    })
+
+    return {
+      stdin,
+      stdout,
+      stderr,
+      transportInfo: { kind: 'ssh', pid: 10000 + spawned.length },
+      kill() {
+        killed = true
+        stdout.end()
+        stderr.end()
+      },
+    }
+  }
+
+  const provider = new AntigravityProvider({
+    probeRemoteAppDataDir: async () => ({ ...probeState }),
+    spawnProcess: spawnMockAcp,
+  })
+  provider.refreshQuota = async () => null
+  // Simulate local tier already cached — must NOT falsely mark unauthenticated remote targets as ready
+  provider.cachedTier = { id: 'g1-ultra-tier', name: 'Google AI Ultra' }
+  const dispose = hub.registerProvider(provider)
+
+  try {
+    // Store rejects unsafe agyAppDataDir values
+    await assert.rejects(
+      () =>
+        hub.saveTarget({
+          id: 'bad-target',
+          kind: 'ssh',
+          host: 'bad.internal',
+          agyAppDataDir: '../etc',
+        }),
+      /Antigravity 数据目录/,
+    )
+
+    const savedAuto = await hub.saveTarget({
+      id: 'gpu-agy',
+      name: 'GPU AGY',
+      kind: 'ssh',
+      host: 'gpu-agy.internal',
+      agyAppDataDir: 'auto',
+    })
+    assert.equal(savedAuto.agyAppDataDir, '')
+
+    // Phase A: Auto mode when ~/.gemini/antigravity has no CLI token yet -> stays on antigravity-cli so chat works,
+    // while surfacing sharedDirNeedsAuth + loginCommand
+    const syncA = await hub.syncTarget({ targetId: 'gpu-agy', force: true })
+    assert.deepEqual(
+      syncA.targetSessions.map((s) => s.nativeSessionId),
+      ['cli-1'],
+    )
+    assert.equal(syncA.runtimes.antigravity?.status?.state, 'ready')
+    assert.equal(syncA.runtimes.antigravity?.status?.appDataDir, 'antigravity-cli')
+    assert.equal(syncA.runtimes.antigravity?.status?.sharedDirNeedsAuth, true)
+    assert.equal(syncA.runtimes.antigravity?.status?.fallbackFromShared, true)
+    assert.match(
+      syncA.runtimes.antigravity?.status?.loginCommand || '',
+      /agy acp --app-data-dir antigravity --login/,
+    )
+    assert.equal(spawned.length, 1)
+    assert.equal(spawned[0].appDataDir, 'antigravity-cli')
+
+    // Phase B: User completes remote `--login`; next sync auto-promotes to `--app-data-dir antigravity`
+    probeState.sharedAuth = true
+    const syncB = await hub.syncTarget({ targetId: 'gpu-agy', force: true })
+    assert.equal(spawned[0].isKilled(), true, 'Old idle antigravity-cli connection must be closed on promotion')
+    assert.equal(spawned.length, 2)
+    assert.deepEqual(spawned[1].args, ['acp', '--stdio', '--app-data-dir', 'antigravity'])
+    assert.deepEqual(
+      syncB.targetSessions.map((s) => s.nativeSessionId),
+      ['ide-1', 'ide-2'],
+    )
+    assert.equal(syncB.runtimes.antigravity?.status?.state, 'ready')
+    assert.equal(syncB.runtimes.antigravity?.status?.appDataDir, 'antigravity')
+    assert.equal(syncB.runtimes.antigravity?.status?.sharedDirNeedsAuth, false)
+    assert.equal(syncB.runtimes.antigravity?.status?.fallbackFromShared, false)
+
+    // Phase C: Explicit `agyAppDataDir: 'antigravity'` without auth -> saveTarget invalidates connection,
+    // ACP auth error surfaces clearly, and local cachedTier does NOT mask auth_required
+    probeState.sharedAuth = false
+    const savedExplicit = await hub.saveTarget({
+      id: 'gpu-agy',
+      name: 'GPU AGY',
+      kind: 'ssh',
+      host: 'gpu-agy.internal',
+      agyAppDataDir: 'antigravity',
+    })
+    assert.equal(savedExplicit.agyAppDataDir, 'antigravity')
+    assert.equal(spawned[1].isKilled(), true, 'saveTarget must invalidate previous SSH connection')
+
+    const syncC = await hub.syncTarget({ targetId: 'gpu-agy', force: true })
+    assert.equal(spawned.length, 3)
+    assert.deepEqual(spawned[2].args, ['acp', '--stdio', '--app-data-dir', 'antigravity'])
+    assert.equal(syncC.runtimes.antigravity?.status?.state, 'auth_required')
+    assert.equal(syncC.runtimes.antigravity?.status?.authenticated, false)
+    assert.match(syncC.runtimes.antigravity?.status?.error || '', /agy acp --app-data-dir antigravity --login/)
+    assert.ok(
+      syncC.warnings.some((w) => w.providerId === 'antigravity' && /agy acp --app-data-dir antigravity --login/.test(w.error)),
+      'Sync warnings must include actionable Antigravity login command',
+    )
+  } finally {
+    dispose()
+    await hub.dispose()
+    await rm(temp, { recursive: true, force: true })
+  }
+})
+
+test('AgentHub persists per-session model+effort and initial-session defaults across restarts without cross-polluting', async () => {
+  const temp = await mkdtemp(join(tmpdir(), 'uaw-model-persist-'))
+  const dataDir = join(temp, 'uaw')
+
+  const makeStatefulMockProvider = () => {
+    const models = [
+      {
+        id: 'gemini-4-neon',
+        name: 'Gemini 4 Neon',
+        defaultEffort: 'high',
+        supportedEfforts: [
+          { id: 'low', label: 'Low' },
+          { id: 'medium', label: 'Medium' },
+          { id: 'high', label: 'High' },
+          { id: 'xhigh', label: 'XHigh' },
+        ],
+      },
+      {
+        id: 'gemini-4-carbon',
+        name: 'Gemini 4 Carbon',
+        defaultEffort: 'medium',
+        supportedEfforts: [
+          { id: 'low', label: 'Low' },
+          { id: 'medium', label: 'Medium' },
+          { id: 'high', label: 'High' },
+          { id: 'xhigh', label: 'XHigh' },
+        ],
+      },
+    ]
+    const defaultCfg = { model: 'gemini-4-carbon', effort: 'high', mode: 'default' }
+    const sessions = new Map()
+    const createCalls = []
+    const sendCalls = []
+    let seq = 0
+
+    const buildCfg = (cur) => ({
+      source: 'mock:config',
+      current: { model: cur.model, effort: cur.effort, mode: cur.mode || 'default' },
+      models,
+      efforts: models.find((m) => m.id === cur.model)?.supportedEfforts || models[0].supportedEfforts,
+      modes: [{ id: 'default', name: 'Default' }],
+      sandboxes: [],
+    })
+
+    return {
+      createCalls,
+      sendCalls,
+      provider: {
+        ...createMockProvider('antigravity', {
+          name: 'Antigravity',
+          shortName: 'AGY',
+          protocol: 'acp',
+          capabilities: {
+            reasoningEffortSelection: true,
+            modeSelection: true,
+            remoteSsh: true,
+          },
+        }),
+        async init() {},
+        async dispose() {},
+        async getRuntimeStatus() {
+          return { state: 'ready', available: true, authenticated: true }
+        },
+        async getConfig(_targetId = 'local', nativeSessionId = null) {
+          if (nativeSessionId && sessions.has(nativeSessionId)) {
+            return buildCfg(sessions.get(nativeSessionId))
+          }
+          return buildCfg(defaultCfg)
+        },
+        async updateConfig(patch = {}, _targetId = 'local', nativeSessionId = null) {
+          if (!nativeSessionId) {
+            if (patch.model) defaultCfg.model = patch.model
+            if (patch.effort) defaultCfg.effort = patch.effort
+            return buildCfg(defaultCfg)
+          }
+          const rec = sessions.get(nativeSessionId) || { ...defaultCfg, turns: [] }
+          if (patch.model) rec.model = patch.model
+          if (patch.effort) rec.effort = patch.effort
+          sessions.set(nativeSessionId, rec)
+          return buildCfg(rec)
+        },
+        async listSessions() {
+          return [...sessions.entries()].map(([id, rec]) => ({
+            nativeSessionId: id,
+            title: rec.title || 'Session',
+            cwd: temp,
+            updatedAt: new Date().toISOString(),
+            status: 'idle',
+            model: 'gemini-4-carbon',
+            effort: 'high',
+          }))
+        },
+        async createSession({ cwd, model, effort, title } = {}) {
+          createCalls.push({ model, effort })
+          const id = `sess-${++seq}`
+          const rec = {
+            title: title || `Session ${seq}`,
+            cwd: cwd || temp,
+            model: model || defaultCfg.model,
+            effort: effort || defaultCfg.effort,
+            mode: 'default',
+            turns: [],
+          }
+          sessions.set(id, rec)
+          return {
+            nativeSessionId: id,
+            title: rec.title,
+            cwd: rec.cwd,
+            status: 'idle',
+            model: rec.model,
+            effort: rec.effort,
+            mode: rec.mode,
+            turns: [],
+            config: buildCfg(rec),
+          }
+        },
+        async loadSession(nativeSessionId) {
+          const rec = sessions.get(nativeSessionId) || {
+            title: 'Restored',
+            cwd: temp,
+            // Simulate cold provider restart returning stale default config!
+            model: 'gemini-4-carbon',
+            effort: 'high',
+            mode: 'default',
+            turns: [],
+          }
+          return {
+            nativeSessionId,
+            title: rec.title,
+            cwd: rec.cwd,
+            status: 'idle',
+            model: rec.model,
+            effort: rec.effort,
+            mode: rec.mode,
+            turns: rec.turns || [],
+            config: buildCfg(rec),
+          }
+        },
+        async sendPrompt(nativeSessionId, input, opts = {}) {
+          sendCalls.push({ nativeSessionId, model: opts.model, effort: opts.effort, text: input.text })
+          return { turnId: 'turn-1' }
+        },
+      },
+    }
+  }
+
+  let hub1 = null
+  let hub2 = null
+  try {
+    // Phase 1: Configure initial session, create session S1, then customize S1 & S2
+    hub1 = new AgentHub({ defaultCwd: temp, dataDir, autoWarmup: false })
+    await hub1.init()
+    const mock1 = makeStatefulMockProvider()
+    hub1.registerProvider(mock1.provider)
+
+    // 1. User selects Gemini 4 Neon + xhigh on initial session (Hero)
+    const initCfg1 = await hub1.updateConfig('antigravity', { model: 'gemini-4-neon' }, 'local', null)
+    assert.equal(initCfg1.current.model, 'gemini-4-neon')
+    const initCfg2 = await hub1.updateConfig('antigravity', { effort: 'xhigh' }, 'local', null)
+    assert.equal(initCfg2.current.model, 'gemini-4-neon')
+    assert.equal(initCfg2.current.effort, 'xhigh')
+
+    // 2. Launch S1 from initial session (rememberAsInitial: true) without explicit args -> inherits initial default
+    const s1 = await hub1.createSession({
+      providerId: 'antigravity',
+      targetId: 'local',
+      cwd: temp,
+      rememberAsInitial: true,
+    })
+    assert.equal(s1.model, 'gemini-4-neon')
+    assert.equal(s1.effort, 'xhigh')
+    assert.equal(mock1.createCalls[0].model, 'gemini-4-neon')
+    assert.equal(mock1.createCalls[0].effort, 'xhigh')
+
+    // 3. Inside S1, switch to Gemini 4 Carbon + low, then switch back to Gemini 4 Neon -> remembers xhigh!
+    await hub1.updateConfig('antigravity', { model: 'gemini-4-carbon' }, 'local', s1.sessionKey)
+    const s1CarbonLow = await hub1.updateConfig('antigravity', { effort: 'low' }, 'local', s1.sessionKey)
+    assert.equal(s1CarbonLow.current.model, 'gemini-4-carbon')
+    assert.equal(s1CarbonLow.current.effort, 'low')
+
+    // Switching back to Gemini 4 Neon inside S1 restores S1's remembered effort (xhigh) for Gemini 4 Neon
+    const s1BackToNeon = await hub1.updateConfig('antigravity', { model: 'gemini-4-neon' }, 'local', s1.sessionKey)
+    assert.equal(s1BackToNeon.current.model, 'gemini-4-neon')
+    assert.equal(s1BackToNeon.current.effort, 'xhigh')
+
+    // Now leave S1 on Gemini 4 Carbon + low to verify isolation from initial-session setting
+    await hub1.updateConfig('antigravity', { model: 'gemini-4-carbon' }, 'local', s1.sessionKey)
+    const s1Final = await hub1.getConfig('antigravity', 'local', s1.sessionKey)
+    assert.equal(s1Final.current.model, 'gemini-4-carbon')
+    assert.equal(s1Final.current.effort, 'low')
+
+    // Initial session config MUST STILL be Gemini 4 Neon + xhigh (NOT overwritten by S1's change!)
+    const initialAfterS1 = await hub1.getConfig('antigravity', 'local', null)
+    assert.equal(initialAfterS1.current.model, 'gemini-4-neon')
+    assert.equal(initialAfterS1.current.effort, 'xhigh')
+
+    // Background/non-initial createSession with custom model/effort MUST NOT overwrite initial-session default
+    const bgSession = await hub1.createSession({
+      providerId: 'antigravity',
+      targetId: 'local',
+      cwd: temp,
+      model: 'gemini-4-carbon',
+      effort: 'medium',
+    })
+    assert.equal(bgSession.model, 'gemini-4-carbon')
+    assert.equal(bgSession.effort, 'medium')
+    const initialAfterBg = await hub1.getConfig('antigravity', 'local', null)
+    assert.equal(initialAfterBg.current.model, 'gemini-4-neon')
+    assert.equal(initialAfterBg.current.effort, 'xhigh')
+
+    await hub1.dispose()
+    hub1 = null
+
+    // Phase 2: Cold restart (fresh AgentHub + fresh provider whose in-memory defaults reset to carbon/high!)
+    hub2 = new AgentHub({ defaultCwd: temp, dataDir, autoWarmup: false })
+    await hub2.init()
+    const mock2 = makeStatefulMockProvider()
+    hub2.registerProvider(mock2.provider)
+
+    // Opening initial session after restart MUST restore Gemini 4 Neon + xhigh
+    const restoredInitial = await hub2.getConfig('antigravity', 'local', null)
+    assert.equal(restoredInitial.current.model, 'gemini-4-neon')
+    assert.equal(restoredInitial.current.effort, 'xhigh')
+
+    // Reopening S1 after restart MUST restore Gemini 4 Carbon + low (even though provider returned carbon/high!)
+    const restoredS1 = await hub2.loadSession(s1.sessionKey, { cwd: temp })
+    assert.equal(restoredS1.model, 'gemini-4-carbon')
+    assert.equal(restoredS1.effort, 'low')
+    assert.equal(restoredS1.config.current.model, 'gemini-4-carbon')
+    assert.equal(restoredS1.config.current.effort, 'low')
+
+    // Sending a prompt in S1 without explicit model/effort MUST pass remembered model+effort to provider
+    await hub2.sendPrompt(s1.sessionKey, { text: 'continue please' })
+    assert.equal(mock2.sendCalls.length, 1)
+    assert.equal(mock2.sendCalls[0].model, 'gemini-4-carbon')
+    assert.equal(mock2.sendCalls[0].effort, 'low')
+
+    // Reopening bgSession after restart MUST restore Gemini 4 Carbon + medium
+    const restoredBg = await hub2.loadSession(bgSession.sessionKey, { cwd: temp })
+    assert.equal(restoredBg.model, 'gemini-4-carbon')
+    assert.equal(restoredBg.effort, 'medium')
+
+    // Creating a fresh session from initial screen after restart uses remembered initial config (Neon + xhigh)
+    const s3 = await hub2.createSession({
+      providerId: 'antigravity',
+      targetId: 'local',
+      cwd: temp,
+      rememberAsInitial: true,
+    })
+    assert.equal(s3.model, 'gemini-4-neon')
+    assert.equal(s3.effort, 'xhigh')
+    assert.equal(mock2.createCalls[0].model, 'gemini-4-neon')
+    assert.equal(mock2.createCalls[0].effort, 'xhigh')
+  } finally {
+    if (hub1) await hub1.dispose()
+    if (hub2) await hub2.dispose()
     await rm(temp, { recursive: true, force: true })
   }
 })

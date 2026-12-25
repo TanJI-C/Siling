@@ -41,6 +41,7 @@ fi
 
 CORE_SOURCES=(
   "$SCRIPT_DIR/Sources/SilingCore/Config.swift"
+  "$SCRIPT_DIR/Sources/SilingCore/HotKeyBindings.swift"
   "$SCRIPT_DIR/Sources/SilingCore/LoginItemManager.swift"
   "$SCRIPT_DIR/Sources/SilingCore/LocalStackManager.swift"
   "$SCRIPT_DIR/Sources/SilingCore/DoubleTapDetector.swift"
@@ -49,6 +50,7 @@ CORE_SOURCES=(
   "$SCRIPT_DIR/Sources/SilingCore/SourceDetector.swift"
   "$SCRIPT_DIR/Sources/SilingCore/ClipboardSnapshot.swift"
   "$SCRIPT_DIR/Sources/SilingCore/FuzzyMatcher.swift"
+  "$SCRIPT_DIR/Sources/SilingCore/QuickCalculatorEngine.swift"
   "$SCRIPT_DIR/Sources/SilingCore/ClipboardHistoryStore.swift"
   "$SCRIPT_DIR/Sources/SilingCore/AppSearchIndex.swift"
   "$SCRIPT_DIR/Sources/SilingCore/FileSearchEngine.swift"

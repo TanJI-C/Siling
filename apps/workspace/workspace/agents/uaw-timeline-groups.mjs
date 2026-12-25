@@ -31,6 +31,43 @@ export function isProcessItem(item) {
 }
 
 /**
+ * Find the id of the final assistant message in a turn that should host the
+ * turn-end action row (Copy / Clip / Branch / footer meta).
+ *
+ * Prefers the last assistant_message with non-empty text so a trailing empty
+ * placeholder item does not hide the copy action, falling back to the last
+ * assistant_message if all of them are empty.
+ */
+export function findLastAssistantItemId(items = []) {
+  const list = Array.isArray(items) ? items : []
+  let fallbackId = null
+  for (let i = list.length - 1; i >= 0; i--) {
+    const it = list[i]
+    if (it?.type !== 'assistant_message') continue
+    if (fallbackId === null) fallbackId = it.id ?? null
+    if (String(it.text || '').trim()) return it.id ?? null
+  }
+  return fallbackId
+}
+
+/**
+ * Assistant reply action bar (Copy / Clip / Branch / meta) is only rendered
+ * once on the final assistant message after the turn has finished answering,
+ * never on intermediate commentary segments or while the turn is still running.
+ */
+export function shouldShowAssistantActions({
+  item = null,
+  isLastAssistantInTurn = false,
+  isTurnRunning = false,
+  canBranch = false,
+  hasFooterMeta = false,
+} = {}) {
+  if (!isLastAssistantInTurn || isTurnRunning || item?.streaming) return false
+  const hasText = Boolean(String(item?.text || '').trim())
+  return hasText || Boolean(canBranch) || Boolean(hasFooterMeta)
+}
+
+/**
  * Partition a turn's items into segments of `{ kind: 'item', item }` and
  * `{ kind: 'process_group', id, items, summary, running, runningLabel }`.
  */

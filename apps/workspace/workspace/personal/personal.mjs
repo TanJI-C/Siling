@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, extname, join } from 'node:path'
+import { StorageHost } from './storage-host.mjs'
 import { getDefaultPromptText } from '../library/prompts.mjs'
 import {
   addDays,
@@ -1380,7 +1381,17 @@ export class PersonalStore {
   }
 }
 
-function compactContextForAgent(snap) {
+function pruneEmptyFields(obj) {
+  const out = {}
+  for (const [k, v] of Object.entries(obj || {})) {
+    if (v === '' || v === null || v === undefined || v === false) continue
+    if (Array.isArray(v) && v.length === 0) continue
+    out[k] = v
+  }
+  return out
+}
+
+function compactContextForAgent(snap, { compact = false } = {}) {
   const calendarWin = expandCalendarWindow({
     items: snap.items,
     subscriptions: snap.subscriptions,
@@ -1390,79 +1401,133 @@ function compactContextForAgent(snap) {
     includeSubscriptions: false,
     includeRecurringPreview: true,
   })
-  return {
+
+  const summary = {
+    openItems: snap.todayView.openCount,
+    dailyFocusLimit: snap.settings.dailyFocusLimit,
+  }
+  if (snap.todayView.inboxCount > 0) summary.inboxCount = snap.todayView.inboxCount
+  if (snap.todayView.overdueCount > 0) summary.overdueCount = snap.todayView.overdueCount
+  if (snap.todayView.focusCount > 0) summary.focusCount = snap.todayView.focusCount
+  if (snap.subscriptionMetrics.monthlyBurn > 0) {
+    summary.monthlyBurn = `${snap.subscriptionMetrics.currencySymbol}${snap.subscriptionMetrics.monthlyBurn}`
+  }
+  if (snap.subscriptionMetrics.annualBurn > 0) {
+    summary.annualBurn = `${snap.subscriptionMetrics.currencySymbol}${snap.subscriptionMetrics.annualBurn}`
+  }
+  if (snap.subscriptionMetrics.upcoming30Count > 0) {
+    summary.upcoming30Subs = snap.subscriptionMetrics.upcoming30Count
+  }
+  if (snap.driftMetrics.focusRatio > 0) summary.focusRatio7d = `${snap.driftMetrics.focusRatio}%`
+  if (snap.driftMetrics.choreRatio > 0) summary.choreRatio7d = `${snap.driftMetrics.choreRatio}%`
+  if (snap.driftMetrics.driftingCount > 0) summary.driftingGoals = snap.driftMetrics.driftingCount
+  if (calendarWin.events.length > 0) summary.upcomingCalendarCount14d = calendarWin.events.length
+  if (calendarWin.conflicts.length > 0) summary.calendarConflictCount14d = calendarWin.conflicts.length
+
+  const out = {
     today: snap.today,
-    summary: {
-      openItems: snap.todayView.openCount,
-      inboxCount: snap.todayView.inboxCount,
-      overdueCount: snap.todayView.overdueCount,
-      focusCount: snap.todayView.focusCount,
-      dailyFocusLimit: snap.settings.dailyFocusLimit,
-      monthlyBurn: `${snap.subscriptionMetrics.currencySymbol}${snap.subscriptionMetrics.monthlyBurn}`,
-      annualBurn: `${snap.subscriptionMetrics.currencySymbol}${snap.subscriptionMetrics.annualBurn}`,
-      upcoming30Subs: snap.subscriptionMetrics.upcoming30Count,
-      focusRatio7d: `${snap.driftMetrics.focusRatio}%`,
-      choreRatio7d: `${snap.driftMetrics.choreRatio}%`,
-      driftingGoals: snap.driftMetrics.driftingCount,
-      upcomingCalendarCount14d: calendarWin.events.length,
-      calendarConflictCount14d: calendarWin.conflicts.length,
-    },
-    todayCheckin: snap.todayView.todayCheckin,
-    todayEvents: snap.todayView.todayEvents.slice(0, 12).map((e) => ({
-      id: e.id,
-      dueDate: e.dueDate,
-      endDate: e.endDate || '',
-      time: e.dueTime,
-      endTime: e.endTime || '',
-      durationMin: e.durationMin ?? null,
-      allDay: Boolean(e.allDay || !e.dueTime),
-      location: e.location || '',
-      title: e.title,
-      goalId: e.goalId,
-    })),
-    upcomingCalendar14d: calendarWin.events.slice(0, 36).map((e) => ({
-      id: e.sourceItemId,
-      kind: e.kind,
-      title: e.title,
-      dueDate: e.dueDate,
-      endDate: e.endDate || '',
-      dueTime: e.dueTime,
-      endTime: e.endTime,
-      durationMin: e.durationMin,
-      allDay: e.allDay,
-      location: e.location,
-      recurrence: e.recurrence,
-      isRecurringPreview: e.isRecurringPreview || undefined,
-      goalId: e.goalId,
-    })),
-    calendarConflicts14d: calendarWin.conflicts.slice(0, 12),
-    focusAndDueToday: snap.todayView.focusItems.slice(0, 16).map((i) => ({
-      id: i.id,
-      kind: i.kind,
-      title: i.title,
-      dueDate: i.dueDate,
-      priority: i.priority,
-      focusToday: i.focusToday,
-      person: i.person,
-      goalId: i.goalId,
-    })),
-    inboxPreview: snap.items
-      .filter((i) => i.status === 'inbox')
-      .slice(0, 20)
-      .map((i) => ({ id: i.id, kind: i.kind, title: i.title, rawInput: i.rawInput })),
-    commitmentAndWaitingRadar: snap.todayView.commitmentRadar.slice(0, 16).map((i) => ({
-      id: i.id,
-      kind: i.kind,
-      title: i.title,
-      person: i.person,
-      dueDate: i.dueDate,
-      daysUntil: i.daysUntil,
-    })),
-    dueSoonSubscriptions: snap.subscriptionMetrics.dueSoon.slice(0, 12),
-    activeSubscriptions: snap.subscriptions
-      .filter((s) => s.status !== 'canceled')
-      .slice(0, 24)
-      .map((s) => ({
+    summary,
+  }
+
+  if (snap.todayView.todayCheckin) {
+    out.todayCheckin = pruneEmptyFields(snap.todayView.todayCheckin)
+  }
+
+  if (!compact && snap.todayView.todayEvents.length > 0) {
+    out.todayEvents = snap.todayView.todayEvents.slice(0, 12).map((e) =>
+      pruneEmptyFields({
+        id: e.id,
+        dueDate: e.dueDate,
+        endDate: e.endDate || '',
+        time: e.dueTime,
+        endTime: e.endTime || '',
+        durationMin: e.durationMin ?? null,
+        allDay: Boolean(e.allDay || !e.dueTime),
+        location: e.location || '',
+        title: e.title,
+        goalId: e.goalId,
+      }),
+    )
+  }
+
+  if (calendarWin.events.length > 0) {
+    const calLimit = compact ? 12 : 36
+    out.upcomingCalendar14d = calendarWin.events.slice(0, calLimit).map((e) =>
+      pruneEmptyFields({
+        id: e.sourceItemId,
+        kind: e.kind,
+        title: e.title,
+        dueDate: e.dueDate,
+        endDate: e.endDate || '',
+        dueTime: e.dueTime,
+        endTime: e.endTime,
+        durationMin: e.durationMin,
+        allDay: e.allDay,
+        location: e.location,
+        recurrence: e.recurrence && e.recurrence !== 'none' ? e.recurrence : '',
+        isRecurringPreview: e.isRecurringPreview || false,
+        goalId: e.goalId,
+      }),
+    )
+    if (calendarWin.events.length > calLimit) {
+      out.upcomingCalendarTruncated = calendarWin.events.length - calLimit
+    }
+  }
+
+  if (calendarWin.conflicts.length > 0) {
+    out.calendarConflicts14d = calendarWin.conflicts.slice(0, compact ? 8 : 12)
+  }
+
+  if (snap.todayView.focusItems.length > 0) {
+    out.focusAndDueToday = snap.todayView.focusItems.slice(0, compact ? 10 : 16).map((i) =>
+      pruneEmptyFields({
+        id: i.id,
+        kind: i.kind,
+        title: i.title,
+        dueDate: i.dueDate,
+        priority: i.priority,
+        focusToday: i.focusToday,
+        person: i.person,
+        goalId: i.goalId,
+      }),
+    )
+  }
+
+  const inboxItems = snap.items.filter((i) => i.status === 'inbox')
+  if (inboxItems.length > 0) {
+    out.inboxPreview = inboxItems.slice(0, compact ? 8 : 20).map((i) =>
+      pruneEmptyFields({
+        id: i.id,
+        kind: i.kind,
+        title: i.title,
+        rawInput: i.rawInput && i.rawInput !== i.title ? i.rawInput : '',
+      }),
+    )
+  }
+
+  if (snap.todayView.commitmentRadar.length > 0) {
+    out.commitmentAndWaitingRadar = snap.todayView.commitmentRadar.slice(0, compact ? 8 : 16).map((i) =>
+      pruneEmptyFields({
+        id: i.id,
+        kind: i.kind,
+        title: i.title,
+        person: i.person,
+        dueDate: i.dueDate,
+        daysUntil: i.daysUntil,
+      }),
+    )
+  }
+
+  const dueSoonIds = new Set((snap.subscriptionMetrics.dueSoon || []).map((s) => s.id))
+  if (!compact && snap.subscriptionMetrics.dueSoon.length > 0) {
+    out.dueSoonSubscriptions = snap.subscriptionMetrics.dueSoon.slice(0, 12)
+  }
+
+  const activeSubs = snap.subscriptions.filter((s) => s.status !== 'canceled')
+  if (activeSubs.length > 0) {
+    const subLimit = compact ? 10 : 24
+    out.activeSubscriptions = activeSubs.slice(0, subLimit).map((s) =>
+      pruneEmptyFields({
         id: s.id,
         name: s.name,
         amount: s.amount,
@@ -1470,11 +1535,17 @@ function compactContextForAgent(snap) {
         cycle: s.cycle,
         nextBillingDate: s.nextBillingDate,
         category: s.category,
-        status: s.status,
-      })),
-    activeGoals: snap.driftMetrics.goals
-      .filter((g) => g.status === 'active')
-      .map((g) => ({
+        status: s.status !== 'active' ? s.status : '',
+        dueSoon: compact && dueSoonIds.has(s.id) ? true : false,
+      }),
+    )
+    if (activeSubs.length > subLimit) out.activeSubscriptionsTruncated = activeSubs.length - subLimit
+  }
+
+  const activeGoals = snap.driftMetrics.goals.filter((g) => g.status === 'active')
+  if (activeGoals.length > 0) {
+    out.activeGoals = activeGoals.map((g) =>
+      pruneEmptyFields({
         id: g.id,
         title: g.title,
         area: g.area,
@@ -1483,22 +1554,44 @@ function compactContextForAgent(snap) {
         libraryHits7d: g.libraryHits7d,
         staleDays: g.staleDays,
         health: g.health,
-      })),
-    driftAlerts: snap.driftMetrics.alerts,
-    energy7d: snap.driftMetrics.energyTrack,
-    libraryActivity: {
+      }),
+    )
+  }
+
+  if (snap.driftMetrics.alerts.length > 0) {
+    out.driftAlerts = snap.driftMetrics.alerts
+  }
+
+  if (!compact) {
+    out.energy7d = snap.driftMetrics.energyTrack
+    out.libraryActivity = {
       edits7d: snap.libraryActivity?.edits7d || 0,
       unreadPapers: snap.libraryActivity?.unreadPapers || 0,
       recentNotes: (snap.libraryActivity?.recentFiles || []).slice(0, 6),
-    },
-    pendingProposals: snap.proposals
-      .filter((p) => p.status === 'pending')
-      .map((p) => ({ id: p.id, title: p.title, actionCount: p.actions.length })),
+    }
+  } else {
+    const edits7d = snap.libraryActivity?.edits7d || 0
+    const unreadPapers = snap.libraryActivity?.unreadPapers || 0
+    if (edits7d > 0 || unreadPapers > 0) {
+      out.libraryActivity = { edits7d, unreadPapers }
+    }
   }
+
+  const pendingProposals = snap.proposals.filter((p) => p.status === 'pending')
+  if (pendingProposals.length > 0) {
+    out.pendingProposals = pendingProposals.map((p) => ({
+      id: p.id,
+      title: p.title,
+      actionCount: p.actions.length,
+    }))
+  }
+
+  return out
 }
 
 export function registerPersonal(ctx, papers, belongs, scope, options = {}) {
   const prompts = options.prompts || null
+  const storage = options.storage || new StorageHost(papers.root)
   const store = new PersonalStore(papers.root, {
     storageDir: options.storageDir,
     todayProvider: options.todayProvider,
@@ -1520,6 +1613,7 @@ export function registerPersonal(ctx, papers, belongs, scope, options = {}) {
       try {
         const q = await request.json()
         authorize(q.session, q.op)
+        if (q.op === 'storage') return json(await storage.handle(request, q.session, q.command))
         await store.ensureFresh()
 
         if (q.op === 'view') {
@@ -1571,7 +1665,7 @@ export function registerPersonal(ctx, papers, belongs, scope, options = {}) {
       if (!belongs(session) || !PERSONAL_SESSION_RE.test(session.id)) return ''
       const snap = store.snapshotSync()
       const guide = prompts ? prompts.getTextSyncFallback('personal.chat') : getDefaultPromptText('personal.chat')
-      return guide + '\n' + JSON.stringify(compactContextForAgent(snap))
+      return guide + '\n' + JSON.stringify(compactContextForAgent(snap, { compact: true }))
     },
   })
 
@@ -1581,6 +1675,13 @@ export function registerPersonal(ctx, papers, belongs, scope, options = {}) {
   }
 
   const PERSONAL_ACTION_SPECS = Object.freeze([
+    {
+      name: 'storage',
+      module: 'personal',
+      mutating: false,
+      description: '只读查看本机存储摘要、缓存建议、可复制与清理候选、出门前缺少的项目数量和空间。未指定范围先请用户选择，文件清单及确认仅在存储管理界面操作。',
+      params: '{}',
+    },
     {
       name: 'snapshot',
       module: 'personal',
@@ -1637,6 +1738,7 @@ export function registerPersonal(ctx, papers, belongs, scope, options = {}) {
   ])
 
   async function executePersonalAction(args = {}) {
+    if (args.action === 'storage') return storage.invoke({ op: 'summary' })
     if (args.action === 'snapshot') {
       const snap = await store.snapshot()
       return compactContextForAgent(snap)
@@ -1740,13 +1842,13 @@ export function registerPersonal(ctx, papers, belongs, scope, options = {}) {
   ctx.tools.register({
     name: 'personal_manager',
     description:
-      'Operate the Personal Manager state and interactive schedule calendar. Use snapshot/search/calendar to inspect tasks, events, free slots, and time conflicts; use schedule to directly add one explicitly requested calendar event (with date/time/duration/location/recurrence), capture for one natural-language item, or log_checkin for explicitly provided daily energy; use propose (including add_item, update_item, reschedule_item, delete_item, etc.) for batches, modifications, rescheduling, or deletions requiring GUI confirmation.',
+      'Operate the Personal Manager state and interactive schedule calendar. Use storage for a read-only disk and travel summary. Ask for scope when missing and direct users to 存储管理 for file lists and confirmations. Use snapshot/search/calendar to inspect tasks, events, free slots, and time conflicts; use schedule to directly add one explicitly requested calendar event (with date/time/duration/location/recurrence), capture for one natural-language item, or log_checkin for explicitly provided daily energy; use propose (including add_item, update_item, reschedule_item, delete_item, etc.) for batches, modifications, rescheduling, or deletions requiring GUI confirmation.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['snapshot', 'search', 'calendar', 'schedule', 'capture', 'log_checkin', 'propose'] },
+        action: { type: 'string', enum: ['snapshot', 'search', 'storage', 'calendar', 'schedule', 'capture', 'log_checkin', 'propose'] },
         query: { type: 'string' },
         from: { type: 'string', description: 'Calendar query start date (YYYY-MM-DD)' },
         to: { type: 'string', description: 'Calendar query end date (YYYY-MM-DD)' },
@@ -1840,8 +1942,12 @@ export function registerPersonal(ctx, papers, belongs, scope, options = {}) {
         }
         return {
           promptGuide: skillBody ? `${baseGuide}\n\n${skillBody.trim()}` : baseGuide,
-          summaryText: JSON.stringify(compactContextForAgent(snap)),
-          availableActions: PERSONAL_ACTION_SPECS,
+          summaryText: JSON.stringify(compactContextForAgent(snap, { compact: Boolean(extra?.promptCompact) })),
+          availableActions: extra?.promptCompact
+            ? PERSONAL_ACTION_SPECS.map(spec => spec.name === 'propose'
+              ? { ...spec, params: '{ title, source, actions: [{ op, payload }] }' }
+              : spec)
+            : PERSONAL_ACTION_SPECS,
         }
       },
       async executeAction({ action, args = {} }) {

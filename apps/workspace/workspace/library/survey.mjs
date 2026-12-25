@@ -1426,36 +1426,49 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
     throw Error('未知 siling_survey 操作')
   }
 
-  async function getBridgeContext({ entityId = '', sessionId = '' } = {}) {
+  async function getBridgeContext({ entityId = '', sessionId = '', extra = {} } = {}) {
     const id =
       (entityId && String(entityId).trim()) ||
       (isSurveySession(sessionId) ? sessionId.slice('siling-survey-'.length) : '')
     const guide = registry.getTextSyncFallback('survey.chat')
+    const compact = Boolean(extra?.promptCompact)
     if (!id) {
       const list = await store.list()
       return {
         promptGuide: guide,
-        summaryText: JSON.stringify({ activeSurvey: null, surveys: list.slice(0, 10) }),
+        summaryText: JSON.stringify({ activeSurvey: null, surveys: list.slice(0, compact ? 6 : 10) }),
         bridgeSessionId: sessionId || '',
       }
     }
     try {
       const d = await detailPayload(id)
+      const bodyCap = compact ? 1200 : 3500
+      const paperCap = compact ? 12 : 30
+      const viewObj = {
+        ...(viewContext.get(id) || {}),
+        ...(extra?.view ? { tab: extra.view } : {}),
+        ...(extra?.selection ? { selection: extra.selection } : {}),
+      }
+      const hasView = Object.values(viewObj).some((v) => v !== '' && v !== null && v !== undefined)
+      const papersList = d.papers.slice(0, paperCap).map((p) => {
+        const row = { title: p.title }
+        if (p.arxivId) row.arxivId = p.arxivId
+        if (p.url && !compact) row.url = p.url
+        if (p.section) row.section = p.section
+        if (p.role) row.role = p.role
+        return row
+      })
       return {
         promptGuide: guide,
         summaryText: JSON.stringify({
           survey: d.survey,
-          view: viewContext.get(id) || {},
+          ...(hasView ? { view: viewObj } : {}),
           bodyLength: d.body.length,
-          bodyPreview: d.body.slice(0, 3500),
-          stats: d.stats,
-          papers: d.papers.slice(0, 30).map((p) => ({
-            title: p.title,
-            url: p.url,
-            arxivId: p.arxivId,
-            section: p.section,
-            role: p.role,
-          })),
+          bodyPreview: d.body.slice(0, bodyCap),
+          ...(d.body.length > bodyCap ? { bodyTruncated: true, fullReadHint: '调用 survey.read 读取完整报告' } : {}),
+          ...(d.stats ? { stats: d.stats } : {}),
+          ...(papersList.length ? { papers: papersList } : {}),
+          ...(d.papers.length > paperCap ? { papersTruncated: d.papers.length - paperCap } : {}),
         }),
         bridgeSessionId: `siling-survey-${id}`,
       }

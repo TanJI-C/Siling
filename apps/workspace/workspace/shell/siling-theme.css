@@ -28,9 +28,21 @@
   --siling-porcelain: #F8F7F4;
   --siling-obsidian: #141417;
   --siling-mark-red: #E02424;
+
+  /* High-visibility Caret, Text Selection & Match Highlight Tokens (Light · Crimson) */
+  --siling-caret-color: #E02424;
+  --siling-caret-glow: rgba(224, 36, 36, 0.30);
+  --siling-selection-bg: rgba(224, 36, 36, 0.44);
+  --siling-selection-bg-inactive: rgba(224, 36, 36, 0.24);
+  --siling-selection-text: #0f1115;
+  --siling-doc-selection-bg: rgba(224, 36, 36, 0.38);
+  --siling-selection-match-bg: rgba(224, 36, 36, 0.16);
+  --siling-selection-match-border: rgba(224, 36, 36, 0.48);
+  --siling-focus-ring: rgba(224, 36, 36, 0.22);
 }
 
-body[data-ds-dark-theme] {
+body[data-ds-dark-theme],
+:root[data-theme='dark'] {
   --siling-crimson-hover: #EF3B3B;
   --siling-crimson-active: #C81E1E;
   --siling-crimson-soft: rgba(224, 36, 36, 0.17);
@@ -40,10 +52,46 @@ body[data-ds-dark-theme] {
   --siling-crimson-glow: rgba(224, 36, 36, 0.55);
   --siling-crimson-text: #FF7A7A;
   --siling-crimson-text-strong: #FFA3A3;
+
+  /* High-visibility Caret, Text Selection & Match Highlight Tokens (Dark · Crimson) */
+  --siling-caret-color: #FF6464;
+  --siling-caret-glow: rgba(255, 100, 100, 0.50);
+  --siling-selection-bg: rgba(255, 77, 79, 0.56);
+  --siling-selection-bg-inactive: rgba(255, 77, 79, 0.30);
+  --siling-selection-text: #ffffff;
+  --siling-doc-selection-bg: rgba(239, 68, 68, 0.40);
+  --siling-selection-match-bg: rgba(255, 100, 100, 0.22);
+  --siling-selection-match-border: rgba(255, 122, 122, 0.56);
+  --siling-focus-ring: rgba(255, 100, 100, 0.28);
 }
 
 :root[data-siling-accent='blue'] {
   --siling-mark-red: #4176E6;
+
+  /* High-visibility Caret, Text Selection & Match Highlight Tokens (Light · Blue) */
+  --siling-caret-color: #2563EB;
+  --siling-caret-glow: rgba(37, 99, 235, 0.30);
+  --siling-selection-bg: rgba(37, 99, 235, 0.42);
+  --siling-selection-bg-inactive: rgba(37, 99, 235, 0.22);
+  --siling-selection-text: #0f1115;
+  --siling-doc-selection-bg: rgba(37, 99, 235, 0.38);
+  --siling-selection-match-bg: rgba(37, 99, 235, 0.16);
+  --siling-selection-match-border: rgba(37, 99, 235, 0.48);
+  --siling-focus-ring: rgba(37, 99, 235, 0.22);
+}
+
+:root[data-siling-accent='blue'] body[data-ds-dark-theme],
+:root[data-siling-accent='blue'][data-theme='dark'] {
+  /* High-visibility Caret, Text Selection & Match Highlight Tokens (Dark · Blue) */
+  --siling-caret-color: #60A5FA;
+  --siling-caret-glow: rgba(96, 165, 250, 0.50);
+  --siling-selection-bg: rgba(59, 130, 246, 0.56);
+  --siling-selection-bg-inactive: rgba(59, 130, 246, 0.30);
+  --siling-selection-text: #ffffff;
+  --siling-doc-selection-bg: rgba(59, 130, 246, 0.40);
+  --siling-selection-match-bg: rgba(96, 165, 250, 0.24);
+  --siling-selection-match-border: rgba(147, 197, 253, 0.56);
+  --siling-focus-ring: rgba(96, 165, 250, 0.28);
 }
 
 /* Core DSH Token Override — Light Mode (strictly scoped away from dark theme) */
@@ -68,7 +116,7 @@ html[data-platform='darwin']:not([data-siling-accent='blue']) body:not([data-ds-
   --dsw-alias-button-info-fill: #E02424;
   --dsw-alias-button-info-hover: #C81E1E;
   --dsw-alias-brand-primary-new-colorprimary-new-color: #E02424;
-  --dsw-alias-bg-document-selection: rgba(224, 36, 36, 0.22);
+  --dsw-alias-bg-document-selection: var(--siling-doc-selection-bg);
   --dsw-alias-toast-action: #E02424;
   --dsw-alias-trajectory-accent: #E02424;
   --dsw-alias-chart-messages: #E02424;
@@ -102,7 +150,7 @@ html[data-platform='darwin']:not([data-siling-accent='blue']) body[data-ds-dark-
   --dsw-alias-button-info-fill: #E02424;
   --dsw-alias-button-info-hover: #EF3B3B;
   --dsw-alias-brand-primary-new-colorprimary-new-color: #E02424;
-  --dsw-alias-bg-document-selection: rgba(224, 36, 36, 0.28);
+  --dsw-alias-bg-document-selection: var(--siling-doc-selection-bg);
   --dsw-alias-toast-action: #FF7A7A;
   --dsw-alias-trajectory-accent: #E02424;
   --dsw-alias-chart-messages: #F04444;
@@ -187,8 +235,20 @@ html:not([data-siling-accent='blue']) .uaw-ext-link:hover {
   color: var(--siling-crimson-text-strong);
 }
 
-html:not([data-siling-accent='blue']) body ::selection {
-  background: color-mix(in srgb, var(--siling-crimson) 26%, transparent);
+/* Global high-contrast text selection & universal caret color (zero-conflict specificity) */
+::selection {
+  background-color: var(--siling-selection-bg);
+  color: var(--siling-selection-text);
+}
+
+:where(
+  input,
+  textarea,
+  [contenteditable='true'],
+  [contenteditable=''],
+  [contenteditable='plaintext-only']
+) {
+  caret-color: var(--siling-caret-color);
 }
 
 /* ── 3.2 Topbar Workspace Switcher: Crimson Bottom Indicator + Active Icon ── */
@@ -266,10 +326,44 @@ html:not([data-siling-accent='blue']) .uaw-composer-card:focus-within {
     0 0 0 3px var(--siling-crimson-ring);
 }
 
-html:not([data-siling-accent='blue']) .uaw-composer-input,
-html:not([data-siling-accent='blue']) .uaw-inline-rename,
-html:not([data-siling-accent='blue']) .mail-search-box input {
-  caret-color: var(--siling-crimson);
+html:not([data-siling-accent='blue']) .uaw-composer-card.is-file-drag-over {
+  border-color: var(--siling-crimson);
+  --dsw-elevation-stroke-color: var(--siling-crimson);
+  box-shadow:
+    0 4px 20px rgba(15, 17, 21, 0.08),
+    0 0 0 3px var(--siling-crimson-ring);
+}
+
+html:not([data-siling-accent='blue']) .uaw-file-drop-overlay:not(.is-unsupported) {
+  border-color: color-mix(in srgb, var(--siling-crimson) 76%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-bg-base, #ffffff) 78%, color-mix(in srgb, var(--siling-crimson) 18%, transparent));
+}
+
+html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-file-drop-overlay:not(.is-unsupported),
+html[data-theme='dark']:not([data-siling-accent='blue']) .uaw-file-drop-overlay:not(.is-unsupported) {
+  background: rgba(18, 20, 26, 0.74);
+  border-color: color-mix(in srgb, var(--siling-crimson) 82%, transparent);
+}
+
+html:not([data-siling-accent='blue']) .uaw-file-drop-overlay:not(.is-unsupported) .uaw-file-drop-ic {
+  background: var(--siling-crimson-soft);
+  color: var(--siling-crimson-text);
+}
+
+.uaw-composer-input,
+.uaw-msg-edit-input,
+.uaw-sq-input,
+.uaw-inline-rename,
+.uaw-input,
+.uaw-code-find-input,
+.mail-search-box input,
+.mail-composer-textarea,
+.acw-drawer-search > input,
+.acw-inline-rename,
+.lw-search input,
+.lw-label input,
+.lw-label textarea {
+  caret-color: var(--siling-caret-color);
 }
 
 html:not([data-siling-accent='blue']) .uaw-send-btn {
@@ -405,26 +499,98 @@ html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-git-sec-titl
   color: var(--siling-crimson-text);
 }
 
-html:not([data-siling-accent='blue']) .uaw-art-progress-fill {
+html:not([data-siling-accent='blue']) .uaw-art-progress-fill,
+html:not([data-siling-accent='blue']) .uaw-insp-tab-dot {
+  background: var(--siling-crimson);
+}
+
+/* Side Question Panel (Docked in Right Inspector & Inline Compact) */
+html:not([data-siling-accent='blue']) .uaw-sq-head-ic,
+html:not([data-siling-accent='blue']) .uaw-sq-quote-label,
+html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-sq-quote-label {
+  color: var(--siling-crimson-text);
+}
+
+html:not([data-siling-accent='blue']) .uaw-sq-badge,
+html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-sq-badge {
+  background: var(--siling-crimson-soft);
+  color: var(--siling-crimson-text);
+}
+
+html:not([data-siling-accent='blue']) .uaw-sq-quote,
+html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-sq-quote {
+  border-left-color: var(--siling-crimson);
+  background: color-mix(in srgb, var(--siling-crimson) 8%, transparent);
+}
+
+html:not([data-siling-accent='blue']) .uaw-sq-starter:hover,
+html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-sq-starter:hover {
+  background: var(--siling-crimson-soft);
+  border-color: color-mix(in srgb, var(--siling-crimson) 36%, transparent);
+  color: var(--siling-crimson-text);
+}
+
+html:not([data-siling-accent='blue']) .uaw-sq-send:not(.is-stop) {
   background: var(--siling-crimson);
 }
 
 /* Git Diff Hunk Headers: Warm muted rose-slate (zero blue, cleanly distinct from deleted red) */
-html:not([data-siling-accent='blue']) .uaw-git-diff-line.is-hunk {
+html:not([data-siling-accent='blue']) .uaw-git-diff-line.is-hunk,
+html:not([data-siling-accent='blue']) .uaw-split-diff-hunk {
   background: rgba(224, 36, 36, 0.06);
   color: #8f4a4a;
 }
 
-html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-git-diff-line.is-hunk {
+html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-git-diff-line.is-hunk,
+html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-split-diff-hunk {
   background: rgba(224, 36, 36, 0.10);
   color: #d9a0a0;
 }
 
-html:not([data-siling-accent='blue']) .uaw-gg-row.is-selected,
-html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-gg-row.is-selected,
-html:not([data-siling-accent='blue']) .uaw-files-code-box .uaw-code-line.is-hit,
-html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-files-code-box .uaw-code-line.is-hit {
+html:not([data-siling-accent='blue']) .uaw-vsc-commit-btn.is-primary {
+  background: var(--siling-crimson);
+}
+html:not([data-siling-accent='blue']) .uaw-vsc-commit-btn.is-primary:hover:not(:disabled) {
+  background: var(--siling-crimson-hover, #c81e1e);
+}
+html:not([data-siling-accent='blue']) .uaw-editor-tab.is-active {
+  border-top-color: var(--siling-crimson);
+}
+html:not([data-siling-accent='blue']) .uaw-restore-chat-btn,
+html:not([data-siling-accent='blue']) .uaw-vsc-mini-pill.is-active {
+  background: var(--siling-crimson-soft) !important;
+  color: var(--siling-crimson-text) !important;
+}
+html:not([data-siling-accent='blue']) .uaw-vsc-wt-item.is-selected > .uaw-vsc-wt-row,
+html:not([data-siling-accent='blue']) .uaw-vsc-tree-row.is-selected,
+html:not([data-siling-accent='blue']) .uaw-grep-hit-row.is-selected,
+html:not([data-siling-accent='blue']) .uaw-qo-row.is-selected {
   background: var(--siling-crimson-soft);
+}
+html:not([data-siling-accent='blue']) .uaw-code-find-toggle.is-active,
+html:not([data-siling-accent='blue']) .uaw-files-case-btn.is-active {
+  background: var(--siling-crimson-soft);
+  border-color: var(--siling-crimson-border);
+  color: var(--siling-crimson-text);
+}
+html:not([data-siling-accent='blue']) .uaw-split-resizer:hover::after,
+html:not([data-siling-accent='blue']) .uaw-split-resizer.is-active::after {
+  background: var(--siling-crimson);
+}
+
+html:not([data-siling-accent='blue']) .uaw-gg-row.is-selected,
+html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-gg-row.is-selected {
+  background: var(--siling-crimson-soft);
+}
+
+html:not([data-siling-accent='blue']) .uaw-files-code-box .uaw-code-line.is-hit {
+  background: rgba(224, 36, 36, 0.18);
+  box-shadow: inset 3px 0 0 var(--siling-caret-color);
+}
+
+html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-files-code-box .uaw-code-line.is-hit {
+  background: rgba(255, 77, 79, 0.26);
+  box-shadow: inset 3px 0 0 var(--siling-caret-color);
 }
 
 html:not([data-siling-accent='blue']) .uaw-git-review-box,
@@ -722,8 +888,18 @@ html:not([data-siling-accent='blue']) .uaw-menu-item.is-selected svg {
 
 html:not([data-siling-accent='blue']) .uaw-inline-rename,
 html:not([data-siling-accent='blue']) .uaw-input:focus,
+html:not([data-siling-accent='blue']) .uaw-sq-input:focus,
+html:not([data-siling-accent='blue']) .uaw-code-find-input:focus,
 html:not([data-siling-accent='blue']) .mail-search-box:focus-within {
   border-color: var(--siling-crimson-border);
+  box-shadow: 0 0 0 2.5px var(--siling-focus-ring);
+}
+
+:root[data-siling-accent='blue'] .uaw-input:focus,
+:root[data-siling-accent='blue'] .uaw-sq-input:focus,
+:root[data-siling-accent='blue'] .uaw-code-find-input:focus,
+:root[data-siling-accent='blue'] .mail-search-box:focus-within {
+  box-shadow: 0 0 0 2.5px var(--siling-focus-ring);
 }
 
 /* ============================================================================

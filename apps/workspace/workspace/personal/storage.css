@@ -1,0 +1,92 @@
+.pms {
+  font-size: 13px;
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  container: storage / inline-size;
+}
+.pms-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+.pms h1, .pms h2, .pms p { margin: 0; }
+.pms h1 { font-size: 20px; letter-spacing: .02em; }
+.pms h2 { font-size: 15px; }
+.pms h2, .pms strong { font-weight: 620; }
+.pms p, .pms summary, .pms-muted { font-size: 12px; color: var(--lw-muted); }
+.pms summary { cursor: pointer; }
+.pms .pms-good { color: color-mix(in srgb, #149277 85%, currentColor); }
+.pms .pms-warn { color: var(--lw-accent); }
+.pms-line, .pms label, .pms-folder {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.pms-grow, .pms-folder { flex: 1; min-width: 0; }
+.pms-folder { flex-basis: 240px; }
+.pms button, .pms select, .pms input:not([type='checkbox']) {
+  min-height: 32px;
+  max-width: 100%;
+  padding: 5px 10px;
+  border: 1px solid var(--lw-rule);
+  border-radius: 7px;
+  font: inherit;
+  background: var(--dsw-alias-bg-layer-1);
+  color: inherit;
+}
+.pms input[type='number'] { width: 80px; }
+.pms input[type='search'] { min-width: min(100%, 180px); }
+.pms input[type='checkbox'] { margin: 0; width: 15px; height: 15px; }
+.pms-folder input { flex: 1; min-width: 120px; }
+.pms button:not(:disabled):hover { border-color: var(--lw-accent); }
+.pms button.lw-link { background: transparent; border: 0; color: var(--lw-accent); padding: 0; text-align: left; overflow-wrap: anywhere; }
+.pms .lw-primary { color: white; background: var(--dsw-alias-button-info-fill); border-color: transparent; }
+.pms .pmw-card { padding: 18px; }
+.pms-metrics { display: grid; grid-template-columns: 1.1fr 1.2fr 1.1fr .65fr; gap: 12px; }
+.pms-metrics > div { min-width: 0; padding: 0 12px; }
+.pms-metrics > div + div { border-left: 1px solid var(--lw-rule); padding-left: 20px; }
+.pms-metrics strong { display: block; font-size: 17px; margin: 5px 0; }
+.pms-track { height: 5px; border-radius: 5px; background: var(--lw-rule); margin: 7px 0; overflow: hidden; }
+.pms-track i { display: block; height: 100%; border-radius: inherit; background: var(--lw-accent); }
+.pms-nav { border-bottom: 1px solid var(--lw-rule); gap: 14px; }
+.pms-nav button { padding: 6px 3px 9px; border: 0; background: transparent; border-radius: 0; color: var(--lw-muted); }
+.pms-nav button[aria-pressed='true'] { box-shadow: inset 0 -2px var(--lw-accent); color: var(--lw-accent); font-weight: 650; }
+.pms-usage { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(270px,100%),1fr)); gap: 16px; }
+.pms-usage > div { padding: 10px 0; border-top: 1px solid var(--lw-rule); }
+.pms-usage p { margin: 4px 0; }
+.pms-stat { display: inline-block; margin-right: 8px; font-size: 12px; }
+.pms-empty { text-align: center; padding: 32px 8px; }
+.pms-selection { position: sticky; top: 0; background: var(--dsw-alias-bg-layer-1); padding: 6px 0; z-index: 1; }
+.pms-file { display: grid; grid-template-columns: auto 1.2fr 1fr auto; gap: 14px; align-items: center; padding-top: 12px; border-top: 1px solid var(--lw-rule); }
+.pms-file > div { min-width: 0; }
+.pms-file details { margin-top: 4px; }
+.pms-dialog {
+  width: min(540px, 92vw);
+  max-height: 85vh;
+  margin: auto;
+  padding: 22px;
+  border-radius: 14px;
+  border: 1px solid var(--lw-rule);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  box-shadow: 0 20px 66px #0002;
+}
+.pms-dialog::backdrop { background: #1116; }
+.pms-preview { max-height: 38vh; overflow: auto; }
+.pms-preview > div { padding: 7px 0; border-top: 1px solid var(--lw-rule); }
+@container storage (max-width: 820px) {
+  .pms-metrics { grid-template-columns: 1fr 1fr; }
+  .pms-metrics > div:nth-child(odd) { border-left: 0; padding-left: 0; }
+  .pms-file { grid-template-columns: auto 1fr; gap: 8px; }
+  .pms-file > div { grid-column: 2; }
+}
+@container storage (max-width: 480px) {
+  .pms .pmw-card { padding: 12px; }
+  .pms-metrics strong { font-size: 14px; }
+  .pms-metrics > div + div { padding-left: 8px; }
+  .pms-nav { gap: 8px; }
+}

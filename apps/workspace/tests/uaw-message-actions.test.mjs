@@ -270,6 +270,12 @@ test('Native mid-turn fork & in-place edit-resend (Codex-class capabilities)', a
     assert.equal(tailBranch.turns.length, 3)
     assert.equal(codexLike._forkCalls.at(-1).opts.lastTurnId, undefined)
 
+    // 2b. Branching again from a derived branch flattens parentSessionKey to root while preserving branchedFrom
+    const nestedBranch = await hub.forkSession(tailBranch.sessionKey)
+    assert.equal(nestedBranch.parentSessionKey, s.sessionKey)
+    assert.equal(nestedBranch.branchedFrom.sessionKey, tailBranch.sessionKey)
+    assert.equal(nestedBranch.topicKind, 'branch')
+
     // 3. In-place Edit & Resend at Turn 1 -> calls native revertTurn(beforeTurnId=turn1.id), emits session.reloaded, resends edited prompt
     const editRes = await hub.editAndResendTurn(s.sessionKey, {
       turnId: loaded.turns[1].id,
@@ -373,34 +379,78 @@ test('Context-prefix mid-turn branch and in-session edit-resend (Antigravity-cla
     await hub.sendPrompt(midBranch.sessionKey, { text: 'Second branch follow-up' })
     assert.equal(agyLike._sentPrompts.at(-1).input.text, 'Second branch follow-up')
 
-    // 3. Edit & Resend at Turn 1 -> normal resend directly in current session (no new branch created)
+    // 3. Edit & Resend at Turn 1 -> seamlessly overwrites Turn 1 & Turn 2 in place (no duplicate session or branch)
+    await hub.pinSession(s.sessionKey, true)
+    const eventsBeforeEdit = events.length
     const editMid = await hub.editAndResendTurn(s.sessionKey, {
       turnId: loaded.turns[1].id,
       text: 'Beta revised',
     })
-    assert.equal(editMid.mode, 'resend_in_place')
-    assert.equal(editMid.sessionKey, s.sessionKey)
+    assert.equal(editMid.mode, 'replace_in_place')
+    assert.equal(editMid.previousSessionKey, s.sessionKey)
+    assert.notEqual(editMid.sessionKey, s.sessionKey)
     assert.equal(editMid.session.parentSessionKey || null, null)
     assert.equal(editMid.session.branchedFrom || null, null)
-    assert.equal(editMid.session.turns.length, 4)
-    assert.equal(editMid.session.turns[3].items[0].text, 'Beta revised')
-    assert.equal(agyLike._sentPrompts.at(-1).input.text, 'Beta revised')
-    assert.equal(agyLike._sentPrompts.at(-1).input.displayText, 'Beta revised')
-    assert.ok(!agyLike._sentPrompts.at(-1).input.text.includes(BRANCH_CONTEXT_START))
+    assert.equal(editMid.session.pinned, true)
+    assert.equal(editMid.session.inheritedTurnsKind, 'rewound')
+    assert.equal(editMid.session.inheritedTurns.length, 1)
+    assert.equal(editMid.session.inheritedTurns[0].items[0].text, 'Alpha prompt')
+    assert.equal(editMid.session.turns.length, 1)
+    assert.equal(editMid.session.turns[0].items[0].text, 'Beta revised')
+    const editEvents = events.slice(eventsBeforeEdit)
+    const replacedIdx = editEvents.findIndex(
+      (e) =>
+        e.type === 'session.replaced' &&
+        e.payload.previousSessionKey === s.sessionKey &&
+        e.payload.sessionKey === editMid.sessionKey,
+    )
+    const startedIdx = editEvents.findIndex(
+      (e) =>
+        e.type === 'session.event' &&
+        e.payload.sessionKey === editMid.sessionKey &&
+        e.payload.event.type === 'turn.started',
+    )
+    assert.ok(replacedIdx >= 0, 'Must emit session.replaced event')
+    assert.ok(startedIdx > replacedIdx, 'session.replaced must fire before turn.started so streaming is not dropped')
+    assert.ok(!editEvents.some((e) => e.type === 'session.created'), 'Must not emit a separate visible session.created')
+    const midPrompt = agyLike._sentPrompts.at(-1).input
+    assert.ok(midPrompt.text.includes(BRANCH_CONTEXT_START))
+    assert.ok(midPrompt.text.includes('Alpha prompt'))
+    assert.ok(!midPrompt.text.includes('Beta prompt'))
+    assert.ok(!midPrompt.text.includes('Gamma prompt'))
+    assert.ok(midPrompt.text.endsWith('Beta revised'))
+    assert.equal(midPrompt.displayText, 'Beta revised')
 
-    // 4. Edit & Resend at Turn 0 -> also normal resend directly in current session
-    const editFirst = await hub.editAndResendTurn(s.sessionKey, {
+    // Superseded snapshot must be hidden even when includeArchived=true (no extra session in sidebar)
+    const listedAfterMid = await hub.listAllSessions({ providerId: 'agy', includeArchived: true })
+    assert.ok(!listedAfterMid.sessions.some((row) => row.sessionKey === s.sessionKey))
+    assert.ok(listedAfterMid.sessions.some((row) => row.sessionKey === editMid.sessionKey))
+
+    // 4. Edit & Resend at Turn 0 (inside rewound inheritedTurns) -> clean fresh overwrite with zero leftover context
+    const editFirst = await hub.editAndResendTurn(editMid.sessionKey, {
       turnIndex: 0,
+      turnSource: 'inherited',
       text: 'Alpha revised from scratch',
     })
-    assert.equal(editFirst.mode, 'resend_in_place')
-    assert.equal(editFirst.sessionKey, s.sessionKey)
-    assert.equal(editFirst.session.turns.length, 5)
-    assert.equal(editFirst.session.turns[4].items[0].text, 'Alpha revised from scratch')
+    assert.equal(editFirst.mode, 'replace_in_place')
+    assert.equal(editFirst.previousSessionKey, editMid.sessionKey)
+    assert.notEqual(editFirst.sessionKey, editMid.sessionKey)
+    assert.equal(editFirst.session.pinned, true)
+    assert.equal(editFirst.session.inheritedTurns.length, 0)
+    assert.equal(editFirst.session.turns.length, 1)
+    assert.equal(editFirst.session.turns[0].items[0].text, 'Alpha revised from scratch')
     assert.equal(agyLike._sentPrompts.at(-1).input.text, 'Alpha revised from scratch')
+    assert.ok(!agyLike._sentPrompts.at(-1).input.text.includes(BRANCH_CONTEXT_START))
 
-    // Original session kept all prior turns plus the two normal resends
-    assert.equal((await hub.loadSession(s.sessionKey)).turns.length, 5)
+    // Reloaded replacement session stays clean and only the latest replacement appears in listSessions
+    const reloadedFinal = await hub.loadSession(editFirst.sessionKey)
+    assert.equal(reloadedFinal.inheritedTurns.length, 0)
+    assert.equal(reloadedFinal.turns.length, 1)
+    assert.equal(reloadedFinal.turns[0].items[0].text, 'Alpha revised from scratch')
+    const listedAfterFirst = await hub.listAllSessions({ providerId: 'agy', includeArchived: true })
+    assert.ok(!listedAfterFirst.sessions.some((row) => row.sessionKey === s.sessionKey))
+    assert.ok(!listedAfterFirst.sessions.some((row) => row.sessionKey === editMid.sessionKey))
+    assert.ok(listedAfterFirst.sessions.some((row) => row.sessionKey === editFirst.sessionKey))
   } finally {
     unsub()
     dispose()
@@ -409,7 +459,7 @@ test('Context-prefix mid-turn branch and in-session edit-resend (Antigravity-cla
   }
 })
 
-test('Revert failure degrades cleanly to resend_in_place and guards reject running/readOnly/empty actions', async () => {
+test('Revert failure degrades cleanly to replace_in_place and guards reject running/readOnly/empty actions', async () => {
   const temp = await mkdtemp(join(tmpdir(), 'uaw-msg-guard-'))
   const hub = new AgentHub({ defaultCwd: temp, dataDir: join(temp, 'uaw'), enableScheduler: false })
   await hub.init()
@@ -432,17 +482,21 @@ test('Revert failure degrades cleanly to resend_in_place and guards reject runni
     await hub.sendPrompt(s.sessionKey, { text: 'One' })
     await hub.sendPrompt(s.sessionKey, { text: 'Two' })
 
-    // Revert fails -> cleanly falls back to normal resend in current session (no new branch)
+    // Revert fails -> cleanly falls back to native mid-turn fork + in-place replacement (old Turn 1 overwritten)
     const res = await hub.editAndResendTurn(s.sessionKey, { turnIndex: 1, text: 'Two revised' })
-    assert.equal(res.mode, 'resend_in_place')
-    assert.equal(res.sessionKey, s.sessionKey)
-    assert.equal(res.session.turns.length, 3)
+    assert.equal(res.mode, 'replace_in_place')
+    assert.equal(res.previousSessionKey, s.sessionKey)
+    assert.notEqual(res.sessionKey, s.sessionKey)
+    assert.equal(res.session.inheritedTurns.length, 0)
+    assert.equal(res.session.turns.length, 2)
     assert.equal(res.session.turns[0].items[0].text, 'One')
-    assert.equal(res.session.turns[1].items[0].text, 'Two')
-    assert.equal(res.session.turns[2].items[0].text, 'Two revised')
+    assert.equal(res.session.turns[1].items[0].text, 'Two revised')
+    const listed = await hub.listAllSessions({ providerId: 'cdx-old', includeArchived: true })
+    assert.ok(!listed.sessions.some((row) => row.sessionKey === s.sessionKey))
+    assert.ok(listed.sessions.some((row) => row.sessionKey === res.sessionKey))
 
     // Empty message rejected
-    await assert.rejects(() => hub.editAndResendTurn(s.sessionKey, { turnIndex: 0, text: '   ' }), /不能为空/)
+    await assert.rejects(() => hub.editAndResendTurn(res.sessionKey, { turnIndex: 0, text: '   ' }), /不能为空/)
 
     // Read-only session rejects direct branch & edit-resend
     const roS = await hub.createSession({ providerId: 'ro', cwd: temp, title: 'ReadOnly' })

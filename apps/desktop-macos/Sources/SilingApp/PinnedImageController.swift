@@ -865,8 +865,12 @@ final class PinnedImageManager {
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         panel.nameFieldStringValue = "Siling-Shot-\(formatter.string(from: Date())).png"
         panel.canCreateDirectories = true
-        NSApp.activate(ignoringOtherApps: true)
-        if panel.runModal() == .OK, let dest = panel.url {
+        panel.level = .modalPanel
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .moveToActiveSpace]
+        let chosenURL: URL? = NSApp.withModalActivationKeepingBackgroundWindowsDown {
+            panel.runModal() == .OK ? panel.url : nil
+        }
+        if let dest = chosenURL {
             do {
                 try png.write(to: dest, options: .atomic)
                 return true

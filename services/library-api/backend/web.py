@@ -16,7 +16,10 @@ import mimetypes
 import os
 import re
 import socketserver
+import sys
 import threading
+import time
+import traceback
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -4396,6 +4399,13 @@ class LibraryRequestHandler(BaseHTTPRequestHandler):
             self._write(LibraryWebApp._json(400, {"ok": False, "data": None, "error": {"code": "invalid_content_length", "message": "invalid Content-Length"}}))
             return
         body = self.rfile.read(min(content_length, MAX_BODY_BYTES + 1)) if content_length else b""
+        started_at = time.monotonic()
+        safe_path = re.sub(
+            r"([?&](?:token|access_token|refresh_token|api_key|apikey|secret|password|auth)=)[^&#\s]+",
+            r"\1[REDACTED]",
+            self.path,
+            flags=re.IGNORECASE,
+        )
         with self.server.app.request_lock:
             try:
                 try:
@@ -4408,7 +4418,21 @@ class LibraryRequestHandler(BaseHTTPRequestHandler):
                         exc.status,
                         {"ok": False, "data": None, "error": error},
                     )
+                    if exc.status >= 500:
+                        elapsed_ms = int((time.monotonic() - started_at) * 1000)
+                        print(
+                            f"[{utc_now()}] api {exc.status} {method} {safe_path} ({elapsed_ms}ms) code={exc.code}: {exc.message}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
                 except Exception as exc:
+                    elapsed_ms = int((time.monotonic() - started_at) * 1000)
+                    tb = traceback.format_exc()
+                    print(
+                        f"[{utc_now()}] api 500 {method} {safe_path} ({elapsed_ms}ms): {exc}\n{tb}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                     response = LibraryWebApp._json(
                         500,
                         {
@@ -4417,6 +4441,14 @@ class LibraryRequestHandler(BaseHTTPRequestHandler):
                             "error": {"code": "internal_error", "message": str(exc)[:500]},
                         },
                     )
+                else:
+                    elapsed_ms = int((time.monotonic() - started_at) * 1000)
+                    if elapsed_ms >= 3000:
+                        print(
+                            f"[{utc_now()}] api slow {response.status} {method} {safe_path} ({elapsed_ms}ms)",
+                            file=sys.stderr,
+                            flush=True,
+                        )
                 self._write(response)
             finally:
                 self.server.app.dependencies.reset_lazy_services()

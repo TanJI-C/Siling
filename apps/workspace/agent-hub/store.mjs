@@ -8,12 +8,58 @@
  * - recent working directories & default workspace preferences
  */
 
-import { randomBytes } from 'node:crypto'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { createHash, randomBytes } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { copyFile, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
 const MAX_CONSULT_HISTORY = 50
+const INHERITED_TURNS_CACHE_MAX = 4
+const STALE_TMP_AGE_MS = 60 * 60 * 1000
+const TRANSIENT_RENAME_ERRORS = new Set(['EPERM', 'EBUSY', 'EACCES'])
+const STORE_TMP_RE = /^store\.json\.(\d+)\.(\d+)(?:\.\d+)?\.tmp$/
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return err?.code === 'EPERM'
+  }
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms))
+}
+
+async function atomicWriteFile(file, content, { mode = 0o600, seq = 0 } = {}) {
+  await mkdir(dirname(file), { recursive: true })
+  const tmp = `${file}.${process.pid}.${Date.now()}.${seq}.tmp`
+  try {
+    await writeFile(tmp, content, { encoding: 'utf8', mode })
+    const backoffs = [25, 60, 120]
+    let lastErr = null
+    for (let attempt = 0; attempt <= backoffs.length; attempt++) {
+      try {
+        await rename(tmp, file)
+        return
+      } catch (err) {
+        lastErr = err
+        if (attempt < backoffs.length && TRANSIENT_RENAME_ERRORS.has(err?.code)) {
+          await sleep(backoffs[attempt])
+          continue
+        }
+        throw err
+      }
+    }
+    throw lastErr
+  } catch (err) {
+    await unlink(tmp).catch(() => {})
+    throw err
+  }
+}
 
 export function normalizeWorkspacePath(rawPath = '') {
   const s = String(rawPath || '').trim()
@@ -75,6 +121,37 @@ export const BUILTIN_LOCAL_TARGET = Object.freeze({
   builtin: true,
 })
 
+function sanitizeModelEffortsMap(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out = {}
+  for (const [k, v] of Object.entries(raw)) {
+    const model = String(k || '').trim()
+    const effort = String(v || '').trim()
+    if (model && effort) out[model] = effort
+  }
+  return out
+}
+
+function sanitizeInitialModelConfigs(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out = {}
+  for (const [k, v] of Object.entries(raw)) {
+    const key = String(k || '').trim()
+    if (!key || !v || typeof v !== 'object' || Array.isArray(v)) continue
+    const model = typeof v.model === 'string' ? v.model.trim() : ''
+    const effort = typeof v.effort === 'string' ? v.effort.trim() : ''
+    const modelEfforts = sanitizeModelEffortsMap(v.modelEfforts)
+    if (!model && !effort && Object.keys(modelEfforts).length === 0) continue
+    out[key] = {
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
+      ...(Object.keys(modelEfforts).length > 0 ? { modelEfforts } : {}),
+      ...(typeof v.updatedAt === 'string' && v.updatedAt ? { updatedAt: v.updatedAt } : {}),
+    }
+  }
+  return out
+}
+
 const DEFAULT_DATA = () => ({
   version: 2,
   sessions: {},
@@ -97,6 +174,7 @@ const DEFAULT_DATA = () => ({
     defaultCwd: '',
     detailMode: 'standard',
     defaultPermissionProfile: 'default',
+    initialModelConfigs: {},
   },
 })
 
@@ -104,26 +182,194 @@ export class UawStore {
   constructor(dir) {
     this.dir = dir
     this.file = join(dir, 'store.json')
+    this.inheritedTurnsDir = join(dir, 'inherited-turns')
     this.data = DEFAULT_DATA()
     this.loaded = false
-    this.writeQueue = Promise.resolve()
+    this._loadPromise = null
+    this._saveDirty = false
+    this._saveLoop = null
+    this._tmpSeq = 0
+    /** @type {Map<string, object[]>} Bounded LRU cache of offloaded inheritedTurns */
+    this._inheritedTurnsCache = new Map()
   }
 
-  async load() {
-    if (this.loaded) return this.data
+  _inheritedTurnsFile(sessionKey) {
+    const hash = createHash('sha1').update(String(sessionKey)).digest('hex')
+    return join(this.inheritedTurnsDir, `${hash}.json`)
+  }
+
+  _cacheInheritedTurns(sessionKey, turns) {
+    if (!sessionKey) return
+    if (this._inheritedTurnsCache.has(sessionKey)) {
+      this._inheritedTurnsCache.delete(sessionKey)
+    }
+    this._inheritedTurnsCache.set(sessionKey, turns)
+    while (this._inheritedTurnsCache.size > INHERITED_TURNS_CACHE_MAX) {
+      const oldest = this._inheritedTurnsCache.keys().next().value
+      if (oldest === undefined) break
+      this._inheritedTurnsCache.delete(oldest)
+    }
+  }
+
+  async _writeInheritedTurnsFile(sessionKey, turns) {
+    if (!sessionKey) return
+    const fp = this._inheritedTurnsFile(sessionKey)
+    if (!Array.isArray(turns) || turns.length === 0) {
+      this._inheritedTurnsCache.delete(sessionKey)
+      await unlink(fp).catch((err) => {
+        if (err?.code !== 'ENOENT') {
+          console.error(`[UawStore] Failed to remove inheritedTurns file ${fp}:`, err)
+        }
+      })
+      return
+    }
+    await atomicWriteFile(fp, JSON.stringify(turns), { mode: 0o600, seq: ++this._tmpSeq })
+    this._cacheInheritedTurns(sessionKey, turns)
+  }
+
+  async getInheritedTurns(sessionKey) {
+    await this.load()
+    if (!sessionKey) return []
+    if (this._inheritedTurnsCache.has(sessionKey)) {
+      const cached = this._inheritedTurnsCache.get(sessionKey)
+      this._cacheInheritedTurns(sessionKey, cached)
+      return cached
+    }
+    const meta = this.data.sessions[sessionKey]
+    if (Array.isArray(meta?.inheritedTurns)) {
+      this._cacheInheritedTurns(sessionKey, meta.inheritedTurns)
+      return meta.inheritedTurns
+    }
+    if (!meta?.hasInheritedTurns) return []
+    const fp = this._inheritedTurnsFile(sessionKey)
+    try {
+      const raw = await readFile(fp, 'utf8')
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed)) {
+        this._cacheInheritedTurns(sessionKey, parsed)
+        return parsed
+      }
+    } catch (err) {
+      if (err?.code !== 'ENOENT') {
+        console.error(`[UawStore] Failed to read inheritedTurns for ${sessionKey}:`, err)
+      }
+    }
+    return []
+  }
+
+  getInheritedTurnsSync(sessionKey) {
+    if (!sessionKey) return []
+    if (this._inheritedTurnsCache.has(sessionKey)) {
+      const cached = this._inheritedTurnsCache.get(sessionKey)
+      this._cacheInheritedTurns(sessionKey, cached)
+      return cached
+    }
+    const meta = this.data.sessions[sessionKey]
+    if (Array.isArray(meta?.inheritedTurns)) {
+      this._cacheInheritedTurns(sessionKey, meta.inheritedTurns)
+      return meta.inheritedTurns
+    }
+    if (!meta?.hasInheritedTurns) return []
+    const fp = this._inheritedTurnsFile(sessionKey)
+    try {
+      const raw = readFileSync(fp, 'utf8')
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed)) {
+        this._cacheInheritedTurns(sessionKey, parsed)
+        return parsed
+      }
+    } catch (err) {
+      if (err?.code !== 'ENOENT') {
+        console.error(`[UawStore] Failed to read inheritedTurns sync for ${sessionKey}:`, err)
+      }
+    }
+    return []
+  }
+
+  async _cleanupStaleTempFiles() {
+    let entries = []
+    try {
+      entries = await readdir(this.dir)
+    } catch {
+      return
+    }
+    const now = Date.now()
+    for (const name of entries) {
+      const match = STORE_TMP_RE.exec(name)
+      if (!match) continue
+      const pid = Number(match[1])
+      if (pid === process.pid) continue
+      const fp = join(this.dir, name)
+      try {
+        if (!isPidAlive(pid)) {
+          await unlink(fp).catch(() => {})
+          continue
+        }
+        const st = await stat(fp)
+        if (now - st.mtimeMs > STALE_TMP_AGE_MS) {
+          await unlink(fp).catch(() => {})
+        }
+      } catch {}
+    }
+  }
+
+  async _migrateInlineInheritedTurns() {
+    let dirty = false
+    for (const [sessionKey, meta] of Object.entries(this.data.sessions || {})) {
+      if (!meta || typeof meta !== 'object') continue
+      const hasInlineProp = Object.prototype.hasOwnProperty.call(meta, 'inheritedTurns')
+      if (meta.supersededBy && (hasInlineProp || meta.hasInheritedTurns)) {
+        await this._writeInheritedTurnsFile(sessionKey, [])
+        delete meta.inheritedTurns
+        delete meta.hasInheritedTurns
+        dirty = true
+        continue
+      }
+      if (!hasInlineProp) continue
+      if (!Array.isArray(meta.inheritedTurns) || meta.inheritedTurns.length === 0) {
+        delete meta.inheritedTurns
+        if (!Array.isArray(meta.inheritedTurns)) {
+          delete meta.hasInheritedTurns
+        }
+        dirty = true
+        continue
+      }
+      try {
+        await this._writeInheritedTurnsFile(sessionKey, meta.inheritedTurns)
+        delete meta.inheritedTurns
+        meta.hasInheritedTurns = true
+        dirty = true
+      } catch (err) {
+        // Keep inline inheritedTurns intact if offload fails so active history is never lost.
+        console.error(`[UawStore] Failed to offload inheritedTurns for ${sessionKey}:`, err)
+      }
+    }
+    return dirty
+  }
+
+  load() {
+    if (this.loaded) return Promise.resolve(this.data)
+    if (this._loadPromise) return this._loadPromise
+    this._loadPromise = this._doLoad().finally(() => {
+      this._loadPromise = null
+    })
+    return this._loadPromise
+  }
+
+  async _doLoad() {
     try {
       const raw = await readFile(this.file, 'utf8')
       const parsed = JSON.parse(raw)
-      if (parsed && typeof parsed === 'object') {
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         this.data = {
           ...DEFAULT_DATA(),
           ...parsed,
-          sessions: parsed.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {},
-          targets: parsed.targets && typeof parsed.targets === 'object' ? parsed.targets : {},
-          worktrees: parsed.worktrees && typeof parsed.worktrees === 'object' ? parsed.worktrees : {},
-          bots: parsed.bots && typeof parsed.bots === 'object' ? parsed.bots : {},
-          automations: parsed.automations && typeof parsed.automations === 'object' ? parsed.automations : {},
-          items: parsed.items && typeof parsed.items === 'object' ? parsed.items : {},
+          sessions: parsed.sessions && typeof parsed.sessions === 'object' && !Array.isArray(parsed.sessions) ? parsed.sessions : {},
+          targets: parsed.targets && typeof parsed.targets === 'object' && !Array.isArray(parsed.targets) ? parsed.targets : {},
+          worktrees: parsed.worktrees && typeof parsed.worktrees === 'object' && !Array.isArray(parsed.worktrees) ? parsed.worktrees : {},
+          bots: parsed.bots && typeof parsed.bots === 'object' && !Array.isArray(parsed.bots) ? parsed.bots : {},
+          automations: parsed.automations && typeof parsed.automations === 'object' && !Array.isArray(parsed.automations) ? parsed.automations : {},
+          items: parsed.items && typeof parsed.items === 'object' && !Array.isArray(parsed.items) ? parsed.items : {},
           nextItemNumber:
             typeof parsed.nextItemNumber === 'number' && parsed.nextItemNumber >= 1
               ? Math.floor(parsed.nextItemNumber)
@@ -139,30 +385,62 @@ export class UawStore {
             : [],
           preferences: {
             ...DEFAULT_DATA().preferences,
-            ...(parsed.preferences && typeof parsed.preferences === 'object' ? parsed.preferences : {}),
+            ...(parsed.preferences && typeof parsed.preferences === 'object' && !Array.isArray(parsed.preferences)
+              ? parsed.preferences
+              : {}),
+            initialModelConfigs: sanitizeInitialModelConfigs(parsed.preferences?.initialModelConfigs),
           },
         }
       }
     } catch (err) {
       if (err?.code !== 'ENOENT') {
-        // Keep safe defaults on corrupt file without losing runtime operation
+        console.error(`[UawStore] Failed to load ${this.file}; backing up before falling back to defaults:`, err)
+        const backup = `${this.file}.corrupt.${Date.now()}.${++this._tmpSeq}`
+        await copyFile(this.file, backup).catch(() => {})
       }
     }
     this.loaded = true
+    await this._cleanupStaleTempFiles()
+    const migrated = await this._migrateInlineInheritedTurns()
+    if (migrated) {
+      await this.save().catch((err) => {
+        console.error(`[UawStore] Failed to persist migrated ${this.file}:`, err)
+      })
+    }
     return this.data
   }
 
   save() {
-    const snapshot = JSON.stringify(this.data, null, 2)
-    this.writeQueue = this.writeQueue
-      .catch(() => {})
-      .then(async () => {
-        await mkdir(dirname(this.file), { recursive: true })
-        const tmp = `${this.file}.${process.pid}.${Date.now()}.tmp`
-        await writeFile(tmp, snapshot, { encoding: 'utf8', mode: 0o600 })
-        await rename(tmp, this.file)
-      })
-    return this.writeQueue
+    this._saveDirty = true
+    if (this._saveLoop) {
+      return this._saveLoop
+    }
+    // Single-flight coalescing flush: yield one microtask so `this._saveLoop` is assigned
+    // before any synchronous throw (e.g. circular JSON) can trigger `finally`, and so
+    // back-to-back calls in the same turn coalesce into one lazy serialization + write.
+    const loop = (async () => {
+      let lastError = null
+      try {
+        await Promise.resolve()
+        while (this._saveDirty) {
+          this._saveDirty = false
+          try {
+            const sessionCount = Object.keys(this.data.sessions || {}).length
+            const snapshot = sessionCount > 10 ? JSON.stringify(this.data) : JSON.stringify(this.data, null, 2)
+            await atomicWriteFile(this.file, snapshot, { mode: 0o600, seq: ++this._tmpSeq })
+            lastError = null
+          } catch (err) {
+            lastError = err
+            console.error(`[UawStore] Failed to save ${this.file}:`, err)
+          }
+        }
+        if (lastError) throw lastError
+      } finally {
+        if (this._saveLoop === loop) this._saveLoop = null
+      }
+    })()
+    this._saveLoop = loop
+    return loop
   }
 
   getSessionMeta(sessionKey) {
@@ -171,11 +449,35 @@ export class UawStore {
 
   async patchSessionMeta(sessionKey, patch) {
     await this.load()
+    const hasInheritedTurnsPatch =
+      patch != null && Object.prototype.hasOwnProperty.call(patch, 'inheritedTurns')
+    const cleanPatch = patch && typeof patch === 'object' ? { ...patch } : {}
+    if (hasInheritedTurnsPatch) {
+      delete cleanPatch.inheritedTurns
+    }
     const prev = this.data.sessions[sessionKey] || {}
     const next = {
       ...prev,
-      ...patch,
+      ...cleanPatch,
       updatedAt: new Date().toISOString(),
+    }
+    for (const [k, v] of Object.entries(cleanPatch)) {
+      if (v === undefined) delete next[k]
+    }
+    delete next.inheritedTurns
+    if (next.supersededBy) {
+      if (hasInheritedTurnsPatch || prev.hasInheritedTurns || Object.prototype.hasOwnProperty.call(prev, 'inheritedTurns')) {
+        await this._writeInheritedTurnsFile(sessionKey, [])
+      }
+      delete next.hasInheritedTurns
+    } else if (hasInheritedTurnsPatch) {
+      if (Array.isArray(patch.inheritedTurns) && patch.inheritedTurns.length > 0) {
+        await this._writeInheritedTurnsFile(sessionKey, patch.inheritedTurns)
+        next.hasInheritedTurns = true
+      } else {
+        await this._writeInheritedTurnsFile(sessionKey, [])
+        delete next.hasInheritedTurns
+      }
     }
     this.data.sessions[sessionKey] = next
     await this.save()
@@ -243,6 +545,12 @@ export class UawStore {
     if (target.kind === 'ws' && !/^wss?:\/\//i.test(String(target.wsUrl || '').trim())) {
       throw new Error('WebSocket 目标需要以 ws:// 或 wss:// 开头')
     }
+    const rawAgyAppDataDir = String(target.agyAppDataDir || '').trim()
+    const agyAppDataDir =
+      !rawAgyAppDataDir || rawAgyAppDataDir.toLowerCase() === 'auto' ? '' : rawAgyAppDataDir
+    if (agyAppDataDir && !/^[A-Za-z0-9._-]{1,64}$/.test(agyAppDataDir)) {
+      throw new Error('Antigravity 数据目录仅支持字母、数字、点、短横线或下划线（如 antigravity 或 antigravity-cli）')
+    }
     const clean = {
       id,
       name: String(target.name || id).trim().slice(0, 80),
@@ -254,6 +562,7 @@ export class UawStore {
       remoteCwd: String(target.remoteCwd || '').trim(),
       codexBin: String(target.codexBin || '').trim(),
       agyBin: String(target.agyBin || '').trim(),
+      agyAppDataDir: target.kind === 'ssh' ? agyAppDataDir : '',
       wsUrl: target.kind === 'ws' ? String(target.wsUrl).trim() : '',
       wsTokenEnv: target.kind === 'ws' ? String(target.wsTokenEnv || '').trim() : '',
       updatedAt: new Date().toISOString(),
@@ -419,12 +728,63 @@ export class UawStore {
 
   async updatePreferences(patch) {
     await this.load()
+    const cleanPatch = patch && typeof patch === 'object' ? { ...patch } : {}
+    if (cleanPatch.initialModelConfigs !== undefined) {
+      cleanPatch.initialModelConfigs = sanitizeInitialModelConfigs(cleanPatch.initialModelConfigs)
+    }
     this.data.preferences = {
       ...this.data.preferences,
-      ...(patch && typeof patch === 'object' ? patch : {}),
+      ...cleanPatch,
     }
     await this.save()
     return this.data.preferences
+  }
+
+  getInitialModelConfig(providerId, targetId = 'local') {
+    const pid = String(providerId || '').trim()
+    if (!pid) return null
+    const tid = String(targetId || 'local').trim() || 'local'
+    const map = this.data.preferences?.initialModelConfigs
+    if (!map || typeof map !== 'object') return null
+    const exact = map[`${pid}:${tid}`]
+    return exact && typeof exact === 'object' ? { ...exact, modelEfforts: { ...(exact.modelEfforts || {}) } } : null
+  }
+
+  async setInitialModelConfig(providerId, targetId = 'local', patch = {}) {
+    await this.load()
+    const pid = String(providerId || '').trim()
+    if (!pid) return null
+    const tid = String(targetId || 'local').trim() || 'local'
+    const key = `${pid}:${tid}`
+    const map =
+      this.data.preferences.initialModelConfigs && typeof this.data.preferences.initialModelConfigs === 'object'
+        ? this.data.preferences.initialModelConfigs
+        : {}
+    const prev = map[key] && typeof map[key] === 'object' ? map[key] : {}
+    const nextModel = typeof patch.model === 'string' && patch.model.trim() ? patch.model.trim() : prev.model || ''
+    const nextEffort = typeof patch.effort === 'string' && patch.effort.trim() ? patch.effort.trim() : prev.effort || ''
+    const nextModelEfforts = {
+      ...sanitizeModelEffortsMap(prev.modelEfforts),
+      ...sanitizeModelEffortsMap(patch.modelEfforts),
+    }
+    if (nextModel && nextEffort) {
+      nextModelEfforts[nextModel] = nextEffort
+    }
+    if (!nextModel && !nextEffort && Object.keys(nextModelEfforts).length === 0) {
+      return null
+    }
+    const next = {
+      ...(nextModel ? { model: nextModel } : {}),
+      ...(nextEffort ? { effort: nextEffort } : {}),
+      ...(Object.keys(nextModelEfforts).length > 0 ? { modelEfforts: nextModelEfforts } : {}),
+      updatedAt: new Date().toISOString(),
+    }
+    this.data.preferences.initialModelConfigs = {
+      ...map,
+      [key]: next,
+    }
+    await this.save()
+    return { ...next, modelEfforts: { ...(next.modelEfforts || {}) } }
   }
 
   /* --------------------------------------------------------------------------

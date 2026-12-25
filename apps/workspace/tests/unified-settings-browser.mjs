@@ -79,7 +79,9 @@ let mockState = {
   autoLaunchOnWorkspaceStart: true,
   panelVisible: false,
   accessibilityTrusted: true,
-  hotkeyStatus: 'CGEventTap (mock)',
+  hotkeyBindings: {},
+  hotkeyStatuses: {},
+  hotkeyStatus: 'Carbon (mock)',
   recordingState: 'idle',
 }
 
@@ -109,6 +111,9 @@ const bridgeServer = createServer(async (req, res) => {
     if (typeof body.followDshLifecycle === 'boolean') mockState.followDshLifecycle = body.followDshLifecycle
     if (typeof body.autoLaunchOnWorkspaceStart === 'boolean') {
       mockState.autoLaunchOnWorkspaceStart = body.autoLaunchOnWorkspaceStart
+    }
+    if (body.hotkeyBindings && typeof body.hotkeyBindings === 'object') {
+      mockState.hotkeyBindings = body.hotkeyBindings
     }
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify(mockState))
@@ -239,7 +244,7 @@ try {
   }
   await page.locator('[data-uaw-workspace]').waitFor({ timeout: 20_000 })
 
-  const GLOBAL_TAB_IDS = ['general', 'desktop', 'dsh-native', 'remote-connection', 'runtimes', 'capabilities', 'bridge', 'diag']
+  const GLOBAL_TAB_IDS = ['general', 'desktop', 'shortcuts', 'dsh-native', 'remote-connection', 'runtimes', 'capabilities', 'bridge', 'diag']
   const ALL_WS_TAB_IDS = ['ws-agents', 'ws-library', 'ws-personal', 'ws-mail']
 
   async function verifyTopbarRightSettingsButton(wsId) {
@@ -330,6 +335,35 @@ try {
   await agentsModal.locator('[data-clipper-open-log]').waitFor({ state: 'visible', timeout: 5_000 })
   await agentsModal.locator('[data-clipper-reset-ax]').waitFor({ state: 'visible', timeout: 5_000 })
   await agentsModal.locator('[data-clipper-reveal-app]').waitFor({ state: 'visible', timeout: 5_000 })
+
+  // Verify Shortcuts management tab (view, delete, modify, reset)
+  await agentsModal.locator('[data-uaw-settings-tab="shortcuts"]').click()
+  const shortcutsPanel = agentsModal.locator('[data-shortcuts-settings-panel]')
+  await shortcutsPanel.waitFor({ state: 'visible', timeout: 5_000 })
+  await shortcutsPanel.locator('[data-shortcut-delete="summonWorkbench"]').click()
+  await page.waitForFunction(
+    () => document.querySelector('[data-shortcut-value="summonWorkbench"]')?.textContent?.includes('未绑定'),
+    null,
+    { timeout: 6_000 },
+  )
+  await shortcutsPanel.locator('[data-shortcut-edit="clipSelection"]').click()
+  await shortcutsPanel.locator('[data-shortcut-recording="clipSelection"]').waitFor({ state: 'visible', timeout: 5_000 })
+  await page.keyboard.press('Control+Alt+KeyJ')
+  await page.waitForFunction(
+    () => document.querySelector('[data-shortcut-value="clipSelection"]')?.textContent?.includes('⌃⌥J'),
+    null,
+    { timeout: 6_000 },
+  )
+  const savedHotkeys = JSON.parse(await readFile(join(tempHome, '.siling.json'), 'utf8'))
+  assert.equal(savedHotkeys.hotkeyBindings?.summonWorkbench?.disabled, true)
+  assert.equal(savedHotkeys.hotkeyBindings?.clipSelection?.key, 'j')
+  await shortcutsPanel.locator('[data-shortcut-reset-all]').click()
+  await page.waitForFunction(
+    () => document.querySelector('[data-shortcut-value="summonWorkbench"]')?.textContent?.includes('⌥X'),
+    null,
+    { timeout: 6_000 },
+  )
+  if (shotsDir) await page.screenshot({ path: join(shotsDir, '01s-shortcuts-management.png') })
 
   // Verify embedded DSH native settings tab (`models` + `general`) renders directly inside Unified Settings
   await agentsModal.locator('[data-uaw-settings-tab="dsh-native"]').click()

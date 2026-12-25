@@ -36,6 +36,7 @@ final class WorkspaceWindowController: NSObject,
         let onToast: (String, TimeInterval) -> Void
         let onOpenPreferences: () -> Void
         let onOpenLog: () -> Void
+        var onDiagnostic: ((String) -> Void)? = nil
     }
 
     private static let frameDefaultsKey = "Siling.mainWindowFrame"
@@ -685,6 +686,7 @@ final class WorkspaceWindowController: NSObject,
         if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled { return }
         // WebKit error 102 ("Frame load interrupted") is normal when switching a response to WKDownload.
         if nsErr.domain == "WebKitErrorDomain" && nsErr.code == 102 { return }
+        callbacks.onDiagnostic?("wkwebview didFail navigation: domain=\(nsErr.domain) code=\(nsErr.code) desc=\(error.localizedDescription)")
         showStatusHTML(
             title: "工作台页面加载中断",
             detail: error.localizedDescription,
@@ -696,6 +698,7 @@ final class WorkspaceWindowController: NSObject,
         let nsErr = error as NSError
         if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled { return }
         if nsErr.domain == "WebKitErrorDomain" && nsErr.code == 102 { return }
+        callbacks.onDiagnostic?("wkwebview didFailProvisionalNavigation: domain=\(nsErr.domain) code=\(nsErr.code) port=\(client.config.port) desc=\(error.localizedDescription)")
         isPageLoaded = false
         showStatusHTML(
             title: "无法连接到本地工作台",
@@ -705,6 +708,7 @@ final class WorkspaceWindowController: NSObject,
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        callbacks.onDiagnostic?("wkwebview webContentProcessDidTerminate visible=\(window.isVisible) port=\(client.config.port)")
         isPageLoaded = false
         if window.isVisible {
             reload(forceReauth: false)

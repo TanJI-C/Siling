@@ -113,12 +113,41 @@ const TAB_CONTEXT_META = {
 
 let sharedActiveByWorkspace = { library: 'main', personal: 'main' }
 let sharedAgentSessions = {}
+// Preserves resolved non-DSH (`antigravity` / `codex`) session keys per scope so
+// switching pages (e.g. Clip -> Notes -> Clip) resumes the exact live conversation
+// instead of resetting to a blank thread, while isolating different entities/baskets.
+const sharedRuntimeSessionByScope = new Map()
+const MAX_SHARED_SCOPE_BINDINGS = 120
+
+function readScopedRuntimeSession(scopeKey, providerId) {
+  if (!scopeKey || !providerId || providerId === 'dsh') return ''
+  const key = `${scopeKey}::${providerId}`
+  const found = sharedRuntimeSessionByScope.get(key) || ''
+  return found && found.startsWith(`${providerId}:`) ? found : ''
+}
+
+function writeScopedRuntimeSession(scopeKey, providerId, sessionKey) {
+  if (!scopeKey || !providerId || providerId === 'dsh') return
+  const key = `${scopeKey}::${providerId}`
+  if (!sessionKey) {
+    sharedRuntimeSessionByScope.delete(key)
+    return
+  }
+  if (sharedRuntimeSessionByScope.has(key)) sharedRuntimeSessionByScope.delete(key)
+  sharedRuntimeSessionByScope.set(key, sessionKey)
+  while (sharedRuntimeSessionByScope.size > MAX_SHARED_SCOPE_BINDINGS) {
+    const oldest = sharedRuntimeSessionByScope.keys().next().value
+    if (oldest === undefined) break
+    sharedRuntimeSessionByScope.delete(oldest)
+  }
+}
 
 function useSharedHubSnapshot() {
   const cached = getCachedBootstrap()
   const [providers, setProviders] = useState(() => cached?.providers || [])
   const [sessions, setSessions] = useState(() => cached?.sessions || [])
   const [pendingRequests, setPendingRequests] = useState(() => cached?.pendingRequests || [])
+  const [defaultCwd, setDefaultCwd] = useState(() => cached?.defaultCwd || '')
 
   useEffect(() => {
     let alive = true
@@ -127,6 +156,7 @@ function useSharedHubSnapshot() {
       if (Array.isArray(data.providers)) setProviders(data.providers)
       if (Array.isArray(data.sessions)) setSessions(data.sessions)
       if (Array.isArray(data.pendingRequests)) setPendingRequests(data.pendingRequests)
+      if (typeof data.defaultCwd === 'string' && data.defaultCwd) setDefaultCwd(data.defaultCwd)
     }
     const cur = getCachedBootstrap()
     if (cur) apply(cur)
@@ -146,7 +176,7 @@ function useSharedHubSnapshot() {
     }
   }, [])
 
-  return { providers, sessions, pendingRequests }
+  return { providers, sessions, pendingRequests, defaultCwd }
 }
 
 export function useAgentPage(root, primaryLabel, defaultOpen, defaultMode) {
@@ -184,7 +214,8 @@ export function AgentWorkspace({
   const [page, setPage] = useState({ root: '', primaryLabel: '', defaultOpen: false, defaultMode: 'floating' })
   const catalogPage = !page.primaryLabel
   const layout = useChatWindowLayout({ defaultOpen: page.defaultOpen, defaultMode: page.defaultMode })
-  const { providers, sessions: hubSessions, pendingRequests } = useSharedHubSnapshot()
+  const { providers, sessions: hubSessions, pendingRequests, defaultCwd: hubDefaultCwd } = useSharedHubSnapshot()
+  const effectiveRoot = page.root || hubDefaultCwd || ''
 
   const [primaryHost, setPrimaryHost] = useState(null)
   const [activeByWorkspace, setActiveByWorkspaceState] = useState(() => sharedActiveByWorkspace)
@@ -259,40 +290,40 @@ export function AgentWorkspace({
     if (historyChat && historyChat !== previousHistory.current) {
       const kind = libraryChatKind(historyChat)
       if (kind) {
-        setSessions((old) => ({ ...old, [kind]: { id: historyChat, existing: true, root: page.root } }))
+        setSessions((old) => ({ ...old, [kind]: { id: historyChat, existing: true, root: effectiveRoot } }))
         setActive(kind === 'catalog' ? 'main' : kind)
         layout.show()
       }
     }
     previousHistory.current = historyChat
-  }, [historyChat, page.root, setSessions, setActive, layout])
+  }, [historyChat, effectiveRoot, setSessions, setActive, layout])
 
   useEffect(() => {
-    if (!layout.open || current !== 'catalog' || !page.root || sessions.catalog) return
-    const catalog = { id: 'siling-catalog-' + crypto.randomUUID(), root: page.root }
+    if (!layout.open || current !== 'catalog' || !effectiveRoot || sessions.catalog) return
+    const catalog = { id: 'siling-catalog-' + crypto.randomUUID(), root: effectiveRoot }
     setSessions((old) => (old.catalog ? old : { ...old, catalog }))
-  }, [layout.open, current, page.root, sessions.catalog, setSessions])
+  }, [layout.open, current, effectiveRoot, sessions.catalog, setSessions])
 
   const select = useCallback(
     (kind, fresh = false) => {
       const storageKind = isPersonal && kind === 'general' ? 'personal-general' : kind
       if (storageKind !== 'main' && (fresh || !sessions[storageKind])) {
-        if (!page.root) return
+        if (!effectiveRoot) return
         const id = 'library-' + storageKind + '-' + crypto.randomUUID()
-        setSessions((old) => ({ ...old, [storageKind]: { id, root: page.root } }))
+        setSessions((old) => ({ ...old, [storageKind]: { id, root: effectiveRoot } }))
       }
       setFileError('')
       setActive(storageKind)
       layout.show()
     },
-    [isPersonal, page.root, sessions, setActive, setSessions, layout],
+    [isPersonal, effectiveRoot, sessions, setActive, setSessions, layout],
   )
 
   const registerSearchChat = useCallback(
     (id, existing = true) => {
-      setSessions((old) => ({ ...old, search: { id, existing, root: page.root } }))
+      setSessions((old) => ({ ...old, search: { id, existing, root: effectiveRoot } }))
     },
-    [page.root, setSessions],
+    [effectiveRoot, setSessions],
   )
 
   const activeNativeId = current === 'main' ? primaryMeta.sessionId : sessions[current]?.id || ''
@@ -318,7 +349,7 @@ export function AgentWorkspace({
   }, [])
 
   const handleNewCurrent = useCallback(() => {
-    if (!page.root) return
+    if (!effectiveRoot) return
     setFileError('')
     setPrimaryHistoryOverride(null)
     if (activeChatRef.current?.createNewSession) {
@@ -338,10 +369,10 @@ export function AgentWorkspace({
     }
     const targetKind = current === 'search' || current === 'history' ? 'catalog' : current
     const id = 'library-' + targetKind + '-' + crypto.randomUUID()
-    setSessions((old) => ({ ...old, [targetKind]: { id, root: page.root } }))
+    setSessions((old) => ({ ...old, [targetKind]: { id, root: effectiveRoot } }))
     setActive(targetKind === 'catalog' && catalogPage ? 'main' : targetKind)
     layout.show()
-  }, [page.root, current, catalogPage, select, setSessions, setActive, layout])
+  }, [effectiveRoot, current, catalogPage, select, setSessions, setActive, layout])
 
   const handleSelectHistoryRow = useCallback(
     (row) => {
@@ -351,7 +382,7 @@ export function AgentWorkspace({
       const nativeId = row.nativeSessionId || row.sessionKey.split(':').slice(2).join(':')
       const mod = row.workspaceOrigin?.module || ''
       const entityId = row.workspaceOrigin?.entityId || ''
-      const rowCwd = row.cwd || page.root
+      const rowCwd = row.cwd || effectiveRoot
       const sessionPayload = {
         id: nativeId,
         sessionKey: row.sessionKey,
@@ -410,7 +441,7 @@ export function AgentWorkspace({
       setActive('history')
       layout.show()
     },
-    [page.root, catalogPage, isPersonal, primaryMeta.kind, primaryMeta.paperId, setSessions, setActive, layout],
+    [effectiveRoot, catalogPage, isPersonal, primaryMeta.kind, primaryMeta.paperId, setSessions, setActive, layout],
   )
 
   const handlePin = useCallback(async (key, pinned) => {
@@ -456,7 +487,7 @@ export function AgentWorkspace({
   const contextValue = useMemo(
     () => ({
       workspaceKind,
-      cwd: page.root,
+      cwd: effectiveRoot,
       providers,
       pendingRequests,
       setPage,
@@ -469,7 +500,10 @@ export function AgentWorkspace({
       primaryVisible: layout.open && current === 'main',
       openInAgentBase: (key) => onOpenInAgentBase?.(key || activeSessionKey),
       openSettings: () => onOpenSettings?.(),
-      registerActiveChatRef: (refObj) => {
+      registerActiveChatRef: (refObj, expectedHandle = null) => {
+        if (refObj === null && expectedHandle && activeChatRef.current !== expectedHandle) {
+          return
+        }
         activeChatRef.current = refObj
       },
       reportActiveSessionKey: (key) => {
@@ -487,7 +521,7 @@ export function AgentWorkspace({
     }),
     [
       workspaceKind,
-      page.root,
+      effectiveRoot,
       providers,
       pendingRequests,
       registerPrimary,
@@ -557,7 +591,7 @@ export function AgentWorkspace({
                   aria-selected={active === kind}
                   aria-pressed={active === kind}
                   title={TAB_CONTEXT_META[kind]?.text || label}
-                  disabled={kind !== 'main' && !page.root}
+                  disabled={kind !== 'main' && !effectiveRoot}
                   onClick={() => select(kind)}
                 >
                   {label}
@@ -653,7 +687,7 @@ export function AgentWorkspace({
                         providerId: 'dsh',
                         targetId: 'local',
                         sessionId: nextNativeId,
-                        cwd: page.root,
+                        cwd: effectiveRoot,
                         workspaceOrigin: tabOrigin,
                       })
                       setSessions((old) => ({
@@ -662,7 +696,7 @@ export function AgentWorkspace({
                           id: nextNativeId,
                           sessionKey: created.sessionKey,
                           providerId: 'dsh',
-                          root: page.root,
+                          root: effectiveRoot,
                           workspaceOrigin: tabOrigin,
                         },
                       }))
@@ -717,6 +751,25 @@ export function AgentConversation({
     title: sessionTitle = '',
   } = effectiveSession
   const effectiveCwd = root || agent?.cwd || ''
+  const resolvedOrigin = useMemo(
+    () =>
+      primaryOverride?.workspaceOrigin ||
+      workspaceOrigin ||
+      session?.workspaceOrigin ||
+      inferWorkspaceOrigin(id) || {
+        workspace: agent?.workspaceKind || 'library',
+      },
+    [primaryOverride?.workspaceOrigin, workspaceOrigin, session?.workspaceOrigin, id, agent?.workspaceKind],
+  )
+
+  const scopeBindingKey = useMemo(() => {
+    if (id) return `id:${id}`
+    const ws = resolvedOrigin?.workspace || agent?.workspaceKind || 'library'
+    const mod = resolvedOrigin?.module || ''
+    const ent = resolvedOrigin?.entityId || ''
+    return `origin:${ws}:${mod}:${ent}`
+  }, [id, resolvedOrigin?.workspace, resolvedOrigin?.module, resolvedOrigin?.entityId, agent?.workspaceKind])
+
   const [sharedRuntime, setSharedRuntime] = useState(() =>
     readSharedRuntime(getCachedBootstrap()?.preferences?.defaultProviderId || 'dsh'),
   )
@@ -725,9 +778,12 @@ export function AgentConversation({
   )
   const providerId = pinnedProvider || sharedRuntime || 'dsh'
   const [boundSessionKey, setBoundSessionKey] = useState(() => {
-    const startProv = initialKey ? initialProvider || initialKey.split(':')[0] || 'dsh' : readSharedRuntime(getCachedBootstrap()?.preferences?.defaultProviderId || 'dsh')
+    const startProv = initialKey
+      ? initialProvider || initialKey.split(':')[0] || 'dsh'
+      : readSharedRuntime(getCachedBootstrap()?.preferences?.defaultProviderId || 'dsh')
     if (initialKey) return initialKey
-    return id && startProv === 'dsh' ? `dsh:local:${id}` : ''
+    if (startProv === 'dsh') return id ? `dsh:local:${id}` : ''
+    return readScopedRuntimeSession(scopeBindingKey, startProv)
   })
   const chatViewRef = useRef(null)
   const wasRunningRef = useRef(false)
@@ -739,10 +795,11 @@ export function AgentConversation({
       setPinnedProvider('')
       setBoundSessionKey((prev) => {
         if (prev && prev.startsWith(`${nextRuntime}:`)) return prev
-        return nextRuntime === 'dsh' && id ? `dsh:local:${id}` : ''
+        if (nextRuntime === 'dsh') return id ? `dsh:local:${id}` : ''
+        return readScopedRuntimeSession(scopeBindingKey, nextRuntime)
       })
     })
-  }, [id])
+  }, [id, scopeBindingKey])
 
   useEffect(() => {
     if (initialKey) {
@@ -754,23 +811,12 @@ export function AgentConversation({
     setPinnedProvider('')
     const currentProv = readSharedRuntime(getCachedBootstrap()?.preferences?.defaultProviderId || 'dsh')
     setSharedRuntime(currentProv)
-    setBoundSessionKey((prev) => {
-      if (currentProv === 'dsh') return id ? `dsh:local:${id}` : ''
-      if (prev && prev.startsWith(`${currentProv}:`)) return prev
-      return ''
-    })
-  }, [id, initialKey, initialProvider])
-
-  const resolvedOrigin = useMemo(
-    () =>
-      primaryOverride?.workspaceOrigin ||
-      workspaceOrigin ||
-      session?.workspaceOrigin ||
-      inferWorkspaceOrigin(id) || {
-        workspace: agent?.workspaceKind || 'library',
-      },
-    [primaryOverride?.workspaceOrigin, workspaceOrigin, session?.workspaceOrigin, id, agent?.workspaceKind],
-  )
+    if (currentProv === 'dsh') {
+      setBoundSessionKey(id ? `dsh:local:${id}` : '')
+      return
+    }
+    setBoundSessionKey(readScopedRuntimeSession(scopeBindingKey, currentProv))
+  }, [id, initialKey, initialProvider, scopeBindingKey])
 
   const handleRunningChange = useCallback(
     (isRun) => {
@@ -796,10 +842,12 @@ export function AgentConversation({
       const clean = writeSharedRuntime(nextProvider)
       setPinnedProvider('')
       setSharedRuntime(clean)
-      setBoundSessionKey(clean === 'dsh' && id ? `dsh:local:${id}` : '')
+      setBoundSessionKey(
+        clean === 'dsh' ? (id ? `dsh:local:${id}` : '') : readScopedRuntimeSession(scopeBindingKey, clean),
+      )
       uawRpc('preferences.update', { patch: { defaultProviderId: clean } }).catch(() => {})
     },
-    [id, isInsidePrimary, agent],
+    [id, scopeBindingKey, isInsidePrimary, agent],
   )
 
   const handleNew = useCallback(async () => {
@@ -809,6 +857,7 @@ export function AgentConversation({
     if (onNewSession) {
       const res = await onNewSession({ providerId: targetProv })
       if (res?.sessionKey) {
+        writeScopedRuntimeSession(scopeBindingKey, targetProv, res.sessionKey)
         setBoundSessionKey(res.sessionKey)
         return
       }
@@ -825,19 +874,25 @@ export function AgentConversation({
       cwd: effectiveCwd,
       workspaceOrigin: resolvedOrigin,
     })
+    writeScopedRuntimeSession(scopeBindingKey, targetProv, created.sessionKey)
     setBoundSessionKey(created.sessionKey)
-  }, [isInsidePrimary, agent, onNewSession, sharedRuntime, providerId, resolvedOrigin, effectiveCwd])
+  }, [isInsidePrimary, agent, onNewSession, sharedRuntime, providerId, resolvedOrigin, effectiveCwd, scopeBindingKey])
 
   useEffect(() => {
-    if (!effectiveActive) return
+    if (!effectiveActive) return undefined
+    let handle = null
     if (agent?.registerActiveChatRef && chatViewRef.current) {
-      agent.registerActiveChatRef({
+      handle = {
         sendPrompt: (text, opts) => chatViewRef.current?.sendPrompt?.(text, opts),
         prefillComposer: (text) => chatViewRef.current?.prefillComposer?.(text),
         createNewSession: handleNew,
-      })
+      }
+      agent.registerActiveChatRef(handle)
     }
     agent?.reportActiveSessionKey?.(boundSessionKey)
+    return () => {
+      if (handle) agent?.registerActiveChatRef?.(null, handle)
+    }
   }, [effectiveActive, agent, handleNew, boundSessionKey])
 
   return (
@@ -861,7 +916,13 @@ export function AgentConversation({
         placeholder={placeholder}
         providers={agent?.providers || []}
         pendingRequests={agent?.pendingRequests || []}
-        onSessionResolved={(created) => setBoundSessionKey(created.sessionKey)}
+        onSessionResolved={(created) => {
+          const resolvedProv = created?.providerId || created?.sessionKey?.split(':')[0] || providerId
+          if (created?.sessionKey && !primaryOverride?.sessionKey) {
+            writeScopedRuntimeSession(scopeBindingKey, resolvedProv, created.sessionKey)
+          }
+          setBoundSessionKey(created.sessionKey)
+        }}
         onProviderChange={handleProviderChange}
         onBeforeSend={onBeforeSend}
         onNewSession={handleNew}

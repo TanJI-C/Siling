@@ -8,6 +8,13 @@ private final class QuickChatNSPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if handleStandardEditKeyEquivalent(event) {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
     override func cancelOperation(_ sender: Any?) {
         onEscape?()
     }
@@ -153,8 +160,10 @@ final class QuickChatPanelController: NSObject, WKNavigationDelegate, WKUIDelega
         imageMimeType: String = "image/png",
         contextKind: String = ""
     ) {
-        if let app, app.bundleIdentifier != Bundle.main.bundleIdentifier {
-            previousApp = app
+        if let app {
+            previousApp = (app.bundleIdentifier != Bundle.main.bundleIdentifier) ? app : nil
+        } else if NSApp.isActive {
+            previousApp = nil
         }
 
         if !panel.isVisible {
@@ -165,10 +174,16 @@ final class QuickChatPanelController: NSObject, WKNavigationDelegate, WKUIDelega
             }
         }
 
-        // Always keep pinned floating above regular windows (失焦常驻置顶)
+        // Always keep pinned floating above regular windows (失焦常驻置顶) without activating the main window.
         panel.level = .floating
         panel.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if let fr = panel.firstResponder as? NSView {
+            if fr !== webView && !fr.isDescendant(of: webView) {
+                panel.makeFirstResponder(webView)
+            }
+        } else {
+            panel.makeFirstResponder(webView)
+        }
 
         let boundedHTML = selectionHTML.count > Self.maxSelectionHTMLChars
             ? String(selectionHTML.prefix(Self.maxSelectionHTMLChars))
@@ -212,7 +227,7 @@ final class QuickChatPanelController: NSObject, WKNavigationDelegate, WKUIDelega
     func hide(restoreFocus: Bool = true) {
         saveSize()
         panel.orderOut(nil)
-        if restoreFocus, let prev = previousApp, !prev.isTerminated {
+        if restoreFocus, NSApp.isActive, let prev = previousApp, !prev.isTerminated {
             prev.activate(options: [])
         }
     }

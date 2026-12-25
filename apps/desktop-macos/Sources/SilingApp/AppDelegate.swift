@@ -10,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsWindowController: AppSettingsWindowController!
     private var panelController: FloatingClipController!
     private var quickChatController: QuickChatPanelController!
+    private var quickNoteController: QuickNotePanelController!
     private var frecencyStore: FrecencyStore!
     private var appSearchIndex: AppSearchIndex!
     private var fileSearchEngine: FileSearchEngine!
@@ -72,6 +73,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotkeysMenuItem: NSMenuItem!
     private var launcherEnabledMenuItem: NSMenuItem!
     private var screenshotHotkeysMenuItem: NSMenuItem!
+    private var quickChatMenuItem: NSMenuItem!
+    private var quickNoteMenuItem: NSMenuItem!
+    private var launcherActionMenuItem: NSMenuItem!
+    private var clipHistActionMenuItem: NSMenuItem!
+    private var screenshotActionMenuItem: NSMenuItem!
+    private var pinClipboardActionMenuItem: NSMenuItem!
+    private var summonClipMenuItem: NSMenuItem!
+    private var clipSelMenuItem: NSMenuItem!
+    private var clipBoardMenuItem: NSMenuItem!
     private var clipboardHistoryMenuItem: NSMenuItem!
     private var followDshMenuItem: NSMenuItem!
     private var onTopMenuItem: NSMenuItem!
@@ -130,6 +140,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     DispatchQueue.main.async {
                         self?.openLauncherLogAction()
                     }
+                },
+                onDiagnostic: { [weak self] msg in
+                    self?.logDiagnostic(msg)
                 }
             )
         )
@@ -281,8 +294,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             )
         )
+        quickNoteController = QuickNotePanelController(
+            client: client,
+            callbacks: QuickNotePanelController.Callbacks(
+                onOpenInLibrary: { [weak self] pageId in
+                    self?.summonScratchpadWorkspace(pageId: pageId)
+                },
+                onOpenNote: { [weak self] target, docId in
+                    self?.summonLibraryNote(target: target, docId: docId)
+                }
+            )
+        )
         hotKeyManager = HotKeyManager(
-            thresholdMs: config.doubleTapThresholdMs,
             onStatusChange: { [weak self] active, desc in
                 self?.logDiagnostic("hotkey status: active=\(active) (\(desc))")
                 DispatchQueue.main.async {
@@ -293,7 +316,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.refreshMenuStates()
                     if !wasTrusted && nowTrusted {
                         self.hasPromptedAccessibilityThisSession = false
-                        self.toast.show("✓ 辅助功能权限已生效，⌥C 与悬浮栏「划词」立即可用", duration: 3.0)
+                        let hint = self.config.hotKeyHint(for: .clipSelection)
+                        let label = hint.isEmpty ? "悬浮栏「划词」" : "\(hint) 与悬浮栏「划词」"
+                        self.toast.show("✓ 辅助功能权限已生效，\(label)立即可用", duration: 3.0)
                     }
                 }
             },
@@ -342,6 +367,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 onDropContent: { [weak self] content in self?.handleDroppedDockContent(content) },
                 onOpenMeetingTab: { [weak self] in self?.summonMeetingTab() },
                 onOpenQuickChat: { [weak self] in self?.openQuickChatFromDock() },
+                onOpenQuickNote: { [weak self] in self?.openQuickNoteFromTrigger() },
                 onOpenLauncher: { [weak self] in self?.openQuickLauncher(tab: .all, source: .dock) },
                 onOpenClipboardHistory: { [weak self] in self?.openQuickLauncher(tab: .clipboard, source: .dock) },
                 onCaptureScreenshot: { [weak self] in self?.startScreenshotCapture() },
@@ -366,11 +392,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startRecorderBridge()
         setupApplicationMenuBar()
         setupStatusBar()
-        hotKeyManager.configure(
-            clipHotkeysEnabled: config.hotkeysEnabled,
-            launcherHotkeysEnabled: config.launcherEnabled,
-            screenshotHotkeysEnabled: config.screenshotHotkeysEnabled
-        )
+        reconfigureHotKeys()
         if config.showFloatingDock {
             dockController.show()
         }
@@ -390,7 +412,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startMailBadgeSyncTimer()
 
         let bundleFingerprint = (Bundle.main.object(forInfoDictionaryKey: "SilingSourceFingerprint") as? String) ?? ""
-        logDiagnostic("launched pid=\(ProcessInfo.processInfo.processIdentifier) port=\(config.port) bridgePort=\(bridgeServer?.boundPort ?? 0) dock=\(config.showFloatingDock) openMode=\(config.openMode) openWorkspace=\(shouldOpenMainWindow) follower=\(launchedAsFollower) loginItem=\(parsed.launchedFromLoginItem) trusted=\(AXIsProcessTrusted()) tapActive=\(hotKeyManager.isTapActive) carbonActive=\(hotKeyManager.isCarbonActive) fp=\(bundleFingerprint.prefix(12)) bundle=\(Bundle.main.bundlePath)")
+        logDiagnostic("launched pid=\(ProcessInfo.processInfo.processIdentifier) port=\(config.port) bridgePort=\(bridgeServer?.boundPort ?? 0) dock=\(config.showFloatingDock) openMode=\(config.openMode) openWorkspace=\(shouldOpenMainWindow) follower=\(launchedAsFollower) loginItem=\(parsed.launchedFromLoginItem) trusted=\(AXIsProcessTrusted()) carbonActive=\(hotKeyManager.isCarbonActive) fp=\(bundleFingerprint.prefix(12)) bundle=\(Bundle.main.bundlePath)")
         if !silentLoginBoot {
             toast.show(
                 shouldOpenMainWindow
@@ -461,6 +483,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        logDiagnostic("applicationWillTerminate pid=\(ProcessInfo.processInfo.processIdentifier) followDsh=\(config?.followDshLifecycle ?? false)", sync: true)
         watchdogTimer?.invalidate()
         dockRefreshTimer?.invalidate()
         mailBadgeTimer?.invalidate()
@@ -491,13 +514,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func syncActivationPolicy() {
         let shouldBeRegular = (workspaceWindowController?.isVisible == true) || (config?.isNativeWindowMode == true)
         let target: NSApplication.ActivationPolicy = shouldBeRegular ? .regular : .accessory
-        if NSApp.activationPolicy() != target {
+        let policyChanged = NSApp.activationPolicy() != target
+        if policyChanged {
             NSApp.setActivationPolicy(target)
         }
         if shouldBeRegular {
             refreshDockIconFromBundle()
         }
-        if shouldBeRegular && workspaceWindowController?.isVisible == true {
+        if policyChanged && shouldBeRegular && workspaceWindowController?.isVisible == true {
             NSApp.activate(ignoringOtherApps: true)
         }
     }
@@ -701,6 +725,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 "panelVisible": panelController.isVisible,
                 "workspaceWindowVisible": workspaceWindowController.isVisible,
                 "accessibilityTrusted": AXIsProcessTrusted(),
+                "hotkeyBindings": config.hotkeyBindings.mapValues { $0.toDictionary() },
+                "hotkeyStatuses": hotKeyManager.statusesDictionary(),
                 "hotkeyStatus": hotKeyManager.statusDescription,
                 "recordingState": rec.state.rawValue,
                 "recordingMode": rec.mode.rawValue,
@@ -825,12 +851,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let autoDetect = patch["screenshotAutoDetectElements"] as? Bool {
                 config.screenshotAutoDetectElements = autoDetect
             }
+            if let rawBindings = patch["hotkeyBindings"] as? [String: Any] {
+                config.hotkeyBindings = HotKeyBinding.sanitizeMap(rawBindings)
+                hotkeysChanged = true
+            }
             if hotkeysChanged {
-                hotKeyManager.configure(
-                    clipHotkeysEnabled: config.hotkeysEnabled,
-                    launcherHotkeysEnabled: config.launcherEnabled,
-                    screenshotHotkeysEnabled: config.screenshotHotkeysEnabled
-                )
+                reconfigureHotKeys()
             }
             if let anchor = patch["launcherAnchorMode"] as? String, ["auto", "center", "dock"].contains(anchor) {
                 config.launcherAnchorMode = anchor
@@ -1070,6 +1096,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     imageMimeType: imageMimeType,
                     contextKind: contextKind
                 )
+                return assistantStatusDictOnMain()
+            case "openQuickNote":
+                let createNew = payload["createNew"] as? Bool ?? false
+                let dockFrame = dockController.isVisible ? dockController.currentFrame : nil
+                quickNoteController.show(nearDockFrame: dockFrame, returningFocusTo: nil, createNew: createNew)
                 return assistantStatusDictOnMain()
             case "openScreenRecordingSettings":
                 if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
@@ -1662,7 +1693,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         missedHealthChecks += 1
-        if missedHealthChecks >= 2 {
+        if missedHealthChecks >= 3 {
+            logDiagnostic("lifecycle watchdog terminating app: portAlive=\(portAlive) pidAlive=\(pidAlive) boundDshPid=\(pidToCheck.map(String.init) ?? "nil") missed=\(missedHealthChecks)", sync: true)
             NSApp.terminate(nil)
         }
     }
@@ -1814,9 +1846,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         workspaceWindowMenuItem.target = self
         menu.addItem(workspaceWindowMenuItem)
 
-        let statusPrefsItem = NSMenuItem(title: "Siling 设置…（通用 / 桌宠 / 服务管理）", action: #selector(openPreferencesAction), keyEquivalent: ",")
+        let statusPrefsItem = NSMenuItem(title: "Siling 设置…（通用 / 桌宠 / 快捷键 / 服务）", action: #selector(openPreferencesAction), keyEquivalent: ",")
         statusPrefsItem.target = self
         menu.addItem(statusPrefsItem)
+
+        let statusShortcutsItem = NSMenuItem(title: "快捷键管理…", action: #selector(openShortcutsSettingsAction), keyEquivalent: "")
+        statusShortcutsItem.target = self
+        menu.addItem(statusShortcutsItem)
 
         let statusRestartItem = NSMenuItem(title: "重启后台服务（API + DSH）", action: #selector(restartBackendMenuAction), keyEquivalent: "")
         statusRestartItem.target = self
@@ -1998,39 +2034,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mailMenuItem.target = self
         menu.addItem(mailMenuItem)
 
-        let quickChatItem = NSMenuItem(title: "打开随心聊浮窗（⌥S 可带划词）", action: #selector(openQuickChatMenuAction), keyEquivalent: "")
-        quickChatItem.target = self
-        menu.addItem(quickChatItem)
+        quickChatMenuItem = NSMenuItem(title: "打开随心聊浮窗", action: #selector(openQuickChatMenuAction), keyEquivalent: "")
+        quickChatMenuItem.target = self
+        menu.addItem(quickChatMenuItem)
 
-        let launcherMenuItem = NSMenuItem(title: "打开快捷启动器：应用 / 文件 / 剪贴板（⌥Space）", action: #selector(openLauncherMenuAction), keyEquivalent: "")
-        launcherMenuItem.target = self
-        menu.addItem(launcherMenuItem)
+        quickNoteMenuItem = NSMenuItem(title: "打开随手记浮窗", action: #selector(openQuickNoteMenuAction), keyEquivalent: "")
+        quickNoteMenuItem.target = self
+        menu.addItem(quickNoteMenuItem)
 
-        let clipHistMenuItem = NSMenuItem(title: "打开剪贴板历史（⌥A）", action: #selector(openClipboardHistoryMenuAction), keyEquivalent: "")
-        clipHistMenuItem.target = self
-        menu.addItem(clipHistMenuItem)
+        launcherActionMenuItem = NSMenuItem(title: "打开快捷启动器：应用 / 文件 / 剪贴板", action: #selector(openLauncherMenuAction), keyEquivalent: "")
+        launcherActionMenuItem.target = self
+        menu.addItem(launcherActionMenuItem)
 
-        let screenshotMenuItem = NSMenuItem(title: "截屏直问 / 贴图置顶（F1）", action: #selector(captureScreenshotMenuAction), keyEquivalent: "")
-        screenshotMenuItem.target = self
-        menu.addItem(screenshotMenuItem)
+        clipHistActionMenuItem = NSMenuItem(title: "打开剪贴板历史", action: #selector(openClipboardHistoryMenuAction), keyEquivalent: "")
+        clipHistActionMenuItem.target = self
+        menu.addItem(clipHistActionMenuItem)
 
-        let pinClipboardMenuItem = NSMenuItem(title: "贴图置顶剪贴板最新内容（F3）", action: #selector(pinClipboardMenuAction), keyEquivalent: "")
-        pinClipboardMenuItem.target = self
-        menu.addItem(pinClipboardMenuItem)
+        screenshotActionMenuItem = NSMenuItem(title: "截屏直问 / 贴图置顶", action: #selector(captureScreenshotMenuAction), keyEquivalent: "")
+        screenshotActionMenuItem.target = self
+        menu.addItem(screenshotActionMenuItem)
+
+        pinClipboardActionMenuItem = NSMenuItem(title: "贴图置顶剪贴板最新内容", action: #selector(pinClipboardMenuAction), keyEquivalent: "")
+        pinClipboardActionMenuItem.target = self
+        menu.addItem(pinClipboardActionMenuItem)
 
         menu.addItem(.separator())
 
-        let summonItem = NSMenuItem(title: "打开工作台 · 随手剪藏（⌥X）", action: #selector(summonWorkbenchAction), keyEquivalent: "")
-        summonItem.target = self
-        menu.addItem(summonItem)
+        summonClipMenuItem = NSMenuItem(title: "打开工作台 · 随手剪藏", action: #selector(summonWorkbenchAction), keyEquivalent: "")
+        summonClipMenuItem.target = self
+        menu.addItem(summonClipMenuItem)
 
-        let clipSelItem = NSMenuItem(title: "静默收集当前划词（⌥C）", action: #selector(clipSelectionAction), keyEquivalent: "")
-        clipSelItem.target = self
-        menu.addItem(clipSelItem)
+        clipSelMenuItem = NSMenuItem(title: "静默收集当前划词", action: #selector(clipSelectionAction), keyEquivalent: "")
+        clipSelMenuItem.target = self
+        menu.addItem(clipSelMenuItem)
 
-        let clipBoardItem = NSMenuItem(title: "收集当前剪贴板内容（⌥V，免权限）", action: #selector(clipClipboardAction), keyEquivalent: "")
-        clipBoardItem.target = self
-        menu.addItem(clipBoardItem)
+        clipBoardMenuItem = NSMenuItem(title: "收集当前剪贴板内容（免权限）", action: #selector(clipClipboardAction), keyEquivalent: "")
+        clipBoardMenuItem.target = self
+        menu.addItem(clipBoardMenuItem)
 
         menu.addItem(.separator())
 
@@ -2123,17 +2163,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.menu = menu
     }
 
-    private func logDiagnostic(_ message: String) {
+    private func logDiagnostic(_ message: String, sync: Bool = false) {
         let timestamp = ISO8601DateFormatter().string(from: Date())
         let line = "[\(timestamp)] \(message)\n"
-        diagnosticLogQueue.async {
+        let writeBlock = {
             // Write under ~/Library/Logs rather than ~/Documents/... so diagnostic logging
             // never triggers a blocking macOS Documents-folder TCC prompt on the main thread.
             let logURL = FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent("Library/Logs/Siling/siling.log")
             try? FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             guard let data = line.data(using: .utf8) else { return }
-            if FileManager.default.fileExists(atPath: logURL.path),
+            let fm = FileManager.default
+            if let attrs = try? fm.attributesOfItem(atPath: logURL.path),
+               let size = attrs[.size] as? NSNumber,
+               size.int64Value >= 1_048_576 {
+                let prevURL = logURL.deletingLastPathComponent().appendingPathComponent("siling.log.prev")
+                try? fm.removeItem(at: prevURL)
+                try? fm.moveItem(at: logURL, to: prevURL)
+            }
+            if fm.fileExists(atPath: logURL.path),
                let handle = try? FileHandle(forWritingTo: logURL) {
                 defer { try? handle.close() }
                 _ = try? handle.seekToEnd()
@@ -2141,6 +2189,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 try? data.write(to: logURL)
             }
+        }
+        if sync {
+            diagnosticLogQueue.sync(execute: writeBlock)
+        } else {
+            diagnosticLogQueue.async(execute: writeBlock)
         }
     }
 
@@ -2188,6 +2241,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotkeysMenuItem.state = config.hotkeysEnabled ? .on : .off
         launcherEnabledMenuItem?.state = config.launcherEnabled ? .on : .off
         screenshotHotkeysMenuItem?.state = config.screenshotHotkeysEnabled ? .on : .off
+        let fmtHint: (HotKeyActionID, String) -> String = { [config] id, base in
+            let hint = config!.hotKeyHint(for: id)
+            return hint.isEmpty ? base : "\(base)（\(hint)）"
+        }
+        quickChatMenuItem?.title = fmtHint(.quickChatWithSelection, "打开随心聊浮窗")
+        quickNoteMenuItem?.title = fmtHint(.toggleQuickNote, "打开随手记浮窗")
+        launcherActionMenuItem?.title = fmtHint(.toggleLauncher, "打开快捷启动器：应用 / 文件 / 剪贴板")
+        clipHistActionMenuItem?.title = fmtHint(.openClipboardHistory, "打开剪贴板历史")
+        screenshotActionMenuItem?.title = fmtHint(.captureScreenshot, "截屏直问 / 贴图置顶")
+        pinClipboardActionMenuItem?.title = fmtHint(.pinClipboardImage, "贴图置顶剪贴板最新内容")
+        summonClipMenuItem?.title = fmtHint(.summonWorkbench, "打开工作台 · 随手剪藏")
+        clipSelMenuItem?.title = fmtHint(.clipSelection, "静默收集当前划词")
+        let clipBoardHint = config.hotKeyHint(for: .clipClipboard)
+        clipBoardMenuItem?.title = clipBoardHint.isEmpty ? "收集当前剪贴板内容（免权限）" : "收集当前剪贴板内容（\(clipBoardHint)，免权限）"
+        hotkeysMenuItem.title = "启用剪藏全局快捷键"
+        launcherEnabledMenuItem?.title = "启用快捷启动器全局热键"
+        screenshotHotkeysMenuItem?.title = "启用截屏与贴图全局热键"
         clipboardHistoryMenuItem?.state = config.clipboardHistoryEnabled ? .on : .off
         mailNotifyMenuItem?.state = config.mailNotificationsEnabled ? .on : .off
         followDshMenuItem.state = config.followDshLifecycle ? .on : .off
@@ -2230,6 +2300,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             captureClipboardNow()
         case .quickChatWithSelection:
             openQuickChatWithSelection()
+        case .toggleQuickNote:
+            openQuickNoteFromTrigger()
         case .toggleLauncher:
             toggleQuickLauncher(tab: .all, source: .hotkey)
         case .openClipboardHistory:
@@ -2562,6 +2634,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if !queryText.isEmpty {
                 submitMarkerFromDock(queryText)
             }
+        case "quick-note":
+            let dockFrame = dockController.isVisible ? dockController.currentFrame : nil
+            quickNoteController.show(nearDockFrame: dockFrame, returningFocusTo: targetApp, createNew: false)
         case "quick-chat":
             let dockFrame = dockController.isVisible ? dockController.currentFrame : nil
             quickChatController.show(nearDockFrame: dockFrame, returningFocusTo: targetApp, attachSelection: false)
@@ -2604,6 +2679,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let (frontApp, _) = SourceDetector.captureFrontmost()
         let dockFrame = dockController.isVisible ? dockController.currentFrame : nil
         quickChatController.toggleFromDock(nearDockFrame: dockFrame, returningFocusTo: frontApp)
+    }
+
+    private func openQuickNoteFromTrigger() {
+        let (frontApp, _) = SourceDetector.captureFrontmost()
+        let dockFrame = dockController.isVisible ? dockController.currentFrame : nil
+        quickNoteController.toggle(nearDockFrame: dockFrame, returningFocusTo: frontApp)
+    }
+
+    private func summonScratchpadWorkspace(pageId: String = "") {
+        let fragment = ClipperConfig.scratchpadWorkspaceFragment(pageId: pageId)
+        quickNoteController.hide(restoreFocus: false)
+        workspaceWindowController.show(fragment: fragment)
+    }
+
+    private func summonLibraryNote(target: String, docId: String = "") {
+        let fragment = ClipperConfig.libraryNoteFragment(target: target, docId: docId)
+        quickNoteController.hide(restoreFocus: false)
+        workspaceWindowController.show(fragment: fragment)
     }
 
     private func openQuickChatWithSelection() {
@@ -3113,22 +3206,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         isAccessibilityAlertShowing = true
         defer { isAccessibilityAlertShowing = false }
 
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        alert.messageText = "Siling 的辅助功能权限仍未生效"
-        alert.informativeText = """
-        当前运行路径：\(Bundle.main.bundlePath)
+        let response: NSApplication.ModalResponse = NSApp.withModalActivationKeepingBackgroundWindowsDown(
+            shouldRestoreFocus: { (resp: NSApplication.ModalResponse) in
+                resp != .alertFirstButtonReturn && resp != .alertSecondButtonReturn
+            }
+        ) {
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = "Siling 的辅助功能权限仍未生效"
+            alert.informativeText = """
+            当前运行路径：\(Bundle.main.bundlePath)
 
-        如果「系统设置 → 隐私与安全性 → 辅助功能」中已看到 Siling 处于开启状态但依然弹窗，通常是旧版本或其他工作树的临时签名缓存冲突所致（直接拨动开关不会刷新签名）。
+            如果「系统设置 → 隐私与安全性 → 辅助功能」中已看到 Siling 处于开启状态但依然弹窗，通常是旧版本或其他工作树的临时签名缓存冲突所致（直接拨动开关不会刷新签名）。
 
-        点击「重置旧权限并打开设置」将自动清除失效记录并打开设置，随后重新开启一次 Siling 即可生效；也可直接先 ⌘C 再按 ⌥V 或点击悬浮栏「剪贴板」（免权限）。
-        """
-        alert.addButton(withTitle: "重置旧权限并打开设置")
-        alert.addButton(withTitle: "在访达中显示应用并打开设置")
-        alert.addButton(withTitle: "暂不授权（用剪贴板）")
-
-        let response = alert.runModal()
+            点击「重置旧权限并打开设置」将自动清除失效记录并打开设置，随后重新开启一次 Siling 即可生效；也可直接先 ⌘C 再按 ⌥V 或点击悬浮栏「剪贴板」（免权限）。
+            """
+            alert.addButton(withTitle: "重置旧权限并打开设置")
+            alert.addButton(withTitle: "在访达中显示应用并打开设置")
+            alert.addButton(withTitle: "暂不授权（用剪贴板）")
+            return alert.runModal()
+        }
         switch response {
         case .alertFirstButtonReturn:
             performResetAndReauthorizeAccessibility()
@@ -3357,6 +3454,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func openMeetingTabMenuAction() { summonMeetingTab() }
     @objc private func openMailMenuAction() { summonMailWorkspace(threadId: latestUnreadMail?.threadId ?? "") }
     @objc private func openQuickChatMenuAction() { openQuickChatFromDock() }
+    @objc private func openQuickNoteMenuAction() { openQuickNoteFromTrigger() }
     @objc private func openLauncherMenuAction() { openQuickLauncher(tab: .all, source: .menu) }
     @objc private func openClipboardHistoryMenuAction() { openQuickLauncher(tab: .clipboard, source: .menu) }
     @objc private func captureScreenshotMenuAction() {
@@ -3365,6 +3463,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     @objc private func pinClipboardMenuAction() { pinClipboardImageAction() }
+    @objc private func openShortcutsSettingsAction() {
+        workspaceWindowController.openUnifiedSettings(tab: "shortcuts")
+    }
+
     @objc private func summonWorkbenchAction() { summonWorkbench() }
     @objc private func clipSelectionAction() { captureSelectionAndSend() }
     @objc private func clipClipboardAction() { captureClipboardNow() }
@@ -3414,6 +3516,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                     self.panelController.reload()
                     self.quickChatController.reload()
+                    self.quickNoteController.reload()
                     Task { [weak self] in
                         await self?.refreshMailBadgeFromServer()
                         await self?.refreshAgentActivityFromServer()
@@ -3527,15 +3630,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panelController.show(returningFocusTo: frontApp)
     }
 
-    @objc private func toggleHotkeys() {
-        config.hotkeysEnabled.toggle()
+    private func reconfigureHotKeys() {
         hotKeyManager.configure(
             clipHotkeysEnabled: config.hotkeysEnabled,
             launcherHotkeysEnabled: config.launcherEnabled,
-            screenshotHotkeysEnabled: config.screenshotHotkeysEnabled
+            screenshotHotkeysEnabled: config.screenshotHotkeysEnabled,
+            customBindings: config.hotkeyBindings
         )
+    }
+
+    @objc private func toggleHotkeys() {
+        config.hotkeysEnabled.toggle()
+        reconfigureHotKeys()
         if config.hotkeysEnabled {
-            toast.show("已启用剪藏全局快捷键（⌥S 随心聊 / ⌥C / ⌥X / ⌥V）")
+            toast.show("已启用剪藏全局快捷键")
         } else {
             toast.show("已暂停剪藏全局快捷键（仍可通过悬浮栏按钮操作）")
         }
@@ -3544,23 +3652,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleLauncherEnabled() {
         config.launcherEnabled.toggle()
-        hotKeyManager.configure(
-            clipHotkeysEnabled: config.hotkeysEnabled,
-            launcherHotkeysEnabled: config.launcherEnabled,
-            screenshotHotkeysEnabled: config.screenshotHotkeysEnabled
-        )
-        toast.show(config.launcherEnabled ? "已启用快捷启动器热键（⌥Space / ⌥A）" : "已暂停快捷启动器热键（仍可从悬浮栏与菜单打开）")
+        reconfigureHotKeys()
+        toast.show(config.launcherEnabled ? "已启用快捷启动器全局热键" : "已暂停快捷启动器全局热键（仍可从悬浮栏与菜单打开）")
         persistConfig()
     }
 
     @objc private func toggleScreenshotHotkeysEnabled() {
         config.screenshotHotkeysEnabled.toggle()
-        hotKeyManager.configure(
-            clipHotkeysEnabled: config.hotkeysEnabled,
-            launcherHotkeysEnabled: config.launcherEnabled,
-            screenshotHotkeysEnabled: config.screenshotHotkeysEnabled
-        )
-        toast.show(config.screenshotHotkeysEnabled ? "已启用截屏与贴图热键（F1 截屏 / F3 贴图）" : "已暂停截屏与贴图热键")
+        reconfigureHotKeys()
+        toast.show(config.screenshotHotkeysEnabled ? "已启用截屏与贴图全局热键" : "已暂停截屏与贴图全局热键")
         persistConfig()
     }
 
@@ -3611,6 +3711,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         panelController.reload()
         quickChatController.reload()
+        quickNoteController.reload()
         Task { [weak self] in await self?.refreshMailBadgeFromServer() }
         toast.show("已切换至主工作台端口 3081")
     }
@@ -3625,13 +3726,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         panelController.reload()
         quickChatController.reload()
+        quickNoteController.reload()
         Task { [weak self] in await self?.refreshMailBadgeFromServer() }
         toast.show("已切换至工作树端口 3082")
     }
 
     @objc private func requestAccessibilityPermission() {
         if AXIsProcessTrusted() {
-            if config.hotkeysEnabled { hotKeyManager.installTapIfPossible() }
             refreshMenuStates()
             toast.show("辅助功能权限已授权 ✓（\(hotKeyManager.statusDescription)）")
         } else {
@@ -3661,11 +3762,96 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+extension NSPanel {
+    /// Routes standard editing shortcuts (⌘A/C/V/X/Z/⇧⌘Z) down the key panel's responder chain
+    /// so non-activating utility panels keep editing & clipboard shortcuts working while Siling stays inactive.
+    func handleStandardEditKeyEquivalent(_ event: NSEvent) -> Bool {
+        guard !NSApp.isActive else { return false }
+        if let inputClient = firstResponder as? NSTextInputClient, inputClient.hasMarkedText() {
+            return false
+        }
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let chars = (event.charactersIgnoringModifiers ?? "").lowercased()
+        let action: Selector?
+        if mods == .command {
+            switch chars {
+            case "a": action = #selector(NSResponder.selectAll(_:))
+            case "c": action = #selector(NSText.copy(_:))
+            case "v": action = #selector(NSText.paste(_:))
+            case "x": action = #selector(NSText.cut(_:))
+            case "z": action = Selector(("undo:"))
+            default: action = nil
+            }
+        } else if mods == [.command, .shift], chars == "z" {
+            action = Selector(("redo:"))
+        } else {
+            action = nil
+        }
+        guard let action else { return false }
+        if let responder = firstResponder, responder.tryToPerform(action, with: nil) {
+            return true
+        }
+        return NSApp.sendAction(action, to: nil, from: self)
+    }
+}
+
+extension NSApplication {
+    /// Activates temporarily for a system modal dialog (`NSSavePanel` / `NSAlert`) triggered from a utility feature
+    /// while pushing any visible on-Space normal windows (e.g. the main workspace window) back down and restoring
+    /// focus to the previously frontmost external app on dismissal.
+    func withModalActivationKeepingBackgroundWindowsDown<T>(
+        shouldRestoreFocus: (T) -> Bool = { _ in true },
+        _ body: () -> T
+    ) -> T {
+        let wasActive = isActive
+        let previousApp: NSRunningApplication?
+        let backgroundNormalWindows: [NSWindow]
+        if !wasActive {
+            let front = NSWorkspace.shared.frontmostApplication
+            previousApp = (front?.bundleIdentifier != Bundle.main.bundleIdentifier) ? front : nil
+            backgroundNormalWindows = windows.filter { win in
+                win.isVisible && !win.isMiniaturized && win.level == .normal && !(win is NSPanel) && win.isOnActiveSpace
+            }
+        } else {
+            previousApp = nil
+            backgroundNormalWindows = []
+        }
+
+        var modalActive = true
+        let pushBack = {
+            guard modalActive else { return }
+            for win in backgroundNormalWindows where win.isVisible && !win.isMiniaturized {
+                win.orderBack(nil)
+            }
+        }
+
+        if !wasActive {
+            activate(ignoringOtherApps: true)
+            pushBack()
+            CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
+                pushBack()
+            }
+            CFRunLoopWakeUp(CFRunLoopGetMain())
+        }
+
+        let result = body()
+        modalActive = false
+
+        if !wasActive, shouldRestoreFocus(result), let prev = previousApp, !prev.isTerminated {
+            for win in backgroundNormalWindows where win.isVisible && !win.isMiniaturized {
+                win.orderBack(nil)
+            }
+            if #available(macOS 14.0, *) {
+                yieldActivation(to: prev)
+            }
+            prev.activate()
+        }
+        return result
+    }
+}
+
 extension AppDelegate: NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
-        if config.hotkeysEnabled && AXIsProcessTrusted() && !hotKeyManager.isTapActive {
-            hotKeyManager.installTapIfPossible()
-        }
         refreshMenuStates()
     }
 }

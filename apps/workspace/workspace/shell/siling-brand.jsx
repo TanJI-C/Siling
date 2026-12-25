@@ -66,6 +66,57 @@ export function installSilingFavicon() {
       document.head.appendChild(link)
     }
     if (link.href !== href) link.href = href
+
+    // Ensure PWA & mobile standalone metadata for iOS "Add to Home Screen" and Android Chrome install
+    const ensureMeta = (name, content) => {
+      let el = document.head.querySelector(`meta[name="${name}"]`)
+      if (!el) {
+        el = document.createElement('meta')
+        el.name = name
+        document.head.appendChild(el)
+      }
+      if (el.content !== content) el.content = content
+    }
+    ensureMeta('viewport', 'width=device-width, initial-scale=1, viewport-fit=cover')
+    ensureMeta('apple-mobile-web-app-capable', 'yes')
+    ensureMeta('mobile-web-app-capable', 'yes')
+    ensureMeta('apple-mobile-web-app-status-bar-style', 'black-translucent')
+    ensureMeta('apple-mobile-web-app-title', 'Siling')
+    const isDark = document.body?.hasAttribute('data-ds-dark-theme')
+    ensureMeta('theme-color', isDark ? '#141417' : '#ffffff')
+
+    if (!document.head.querySelector('link[data-siling-apple-icon]')) {
+      const appleIcon = document.createElement('link')
+      appleIcon.rel = 'apple-touch-icon'
+      appleIcon.sizes = '180x180'
+      appleIcon.href = 'api/siling.pwa/icon.png'
+      appleIcon.setAttribute('data-siling-apple-icon', '1')
+      document.head.appendChild(appleIcon)
+    }
+    if (!document.head.querySelector('link[data-siling-manifest]')) {
+      const manifest = document.createElement('link')
+      manifest.rel = 'manifest'
+      manifest.href = 'api/siling.pwa/manifest.webmanifest'
+      manifest.setAttribute('data-siling-manifest', '1')
+      document.head.appendChild(manifest)
+    }
+
+    // Track visualViewport height so mobile composers stay above virtual keyboards
+    if (typeof window !== 'undefined' && window.visualViewport && !window.__silingViewportBound) {
+      window.__silingViewportBound = true
+      const syncViewport = () => {
+        try {
+          const vv = window.visualViewport
+          if (!vv) return
+          document.documentElement.style.setProperty('--siling-vvh', `${Math.round(vv.height)}px`)
+          const kb = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop))
+          document.documentElement.classList.toggle('siling-keyboard-open', kb > 120)
+        } catch {}
+      }
+      syncViewport()
+      window.visualViewport.addEventListener('resize', syncViewport)
+      window.visualViewport.addEventListener('scroll', syncViewport)
+    }
   } catch {
     // ignore in non-browser contexts
   }

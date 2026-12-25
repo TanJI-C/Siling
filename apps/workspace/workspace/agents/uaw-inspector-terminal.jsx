@@ -45,12 +45,11 @@ const QUICK_PRESETS = [
   { label: 'ls -la', cmd: 'ls -la' },
 ]
 
-const DARK_XTERM_THEME = {
+const DARK_XTERM_BASE = {
   background: '#111318',
   foreground: '#e6edf3',
-  cursor: '#58a6ff',
   cursorAccent: '#111318',
-  selectionBackground: 'rgba(88, 166, 255, 0.28)',
+  selectionForeground: '#ffffff',
   black: '#1f242c',
   red: '#ff7b72',
   green: '#3fb950',
@@ -69,12 +68,11 @@ const DARK_XTERM_THEME = {
   brightWhite: '#f0f6fc',
 }
 
-const LIGHT_XTERM_THEME = {
+const LIGHT_XTERM_BASE = {
   background: '#fafbfc',
   foreground: '#1f2328',
-  cursor: '#2563eb',
-  cursorAccent: '#fafbfc',
-  selectionBackground: 'rgba(37, 99, 235, 0.22)',
+  cursorAccent: '#ffffff',
+  selectionForeground: '#0f1115',
   black: '#24292f',
   red: '#cf222e',
   green: '#116329',
@@ -94,7 +92,35 @@ const LIGHT_XTERM_THEME = {
 }
 
 function isDarkThemeActive() {
-  return typeof document !== 'undefined' && document.body?.hasAttribute('data-ds-dark-theme')
+  if (typeof document === 'undefined') return false
+  return (
+    Boolean(document.body?.hasAttribute('data-ds-dark-theme')) ||
+    document.documentElement?.getAttribute('data-theme') === 'dark'
+  )
+}
+
+function isBlueAccentActive() {
+  if (typeof document === 'undefined') return false
+  return document.documentElement?.getAttribute('data-siling-accent') === 'blue'
+}
+
+function buildXtermTheme() {
+  const dark = isDarkThemeActive()
+  const blue = isBlueAccentActive()
+  if (dark) {
+    return {
+      ...DARK_XTERM_BASE,
+      cursor: blue ? '#60a5fa' : '#ff6464',
+      selectionBackground: blue ? 'rgba(59, 130, 246, 0.54)' : 'rgba(255, 77, 79, 0.52)',
+      selectionInactiveBackground: blue ? 'rgba(59, 130, 246, 0.30)' : 'rgba(255, 77, 79, 0.28)',
+    }
+  }
+  return {
+    ...LIGHT_XTERM_BASE,
+    cursor: blue ? '#2563eb' : '#e02424',
+    selectionBackground: blue ? 'rgba(37, 99, 235, 0.40)' : 'rgba(224, 36, 36, 0.40)',
+    selectionInactiveBackground: blue ? 'rgba(37, 99, 235, 0.22)' : 'rgba(224, 36, 36, 0.22)',
+  }
 }
 
 function readTerminalFontFamily() {
@@ -218,11 +244,14 @@ export function UawTerminalPanel({
 
     const term = new Terminal({
       cursorBlink: true,
+      cursorStyle: 'block',
+      cursorWidth: 2,
+      cursorInactiveStyle: 'outline',
       fontSize: readTerminalFontSize(),
       lineHeight: 1.25,
       fontFamily: readTerminalFontFamily(),
       scrollback: 4000,
-      theme: isDarkThemeActive() ? DARK_XTERM_THEME : LIGHT_XTERM_THEME,
+      theme: buildXtermTheme(),
       allowTransparency: false,
     })
     const fitAddon = new FitAddon()
@@ -276,10 +305,10 @@ export function UawTerminalPanel({
       enqueuePtyInput(data)
     })
 
-    // Sync xterm color palette and terminal typography whenever Siling theme settings change
+    // Sync xterm color palette and terminal typography whenever Siling theme or accent changes
     const themeObserver = new MutationObserver(() => {
       if (disposed) return
-      term.options.theme = isDarkThemeActive() ? DARK_XTERM_THEME : LIGHT_XTERM_THEME
+      term.options.theme = buildXtermTheme()
       const nextFontFamily = readTerminalFontFamily()
       const nextFontSize = readTerminalFontSize()
       if (term.options.fontFamily !== nextFontFamily || term.options.fontSize !== nextFontSize) {
@@ -290,6 +319,12 @@ export function UawTerminalPanel({
     })
     if (document.body) {
       themeObserver.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme', 'style'] })
+    }
+    if (document.documentElement) {
+      themeObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['data-siling-accent', 'data-theme'],
+      })
     }
     if (typeof document !== 'undefined' && document.fonts?.ready) {
       document.fonts.ready.then(() => {

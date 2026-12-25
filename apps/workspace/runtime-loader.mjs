@@ -12,7 +12,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync } from 'node:fs'
 import Module from 'node:module'
 import { homedir } from 'node:os'
 import { extname, join } from 'node:path'
@@ -93,15 +93,41 @@ if (cacheAvailable) {
   }
 }
 
-// 3. Post-boot GC + gentle idle heap compaction (requires --expose-gc)
+// 3. Post-boot GC + adaptive idle heap compaction (requires --expose-gc)
 if (typeof globalThis.gc === 'function') {
-  let baselineHeap = 0
+  let floorHeap = 0
+  let lastIdleGcAt = 0
+  let lastDiagAt = 0
+  const MIN_IDLE_GC_INTERVAL_MS = 30_000
+  const MIN_RECLAIM_BYTES = 4 * 1024 * 1024
+  const MIN_HEADROOM_BYTES = 32 * 1024 * 1024
+  const MAX_DIAG_BYTES = 2 * 1024 * 1024
+  const heapLimitFlag = process.execArgv.find((a) => a.startsWith('--max-old-space-size='))
+  const heapLimitMB = Math.max(128, Number(heapLimitFlag?.split('=')[1]) || 512)
+
+  const recordGcDiag = (level, message, details) => {
+    const dshHome = process.env.DSH_HOME
+    if (!dshHome) return
+    const now = Date.now()
+    if (now - lastDiagAt < MIN_IDLE_GC_INTERVAL_MS) return
+    lastDiagAt = now
+    try {
+      const dir = join(dshHome, 'uaw', 'logs')
+      mkdirSync(dir, { recursive: true })
+      const fp = join(dir, 'diagnostics.jsonl')
+      try {
+        if (statSync(fp).size >= MAX_DIAG_BYTES) renameSync(fp, `${fp}.prev`)
+      } catch {}
+      const line = JSON.stringify({ ts: new Date(now).toISOString(), pid: process.pid, level, source: 'runtime.gc', msg: message, details })
+      appendFileSync(fp, `${line}\n`, { encoding: 'utf8', mode: 0o600 })
+    } catch {}
+  }
+
   const sweep = () => {
     try {
       globalThis.gc()
-      globalThis.gc()
       const used = process.memoryUsage().heapUsed
-      if (baselineHeap === 0 || used < baselineHeap) baselineHeap = used
+      floorHeap = used
     } catch {}
   }
   const postBoot1 = setTimeout(sweep, 1_500)
@@ -111,10 +137,29 @@ if (typeof globalThis.gc === 'function') {
 
   const idleCheck = setInterval(() => {
     try {
-      const { heapUsed } = process.memoryUsage()
-      if (baselineHeap > 0 && heapUsed > baselineHeap + 4 * 1024 * 1024) {
+      const now = Date.now()
+      if (now - lastIdleGcAt < MIN_IDLE_GC_INTERVAL_MS) return
+      const mem = process.memoryUsage()
+      const before = mem.heapUsed
+      const highPressure = before >= heapLimitMB * 1024 * 1024 * 0.75
+      const threshold = Math.max(floorHeap * 1.5, floorHeap + MIN_HEADROOM_BYTES)
+      if (floorHeap > 0 && (before > threshold || highPressure)) {
+        lastIdleGcAt = now
         globalThis.gc()
-        globalThis.gc()
+        const afterMem = process.memoryUsage()
+        const after = afterMem.heapUsed
+        // Adapt the baseline to live resident data so we never thrash full GC every interval.
+        floorHeap = before - after < MIN_RECLAIM_BYTES ? after : Math.min(after, floorHeap)
+        const mb = (n) => Math.round((n / (1024 * 1024)) * 10) / 10
+        recordGcDiag(highPressure ? 'warn' : 'info', `gc heap=${mb(before)}MB->${mb(after)}MB rss=${mb(afterMem.rss)}MB limit=${heapLimitMB}MB`, {
+          beforeMB: mb(before),
+          afterMB: mb(after),
+          reclaimedMB: mb(before - after),
+          rssMB: mb(afterMem.rss),
+          floorMB: mb(floorHeap),
+          limitMB: heapLimitMB,
+          highPressure,
+        })
       }
     } catch {}
   }, 15_000)

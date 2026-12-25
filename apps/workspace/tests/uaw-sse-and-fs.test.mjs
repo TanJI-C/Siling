@@ -25,11 +25,20 @@ import {
   searchWorkspaceFiles,
 } from '../agent-hub/workspace-fs.mjs'
 import {
+  buildChangedFilesTree,
+  buildSplitDiffRows,
+  compileSearchMatcher,
+  computeInspectorResizeOutcome,
   extractSessionArtifacts,
   extractSessionCommands,
   extractSessionPlan,
+  findLineMatchRanges,
   formatReviewCommentPrompt,
   formatTerminalQuotePrompt,
+  groupGrepMatchesByFile,
+  matchesFileGlobFilter,
+  parseQuickOpenQuery,
+  renderHighlightedMatchLine,
 } from '../workspace/agents/uaw-inspector-helpers.mjs'
 import { shellQuote } from '../agent-hub/jsonrpc.mjs'
 import { parseFileLocation } from '../workspace/agents/uaw-api.mjs'
@@ -204,10 +213,12 @@ test('inspectGitWorkspace, getGitFileDiff, and getGitCommitDetail return rich gr
 
 import {
   AGENT_WORKSPACE_ID,
+  buildSessionSubtopicForest,
   canonicalProjectPath,
   collectDiscoveredWorkspaces,
   deriveProjectGroups,
   featureGroupKey,
+  hasActiveSubtopicDescendant,
   isSessionInExplicitWorkspaces,
   matchAllowedWorkspace,
   remoteWorkspaceKey,
@@ -218,7 +229,12 @@ import {
   watermarkRows,
   workspaceSectionKey,
 } from '../workspace/agents/uaw-project-tree.mjs'
-import { segmentTurnItems, summarizeProcessRun } from '../workspace/agents/uaw-timeline-groups.mjs'
+import {
+  findLastAssistantItemId,
+  segmentTurnItems,
+  shouldShowAssistantActions,
+  summarizeProcessRun,
+} from '../workspace/agents/uaw-timeline-groups.mjs'
 
 test('uaw-timeline-groups folds consecutive tool calls per verbosity mode', () => {
   const items = [
@@ -254,6 +270,95 @@ test('uaw-timeline-groups folds consecutive tool calls per verbosity mode', () =
   assert.equal(segmentTurnItems(singleTool, { detailMode: 'standard' })[1].kind, 'item')
   assert.equal(segmentTurnItems(singleTool, { detailMode: 'compact' })[1].kind, 'process_group')
   assert.equal(summarizeProcessRun(items.slice(1, 4)).total, 3)
+})
+
+test('uaw-timeline-groups shows assistant copy/actions only on final message after turn finishes', () => {
+  const multiSegmentItems = [
+    { id: 'u1', type: 'user_message', text: 'Create PR' },
+    { id: 't1', type: 'tool_call', name: 'git_status', status: 'completed' },
+    { id: 'a1', type: 'assistant_message', text: '已完成工作区核查，接下来创建新分支。', streaming: false },
+    { id: 't2', type: 'tool_call', name: 'git_commit', status: 'completed' },
+    { id: 'a2', type: 'assistant_message', text: '已完成提交，接下来推送并创建 PR。', streaming: false },
+    { id: 't3', type: 'tool_call', name: 'gh_pr', status: 'completed' },
+    { id: 'a3', type: 'assistant_message', text: 'PR 已创建并推送完成。', streaming: false },
+  ]
+
+  const lastId = findLastAssistantItemId(multiSegmentItems)
+  assert.equal(lastId, 'a3')
+
+  // Completed multi-segment turn: ONLY final assistant message gets actions
+  const completedVisibility = multiSegmentItems
+    .filter((it) => it.type === 'assistant_message')
+    .map((it) => ({
+      id: it.id,
+      show: shouldShowAssistantActions({
+        item: it,
+        isLastAssistantInTurn: it.id === lastId,
+        isTurnRunning: false,
+        canBranch: it.id === lastId,
+        hasFooterMeta: it.id === lastId,
+      }),
+    }))
+  assert.deepEqual(completedVisibility, [
+    { id: 'a1', show: false },
+    { id: 'a2', show: false },
+    { id: 'a3', show: true },
+  ])
+
+  // Running turn: even the currently-latest non-streaming assistant segment hides actions
+  assert.equal(
+    shouldShowAssistantActions({
+      item: multiSegmentItems[2],
+      isLastAssistantInTurn: true,
+      isTurnRunning: true,
+      canBranch: true,
+      hasFooterMeta: false,
+    }),
+    false,
+  )
+
+  // Streaming final item also hides actions
+  assert.equal(
+    shouldShowAssistantActions({
+      item: { id: 'a3', type: 'assistant_message', text: '部分内容', streaming: true },
+      isLastAssistantInTurn: true,
+      isTurnRunning: false,
+    }),
+    false,
+  )
+
+  // Trailing empty assistant_message falls back to the last non-empty assistant_message
+  const withTrailingEmpty = [
+    ...multiSegmentItems,
+    { id: 'a4', type: 'assistant_message', text: '   ', streaming: false },
+  ]
+  assert.equal(findLastAssistantItemId(withTrailingEmpty), 'a3')
+
+  // All-empty assistant_messages fall back to the last assistant_message id (for branch/footerMeta)
+  const onlyEmpty = [
+    { id: 'u1', type: 'user_message', text: 'Run' },
+    { id: 'a1', type: 'assistant_message', text: '', streaming: false },
+  ]
+  assert.equal(findLastAssistantItemId(onlyEmpty), 'a1')
+  assert.equal(
+    shouldShowAssistantActions({
+      item: onlyEmpty[1],
+      isLastAssistantInTurn: true,
+      isTurnRunning: false,
+      canBranch: true,
+    }),
+    true,
+  )
+  assert.equal(
+    shouldShowAssistantActions({
+      item: onlyEmpty[1],
+      isLastAssistantInTurn: true,
+      isTurnRunning: false,
+      canBranch: false,
+      hasFooterMeta: false,
+    }),
+    false,
+  )
 })
 
 test('uaw-project-tree folds git worktrees, nests subdirectories, ungroups homeDir, and computes DSH watermarks', () => {
@@ -302,6 +407,103 @@ test('uaw-project-tree folds git worktrees, nests subdirectories, ungroups homeD
   assert.equal(watermarkRows(many, 5).rows.length, 5)
   assert.equal(watermarkRows(many, 5).hiddenCount, 7)
   assert.equal(requiredWatermark(many, 's-7'), 8)
+})
+
+for (const groupBy of ['workspace', 'workspace-tree']) {
+  test(`uaw-project-tree ${groupBy} surfaces project pins under Agent 工作台 while retaining project/parent visibility`, () => {
+    const repo = '/projects/Siling'
+    const parent = { sessionKey: 'codex:local:parent', cwd: repo, updatedAt: '2026-12-13T09:00:00Z' }
+    const local = {
+      sessionKey: 'codex:local:branch', cwd: `${repo}/.worktrees/feature`,
+      pinned: true, parentSessionKey: parent.sessionKey, topicKind: 'branch', updatedAt: '2026-12-13T17:30:00Z',
+    }
+    const remote = {
+      sessionKey: 'codex:gpu:remote', cwd: '/srv/UniRUA', targetId: 'gpu', pinned: true, status: 'running',
+    }
+    const archived = { sessionKey: 'codex:local:archived', cwd: repo, archived: true, pinned: true }
+    const hidden = { sessionKey: 'codex:local:hidden', cwd: '/hidden', pinned: true }
+    const library = { sessionKey: 'dsh:local:paper', pinned: true, workspaceOrigin: { workspace: 'library', module: 'paper' } }
+    const wsKey = workspaceSectionKey(AGENT_WORKSPACE_ID)
+    const options = {
+      groupBy, defaultCwd: repo, hiddenWorkspaces: [hidden.cwd], explicitWorkspacesOnly: true,
+      activeSessionKey: local.sessionKey, sessionOrderMap: { [wsKey]: [local.sessionKey, remote.sessionKey] },
+    }
+    const tree = deriveProjectGroups([parent, remote, local, archived, hidden, library], options)
+    const section = tree.byKey.get(wsKey)
+    assert.deepEqual(section.sessions, [local, remote])
+    assert.ok(section.containsCurrent && section.hasAttention)
+    assert.equal(section.pinnedCount, 2, 'pinnedCount must not double-count sessions retained in projects')
+    assert.deepEqual(tree.byKey.get(repo).sessions, [local, archived, parent])
+    assert.equal(tree.byKey.get(repo).pinnedCount, 1)
+    assert.equal(tree.byKey.get(repo).hasPinned, true)
+    assert.deepEqual(tree.byKey.get('gpu:/srv/UniRUA').sessions, [remote])
+    assert.deepEqual(tree.byKey.get(featureGroupKey('library', 'paper')).sessions, [library])
+    assert.deepEqual(
+      [...new Set([...tree.byKey.values()].flatMap((node) => node.sessions.map((s) => s.sessionKey)))].sort(),
+      [parent, local, remote, archived, library].map((s) => s.sessionKey).sort(),
+    )
+
+    // Pinned forked branch remains nested under its parent in the project's subtopic forest
+    const forest = buildSessionSubtopicForest(tree.byKey.get(repo).sessions)
+    const parentNode = forest.find((n) => n.session.sessionKey === parent.sessionKey)
+    assert.ok(parentNode)
+    assert.equal(parentNode.pinnedChildren, 1)
+    assert.deepEqual(parentNode.children.map((c) => c.session.sessionKey), [local.sessionKey])
+    assert.equal(hasActiveSubtopicDescendant(parentNode, local.sessionKey), true)
+
+    const unpinned = { ...local, pinned: false }
+    const restored = deriveProjectGroups([parent, unpinned, remote], options)
+    assert.deepEqual(restored.byKey.get(wsKey).sessions, [remote])
+    assert.ok(restored.byKey.get(repo).sessions.includes(unpinned))
+
+    const onlyPins = deriveProjectGroups([local, remote], { ...options, showEmptyWorkspaces: false })
+    assert.deepEqual(onlyPins.byKey.get(wsKey).sessions, [local, remote])
+    assert.equal(onlyPins.byKey.get(wsKey).children.length, 2)
+  })
+}
+
+test('uaw-project-tree forest watermark keeps parent visible when forked sub-session is pinned or active', () => {
+  const repo = '/projects/UniRUA'
+  const newerRoots = Array.from({ length: 7 }, (_, i) => ({
+    sessionKey: `ag:local:new-${i}`,
+    cwd: repo,
+    status: 'idle',
+    updatedAt: `2026-12-13T16:0${7 - i}:00Z`,
+  }))
+  const parent = {
+    sessionKey: 'ag:local:parent',
+    cwd: repo,
+    status: 'idle',
+    updatedAt: '2026-12-13T09:05:51Z',
+  }
+  const pinnedFork = {
+    sessionKey: 'ag:local:fork',
+    cwd: repo,
+    status: 'idle',
+    pinned: true,
+    parentSessionKey: parent.sessionKey,
+    topicKind: 'branch',
+    updatedAt: '2026-12-13T17:33:10Z',
+  }
+  const tree = deriveProjectGroups([...newerRoots, parent, pinnedFork], {
+    groupBy: 'workspace',
+    defaultCwd: repo,
+    explicitWorkspacesOnly: true,
+  })
+  const projectNode = tree.byKey.get(repo)
+  const forest = buildSessionSubtopicForest(projectNode.sessions)
+  const parentIdx = forest.findIndex((n) => n.session.sessionKey === parent.sessionKey)
+  assert.equal(parentIdx, 7)
+  assert.equal(forest[parentIdx].pinnedChildren, 1)
+  assert.equal(requiredWatermark(forest, ''), 8)
+
+  // Also works when the forked child is unpinned but currently active
+  const activeForest = buildSessionSubtopicForest([
+    ...newerRoots,
+    parent,
+    { ...pinnedFork, pinned: false },
+  ])
+  assert.equal(requiredWatermark(activeForest, pinnedFork.sessionKey), 8)
 })
 
 test('uaw-project-tree explicitWorkspacesOnly hides auto-discovered dirs and keeps explicit/default/worktrees/subtrees', () => {
@@ -1010,4 +1212,198 @@ test('sidebar workspace sections use thin bordered fieldset-legend layout with l
   const bodyCssMatch = sidebarCss.match(/\.uaw-ws-section-body\s*\{[\s\S]*?\}/)
   assert.ok(bodyCssMatch, 'expected .uaw-ws-section-body CSS rule')
   assert.match(bodyCssMatch[0], /padding-left:\s*0;/, 'workspace section body should not add extra left padding inside the bordered frame')
+})
+
+test('buildChangedFilesTree builds compact VS Code folder hierarchy for modified files only', () => {
+  const tree = buildChangedFilesTree([
+    { key: '1', path: 'adapters/robodojo/env.py', relPath: 'adapters/robodojo/env.py' },
+    { key: '2', path: 'adapters/robotwin/env.py', relPath: 'adapters/robotwin/env.py' },
+    { key: '3', path: 'adapters/__init__.py', relPath: 'adapters/__init__.py' },
+    { key: '4', path: 'demos/common/robot_harness/actions.py', relPath: 'demos/common/robot_harness/actions.py' },
+    { key: '5', path: 'demos/common/robot_harness/adapter.py', relPath: 'demos/common/robot_harness/adapter.py' },
+    { key: '6', path: 'demos/consumer/expert_replay/assets/trace.json', relPath: 'demos/consumer/expert_replay/assets/trace.json' },
+    { key: '7', path: 'README.md', relPath: 'README.md' },
+  ])
+
+  assert.deepEqual(
+    tree.map((n) => `${n.kind}:${n.name}`),
+    ['dir:adapters', 'dir:demos', 'file:README.md'],
+  )
+  assert.equal(tree[0].fileCount, 3)
+  assert.deepEqual(
+    tree[0].children.map((n) => `${n.kind}:${n.name}`),
+    ['dir:robodojo', 'dir:robotwin', 'file:__init__.py'],
+  )
+  // Single-child chains collapse into VS Code compact folders
+  assert.deepEqual(
+    tree[1].children.map((n) => `${n.kind}:${n.name}`),
+    ['dir:common/robot_harness', 'dir:consumer/expert_replay/assets'],
+  )
+  assert.deepEqual(tree[1].children[0].segments, ['common', 'robot_harness'])
+  assert.equal(tree[1].children[0].fileCount, 2)
+  assert.deepEqual(tree[1].children[0].filePaths, [
+    'demos/common/robot_harness/actions.py',
+    'demos/common/robot_harness/adapter.py',
+  ])
+})
+
+test('buildSplitDiffRows aligns deletions and additions side by side', () => {
+  const rows = buildSplitDiffRows([
+    { kind: 'hunk', text: '@@ -1,3 +1,4 @@' },
+    { kind: 'ctx', oldNo: '1', newNo: '1', text: 'const a = 1' },
+    { kind: 'del', oldNo: '2', newNo: '', text: 'const b = 2' },
+    { kind: 'add', oldNo: '', newNo: '2', text: 'const b = 20' },
+    { kind: 'add', oldNo: '', newNo: '3', text: 'const c = 30' },
+  ])
+
+  assert.equal(rows.length, 4)
+  assert.equal(rows[0].kind, 'hunk')
+  assert.equal(rows[1].left.text, 'const a = 1')
+  assert.equal(rows[1].right.text, 'const a = 1')
+  assert.equal(rows[2].left.kind, 'del')
+  assert.equal(rows[2].right.kind, 'add')
+  assert.equal(rows[3].left.kind, 'empty')
+  assert.equal(rows[3].right.text, 'const c = 30')
+})
+
+test('computeInspectorResizeOutcome allows expanding beyond 720px and snaps to focusMode when hiding chat', () => {
+  const narrow = computeInspectorResizeOutcome({ desiredWidth: 400, availableBodyWidth: 1400 })
+  assert.equal(narrow.focusMode, false)
+  assert.equal(narrow.isWide, false)
+  assert.equal(narrow.width, 400)
+
+  const wide = computeInspectorResizeOutcome({ desiredWidth: 960, availableBodyWidth: 1400 })
+  assert.equal(wide.focusMode, false)
+  assert.equal(wide.isWide, true)
+  assert.equal(wide.width, 960)
+
+  const focus = computeInspectorResizeOutcome({ desiredWidth: 1220, availableBodyWidth: 1400 })
+  assert.equal(focus.focusMode, true)
+  assert.equal(focus.isWide, true)
+})
+
+test('inspectGitWorkspace enriches linked worktrees with live dirty/staged/unstaged counts', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'uaw-git-wt-summary-'))
+  const repo = join(base, 'main-repo')
+  const wtDir = join(base, 'wt-feature')
+  try {
+    await mkdir(repo, { recursive: true })
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repo })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo })
+    await writeFile(join(repo, 'app.py'), 'print(1)\n', 'utf8')
+    execFileSync('git', ['add', '.'], { cwd: repo })
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo })
+
+    execFileSync('git', ['worktree', 'add', '-b', 'feat/wt-test', wtDir], { cwd: repo })
+    await writeFile(join(wtDir, 'staged.py'), 'x = 1\n', 'utf8')
+    execFileSync('git', ['add', 'staged.py'], { cwd: wtDir })
+    await writeFile(join(wtDir, 'app.py'), 'print(2)\n', 'utf8')
+    await writeFile(join(wtDir, 'notes.md'), '# todo\n', 'utf8')
+
+    const info = await inspectGitWorkspace(repo)
+    assert.equal(info.isGitRepo, true)
+    assert.equal(info.worktrees.length, 2)
+    const primary = info.worktrees.find((w) => w.isPrimary)
+    const linked = info.worktrees.find((w) => w.branch === 'feat/wt-test')
+    assert.ok(primary, 'expected primary worktree entry')
+    assert.equal(primary.dirtyCount, 0)
+    assert.ok(linked, 'expected linked worktree entry')
+    assert.equal(linked.dirtyCount, 3)
+    assert.equal(linked.stagedCount, 1)
+    assert.equal(linked.unstagedCount, 1)
+    assert.equal(linked.untrackedCount, 1)
+  } finally {
+    await rm(base, { recursive: true, force: true })
+  }
+})
+
+test('search matcher, glob filters, grouped results, and Quick Open query parser work accurately', () => {
+  const mWord = compileSearchMatcher('foo', { caseSensitive: true, wholeWord: true, regex: false })
+  assert.equal(mWord.ok, true)
+  const ranges = findLineMatchRanges('foo foobar Foo foo', mWord.regex)
+  assert.deepEqual(ranges, [
+    { start: 0, end: 3 },
+    { start: 15, end: 18 },
+  ])
+  const html = renderHighlightedMatchLine('foo <bar> foo', [
+    { start: 0, end: 3 },
+    { start: 10, end: 13 },
+  ], 1)
+  assert.match(html, /<mark class="uaw-code-find-hl">foo<\/mark> &lt;bar&gt; <mark class="uaw-code-find-hl is-current">foo<\/mark>/)
+
+  const bad = compileSearchMatcher('[unclosed', { regex: true })
+  assert.equal(bad.ok, false)
+  assert.match(bad.error, /正则/)
+
+  assert.equal(matchesFileGlobFilter('src/core/env.py', '*.py, docs/**', '*.test.*'), true)
+  assert.equal(matchesFileGlobFilter('src/core/env.js', '*.py, docs/**', ''), false)
+  assert.equal(matchesFileGlobFilter('src/core/env.test.py', '*.py', '*.test.*'), false)
+  assert.equal(matchesFileGlobFilter('dist/bundle.py', '*.py', 'dist/**'), false)
+
+  const grouped = groupGrepMatchesByFile(
+    [
+      { path: 'src/b.py', line: 10, text: 'hello' },
+      { path: 'src/a.py', line: 2, text: 'hello 1' },
+      { path: 'src/a.py', line: 8, text: 'hello 2' },
+    ],
+    '/repo',
+    '/repo',
+  )
+  assert.deepEqual(
+    grouped.map((g) => `${g.relPath}:${g.matches.length}`),
+    ['src/a.py:2', 'src/b.py:1'],
+  )
+
+  assert.deepEqual(parseQuickOpenQuery(':128'), { fileQuery: '', line: 128, isLineOnly: true })
+  assert.deepEqual(parseQuickOpenQuery('src/app.js:42'), { fileQuery: 'src/app.js', line: 42, isLineOnly: false })
+  assert.deepEqual(parseQuickOpenQuery('README.md'), { fileQuery: 'README.md', line: null, isLineOnly: false })
+})
+
+test('grepWorkspaceFiles supports regex, wholeWord, include/exclude globs, untracked files, and match ranges', async () => {
+  const repo = await mkdtemp(join(tmpdir(), 'uaw-grep-rich-'))
+  try {
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repo })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo })
+    await mkdir(join(repo, 'src'), { recursive: true })
+    await mkdir(join(repo, 'tests'), { recursive: true })
+    await writeFile(join(repo, 'src', 'engine.py'), 'def step_token():\n    token = 42\n    tokenize = 99\n', 'utf8')
+    await writeFile(join(repo, 'tests', 'engine.test.py'), 'assert token == 42\n', 'utf8')
+    execFileSync('git', ['add', '.'], { cwd: repo })
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo })
+    // Untracked file should also be found by global search
+    await writeFile(join(repo, 'src', 'draft.md'), 'Draft token note\n', 'utf8')
+
+    // Whole word + exclude tests/**
+    const wordRes = await grepWorkspaceFiles({
+      cwd: repo,
+      query: 'token',
+      wholeWord: true,
+      exclude: 'tests/**',
+    })
+    assert.equal(wordRes.fileCount, 2)
+    assert.equal(wordRes.matches.length, 2)
+    assert.ok(wordRes.matches.some((m) => m.path === 'src/engine.py' && m.line === 2))
+    assert.ok(wordRes.matches.some((m) => m.path === 'src/draft.md' && m.line === 1))
+    assert.ok(wordRes.matches.every((m) => Array.isArray(m.ranges) && m.ranges.length > 0))
+
+    // Regex + include *.py
+    const regexRes = await grepWorkspaceFiles({
+      cwd: repo,
+      query: 'token[a-z]*\\s*=\\s*[0-9]+',
+      regex: true,
+      include: '*.py',
+    })
+    assert.equal(regexRes.fileCount, 1)
+    assert.equal(regexRes.matches.length, 2)
+
+    // Invalid regex returns clear error
+    await assert.rejects(
+      () => grepWorkspaceFiles({ cwd: repo, query: '(broken', regex: true }),
+      /正则表达式无效/,
+    )
+  } finally {
+    await rm(repo, { recursive: true, force: true })
+  }
 })

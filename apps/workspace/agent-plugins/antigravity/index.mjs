@@ -11,13 +11,20 @@
 
 import { execFile } from 'node:child_process'
 import { access, readFile, stat } from 'node:fs/promises'
-import { constants as fsConstants, existsSync, watch as fsWatch } from 'node:fs'
+import { constants as fsConstants, createReadStream, existsSync, watch as fsWatch } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { normalizeQuotaBucket, normalizeTurn } from '../../agent-hub/contract.mjs'
-import { enrichedEnv, JsonRpcClient, shellQuote, spawnStdioProcess } from '../../agent-hub/jsonrpc.mjs'
+import { gunzipSync } from 'node:zlib'
+import { cleanSessionSnippet, normalizeQuotaBucket, normalizeTurn } from '../../agent-hub/contract.mjs'
+import {
+  hydrateAcpTurnsWithTranscriptQuotes,
+  normalizeQuoteList,
+  parseAntigravityUserInput,
+} from '../../agent-hub/quotes.mjs'
+import { buildSshControlArgs, enrichedEnv, JsonRpcClient, shellQuote, spawnStdioProcess } from '../../agent-hub/jsonrpc.mjs'
 import {
   applyUnifiedPermissionToConfig,
   resolveUnifiedPermissionPatch,
@@ -56,6 +63,113 @@ async function detectDefaultAppDataDir() {
     // Fall back to CLI default (`antigravity-cli`)
   }
   return ''
+}
+
+export function buildRemoteAgyProbeScript() {
+  return [
+    'echo "UNAME=$(uname -s 2>/dev/null || true)"',
+    '([ -d "$HOME/.gemini/antigravity/conversations" ] || [ -d "$HOME/.gemini/antigravity/brain" ]) && echo "AGY_SHARED_EXISTS=1" || echo "AGY_SHARED_EXISTS=0"',
+    '[ -s "$HOME/.gemini/antigravity/antigravity-oauth-token" ] && echo "AGY_SHARED_AUTH=1" || echo "AGY_SHARED_AUTH=0"',
+    '[ -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ] && echo "AGY_CLI_AUTH=1" || echo "AGY_CLI_AUTH=0"',
+  ].join('; ')
+}
+
+export function parseRemoteAgyProbeOutput(stdout = '') {
+  const map = {}
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    const idx = line.indexOf('=')
+    if (idx > 0) map[line.slice(0, idx).trim()] = line.slice(idx + 1).trim()
+  }
+  const isDarwin = /^Darwin\b/i.test(map.UNAME || '')
+  return {
+    isDarwin,
+    sharedDirExists: map.AGY_SHARED_EXISTS === '1',
+    sharedAuth: isDarwin || map.AGY_SHARED_AUTH === '1',
+    cliAuth: isDarwin || map.AGY_CLI_AUTH === '1',
+  }
+}
+
+export function formatRemoteAgyLoginCommand({ agyBin = 'agy', appDataDir = 'antigravity' } = {}) {
+  const bin = String(agyBin || 'agy').trim() || 'agy'
+  const dir = String(appDataDir || '').trim()
+  if (dir && dir !== 'antigravity-cli') {
+    return `${bin} acp --app-data-dir ${dir} --login`
+  }
+  return `${bin} login`
+}
+
+/**
+ * Choose which `--app-data-dir` to pass to remote SSH `agy acp --stdio`.
+ *
+ * - Explicit `configured` (`antigravity`, `antigravity-cli`, or custom dir) is always respected.
+ * - In Auto mode (`''` or `'auto'`):
+ *   - Uses `antigravity` whenever `~/.gemini/antigravity` exists and has valid auth (macOS keychain
+ *     or Linux file-based OAuth token `~/.gemini/antigravity/antigravity-oauth-token`), keeping IDE/Hub
+ *     and UAW sessions unified.
+ *   - If `~/.gemini/antigravity` exists on Linux SSH without its own OAuth token while
+ *     `antigravity-cli` IS authenticated, safely falls back to `antigravity-cli` (`appDataDir: ''`)
+ *     so remote chatting keeps working, while flagging `fallbackFromShared` + `sharedNeedsAuth` so
+ *     the UI surfaces the exact login command and auto-promotes once signed in.
+ */
+export function chooseRemoteAgyAppDataDir({
+  configured = '',
+  sharedDirExists = false,
+  sharedAuth = false,
+  cliAuth = false,
+  isDarwin = false,
+} = {}) {
+  const raw = String(configured || '').trim()
+  const cleanConfigured = raw.toLowerCase() === 'auto' ? '' : raw
+  if (cleanConfigured) {
+    return {
+      appDataDir: cleanConfigured === 'antigravity-cli' ? '' : cleanConfigured,
+      effectiveDirName: cleanConfigured,
+      explicit: true,
+      sharedNeedsAuth: cleanConfigured === 'antigravity' && !isDarwin && !sharedAuth,
+      fallbackFromShared: false,
+    }
+  }
+  if (sharedDirExists) {
+    if (isDarwin || sharedAuth) {
+      return {
+        appDataDir: 'antigravity',
+        effectiveDirName: 'antigravity',
+        explicit: false,
+        sharedNeedsAuth: false,
+        fallbackFromShared: false,
+      }
+    }
+    if (cliAuth) {
+      return {
+        appDataDir: '',
+        effectiveDirName: 'antigravity-cli',
+        explicit: false,
+        sharedNeedsAuth: true,
+        fallbackFromShared: true,
+      }
+    }
+    return {
+      appDataDir: 'antigravity',
+      effectiveDirName: 'antigravity',
+      explicit: false,
+      sharedNeedsAuth: true,
+      fallbackFromShared: false,
+    }
+  }
+  return {
+    appDataDir: '',
+    effectiveDirName: 'antigravity-cli',
+    explicit: false,
+    sharedNeedsAuth: false,
+    fallbackFromShared: false,
+  }
+}
+
+function isAcpAuthError(err) {
+  if (!err) return false
+  const msg = String(err?.message || err || '')
+  if (Number(err?.code) === -32000 && /auth/i.test(msg)) return true
+  return /authentication required|auth_required|not logged into antigravity/i.test(msg)
 }
 
 export async function discoverAgyBinary(overridePath = '') {
@@ -476,6 +590,26 @@ export function findUnansweredAskQuestion(turns = []) {
 }
 
 /**
+ * Compute a stable content fingerprint for an `ask_question` payload so that
+ * live ACP calls (`call_...`) and local/remote `transcript.jsonl` replays
+ * (`transcript-tool-N-0`) recognize they refer to the same unanswered question
+ * instead of replacing and invalidating an active prompt card.
+ */
+export function askQuestionSignature(questions = []) {
+  const qs = Array.isArray(questions) ? questions : []
+  if (!qs.length) return ''
+  return JSON.stringify(
+    qs.map((q) => ({
+      q: String(q?.question || '').trim(),
+      m: Boolean(q?.multiSelect),
+      o: (Array.isArray(q?.options) ? q.options : []).map((opt) =>
+        String(typeof opt === 'object' ? opt?.label ?? opt?.rawLabel ?? '' : opt ?? '').trim(),
+      ),
+    })),
+  )
+}
+
+/**
  * Format structured user answers to an Antigravity `ask_question` into a clean
  * next-turn prompt string for `agy acp`.
  */
@@ -582,6 +716,346 @@ function parseAcpConfigOptions(configOptions = [], modelsPayload = null, modesPa
   }
 }
 
+function unwrapTranscriptArgValue(val) {
+  if (typeof val !== 'string') return val
+  const trimmed = val.trim()
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+    (trimmed.startsWith('[') && trimmed.endsWith(']'))
+  ) {
+    try {
+      return JSON.parse(trimmed)
+    } catch {
+      return val
+    }
+  }
+  return val
+}
+
+function unwrapTranscriptArgs(args) {
+  if (!args || typeof args !== 'object') return args ?? null
+  if (Array.isArray(args)) return args.map(unwrapTranscriptArgValue)
+  const out = {}
+  for (const [k, v] of Object.entries(args)) {
+    out[k] = unwrapTranscriptArgValue(v)
+  }
+  return out
+}
+
+const TRANSCRIPT_HYDRATE_TYPES = new Set([
+  'USER_INPUT',
+  'PLANNER_RESPONSE',
+  'MODEL_RESPONSE',
+  'ASSISTANT_MESSAGE',
+  'GENERIC',
+  'TOOL_RESULT',
+  'COMMAND_OUTPUT',
+])
+
+function lookupFullTranscriptLine(fullLines, index) {
+  if (!fullLines) return undefined
+  if (fullLines instanceof Map) return fullLines.get(index)
+  if (Array.isArray(fullLines)) return fullLines[index]
+  return undefined
+}
+
+const MAX_HYDRATED_TRANSCRIPT_LINE_CHARS = 4 * 1024 * 1024
+const MAX_HYDRATED_TRANSCRIPT_TOTAL_CHARS = 16 * 1024 * 1024
+
+async function readSelectedTranscriptLines(filePath, indices = []) {
+  const wanted = new Set(
+    (Array.isArray(indices) ? indices : []).filter((n) => typeof n === 'number' && Number.isInteger(n) && n >= 0),
+  )
+  const result = new Map()
+  if (wanted.size === 0) return result
+  let maxIndex = -1
+  for (const idx of wanted) {
+    if (idx > maxIndex) maxIndex = idx
+  }
+  const stream = createReadStream(filePath, { encoding: 'utf8' })
+  const rl = createInterface({ input: stream, crlfDelay: Infinity })
+  let lineIndex = 0
+  let totalChars = 0
+  try {
+    for await (const line of rl) {
+      if (wanted.has(lineIndex)) {
+        if (line.length <= MAX_HYDRATED_TRANSCRIPT_LINE_CHARS && totalChars + line.length <= MAX_HYDRATED_TRANSCRIPT_TOTAL_CHARS) {
+          result.set(lineIndex, line)
+          totalChars += line.length
+        }
+        if (result.size >= wanted.size || totalChars >= MAX_HYDRATED_TRANSCRIPT_TOTAL_CHARS) break
+      }
+      lineIndex += 1
+      if (lineIndex > maxIndex) break
+    }
+  } finally {
+    rl.close()
+    stream.destroy()
+  }
+  return result
+}
+
+/**
+ * Build remote SSH script that reads Antigravity `transcript.jsonl` and hydrates
+ * any entries marked with `truncated_fields` from sibling `transcript_full.jsonl`
+ * on the remote host in a single round-trip (skipping bulky system/checkpoint lines).
+ */
+export function buildRemoteAntigravityTranscriptScript(dirs = ['antigravity', 'antigravity-cli'], nativeSessionId = '') {
+  const cleanDirs = (Array.isArray(dirs) && dirs.length ? dirs : ['antigravity', 'antigravity-cli'])
+    .map((d) => String(d || '').replace(/[^A-Za-z0-9._-]/g, ''))
+    .filter(Boolean)
+  const cleanSessionId = String(nativeSessionId || '').replace(/[^A-Za-z0-9._-]/g, '')
+  if (!cleanSessionId) return 'exit 1'
+  const pyCode = [
+    'import itertools, json, sys',
+    'want = {"USER_INPUT","PLANNER_RESPONSE","MODEL_RESPONSE","ASSISTANT_MESSAGE","GENERIC","TOOL_RESULT","COMMAND_OUTPUT"}',
+    'with open(sys.argv[1], encoding="utf-8", errors="replace") as fc, open(sys.argv[2], encoding="utf-8", errors="replace") as ff:',
+    ' for lc, lf in itertools.zip_longest(fc, ff):',
+    '  if lc is None: break',
+    '  out = lc',
+    '  if lf and "truncated_fields" in lc:',
+    '   try:',
+    '    o = json.loads(lc)',
+    '    t = str(o.get("type", "")).upper()',
+    '    s = str(o.get("source", "")).upper()',
+    '    if t in want and not (t == "USER_INPUT" and s in ("SYSTEM", "INTERNAL")) and o.get("truncated_fields"):',
+    '     fo = json.loads(lf)',
+    '     si, fsi = o.get("step_index"), fo.get("step_index")',
+    '     if not (isinstance(si, int) and isinstance(fsi, int) and si != fsi):',
+    '      out = lf',
+    '   except Exception:',
+    '    pass',
+    '  sys.stdout.write(out if out.endswith("\\n") else out + "\\n")',
+  ].join('\n')
+  return [
+    `for d in ${cleanDirs.join(' ')}; do`,
+    `  dir="$HOME/.gemini/$d/brain/${cleanSessionId}/.system_generated/logs"`,
+    '  f="$dir/transcript.jsonl"',
+    '  ff="$dir/transcript_full.jsonl"',
+    '  if [ -s "$f" ]; then',
+    '    if [ -s "$ff" ] && command -v python3 >/dev/null 2>&1; then',
+    `      python3 -c ${shellQuote(pyCode)} "$f" "$ff" | gzip -1`,
+    '    elif [ -s "$ff" ]; then',
+    '      gzip -1 -c "$ff"',
+    '    else',
+    '      gzip -1 -c "$f"',
+    '    fi',
+    '    exit 0',
+    '  elif [ -s "$ff" ]; then',
+    '    gzip -1 -c "$ff"',
+    '    exit 0',
+    '  fi',
+    'done',
+    'exit 1',
+  ].join('\n')
+}
+
+/**
+ * Fast local parser for `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl`.
+ * Avoids cold-starting `agy acp` and replaying thousands of JSON-RPC chunks just to view a session.
+ *
+ * Also supports optional `fullLines` (Array or Map from sibling `transcript_full.jsonl`) to recover
+ * any truncated `USER_INPUT`, `PLANNER_RESPONSE` (`content`/`thinking`/`tool_calls`), or tool/command
+ * output entries that `transcript.jsonl` compacted with `truncated_fields`.
+ */
+export function parseAntigravityTranscriptJsonl(rawText = '', { fullLines = null } = {}) {
+  const lines = String(rawText || '').split('\n')
+  const turns = []
+  let currentTurn = null
+  let pendingTools = []
+  let latestModel = ''
+  let latestUsage = null
+  const truncatedUserLineIndices = []
+  const truncatedLineIndices = []
+
+  const ensureTurn = (createdAt = null) => {
+    if (!currentTurn) {
+      currentTurn = {
+        id: `transcript-turn-${turns.length + 1}`,
+        status: 'completed',
+        startedAt: createdAt || null,
+        items: [],
+      }
+      turns.push(currentTurn)
+    }
+    return currentTurn
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim()
+    if (!line) continue
+    let entry
+    try {
+      entry = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (!entry || typeof entry !== 'object') continue
+    const type = String(entry.type || '').toUpperCase()
+    const source = String(entry.source || '').toUpperCase()
+    if (type === 'USER_INPUT' && (source === 'SYSTEM' || source === 'INTERNAL')) continue
+
+    const truncatedFields = Array.isArray(entry.truncated_fields) ? entry.truncated_fields : []
+    if (TRANSCRIPT_HYDRATE_TYPES.has(type) && truncatedFields.length > 0) {
+      truncatedLineIndices.push(i)
+      if (type === 'USER_INPUT' && truncatedFields.includes('content')) {
+        truncatedUserLineIndices.push(i)
+      }
+      const rawFull = lookupFullTranscriptLine(fullLines, i)
+      if (typeof rawFull === 'string' && rawFull.trim()) {
+        try {
+          const fullEntry = JSON.parse(rawFull)
+          const stepMismatch =
+            typeof entry.step_index === 'number' &&
+            typeof fullEntry?.step_index === 'number' &&
+            entry.step_index !== fullEntry.step_index
+          if (fullEntry && typeof fullEntry === 'object' && !stepMismatch) {
+            entry = { ...entry, ...fullEntry }
+          }
+        } catch {
+          // Keep compact entry if full line is unreadable
+        }
+      }
+    }
+
+    const stepIdx = typeof entry.step_index === 'number' ? entry.step_index : i
+
+    if (type === 'USER_INPUT') {
+      const rawUserContent = entry.content || entry.text || ''
+      const parsedUser = parseAntigravityUserInput(rawUserContent)
+      const text = parsedUser.text
+      const quotes = parsedUser.quotes
+      if (!text && quotes.length === 0) continue
+      pendingTools = []
+      currentTurn = {
+        id: `transcript-turn-${turns.length + 1}`,
+        status: 'completed',
+        startedAt: entry.created_at || null,
+        items: [
+          {
+            id: `transcript-u-${stepIdx}`,
+            type: 'user_message',
+            text,
+            ...(quotes.length > 0 ? { quotes } : {}),
+            createdAt: entry.created_at || null,
+          },
+        ],
+      }
+      turns.push(currentTurn)
+      continue
+    }
+
+    if (type === 'PLANNER_RESPONSE' || type === 'MODEL_RESPONSE' || type === 'ASSISTANT_MESSAGE') {
+      const turn = ensureTurn(entry.created_at)
+      if (typeof entry.model === 'string' && entry.model) latestModel = entry.model
+      if (typeof entry.input_tokens === 'number' || typeof entry.output_tokens === 'number') {
+        const inputTokens = Number(entry.input_tokens || 0)
+        const outputTokens = Number(entry.output_tokens || 0)
+        const cachedInputTokens = Number(entry.cache_read_tokens || 0)
+        latestUsage = {
+          inputTokens,
+          outputTokens,
+          cachedInputTokens,
+          totalTokens: inputTokens + outputTokens + cachedInputTokens,
+        }
+      }
+
+      const thinking = typeof entry.thinking === 'string' ? entry.thinking.trim() : ''
+      if (thinking) {
+        turn.items.push({
+          id: `transcript-t-${stepIdx}`,
+          type: 'reasoning',
+          summary: '',
+          text: thinking,
+          streaming: false,
+        })
+      }
+
+      const replyText =
+        typeof entry.response === 'string'
+          ? entry.response
+          : typeof entry.text === 'string'
+            ? entry.text
+            : typeof entry.content === 'string'
+              ? entry.content
+              : ''
+      if (replyText && replyText.trim()) {
+        turn.items.push({
+          id: `transcript-a-${stepIdx}`,
+          type: 'assistant_message',
+          text: replyText,
+          streaming: false,
+        })
+      }
+
+      const toolCalls = Array.isArray(entry.tool_calls) ? entry.tool_calls : []
+      for (let t = 0; t < toolCalls.length; t++) {
+        const tc = toolCalls[t]
+        if (!tc || typeof tc !== 'object') continue
+        const toolName = String(tc.name || 'tool')
+        const rawArgs = unwrapTranscriptArgs(tc.args || tc.arguments || {})
+        const callId = String(tc.id || `transcript-tool-${stepIdx}-${t}`)
+        const isCmd = toolName === 'run_command' || /^(bash|shell|execute|command)$/i.test(toolName)
+        let item
+        if (isCmd) {
+          const cmd =
+            (rawArgs && typeof rawArgs === 'object'
+              ? rawArgs.CommandLine || rawArgs.command || rawArgs.cmd
+              : '') || toolName
+          item = {
+            id: callId,
+            type: 'command_execution',
+            command: String(cmd),
+            cwd: (rawArgs && typeof rawArgs === 'object' && (rawArgs.Cwd || rawArgs.cwd)) || '',
+            status: 'completed',
+            exitCode: null,
+            output: '',
+          }
+        } else {
+          const summaryTitle =
+            (rawArgs && typeof rawArgs === 'object' && (rawArgs.toolSummary || rawArgs.Description)) || toolName
+          item = {
+            id: callId,
+            type: 'tool_call',
+            name: toolName,
+            title: String(summaryTitle),
+            status: 'completed',
+            arguments: rawArgs,
+            output: '',
+            locations: [],
+          }
+        }
+        turn.items.push(item)
+        pendingTools.push(item)
+      }
+      continue
+    }
+
+    if (type === 'GENERIC' || type === 'TOOL_RESULT' || type === 'COMMAND_OUTPUT') {
+      const target = pendingTools.shift()
+      if (target) {
+        const out = typeof entry.content === 'string' ? entry.content : ''
+        if (out) target.output = out
+        if (typeof entry.exit_code === 'number') {
+          target.exitCode = entry.exit_code
+          if (entry.exit_code !== 0) target.status = 'failed'
+        } else if (entry.status) {
+          target.status = normalizeAcpStatus(entry.status)
+        }
+      }
+    }
+  }
+
+  return {
+    turns: turns.filter((t) => t.items.length > 0).map(normalizeTurn),
+    model: latestModel,
+    usage: latestUsage,
+    truncatedLineIndices,
+    truncatedUserLineIndices,
+  }
+}
+
 export class AntigravityProvider {
   constructor(config = {}) {
     this.id = 'antigravity'
@@ -594,6 +1068,10 @@ export class AntigravityProvider {
     this.binaryOverride = config.binary || process.env.UAW_AGY_BIN || ''
     this.appDataDir = config.appDataDir || process.env.UAW_AGY_APP_DATA_DIR || ''
     this.localSessionDbPath = config.localSessionDbPath || ''
+    this.localBrainDir = config.localBrainDir || ''
+    this.probeRemoteAppDataDir =
+      typeof config.probeRemoteAppDataDir === 'function' ? config.probeRemoteAppDataDir : null
+    this._spawnProcess = typeof config.spawnProcess === 'function' ? config.spawnProcess : spawnStdioProcess
     this.resolvedLocalAppDataDir = ''
     this.hostApi = null
 
@@ -639,6 +1117,10 @@ export class AntigravityProvider {
     ]
 
     this.connections = new Map()
+    /** @type {Map<string, Promise<object>>} targetId -> in-flight connection promise (prevents duplicate spawns) */
+    this._connecting = new Map()
+    /** @type {Map<string, Promise<object>>} `${targetId}:${sessionId}` -> in-flight session/resume promise */
+    this._attachingSessions = new Map()
     this.pendingPermissions = new Map()
     /** @type {Map<string, { targetId: string, sessionId: string, toolCallId: string, questions: Array<object> }>} */
     this.pendingQuestions = new Map()
@@ -649,7 +1131,11 @@ export class AntigravityProvider {
     this.resolvedLocalBinary = ''
     this.localVersion = ''
     this.cachedFallbackModels = []
-    this.cachedTier = null
+    this._fallbackModelsInFlight = null
+    this.cachedTiers = new Map()
+    this.resolvedRemoteAppDataDirs = new Map()
+    this._remoteAppDataDirInFlight = new Map()
+    this.targetAuthErrors = new Map()
     this.defaultConfig = { model: '', effort: 'high', mode: 'default' }
     this._quotaCache = new Map()
     this._quotaInFlight = new Map()
@@ -660,7 +1146,54 @@ export class AntigravityProvider {
         : Number.isFinite(envIdle) && envIdle >= 0
           ? envIdle
           : 120_000
+    this.remoteIdleTimeoutMs =
+      typeof config.idleTimeoutMs === 'number'
+        ? this.idleTimeoutMs
+        : Math.max(this.idleTimeoutMs, 15 * 60_000)
     this._idleSweepTimer = null
+  }
+
+  get cachedTier() {
+    return this.cachedTiers.get('local') || null
+  }
+
+  set cachedTier(value) {
+    if (value) this.cachedTiers.set('local', value)
+    else this.cachedTiers.delete('local')
+  }
+
+  _dropTargetConnection(targetId) {
+    this._connecting.delete(targetId)
+    const conn = this.connections.get(targetId)
+    if (conn) {
+      this.connections.delete(targetId)
+      try { conn.rpc?.close?.() } catch {}
+      try { conn.proc?.kill?.() } catch {}
+    }
+    const prefix = `${targetId}:`
+    for (const k of [...this._attachingSessions.keys()]) {
+      if (k.startsWith(prefix)) this._attachingSessions.delete(k)
+    }
+    for (const k of [...this.sessions.keys()]) {
+      if (k.startsWith(prefix)) this.sessions.delete(k)
+    }
+    for (const k of [...this.sessionMetaCache.keys()]) {
+      if (k.startsWith(prefix)) this.sessionMetaCache.delete(k)
+    }
+  }
+
+  invalidateTarget(targetId) {
+    if (!targetId) return
+    this._dropTargetConnection(targetId)
+    this.resolvedRemoteAppDataDirs.delete(targetId)
+    for (const k of [...this._remoteAppDataDirInFlight.keys()]) {
+      if (k === targetId || k.startsWith(`${targetId}:`)) {
+        this._remoteAppDataDirInFlight.delete(k)
+      }
+    }
+    this.targetAuthErrors.delete(targetId)
+    this.cachedTiers.delete(targetId)
+    this._quotaCache.delete(targetId)
   }
 
   _hasReadyConnection(targetId = 'local') {
@@ -700,7 +1233,8 @@ export class AntigravityProvider {
         continue
       }
       const idleFor = now - (conn.lastActivityAt || conn.connectedAt || now)
-      if (idleFor >= this.idleTimeoutMs) {
+      const limitMs = targetId === 'local' ? this.idleTimeoutMs : this.remoteIdleTimeoutMs
+      if (limitMs > 0 && idleFor >= limitMs) {
         this.connections.delete(targetId)
         try { conn.rpc?.close() } catch {}
         try { conn.proc?.kill?.() } catch {}
@@ -834,7 +1368,15 @@ export class AntigravityProvider {
       const selectCols = [
         'conversation_id',
         'title',
-        'substr(preview, 1, 260) AS preview',
+        `CASE
+          WHEN instr(preview, '<!-- uaw-branch-context:end -->') > 0
+            THEN substr(preview, instr(preview, '<!-- uaw-branch-context:end -->') + 31, 260)
+          WHEN instr(preview, '<!-- uaw-bot-context:end -->') > 0
+            THEN substr(preview, instr(preview, '<!-- uaw-bot-context:end -->') + 28, 260)
+          WHEN instr(preview, '</workspace_context>') > 0
+            THEN substr(preview, instr(preview, '</workspace_context>') + 20, 260)
+          ELSE substr(preview, 1, 260)
+        END AS preview`,
         'last_modified_time',
         'workspace_uris',
       ]
@@ -893,7 +1435,9 @@ export class AntigravityProvider {
             // Ignore malformed workspace_uris
           }
         }
-        const title = r.title || 'Antigravity 会话'
+        const cleanPreview = cleanSessionSnippet(r.preview || '', 240)
+        const firstPreviewLine = cleanPreview ? cleanPreview.split(/\r?\n/)[0].slice(0, 90) : ''
+        const title = cleanSessionSnippet(r.title || '', 160) || firstPreviewLine || 'Antigravity 会话'
         let updatedAt = null
         if (r.last_modified_time) {
           const ts = Date.parse(String(r.last_modified_time).replace(' ', 'T'))
@@ -915,7 +1459,7 @@ export class AntigravityProvider {
           nativeSessionId: r.conversation_id,
           targetId: 'local',
           title,
-          preview: r.preview || '',
+          preview: cleanPreview,
           cwd,
           createdAt: updatedAt,
           updatedAt,
@@ -969,14 +1513,157 @@ export class AntigravityProvider {
     return `${targetId}:${sessionId}`
   }
 
+  async _probeRemoteAppDataDir(target) {
+    if (this.probeRemoteAppDataDir) {
+      const res = await this.probeRemoteAppDataDir(target)
+      return {
+        isDarwin: Boolean(res?.isDarwin),
+        sharedDirExists: Boolean(res?.sharedDirExists),
+        sharedAuth: Boolean(res?.sharedAuth || res?.isDarwin),
+        cliAuth: Boolean(res?.cliAuth || res?.isDarwin),
+      }
+    }
+    const sshArgs = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', ...buildSshControlArgs()]
+    if (target.port) sshArgs.push('-p', String(target.port))
+    if (target.identityFile) sshArgs.push('-i', String(target.identityFile))
+    const dest = target.user ? `${target.user}@${target.host}` : target.host
+    sshArgs.push(dest, buildRemoteAgyProbeScript())
+    try {
+      const { stdout } = await execFileAsync('ssh', sshArgs, { env: enrichedEnv(), timeout: 10_000 })
+      return parseRemoteAgyProbeOutput(stdout)
+    } catch {
+      return {
+        isDarwin: false,
+        sharedDirExists: false,
+        sharedAuth: false,
+        cliAuth: false,
+        probeFailed: true,
+      }
+    }
+  }
+
+  async _resolveRemoteAppDataDir(target, { force = false } = {}) {
+    const targetId = target?.id || 'ssh'
+    const rawConfigured = String(this.appDataDir || target?.agyAppDataDir || '').trim()
+    const normalizedConfigured = rawConfigured.toLowerCase() === 'auto' ? '' : rawConfigured
+    const cached = this.resolvedRemoteAppDataDirs.get(targetId)
+    if (!force && cached && cached.configured === normalizedConfigured) {
+      return cached
+    }
+
+    const inflightKey = `${targetId}:${normalizedConfigured}`
+    const inflight = this._remoteAppDataDirInFlight.get(inflightKey)
+    if (inflight && (!force || inflight.forced)) {
+      return inflight.promise
+    }
+
+    const task = (async () => {
+      const probe = await this._probeRemoteAppDataDir(target)
+      const choice = chooseRemoteAgyAppDataDir({
+        configured: normalizedConfigured,
+        ...probe,
+      })
+      const resolved = {
+        ...probe,
+        ...choice,
+        configured: normalizedConfigured,
+        probedAt: Date.now(),
+      }
+      this.resolvedRemoteAppDataDirs.set(targetId, resolved)
+      return resolved
+    })()
+
+    const record = { promise: task, forced: Boolean(force) }
+    this._remoteAppDataDirInFlight.set(inflightKey, record)
+    try {
+      return await task
+    } finally {
+      if (this._remoteAppDataDirInFlight.get(inflightKey) === record) {
+        this._remoteAppDataDirInFlight.delete(inflightKey)
+      }
+    }
+  }
+
+  async _syncRemoteAppDataDirConnection(target, { forceProbe = false } = {}) {
+    if (!target || target.kind !== 'ssh') return null
+    const targetId = target.id
+    const prevMeta = this.resolvedRemoteAppDataDirs.get(targetId)
+    const shouldReprobe = Boolean(
+      forceProbe ||
+        !prevMeta ||
+        prevMeta.fallbackFromShared ||
+        prevMeta.sharedNeedsAuth ||
+        this.targetAuthErrors.has(targetId),
+    )
+    const nextMeta = await this._resolveRemoteAppDataDir(target, { force: shouldReprobe })
+    const existingConn = this.connections.get(targetId)
+    if (existingConn && existingConn.ready) {
+      if ((existingConn.appDataDir || '') !== (nextMeta.appDataDir || '') && !this._hasBusyWork(targetId)) {
+        this.hostApi?.logDiagnostic(
+          'info',
+          `[${targetId}] Switching remote agy app-data-dir from "${existingConn.appDataDir || 'antigravity-cli'}" to "${nextMeta.effectiveDirName}"`,
+        )
+        this._dropTargetConnection(targetId)
+        this.targetAuthErrors.delete(targetId)
+      } else {
+        existingConn.remoteAppDataMeta = nextMeta
+      }
+    }
+    return nextMeta
+  }
+
+  _handleAcpRpcError(targetId, conn, err) {
+    if (!isAcpAuthError(err)) throw err
+    const effectiveDir = conn?.appDataDir || 'antigravity-cli'
+    const agyBin = conn?.binaryUsed || conn?.target?.agyBin || 'agy'
+    const loginCommand = formatRemoteAgyLoginCommand({ agyBin, appDataDir: effectiveDir })
+    const isSsh = conn?.target?.kind === 'ssh'
+    const friendlyMsg = isSsh
+      ? `远端 Antigravity（${effectiveDir}）需要登录认证；请在远端服务器执行：${loginCommand}`
+      : `Antigravity（${effectiveDir}）需要登录认证；请执行：${loginCommand}`
+    this.targetAuthErrors.set(targetId, {
+      appDataDir: effectiveDir,
+      message: friendlyMsg,
+      loginCommand,
+      at: Date.now(),
+    })
+    this.hostApi?.emitRuntimeStatus?.(targetId, {
+      state: 'auth_required',
+      available: true,
+      authenticated: false,
+      version: conn?.initResult?.agentInfo?.version || (isSsh ? 'acp' : this.localVersion || 'acp'),
+      binary: conn?.binaryUsed || '',
+      appDataDir: effectiveDir,
+      sharedDirExists: Boolean(conn?.remoteAppDataMeta?.sharedDirExists),
+      sharedDirNeedsAuth: effectiveDir === 'antigravity',
+      fallbackFromShared: false,
+      loginCommand,
+      error: friendlyMsg,
+      detail: friendlyMsg,
+      account: {
+        type: 'google',
+        planType: '',
+        tierId: '',
+        authMethods: (conn?.initResult?.authMethods || []).map((m) => m.name || m.id),
+      },
+      transport: conn?.target?.kind || 'local',
+      pid: conn?.proc?.transportInfo?.pid || null,
+    })
+    const wrapped = new Error(friendlyMsg)
+    wrapped.code = err?.code ?? -32000
+    wrapped.cause = err
+    throw wrapped
+  }
+
   async _ensureConnection(targetId = 'local') {
     const existing = this.connections.get(targetId)
     if (existing && existing.ready && !existing.rpc.closed) {
       existing.lastActivityAt = Date.now()
       return existing
     }
-    if (existing?.connecting) {
-      return existing.connecting
+    const inFlight = this._connecting.get(targetId)
+    if (inFlight) {
+      return inFlight
     }
 
     const target = this.hostApi?.getTarget?.(targetId) || { id: 'local', kind: 'local' }
@@ -984,9 +1671,7 @@ export class AntigravityProvider {
       throw new Error('Antigravity CLI 当前支持本机 (local) 与远程 SSH (ssh) 目标，暂不支持直接 WebSocket')
     }
 
-    const placeholder = { connecting: null, rpc: { closed: false }, proc: null, ready: false }
-    this.connections.set(targetId, placeholder)
-
+    let conn = null
     const connecting = (async () => {
       let binaryUsed = ''
       if (target.kind === 'local') {
@@ -1003,18 +1688,20 @@ export class AntigravityProvider {
 
       const acpArgs = ['acp', '--stdio']
       let effectiveAppDataDir = this.appDataDir
+      let remoteAppDataMeta = null
       if (!effectiveAppDataDir && target.kind === 'local') {
         if (!this.resolvedLocalAppDataDir) {
           this.resolvedLocalAppDataDir = await detectDefaultAppDataDir()
         }
         effectiveAppDataDir = this.resolvedLocalAppDataDir
-      } else if (target.kind === 'ssh' && target.agyAppDataDir) {
-        effectiveAppDataDir = target.agyAppDataDir
+      } else if (target.kind === 'ssh') {
+        remoteAppDataMeta = await this._resolveRemoteAppDataDir(target)
+        effectiveAppDataDir = remoteAppDataMeta.appDataDir
       }
       if (effectiveAppDataDir) acpArgs.push('--app-data-dir', effectiveAppDataDir)
       // Spawn local `agy acp` from homedir() so unbound conversations without a saved workspace
       // do not falsely inherit the DSH launcher's project directory in `session/list`.
-      const proc = spawnStdioProcess({
+      const proc = this._spawnProcess({
         target,
         command: binaryUsed,
         args: acpArgs,
@@ -1023,12 +1710,15 @@ export class AntigravityProvider {
       const rpc = new JsonRpcClient({ label: `antigravity:${targetId}` })
       rpc.attachStreams(proc.stdout, proc.stdin, proc.stderr, () => proc.kill())
 
-      const conn = {
+      conn = {
         targetId,
         target,
         rpc,
         proc,
         binaryUsed,
+        appDataDir: effectiveAppDataDir || '',
+        remoteAppDataMeta,
+        authVerified: false,
         ready: false,
         initResult: null,
         loadedSessions: new Set(),
@@ -1077,12 +1767,20 @@ export class AntigravityProvider {
       return conn
     })()
 
-    placeholder.connecting = connecting
+    this._connecting.set(targetId, connecting)
     try {
       return await connecting
     } catch (err) {
-      if (this.connections.get(targetId) === placeholder) this.connections.delete(targetId)
+      if (conn && this.connections.get(targetId) === conn) {
+        this.connections.delete(targetId)
+        try { conn.rpc?.close?.() } catch {}
+        try { conn.proc?.kill?.() } catch {}
+      }
       throw err
+    } finally {
+      if (this._connecting.get(targetId) === connecting) {
+        this._connecting.delete(targetId)
+      }
     }
   }
 
@@ -1460,15 +2158,26 @@ export class AntigravityProvider {
     pending.resolve(result)
   }
 
+  _rememberDismissedQuestion(state, toolCallId, signature = '') {
+    if (!state) return
+    if (toolCallId) {
+      if (!state.dismissedQuestionCallIds) state.dismissedQuestionCallIds = new Set()
+      state.dismissedQuestionCallIds.add(toolCallId)
+    }
+    if (signature) {
+      if (!state.dismissedQuestionSignatures) state.dismissedQuestionSignatures = new Set()
+      state.dismissedQuestionSignatures.add(signature)
+    }
+  }
+
   _clearPendingQuestionsForSession(targetId, sessionId, { reason = 'superseded', rememberDismissed = false } = {}) {
     const sKey = this._sKey(targetId, sessionId)
     const state = this.sessions.get(sKey)
     for (const [reqId, pending] of [...this.pendingQuestions.entries()]) {
       if (pending.targetId === targetId && pending.sessionId === sessionId) {
         this.pendingQuestions.delete(reqId)
-        if (rememberDismissed && pending.toolCallId && state) {
-          if (!state.dismissedQuestionCallIds) state.dismissedQuestionCallIds = new Set()
-          state.dismissedQuestionCallIds.add(pending.toolCallId)
+        if (rememberDismissed && state) {
+          this._rememberDismissedQuestion(state, pending.toolCallId, pending.signature)
         }
         this.hostApi?.resolvePendingRequest(reqId, { reason })
       }
@@ -1478,13 +2187,20 @@ export class AntigravityProvider {
   _registerPendingAskQuestion(targetId, sessionId, askPayload) {
     if (!askPayload?.questions?.length) return null
     const toolCallId = String(askPayload.toolCallId || `ask-${Date.now()}`)
+    const signature = askQuestionSignature(askPayload.questions)
     const sKey = this._sKey(targetId, sessionId)
     const state = this.sessions.get(sKey)
     if (state?.dismissedQuestionCallIds?.has(toolCallId)) return null
+    if (signature && state?.dismissedQuestionSignatures?.has(signature)) return null
 
-    // Avoid duplicate registration for the same ask_question call
+    // Avoid duplicate registration for the same ask_question call even when fast
+    // transcript reloads synthesize a different toolCallId (e.g. `call_...` vs `transcript-tool-55-0`).
     for (const [existingId, pending] of this.pendingQuestions.entries()) {
-      if (pending.targetId === targetId && pending.sessionId === sessionId && pending.toolCallId === toolCallId) {
+      if (
+        pending.targetId === targetId &&
+        pending.sessionId === sessionId &&
+        (pending.toolCallId === toolCallId || (signature && pending.signature === signature))
+      ) {
         return existingId
       }
     }
@@ -1495,6 +2211,7 @@ export class AntigravityProvider {
       targetId,
       sessionId,
       toolCallId,
+      signature,
       questions: askPayload.questions,
     })
     this.hostApi?.registerPendingRequest({
@@ -1516,10 +2233,7 @@ export class AntigravityProvider {
     if (answers && answers.__dismissed === true) {
       this.pendingQuestions.delete(requestId)
       const state = this.sessions.get(this._sKey(pending.targetId, pending.sessionId))
-      if (state) {
-        if (!state.dismissedQuestionCallIds) state.dismissedQuestionCallIds = new Set()
-        state.dismissedQuestionCallIds.add(pending.toolCallId)
-      }
+      this._rememberDismissedQuestion(state, pending.toolCallId, pending.signature)
       this.hostApi?.resolvePendingRequest(requestId, { dismissed: true })
       return
     }
@@ -1531,10 +2245,7 @@ export class AntigravityProvider {
 
     this.pendingQuestions.delete(requestId)
     const state = this.sessions.get(this._sKey(pending.targetId, pending.sessionId))
-    if (state) {
-      if (!state.dismissedQuestionCallIds) state.dismissedQuestionCallIds = new Set()
-      state.dismissedQuestionCallIds.add(pending.toolCallId)
-    }
+    this._rememberDismissedQuestion(state, pending.toolCallId)
     this.hostApi?.resolvePendingRequest(requestId, { answers })
 
     if (typeof this.hostApi?.sendSessionPrompt === 'function') {
@@ -1548,7 +2259,7 @@ export class AntigravityProvider {
     const target = this.hostApi?.getTarget?.(targetId) || { id: 'local', kind: 'local' }
     if (target.kind === 'ssh') {
       const agyBin = target.agyBin || 'agy'
-      const sshArgs = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8']
+      const sshArgs = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', ...buildSshControlArgs()]
       if (target.port) sshArgs.push('-p', String(target.port))
       if (target.identityFile) sshArgs.push('-i', String(target.identityFile))
       const dest = target.user ? `${target.user}@${target.host}` : target.host
@@ -1567,26 +2278,300 @@ export class AntigravityProvider {
 
   async _fetchFallbackModels(targetId = 'local') {
     if (this.cachedFallbackModels.length) return this.cachedFallbackModels
-    try {
-      const stdout = await this._runAgyCli(['models'], targetId, 12_000)
-      const seen = new Map()
-      for (const line of stdout.split(/\r?\n/)) {
-        const parts = line.trim().split(/\t+|\s{2,}/)
-        if (parts.length >= 2 && /^[a-z0-9-]+$/i.test(parts[0])) {
-          // Group base model slugs (e.g. gemini-4-neon-high -> gemini-4-neon) when ACP uses separate thought_level
-          const rawSlug = parts[0]
-          const baseSlug = rawSlug.replace(/-(low|medium|high|xhigh|max)$/, '')
-          const baseName = parts[1].replace(/\s*\((Low|Medium|High|XHigh|Max)\)\s*$/, '').trim()
-          if (!seen.has(baseSlug)) {
-            seen.set(baseSlug, { id: baseSlug, name: baseName || baseSlug, description: '' })
+    if (this._fallbackModelsInFlight) return this._fallbackModelsInFlight
+    const task = (async () => {
+      try {
+        const stdout = await this._runAgyCli(['models'], targetId, 12_000)
+        const seen = new Map()
+        for (const line of stdout.split(/\r?\n/)) {
+          const parts = line.trim().split(/\t+|\s{2,}/)
+          if (parts.length >= 2 && /^[a-z0-9-]+$/i.test(parts[0])) {
+            // Group base model slugs (e.g. gemini-4-neon-high -> gemini-4-neon) when ACP uses separate thought_level
+            const rawSlug = parts[0]
+            const baseSlug = rawSlug.replace(/-(low|medium|high|xhigh|max)$/, '')
+            const baseName = parts[1].replace(/\s*\((Low|Medium|High|XHigh|Max)\)\s*$/, '').trim()
+            if (!seen.has(baseSlug)) {
+              seen.set(baseSlug, { id: baseSlug, name: baseName || baseSlug, description: '' })
+            }
           }
         }
+        this.cachedFallbackModels = [...seen.values()]
+      } catch {
+        // Keep empty
       }
-      this.cachedFallbackModels = [...seen.values()]
-    } catch {
-      // Keep empty
+      return this.cachedFallbackModels
+    })()
+    this._fallbackModelsInFlight = task
+    try {
+      return await task
+    } finally {
+      if (this._fallbackModelsInFlight === task) {
+        this._fallbackModelsInFlight = null
+      }
     }
-    return this.cachedFallbackModels
+  }
+
+  _getFastCachedConfig(targetId = 'local', nativeSessionId = null, modelHint = '', effortHint = '') {
+    if (nativeSessionId) {
+      const s = this.sessions.get(this._sKey(targetId, nativeSessionId))
+      if (s?.config) {
+        return applyUnifiedPermissionToConfig(
+          'antigravity',
+          { ...s.config, syncContract: this.syncContract },
+          { profileOverride: s.permissionProfile || '' },
+        )
+      }
+    }
+    for (const s of this.sessions.values()) {
+      if (s.config) {
+        return applyUnifiedPermissionToConfig(
+          'antigravity',
+          {
+            ...s.config,
+            current: {
+              ...s.config.current,
+              ...(modelHint ? { model: modelHint } : this.defaultConfig.model ? { model: this.defaultConfig.model } : {}),
+              ...(effortHint ? { effort: effortHint } : this.defaultConfig.effort ? { effort: this.defaultConfig.effort } : {}),
+              ...(this.defaultConfig.mode ? { mode: this.defaultConfig.mode } : {}),
+            },
+            syncContract: this.syncContract,
+          },
+          { profileOverride: this.defaultConfig.permissionProfile || '' },
+        )
+      }
+    }
+    const baseModels = this.cachedFallbackModels.length
+      ? this.cachedFallbackModels
+      : modelHint
+        ? [{ id: modelHint, name: modelHint, description: '' }]
+        : []
+    if (!this.cachedFallbackModels.length && targetId === 'local' && !this.binaryOverride) {
+      // Warm fallback model catalog in background without blocking local transcript display.
+      void this._fetchFallbackModels(targetId).catch(() => {})
+    }
+    const parsed = parseAcpConfigOptions([], null, null, baseModels)
+    return applyUnifiedPermissionToConfig(
+      'antigravity',
+      {
+        ...parsed,
+        current: {
+          ...parsed.current,
+          ...(modelHint ? { model: modelHint } : this.defaultConfig.model ? { model: this.defaultConfig.model } : {}),
+          ...(effortHint ? { effort: effortHint } : this.defaultConfig.effort ? { effort: this.defaultConfig.effort } : {}),
+          ...(this.defaultConfig.mode ? { mode: this.defaultConfig.mode } : {}),
+        },
+        syncContract: this.syncContract,
+      },
+      { profileOverride: this.defaultConfig.permissionProfile || '' },
+    )
+  }
+
+  async _readLocalSessionMetaSingle(nativeSessionId) {
+    const resolvedDbPath =
+      this.localSessionDbPath || join(homedir(), '.gemini', 'antigravity', 'conversation_summaries.db')
+    if (!existsSync(resolvedDbPath)) return null
+    let db = null
+    try {
+      const { DatabaseSync } = await import('node:sqlite')
+      db = new DatabaseSync(resolvedDbPath, { readOnly: true })
+      const row = db
+        .prepare(
+          'SELECT title, workspace_uris, last_modified_time FROM conversation_summaries WHERE conversation_id = ? LIMIT 1',
+        )
+        .get(nativeSessionId)
+      if (!row) return null
+      let cwd = ''
+      if (row.workspace_uris) {
+        try {
+          const uris = JSON.parse(row.workspace_uris)
+          if (Array.isArray(uris) && uris.length > 0 && typeof uris[0] === 'string') {
+            cwd = uris[0].startsWith('file://') ? fileURLToPath(uris[0]) : uris[0]
+          }
+        } catch {}
+      }
+      let updatedAt = null
+      if (row.last_modified_time) {
+        const ts = Date.parse(String(row.last_modified_time).replace(' ', 'T'))
+        updatedAt = Number.isFinite(ts) ? new Date(ts).toISOString() : String(row.last_modified_time)
+      }
+      const meta = { title: row.title || 'Antigravity 会话', cwd, updatedAt }
+      this.sessionMetaCache.set(this._sKey('local', nativeSessionId), meta)
+      return meta
+    } catch {
+      return null
+    } finally {
+      try { db?.close() } catch {}
+    }
+  }
+
+  async _parseLocalTranscriptFile(nativeSessionId) {
+    const brainRoot = this.localBrainDir || join(homedir(), '.gemini', 'antigravity', 'brain')
+    const logsDir = join(brainRoot, nativeSessionId, '.system_generated', 'logs')
+    const transcriptPath = join(logsDir, 'transcript.jsonl')
+    const fullPath = join(logsDir, 'transcript_full.jsonl')
+    const MAX_LOCAL_TRANSCRIPT_BYTES = 32 * 1024 * 1024
+    if (!existsSync(transcriptPath)) {
+      if (!existsSync(fullPath)) return null
+      const fullStat = await stat(fullPath)
+      if (!fullStat.isFile() || fullStat.size === 0 || fullStat.size > MAX_LOCAL_TRANSCRIPT_BYTES) return null
+      const fullRaw = await readFile(fullPath, 'utf8')
+      return { parsed: parseAntigravityTranscriptJsonl(fullRaw), stat: fullStat }
+    }
+    const st = await stat(transcriptPath)
+    if (!st.isFile() || st.size === 0 || st.size > MAX_LOCAL_TRANSCRIPT_BYTES) return null
+    const raw = await readFile(transcriptPath, 'utf8')
+    let parsed = parseAntigravityTranscriptJsonl(raw)
+    if (parsed.truncatedLineIndices?.length > 0 && existsSync(fullPath)) {
+      try {
+        const fullStat = await stat(fullPath)
+        if (fullStat.isFile() && fullStat.size > 0) {
+          const fullLineMap = await readSelectedTranscriptLines(fullPath, parsed.truncatedLineIndices)
+          if (fullLineMap.size > 0) {
+            parsed = parseAntigravityTranscriptJsonl(raw, { fullLines: fullLineMap })
+          }
+        }
+      } catch {
+        // Non-fatal: keep compact transcript parse
+      }
+    }
+    return { parsed, stat: st }
+  }
+
+  async _readLocalSessionFast(nativeSessionId, { cwd = '' } = {}) {
+    try {
+      const loaded = await this._parseLocalTranscriptFile(nativeSessionId)
+      if (!loaded || !loaded.parsed.turns.length) return null
+      const { parsed, stat: st } = loaded
+
+      const sKey = this._sKey('local', nativeSessionId)
+      let cachedMeta = this.sessionMetaCache.get(sKey)
+      if (!cachedMeta) {
+        cachedMeta = await this._readLocalSessionMetaSingle(nativeSessionId)
+      }
+      const existing = this.sessions.get(sKey)
+      const effectiveCwd = cwd || existing?.cwd || cachedMeta?.cwd || homedir()
+      const effectiveTitle =
+        (existing?.title && existing.title !== 'Antigravity 会话' ? existing.title : '') ||
+        cachedMeta?.title ||
+        'Antigravity 会话'
+
+      const modelMatch = parsed.model
+        ? /^(.*?)-(low|medium|high|xhigh|max)$/i.exec(parsed.model)
+        : null
+      const baseModelHint = modelMatch ? modelMatch[1] : (parsed.model || '')
+      const effortHint = modelMatch ? modelMatch[2].toLowerCase() : ''
+      const config = this._getFastCachedConfig('local', nativeSessionId, baseModelHint, effortHint)
+
+      const prev = existing || {
+        cwd: effectiveCwd,
+        title: effectiveTitle,
+        commands: [],
+        config: null,
+        turns: [],
+      }
+      prev.cwd = effectiveCwd
+      prev.title = effectiveTitle
+      // Do not retain bulky turn arrays inside provider RAM; AgentHub owns the bounded RAM/SSD cache.
+      prev.turns = []
+      prev.loadedAt = Date.now()
+      prev.loadedSource = 'local-transcript'
+      this.sessions.set(sKey, prev)
+
+      if (!prev.activeTurnId) {
+        const unanswered = findUnansweredAskQuestion(parsed.turns || [])
+        if (unanswered) {
+          this._registerPendingAskQuestion('local', nativeSessionId, unanswered)
+        } else {
+          this._clearPendingQuestionsForSession('local', nativeSessionId, { reason: 'answered_externally' })
+        }
+      }
+
+      return {
+        nativeSessionId,
+        title: effectiveTitle,
+        cwd: effectiveCwd,
+        updatedAt: cachedMeta?.updatedAt || st.mtime?.toISOString?.() || new Date().toISOString(),
+        status: prev.activeTurnId ? 'running' : 'idle',
+        model: config.current.model || baseModelHint || null,
+        effort: config.current.effort,
+        mode: config.current.mode,
+        usage: parsed.usage || null,
+        turns: parsed.turns,
+        config,
+        commands: prev.commands || [],
+      }
+    } catch {
+      return null
+    }
+  }
+
+  async _ensureAcpSessionAttached(nativeSessionId, { targetId = 'local', cwd = '' } = {}) {
+    const conn = await this._ensureConnection(targetId)
+    const sKey = this._sKey(targetId, nativeSessionId)
+    if (conn.loadedSessions?.has(nativeSessionId) && this.sessions.has(sKey)) {
+      return this.sessions.get(sKey)
+    }
+    const inFlight = this._attachingSessions.get(sKey)
+    if (inFlight) {
+      return inFlight
+    }
+    const task = (async () => {
+      const existing = this.sessions.get(sKey)
+      const cachedMeta = this.sessionMetaCache.get(sKey)
+      const isLocal = !conn.target || conn.target.kind === 'local'
+      const effectiveCwd = cwd || existing?.cwd || cachedMeta?.cwd || (isLocal ? homedir() : conn.target?.remoteCwd || '.')
+      const mcpServers = this._localMcpServers(targetId)
+      try {
+        const resumeRes = await conn.rpc.request(
+          'session/resume',
+          { sessionId: nativeSessionId, cwd: effectiveCwd, mcpServers },
+          { timeoutMs: 15_000 },
+        )
+        conn.authVerified = true
+        this.targetAuthErrors.delete(targetId)
+        if (resumeRes?._meta?.antigravity?.tier) {
+          this.cachedTiers.set(targetId, resumeRes._meta.antigravity.tier)
+        }
+        conn.loadedSessions?.add(nativeSessionId)
+        const state = existing || {
+          cwd: effectiveCwd,
+          title: cachedMeta?.title || 'Antigravity 会话',
+          commands: [],
+          config: null,
+          turns: [],
+        }
+        state.cwd = effectiveCwd
+        if (resumeRes?.configOptions || resumeRes?.models || resumeRes?.modes) {
+          state.config = {
+            ...parseAcpConfigOptions(resumeRes.configOptions, resumeRes.models, resumeRes.modes, this.cachedFallbackModels),
+            syncContract: this.syncContract,
+          }
+        }
+        this.sessions.set(sKey, state)
+        return state
+      } catch (err) {
+        if (isAcpAuthError(err)) {
+          this._handleAcpRpcError(targetId, conn, err)
+        }
+        await this.loadSession(nativeSessionId, { targetId, cwd: effectiveCwd, forceAcp: true })
+        return this.sessions.get(sKey)
+      }
+    })()
+    this._attachingSessions.set(sKey, task)
+    try {
+      return await task
+    } finally {
+      if (this._attachingSessions.get(sKey) === task) {
+        this._attachingSessions.delete(sKey)
+      }
+    }
+  }
+
+  async prewarm({ targetId = 'local', nativeSessionId = '', cwd = '' } = {}) {
+    await this._ensureConnection(targetId)
+    if (nativeSessionId) {
+      await this._ensureAcpSessionAttached(nativeSessionId, { targetId, cwd })
+    }
   }
 
   async getRuntimeStatus(targetId = 'local') {
@@ -1595,26 +2580,40 @@ export class AntigravityProvider {
       if (fast) return fast
     }
     try {
+      const target = this.hostApi?.getTarget?.(targetId) || { id: 'local', kind: 'local' }
+      if (target.kind === 'ssh') {
+        await this._syncRemoteAppDataDirConnection(target, { forceProbe: false })
+      }
       const conn = await this._ensureConnection(targetId)
+      const tier = this.cachedTiers.get(targetId) || null
       const cachedQuota = this._quotaCache.get(targetId)?.data || null
       let quotaOk = Boolean(cachedQuota && cachedQuota.status === 'SUCCESS')
       let localAuthHint = false
-      if (!quotaOk && !this.cachedTier && targetId === 'local') {
-        const agyDir = join(homedir(), '.gemini', 'antigravity')
-        localAuthHint =
-          existsSync(join(agyDir, 'installation_id')) ||
-          existsSync(join(agyDir, 'antigravity_state.pbtxt')) ||
-          existsSync(join(agyDir, 'conversation_summaries.db'))
-        // Refresh quota asynchronously in background so `getRuntimeStatus` never stalls ~9s on `agy usage --json`.
-        if (!localAuthHint) {
-          try {
-            const q = await this.refreshQuota(targetId)
-            quotaOk = Boolean(q && q.status === 'SUCCESS')
-          } catch {
-            quotaOk = false
+      const isSsh = conn.target?.kind === 'ssh'
+      const effectiveDirName = conn.appDataDir || 'antigravity-cli'
+      const remoteMeta = isSsh ? conn.remoteAppDataMeta || this.resolvedRemoteAppDataDirs.get(targetId) || null : null
+      const authErr = this.targetAuthErrors.get(targetId) || null
+      const hasActiveAuthErr = Boolean(authErr && authErr.appDataDir === effectiveDirName)
+
+      if (!isSsh) {
+        if (!quotaOk && !tier && targetId === 'local') {
+          const agyDir = join(homedir(), '.gemini', 'antigravity')
+          localAuthHint =
+            existsSync(join(agyDir, 'installation_id')) ||
+            existsSync(join(agyDir, 'antigravity_state.pbtxt')) ||
+            existsSync(join(agyDir, 'conversation_summaries.db'))
+          // Refresh quota asynchronously in background so `getRuntimeStatus` never stalls ~9s on `agy usage --json`.
+          if (!localAuthHint) {
+            try {
+              const q = await this.refreshQuota(targetId)
+              quotaOk = Boolean(q && q.status === 'SUCCESS')
+            } catch {
+              quotaOk = false
+            }
           }
         }
-      } else if (!quotaOk && !this.cachedTier) {
+      } else if (effectiveDirName !== 'antigravity' && !hasActiveAuthErr && !quotaOk && !tier && !remoteMeta?.cliAuth && !conn.authVerified) {
+        // `agy usage --json` inspects `antigravity-cli` only; use it as auth signal only when running against `antigravity-cli`.
         try {
           const q = await this.refreshQuota(targetId)
           quotaOk = Boolean(q && q.status === 'SUCCESS')
@@ -1622,17 +2621,67 @@ export class AntigravityProvider {
           quotaOk = false
         }
       }
-      const isAuthed = quotaOk || Boolean(this.cachedTier) || localAuthHint
+
+      let isAuthed = false
+      if (hasActiveAuthErr) {
+        isAuthed = false
+      } else if (isSsh && effectiveDirName === 'antigravity') {
+        isAuthed = Boolean(conn.authVerified || tier || remoteMeta?.isDarwin || remoteMeta?.sharedAuth)
+      } else if (isSsh) {
+        isAuthed = Boolean(conn.authVerified || tier || remoteMeta?.cliAuth || quotaOk)
+      } else {
+        isAuthed = Boolean(conn.authVerified || quotaOk || tier || localAuthHint)
+      }
+
+      let loginCommand = ''
+      let detail = ''
+      let error = ''
+      if (isSsh && !isAuthed) {
+        loginCommand =
+          authErr?.loginCommand ||
+          formatRemoteAgyLoginCommand({
+            agyBin: conn.binaryUsed || conn.target?.agyBin || 'agy',
+            appDataDir: effectiveDirName,
+          })
+        error =
+          authErr?.message ||
+          `远端 Antigravity（${effectiveDirName}）未登录；请在远端服务器执行：${loginCommand}`
+        detail = error
+      } else if (isSsh && remoteMeta?.fallbackFromShared) {
+        loginCommand = formatRemoteAgyLoginCommand({
+          agyBin: conn.binaryUsed || conn.target?.agyBin || 'agy',
+          appDataDir: 'antigravity',
+        })
+        detail = `当前已连接 antigravity-cli（可正常对话）；检测到远端 ~/.gemini/antigravity 存在 IDE/Hub 会话但尚未完成 CLI 登录，无法同步这些会话。请在远端执行：${loginCommand} 后重新同步`
+      }
+
+      const sharedDirNeedsAuth = Boolean(
+        remoteMeta?.sharedNeedsAuth && !(effectiveDirName === 'antigravity' && conn.authVerified),
+      )
+
       return {
         state: isAuthed ? 'ready' : 'auth_required',
         available: true,
         authenticated: isAuthed,
-        version: conn.initResult?.agentInfo?.version || this.localVersion || 'acp',
+        version: conn.initResult?.agentInfo?.version || (isSsh ? 'acp' : this.localVersion || 'acp'),
         binary: conn.binaryUsed,
+        appDataDir: effectiveDirName,
+        ...(isSsh
+          ? {
+              sharedDirExists: Boolean(remoteMeta?.sharedDirExists),
+              sharedDirNeedsAuth,
+              fallbackFromShared: Boolean(remoteMeta?.fallbackFromShared),
+            }
+          : {}),
+        ...(loginCommand ? { loginCommand } : {}),
+        ...(detail ? { detail } : {}),
+        ...(error ? { error } : {}),
         account: {
           type: 'google',
-          planType: this.cachedTier?.name || (quotaOk ? 'Google Account (已登录)' : localAuthHint ? 'Google Account' : ''),
-          tierId: this.cachedTier?.id || '',
+          planType: isAuthed
+            ? tier?.name || (quotaOk || remoteMeta?.cliAuth || remoteMeta?.sharedAuth ? 'Google Account (已登录)' : localAuthHint ? 'Google Account' : 'Google Account')
+            : '',
+          tierId: isAuthed ? tier?.id || '' : '',
           authMethods: (conn.initResult?.authMethods || []).map((m) => m.name || m.id),
         },
         transport: conn.target?.kind || 'local',
@@ -1749,7 +2798,7 @@ export class AntigravityProvider {
 
     const conn = await this._ensureConnection(targetId)
     if (!conn.loadedSessions?.has(nativeSessionId)) {
-      await this.loadSession(nativeSessionId, { targetId }).catch(() => {})
+      await this._ensureAcpSessionAttached(nativeSessionId, { targetId }).catch(() => {})
     }
     const sKey = this._sKey(targetId, nativeSessionId)
     const state = this.sessions.get(sKey) || {}
@@ -1765,13 +2814,34 @@ export class AntigravityProvider {
       if (Array.isArray(res?.configOptions)) latestOptions = res.configOptions
     }
 
-    if (patch.model) await applyOpt('model', patch.model)
-    if (patch.effort) await applyOpt('thought_level', patch.effort)
+    const hasLiveAcpConfig = Array.isArray(state.config?.rawConfigOptions) && state.config.rawConfigOptions.length > 0
+    const needModel = Boolean(patch.model && (!hasLiveAcpConfig || state.config?.current?.model !== patch.model))
+    const targetMode = nativePerm?.mode || patch.mode || ''
     if (nativePerm?.mode) {
       state.permissionProfile = nativePerm.profile
-      await applyOpt('mode', nativePerm.mode)
-    } else if (patch.mode) {
-      await applyOpt('mode', patch.mode)
+    }
+    const needMode = Boolean(targetMode && (!hasLiveAcpConfig || state.config?.current?.mode !== targetMode))
+    const initialNeedEffort = Boolean(patch.effort && (!hasLiveAcpConfig || state.config?.current?.effort !== patch.effort))
+
+    if (needModel) {
+      // Run model & orthogonal mode updates in parallel; only adjust thought_level afterwards if model change didn't already satisfy it
+      await Promise.all([
+        applyOpt('model', patch.model),
+        ...(needMode ? [applyOpt('mode', targetMode)] : []),
+      ])
+      if (patch.effort) {
+        const afterModelCur = latestOptions
+          ? parseAcpConfigOptions(latestOptions, null, null, this.cachedFallbackModels).current
+          : state.config?.current
+        if (!latestOptions || afterModelCur?.effort !== patch.effort) {
+          await applyOpt('thought_level', patch.effort)
+        }
+      }
+    } else if (initialNeedEffort || needMode) {
+      await Promise.all([
+        ...(initialNeedEffort ? [applyOpt('thought_level', patch.effort)] : []),
+        ...(needMode ? [applyOpt('mode', targetMode)] : []),
+      ])
     }
 
     if (latestOptions) {
@@ -1784,27 +2854,37 @@ export class AntigravityProvider {
     return this.getConfig(targetId, nativeSessionId)
   }
 
-  async listSessions({ targetId = 'local', workspacePaths = null } = {}) {
+  async listSessions({ targetId = 'local', workspacePaths = null, force = false } = {}) {
     if (this._canUseLocalSessionDbFastPath(targetId)) {
       const fast = await this._readLocalSessionsFast({ workspacePaths })
       if (fast) return fast
+    }
+    const target = this.hostApi?.getTarget?.(targetId) || { id: 'local', kind: 'local' }
+    if (target.kind === 'ssh') {
+      await this._syncRemoteAppDataDirConnection(target, { forceProbe: Boolean(force) })
     }
     const conn = await this._ensureConnection(targetId)
     const rows = []
     const seen = new Set()
     let cursor
-    for (let page = 0; page < 5; page++) {
-      const res = await conn.rpc.request('session/list', cursor ? { cursor } : {})
-      const batch = Array.isArray(res?.sessions) ? res.sessions : []
-      for (const s of batch) {
-        if (!s?.sessionId || seen.has(s.sessionId)) continue
-        if (isAntigravitySubagentSession(s)) continue
-        seen.add(s.sessionId)
-        rows.push(s)
+    try {
+      for (let page = 0; page < 5; page++) {
+        const res = await conn.rpc.request('session/list', cursor ? { cursor } : {})
+        const batch = Array.isArray(res?.sessions) ? res.sessions : []
+        for (const s of batch) {
+          if (!s?.sessionId || seen.has(s.sessionId)) continue
+          if (isAntigravitySubagentSession(s)) continue
+          seen.add(s.sessionId)
+          rows.push(s)
+        }
+        if (!res?.nextCursor || batch.length === 0) break
+        cursor = res.nextCursor
       }
-      if (!res?.nextCursor || batch.length === 0) break
-      cursor = res.nextCursor
+    } catch (err) {
+      this._handleAcpRpcError(targetId, conn, err)
     }
+    conn.authVerified = true
+    this.targetAuthErrors.delete(targetId)
     return rows.map((s) => {
       const title = s.title || 'Antigravity 会话'
       const cwd = s.cwd || ''
@@ -1836,16 +2916,23 @@ export class AntigravityProvider {
     const isLocal = !conn.target || conn.target.kind === 'local'
     const effectiveCwd = cwd || (isLocal ? process.cwd() : conn.target?.remoteCwd || '.')
     const mcpServers = this._localMcpServers(targetId)
-    const res = await conn.rpc.request('session/new', {
-      cwd: effectiveCwd,
-      mcpServers,
-    })
+    let res
+    try {
+      res = await conn.rpc.request('session/new', {
+        cwd: effectiveCwd,
+        mcpServers,
+      })
+    } catch (err) {
+      this._handleAcpRpcError(targetId, conn, err)
+    }
     const sessionId = res?.sessionId
     if (!sessionId) throw new Error('Antigravity ACP 未返回 sessionId')
+    conn.authVerified = true
+    this.targetAuthErrors.delete(targetId)
     conn.loadedSessions?.add(sessionId)
 
     if (res?._meta?.antigravity?.tier) {
-      this.cachedTier = res._meta.antigravity.tier
+      this.cachedTiers.set(targetId, res._meta.antigravity.tier)
     }
 
     let config = {
@@ -1863,28 +2950,30 @@ export class AntigravityProvider {
       config,
       permissionProfile: desiredProfile || undefined,
       turns: [],
+      loadedAt: Date.now(),
+      loadedSource: 'acp',
     })
 
-    // Apply requested overrides if different from session defaults
+    // Apply requested overrides ONLY when ACP session defaults actually differ (avoids redundant round-trips on createSession)
     const desiredModel = model || this.defaultConfig.model
     const desiredEffort = effort || this.defaultConfig.effort
     const desiredMode = mode || (desiredProfile ? toNativePermission('antigravity', desiredProfile).mode : this.defaultConfig.mode)
-    if (
-      (desiredModel && desiredModel !== config.current.model) ||
-      (desiredEffort && desiredEffort !== config.current.effort) ||
-      (desiredMode && desiredMode !== config.current.mode) ||
-      desiredProfile
-    ) {
+    const needModel = Boolean(desiredModel && desiredModel !== config.current.model)
+    const needEffort = Boolean(desiredEffort && desiredEffort !== config.current.effort)
+    const needMode = Boolean(desiredMode && desiredMode !== config.current.mode)
+    if (needModel || needEffort || needMode) {
       config = await this.updateConfig(
         {
-          ...(desiredModel && desiredModel !== config.current.model ? { model: desiredModel } : {}),
-          ...(desiredEffort && desiredEffort !== config.current.effort ? { effort: desiredEffort } : {}),
+          ...(needModel ? { model: desiredModel } : {}),
+          ...(needEffort ? { effort: desiredEffort } : {}),
           ...(desiredProfile ? { permissionProfile: desiredProfile } : {}),
-          ...(desiredMode && desiredMode !== config.current.mode ? { mode: desiredMode } : {}),
+          ...(needMode ? { mode: desiredMode } : {}),
         },
         targetId,
         sessionId,
       )
+    } else if (desiredProfile) {
+      config = applyUnifiedPermissionToConfig('antigravity', config, { profileOverride: desiredProfile })
     }
 
     return {
@@ -1903,14 +2992,163 @@ export class AntigravityProvider {
     }
   }
 
-  async loadSession(nativeSessionId, { targetId = 'local', cwd = '' } = {}) {
-    const conn = await this._ensureConnection(targetId)
-    const sKey = this._sKey(targetId, nativeSessionId)
-    let cachedMeta = this.sessionMetaCache.get(sKey)
-    const existing = this.sessions.get(sKey)
+  async _readRemoteSessionFast(targetId, nativeSessionId, { cwd = '' } = {}) {
+    if (!/^[A-Za-z0-9._-]{4,128}$/.test(String(nativeSessionId || ''))) return null
+    const target = this.hostApi?.getTarget?.(targetId)
+    if (!target || target.kind !== 'ssh' || !target.host || this.probeRemoteAppDataDir) return null
+    const sshArgs = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', ...buildSshControlArgs()]
+    if (target.port) sshArgs.push('-p', String(target.port))
+    if (target.identityFile) sshArgs.push('-i', String(target.identityFile))
+    const dest = target.user ? `${target.user}@${target.host}` : target.host
+    const preferredDir =
+      this.resolvedRemoteAppDataDirs.get(targetId)?.effectiveDirName ||
+      this.connections.get(targetId)?.appDataDir ||
+      'antigravity'
+    const dirs = preferredDir === 'antigravity-cli' ? ['antigravity-cli', 'antigravity'] : ['antigravity', 'antigravity-cli']
+    const script = buildRemoteAntigravityTranscriptScript(dirs, nativeSessionId)
+    sshArgs.push(dest, script)
+    try {
+      const { stdout } = await execFileAsync('ssh', sshArgs, {
+        env: enrichedEnv(),
+        timeout: 8000,
+        encoding: 'buffer',
+        maxBuffer: 64 * 1024 * 1024,
+      })
+      if (!stdout || !stdout.length) return null
+      const raw = gunzipSync(stdout).toString('utf8')
+      const parsed = parseAntigravityTranscriptJsonl(raw)
+      if (!parsed.turns.length) return null
 
-    // Look up authoritative title & cwd from session/list if we don't have cached metadata yet
-    if (!cachedMeta && (!existing?.cwd || !existing?.title || existing.title === 'Antigravity 会话')) {
+      const sKey = this._sKey(targetId, nativeSessionId)
+      const cachedMeta = this.sessionMetaCache.get(sKey)
+      const existing = this.sessions.get(sKey)
+      const effectiveCwd = cwd || existing?.cwd || cachedMeta?.cwd || target.remoteCwd || '.'
+      const effectiveTitle =
+        (existing?.title && existing.title !== 'Antigravity 会话' ? existing.title : '') ||
+        cachedMeta?.title ||
+        'Antigravity 会话'
+      const modelMatch = parsed.model
+        ? /^(.*?)-(low|medium|high|xhigh|max)$/i.exec(parsed.model)
+        : null
+      const baseModelHint = modelMatch ? modelMatch[1] : (parsed.model || '')
+      const effortHint = modelMatch ? modelMatch[2].toLowerCase() : ''
+      const config = this._getFastCachedConfig(targetId, nativeSessionId, baseModelHint, effortHint)
+
+      const prev = existing || {
+        cwd: effectiveCwd,
+        title: effectiveTitle,
+        commands: [],
+        config: null,
+        turns: [],
+      }
+      prev.cwd = effectiveCwd
+      prev.title = effectiveTitle
+      // Do not retain bulky turn arrays inside provider RAM; AgentHub owns the bounded RAM/SSD cache.
+      prev.turns = []
+      prev.loadedAt = Date.now()
+      prev.loadedSource = 'remote-transcript'
+      this.sessions.set(sKey, prev)
+
+      if (!prev.activeTurnId) {
+        const unanswered = findUnansweredAskQuestion(parsed.turns || [])
+        if (unanswered) {
+          this._registerPendingAskQuestion(targetId, nativeSessionId, unanswered)
+        } else {
+          this._clearPendingQuestionsForSession(targetId, nativeSessionId, { reason: 'answered_externally' })
+        }
+      }
+
+      return {
+        nativeSessionId,
+        title: effectiveTitle,
+        cwd: effectiveCwd,
+        updatedAt: cachedMeta?.updatedAt || new Date().toISOString(),
+        status: prev.activeTurnId ? 'running' : 'idle',
+        model: config.current.model || baseModelHint || null,
+        effort: config.current.effort,
+        mode: config.current.mode,
+        usage: parsed.usage || null,
+        turns: parsed.turns,
+        config,
+        commands: prev.commands || [],
+      }
+    } catch {
+      return null
+    }
+  }
+
+  async loadSession(nativeSessionId, { targetId = 'local', cwd = '', forceAcp = false, preferCache = false } = {}) {
+    const sKey = this._sKey(targetId, nativeSessionId)
+    const existing = this.sessions.get(sKey)
+    let cachedMeta = this.sessionMetaCache.get(sKey)
+
+    // Never issue ACP `session/load` (which sets `replayCollector` and swallows live chunks)
+    // while a turn is actively running in memory on this session.
+    if (!forceAcp && existing?.activeTurnId) {
+      const config = existing.config || this._getFastCachedConfig(targetId, nativeSessionId)
+      return {
+        nativeSessionId,
+        title: existing.title || cachedMeta?.title || 'Antigravity 会话',
+        cwd: cwd || existing.cwd || cachedMeta?.cwd || '',
+        updatedAt: cachedMeta?.updatedAt || new Date().toISOString(),
+        status: 'running',
+        model: config.current.model,
+        effort: config.current.effort,
+        mode: config.current.mode,
+        turns: Array.isArray(existing.turns) ? existing.turns : [],
+        config,
+        commands: existing.commands || [],
+      }
+    }
+
+    // Fast path 1: Read local Antigravity transcript.jsonl directly (~5-20ms, zero process spawn / replay)
+    if (!forceAcp && !existing?.activeTurnId && this._canUseLocalSessionDbFastPath(targetId)) {
+      const fast = await this._readLocalSessionFast(nativeSessionId, { cwd })
+      if (fast) return fast
+    }
+
+    // Fast path 1b: For remote SSH sessions, fetch gzipped transcript.jsonl over multiplexed SSH (~150-350ms
+    // instead of 3-15s cold `agy acp` startup + JSON-RPC chunk-by-chunk replay)
+    if (!forceAcp && !existing?.activeTurnId && targetId !== 'local') {
+      const remoteFast = await this._readRemoteSessionFast(targetId, nativeSessionId, { cwd })
+      if (remoteFast) return remoteFast
+    }
+
+    // Fast path 2: If ACP already created or loaded this session and metadata hasn't advanced, return cached state immediately
+    if (
+      preferCache &&
+      !forceAcp &&
+      existing &&
+      !existing.activeTurnId &&
+      Array.isArray(existing.turns) &&
+      (existing.turns.length > 0 || existing.loadedSource === 'acp') &&
+      existing.loadedAt &&
+      this._hasReadyConnection(targetId) &&
+      this.connections.get(targetId)?.loadedSessions?.has(nativeSessionId)
+    ) {
+      const metaTs = cachedMeta?.updatedAt ? Date.parse(cachedMeta.updatedAt) : 0
+      if (!metaTs || existing.loadedAt >= metaTs) {
+        const config = existing.config || this._getFastCachedConfig(targetId, nativeSessionId)
+        return {
+          nativeSessionId,
+          title: existing.title || cachedMeta?.title || 'Antigravity 会话',
+          cwd: cwd || existing.cwd || cachedMeta?.cwd || '',
+          updatedAt: cachedMeta?.updatedAt || new Date(existing.loadedAt).toISOString(),
+          status: 'idle',
+          model: config.current.model,
+          effort: config.current.effort,
+          mode: config.current.mode,
+          turns: existing.turns,
+          config,
+          commands: existing.commands || [],
+        }
+      }
+    }
+
+    const conn = await this._ensureConnection(targetId)
+
+    // Look up authoritative title & cwd from session/list ONLY if caller did not provide cwd and we have no cached metadata
+    if (!cachedMeta && !cwd && (!existing?.cwd || !existing?.title || existing.title === 'Antigravity 会话')) {
       try {
         await this.listSessions({ targetId })
         cachedMeta = this.sessionMetaCache.get(sKey)
@@ -1950,6 +3188,10 @@ export class AntigravityProvider {
         { timeoutMs: 25_000 },
       )
     } catch (err) {
+      if (isAcpAuthError(err)) {
+        prev.replayCollector = null
+        this._handleAcpRpcError(targetId, conn, err)
+      }
       // Fallback to session/resume if session/load is unavailable or already active
       try {
         loadRes = await conn.rpc.request(
@@ -1959,14 +3201,16 @@ export class AntigravityProvider {
         )
       } catch {
         prev.replayCollector = null
-        throw err
+        this._handleAcpRpcError(targetId, conn, err)
       }
     } finally {
       prev.replayCollector = null
     }
 
+    conn.authVerified = true
+    this.targetAuthErrors.delete(targetId)
     if (loadRes?._meta?.antigravity?.tier) {
-      this.cachedTier = loadRes._meta.antigravity.tier
+      this.cachedTiers.set(targetId, loadRes._meta.antigravity.tier)
     }
     conn.loadedSessions?.add(nativeSessionId)
     if (loadRes?.configOptions || loadRes?.models || loadRes?.modes) {
@@ -1975,9 +3219,37 @@ export class AntigravityProvider {
         syncContract: this.syncContract,
       }
     }
-    if (collector.turns.length) {
-      prev.turns = collector.turns.map(normalizeTurn)
+    if (collector.turns.length && !prev.activeTurnId) {
+      const normalizedTurns = collector.turns.map(normalizeTurn)
+      // `agy acp` `session/load` omits `@[Quote]` text blocks from `user_message_chunk` replay;
+      // hydrate them cleanly from the local transcript when available.
+      if (this._canUseLocalSessionDbFastPath(targetId)) {
+        try {
+          const localTranscript = await this._parseLocalTranscriptFile(nativeSessionId)
+          if (localTranscript?.parsed?.turns?.length) {
+            hydrateAcpTurnsWithTranscriptQuotes(normalizedTurns, localTranscript.parsed.turns)
+          }
+        } catch {
+          // Non-fatal: keep ACP replay turns as-is
+        }
+      }
+      prev.turns = normalizedTurns
+      // Bound in-memory ACP turn retention to at most 3 idle sessions so provider RAM stays tiny.
+      const idleWithTurns = []
+      for (const [k, st] of this.sessions.entries()) {
+        if (k !== sKey && !st?.activeTurnId && Array.isArray(st?.turns) && st.turns.length > 0) {
+          idleWithTurns.push([k, st])
+        }
+      }
+      if (idleWithTurns.length >= 3) {
+        idleWithTurns.sort((a, b) => (a[1].loadedAt || 0) - (b[1].loadedAt || 0))
+        for (const [, st] of idleWithTurns.slice(0, idleWithTurns.length - 2)) {
+          st.turns = []
+        }
+      }
     }
+    prev.loadedAt = Date.now()
+    prev.loadedSource = 'acp'
 
     if (!prev.activeTurnId) {
       const unanswered = findUnansweredAskQuestion(prev.turns || [])
@@ -1993,7 +3265,7 @@ export class AntigravityProvider {
       nativeSessionId,
       title: prev.title || 'Antigravity 会话',
       cwd: effectiveCwd,
-      updatedAt: new Date().toISOString(),
+      updatedAt: cachedMeta?.updatedAt || new Date().toISOString(),
       status: prev.activeTurnId ? 'running' : 'idle',
       model: config.current.model,
       effort: config.current.effort,
@@ -2017,7 +3289,7 @@ export class AntigravityProvider {
     })
     const newId = res?.sessionId
     if (!newId) throw new Error('Antigravity ACP 未返回 Fork 后的 sessionId')
-    return this.loadSession(newId, { targetId, cwd })
+    return this.loadSession(newId, { targetId, cwd, forceAcp: true })
   }
 
   async _buildAcpPrompt(input = {}) {
@@ -2057,18 +3329,29 @@ export class AntigravityProvider {
     const sKey = this._sKey(targetId, nativeSessionId)
     let state = this.sessions.get(sKey)
     if (!state || !conn.loadedSessions?.has(nativeSessionId)) {
-      await this.loadSession(nativeSessionId, { targetId })
-      state = this.sessions.get(sKey)
+      state = await this._ensureAcpSessionAttached(nativeSessionId, { targetId, cwd: opts.cwd || '' })
     }
 
-    // Apply per-prompt config overrides if passed
-    if (opts.model || opts.effort || opts.mode || opts.permissionProfile) {
+    // Apply per-prompt config overrides only when live ACP session actually differs (avoids redundant RPCs while syncing after restarts)
+    const liveCur = state?.config?.current || {}
+    const hasLiveAcpConfig = Array.isArray(state?.config?.rawConfigOptions) && state.config.rawConfigOptions.length > 0
+    const nativeProfileMode = opts.permissionProfile
+      ? toNativePermission('antigravity', opts.permissionProfile).mode
+      : ''
+    const effectiveTargetMode = opts.mode || nativeProfileMode
+    const needModelSync = Boolean(opts.model && (!hasLiveAcpConfig || liveCur.model !== opts.model))
+    const needEffortSync = Boolean(opts.effort && (!hasLiveAcpConfig || liveCur.effort !== opts.effort))
+    const needModeSync = Boolean(effectiveTargetMode && (!hasLiveAcpConfig || liveCur.mode !== effectiveTargetMode))
+    if (opts.permissionProfile && state) {
+      state.permissionProfile = opts.permissionProfile
+    }
+    if (needModelSync || needEffortSync || needModeSync) {
       await this.updateConfig(
         {
-          ...(opts.model ? { model: opts.model } : {}),
-          ...(opts.effort ? { effort: opts.effort } : {}),
+          ...(needModelSync ? { model: opts.model } : {}),
+          ...(needEffortSync ? { effort: opts.effort } : {}),
           ...(opts.permissionProfile ? { permissionProfile: opts.permissionProfile } : {}),
-          ...(opts.mode ? { mode: opts.mode } : {}),
+          ...(needModeSync ? { mode: effectiveTargetMode } : {}),
         },
         targetId,
         nativeSessionId,
@@ -2081,6 +3364,7 @@ export class AntigravityProvider {
       rememberDismissed: true,
     })
     state.activeTurnId = turnId
+    state.replayCollector = null
     state.activeMsgItemId = null
     state.activeThoughtItemId = null
     state.pendingAskQuestion = null
@@ -2088,6 +3372,15 @@ export class AntigravityProvider {
     const promptBlocks = await this._buildAcpPrompt(input)
     const startedAt = Date.now()
 
+    const userQuotes = normalizeQuoteList(input.quotes)
+    const cleanRefs = Array.isArray(input.references) ? input.references : []
+    const refPrefix = cleanRefs
+      .map((r) => `@${typeof r === 'string' ? r : r?.path || r?.name || ''}`)
+      .filter((s) => s.length > 1)
+      .join(' ')
+    const rawVisibleText = String(input.displayText ?? input.text ?? '')
+    const userVisibleText =
+      rawVisibleText || !refPrefix ? rawVisibleText : refPrefix
     this.hostApi?.emitSessionEvent(targetId, nativeSessionId, {
       type: 'turn.started',
       turnId,
@@ -2095,8 +3388,9 @@ export class AntigravityProvider {
         {
           id: `${turnId}-user`,
           type: 'user_message',
-          text: String(input.displayText ?? input.text ?? ''),
+          text: userVisibleText,
           attachments: input.attachments || [],
+          ...(userQuotes.length > 0 ? { quotes: userQuotes } : {}),
           createdAt: new Date().toISOString(),
         },
       ],
@@ -2157,6 +3451,15 @@ export class AntigravityProvider {
   }
 
   async interrupt(nativeSessionId, { targetId = 'local' } = {}) {
+    for (const [reqId, pending] of [...this.pendingPermissions.entries()]) {
+      if (pending.targetId === targetId && pending.sessionId === nativeSessionId) {
+        this.pendingPermissions.delete(reqId)
+        this.hostApi?.resolvePendingRequest(reqId, { optionId: 'cancel', reason: 'interrupted' })
+        try {
+          pending.resolve({ outcome: { outcome: 'cancelled' } })
+        } catch {}
+      }
+    }
     const conn = await this._ensureConnection(targetId)
     conn.rpc.notify('session/cancel', { sessionId: nativeSessionId })
   }
@@ -2167,6 +3470,9 @@ export class AntigravityProvider {
       conns[tid] = {
         ready: Boolean(c.ready),
         binary: c.binaryUsed || '',
+        appDataDir: c.appDataDir || 'antigravity-cli',
+        remoteAppDataMeta: c.remoteAppDataMeta || null,
+        authError: this.targetAuthErrors.get(tid) || null,
         pid: c.proc?.transportInfo?.pid || null,
         agentInfo: c.initResult?.agentInfo || null,
         stderrTail: c.rpc?.stderrLines?.slice(-15) || [],
@@ -2175,7 +3481,8 @@ export class AntigravityProvider {
     return {
       resolvedLocalBinary: this.resolvedLocalBinary,
       localVersion: this.localVersion,
-      tier: this.cachedTier,
+      tier: this.cachedTiers.get('local') || null,
+      tiers: Object.fromEntries(this.cachedTiers.entries()),
       connections: conns,
       pendingPermissions: this.pendingPermissions.size,
       pendingQuestions: this.pendingQuestions.size,

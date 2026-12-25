@@ -254,12 +254,12 @@ try {
   console.log('Loaded real Codex thread turns:', await page.locator('.uaw-turn').count())
   if (shotsDir) await page.screenshot({ path: join(shotsDir, '02-codex-session.png') })
 
-  // 3. Open Right Inspector via top-right panel toggle, verify 4 auxiliary tabs (Git · 文件 · 终端 · 产出), Git Graph, Worktrees, File Tree, Terminal, and Artifacts
+  // 3. Open Right Inspector via top-right panel toggle, verify 5 auxiliary tabs (Git · 文件 · 终端 · 产出 · 追问), Git Graph, Worktrees, File Tree, Terminal, Artifacts, and Side Question
   await page.locator('[data-uaw-inspector-toggle]').click()
   await page.locator('[data-uaw-inspector]').waitFor({ timeout: 5_000 })
   const inspTabs = await page.locator('.uaw-insp-tab').allInnerTexts()
   console.log('Right Inspector tabs:', inspTabs.map((t) => t.replace(/\s+/g, ' ').trim()))
-  assert.equal(inspTabs.length, 4, 'Right Inspector should have 4 auxiliary tabs (Git + 文件 + 终端 + 产出)')
+  assert.equal(inspTabs.length, 5, 'Right Inspector should have 5 auxiliary tabs (Git + 文件 + 终端 + 产出 + 追问)')
   await page.locator('[data-uaw-insp-tab="git"]').click()
   await page.locator('[data-uaw-git-subtab="graph"]').click()
   await page.locator('.uaw-gg-row').first().waitFor({ timeout: 10_000 })
@@ -275,6 +275,8 @@ try {
   await page.locator('[data-uaw-terminal-panel]').waitFor({ timeout: 5_000 })
   await page.locator('[data-uaw-insp-tab="artifacts"]').click()
   await page.locator('[data-uaw-artifacts-panel]').waitFor({ timeout: 5_000 })
+  await page.locator('[data-uaw-insp-tab="side-question"]').click()
+  await page.locator('[data-uaw-side-question-panel]').waitFor({ timeout: 5_000 })
   await page.locator('[data-uaw-inspector-toggle]').click()
 
   // 4. Launch a brand-new REAL Antigravity session from the centered DSH Hero (1-click Hero Coding Agent switcher)
@@ -317,8 +319,9 @@ try {
   // 6. Test Unified Settings Modal (General / Desktop / Runtimes / Capabilities / Bridge / Diagnostics + Workspace tab)
   await page.locator('[data-workspace-settings-trigger="agents"]').click()
   await page.locator('[data-uaw-settings-modal]').waitFor({ timeout: 5_000 })
-  assert.equal(await page.locator('[data-uaw-settings-tab]').count(), 7, 'Settings modal should have 6 global tabs + 1 workspace tab')
+  assert.equal(await page.locator('[data-uaw-settings-tab]').count(), 13, 'Settings modal should have 9 global tabs + 4 workspace tabs')
   await page.locator('[data-uaw-settings-tab="desktop"]').click()
+  await page.locator('[data-uaw-settings-tab="shortcuts"]').click()
   await page.locator('[data-uaw-settings-tab="bridge"]').click()
   await page.locator('[data-uaw-settings-tab="diag"]').click()
   await page.locator('[data-uaw-settings-tab="ws-agents"]').click()

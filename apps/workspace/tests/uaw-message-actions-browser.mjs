@@ -149,10 +149,24 @@ function makeProvider(id, name, shortName, badge, caps) {
       const replyMd = '**' + shortName + ' Reply #' + (rec.turns.length + 1) + '** to \`' + visiblePrompt + '\` — formula $E = mc^2$'
       const userItem = { id: turnId + '-u', type: 'user_message', text: input.text, attachments: input.attachments || [] }
       const asstItem = { id: turnId + '-a', type: 'assistant_message', text: replyMd, streaming: false }
-      rec.turns.push({ id: turnId, status: 'completed', durationMs: 420, usage: { totalTokens: 128 }, items: [userItem, asstItem] })
+      const turnItems =
+        rec.turns.length === 1
+          ? [
+              userItem,
+              { id: turnId + '-t1', type: 'tool_call', name: 'read_file', title: '读取文件', status: 'completed' },
+              { id: turnId + '-t2', type: 'reasoning', text: '分析上下文', streaming: false },
+              { id: turnId + '-a-mid', type: 'assistant_message', text: '中间进度说明：已完成核查，接下来整理最终结论。', streaming: false },
+              { id: turnId + '-t3', type: 'tool_call', name: 'run_check', title: '执行检查', status: 'completed' },
+              { id: turnId + '-t4', type: 'reasoning', text: '汇总输出', streaming: false },
+              asstItem,
+            ]
+          : [userItem, asstItem]
+      rec.turns.push({ id: turnId, status: 'completed', durationMs: 420, usage: { totalTokens: 128 }, items: turnItems })
       rec.updatedAt = new Date().toISOString()
       hostApi?.emitSessionEvent('local', nativeSessionId, { type: 'turn.started', turnId, initialItems: [{ ...userItem }] })
-      hostApi?.emitSessionEvent('local', nativeSessionId, { type: 'item.upsert', turnId, item: { ...asstItem } })
+      for (const extra of turnItems.slice(1)) {
+        hostApi?.emitSessionEvent('local', nativeSessionId, { type: 'item.upsert', turnId, item: { ...extra } })
+      }
       hostApi?.emitSessionEvent('local', nativeSessionId, { type: 'turn.completed', turnId, status: 'completed', durationMs: 420, usage: { totalTokens: 128 } })
       return { turnId }
     },
@@ -270,14 +284,25 @@ try {
   assert.equal(copiedUser, '第二轮 Codex 问题')
   console.log('✓ User message copy verified:', copiedUser)
 
-  // 2. Copy Agent Reply (Turn 1) -> verify raw Markdown source
+  // 2. Copy Agent Reply (Turn 1, multi-segment turn) -> ONLY final assistant segment has copy/actions
+  assert.equal(await turn1.locator('.uaw-msg-assistant').count(), 2, 'Turn 1 should render intermediate + final assistant segments')
+  assert.equal(
+    await turn1.locator('.uaw-msg-assistant').first().locator('.uaw-msg-actions').count(),
+    0,
+    'Intermediate assistant segment must NOT render action bar or copy button',
+  )
+  assert.equal(
+    await turn1.locator('.uaw-msg-assistant [data-uaw-msg-action="copy"]').count(),
+    1,
+    'Multi-segment turn must render exactly ONE assistant copy button at the end',
+  )
   const asstCopyBtn = turn1.locator('.uaw-msg-assistant [data-uaw-msg-action="copy"]')
   await asstCopyBtn.click()
   await page.waitForFunction(() => document.querySelector('.uaw-turn:nth-of-type(2) .uaw-msg-assistant [data-uaw-msg-action="copy"]')?.classList.contains('is-copied'))
   const copiedAsst = await page.evaluate(() => navigator.clipboard.readText())
   assert.match(copiedAsst, /\*\*Codex Reply #2\*\*/)
   assert.match(copiedAsst, /\$E = mc\^2\$/)
-  console.log('✓ Agent reply copy verified (raw Markdown):', copiedAsst)
+  console.log('✓ Agent reply copy verified (single copy button at turn end, raw Markdown):', copiedAsst)
 
   // 3. Branch from Agent Reply at Turn 0 (mid-turn native Codex fork!)
   await turn0.locator('.uaw-msg-assistant').hover()
@@ -301,7 +326,7 @@ try {
   const editInput = page.locator('[data-uaw-edit-input]')
   await editInput.waitFor({ timeout: 5_000 })
   assert.equal(await editInput.inputValue(), '第一轮 Codex 问题')
-  assert.match(await page.locator('.uaw-msg-edit-hint').innerText(), /回退至此轮并重新发送/)
+  assert.match(await page.locator('.uaw-msg-edit-hint').innerText(), /覆盖此轮及后续对话并重新发送/)
   await editInput.fill('第一轮 Codex 编辑后的新问题')
   if (shotsDir) await page.screenshot({ path: join(shotsDir, '03-codex-inline-edit.png') })
   await page.locator('[data-uaw-edit-submit]').click()
@@ -340,22 +365,24 @@ try {
   if (shotsDir) await page.screenshot({ path: join(shotsDir, '05-antigravity-context-branch.png') })
   console.log('✓ Antigravity mid-turn context-prefix branch + clean follow-up verified!')
 
-  // Jump back to original Antigravity session & test Edit & Resend on Turn 1 (normal resend in current session)
+  // Jump back to original Antigravity session & test Edit & Resend on Turn 1 (in-place overwrite without opening extra session)
   await page.locator('[data-uaw-jump-parent]').click()
   await page.waitForFunction(() => document.querySelectorAll('.uaw-turn:not(.is-inherited)').length === 2)
   const agyTurn1 = page.locator('.uaw-turn').nth(1)
   await agyTurn1.locator('.uaw-msg-user [data-uaw-msg-action="edit"]').click()
-  assert.match(await page.locator('.uaw-msg-edit-hint').innerText(), /将在当前会话中作为新消息重新发送/)
+  assert.match(await page.locator('.uaw-msg-edit-hint').innerText(), /覆盖此轮及后续对话并重新发送/)
   await page.locator('[data-uaw-edit-input]').fill('第二轮 Antigravity 编辑重发')
   await page.locator('[data-uaw-edit-submit]').click()
   await page.waitForFunction(
     () =>
       !document.querySelector('[data-uaw-branch-banner]') &&
-      document.querySelectorAll('.uaw-turn:not(.is-inherited)').length === 3 &&
-      document.querySelectorAll('.uaw-turn:not(.is-inherited) .uaw-user-text')[2]?.textContent?.includes('第二轮 Antigravity 编辑重发'),
+      !document.querySelector('[data-uaw-inherited-divider]') &&
+      document.querySelectorAll('.uaw-turn:not(.is-inherited)').length === 2 &&
+      document.querySelectorAll('.uaw-turn:not(.is-inherited) .uaw-user-text')[0]?.textContent?.includes('第一轮 Antigravity 问题') &&
+      document.querySelectorAll('.uaw-turn:not(.is-inherited) .uaw-user-text')[1]?.textContent?.includes('第二轮 Antigravity 编辑重发'),
   )
   if (shotsDir) await page.screenshot({ path: join(shotsDir, '06-antigravity-edit-resend-in-session.png') })
-  console.log('✓ Antigravity in-session edit & resend verified!')
+  console.log('✓ Antigravity in-place overwrite edit & resend verified!')
 
   assert.equal(pageErrors.length, 0, `Unexpected page errors: ${pageErrors.join('; ')}`)
   console.log('ALL UAW MESSAGE ACTIONS E2E BROWSER CHECKS PASSED!')

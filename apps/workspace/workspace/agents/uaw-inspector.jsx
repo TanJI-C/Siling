@@ -1,26 +1,39 @@
 /**
- * Upgraded 4-Tab Auxiliary Right Inspector Drawer for Unified Agent Workspace.
+ * Upgraded VS Code-Class Auxiliary Right Inspector, Global Search & Full-Canvas Code Reader
+ * for Unified Agent Workspace.
  *
- * Benchmarked against Antigravity 2.0 Auxiliary Pane & Codex Desktop Review Panel:
- * 1. `git`       — Actionable Changes & Review (Stage / Unstage / Discard / Commit / Branch Switcher /
- *                  Inline Diff Review Comments -> Composer), VS Code SVG Git Graph, and Worktrees.
- * 2. `files`     — Expandable File Tree (`files.listEntries`), Fuzzy File Search (`files.search`),
- *                  Workspace Content Grep (`files.grep`), Session Modified list, plus Syntax-Highlighted
- *                  Code & Rendered Markdown Previewer with `@`-insertion and Finder reveal.
- * 3. `terminal`  — Integrated Workspace Shell (`terminal.exec`) + Agent Session Command Runs with
- *                  1-click `@terminal` quote back into Composer.
- * 4. `artifacts` — Antigravity-style Pending Approvals/Review Inbox, Live Plan Checklist, Session
- *                  Artifacts/Deliverables, and Parallel Subagents / Subtopics.
+ * Responsive Layout:
+ * - Narrow (< 640px): Compact stacked auxiliary drawer.
+ * - Wide (>= 640px) or Focus Mode (Chat temporarily hidden): VS Code horizontal split
+ *   with a resizable left navigation sidebar (File Explorer / Global Search / Git Worktrees & Changes)
+ *   and a spacious right Main Canvas (Multi-Tab Code Reader / In-Tab Find / Unified & Split Diff / Git Graph).
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createImeCompositionTracker } from '../shell/ime-guard.mjs'
 import { shortCwd, uawRpc } from './uaw-api.mjs'
 import { UawMarkdown } from './uaw-markdown.jsx'
 import {
+  INSPECTOR_WIDE_THRESHOLD,
+  compileSearchMatcher,
   extractSessionArtifacts,
   extractSessionCommands,
   extractSessionPlan,
+  findLineMatchRanges,
+  groupGrepMatchesByFile,
+  highlightCodeLine,
+  inferLanguageFromPath,
+  renderHighlightedMatchLine,
+  resolveCodeFileBadge,
 } from './uaw-inspector-helpers.mjs'
+import {
+  applyCssHighlights,
+  clearCssHighlights,
+  computeNextMatchIndex,
+  findTextRangesInContainer,
+  scrollRangeIntoView,
+} from './uaw-find.mjs'
+import { UawCodeFindBar } from './uaw-code-find-bar.jsx'
 import {
   AtSignIcon,
   BookOpenIcon,
@@ -28,18 +41,23 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   CloseIcon,
+  ColumnsIcon,
   CopyIcon,
   ExternalLinkIcon,
   FileCodeIcon,
   FileIcon,
+  FilterIcon,
   FolderIcon,
   FolderOpenIcon,
   GitBranchIcon,
   LayersIcon,
-  PanelRightIcon,
+  MaximizeIcon,
+  MinimizeIcon,
   RefreshIcon,
   SearchIcon,
+  SideQuestionIcon,
   TerminalIcon,
+  WrapTextIcon,
 } from './uaw-icons.jsx'
 import {
   UawGitPanel,
@@ -49,40 +67,24 @@ import {
 } from './uaw-git-graph.jsx'
 import { UawTerminalPanel } from './uaw-inspector-terminal.jsx'
 import { UawArtifactsPanel } from './uaw-inspector-artifacts.jsx'
+import { UawSideQuestionPanel } from './uaw-side-question.jsx'
 
-const CODE_KEYWORDS =
-  /\b(async|await|break|case|catch|class|const|continue|def|default|delete|do|elif|else|enum|export|extends|false|finally|fn|for|from|func|function|if|impl|import|in|interface|let|match|mod|mut|new|nil|None|null|package|pass|private|pub|public|raise|readonly|return|self|static|struct|super|switch|this|throw|trait|true|True|False|try|type|typeof|undefined|use|var|void|while|with|yield)\b/g
+const FILES_SIDEBAR_WIDTH_KEY = 'uaw.files.sidebarWidth.v1'
+const GLOBAL_SEARCH_HISTORY_KEY = 'uaw.globalSearch.history.v1'
+const DEFAULT_FILES_SIDEBAR_WIDTH = 264
+const MIN_FILES_SIDEBAR_WIDTH = 190
+const MAX_FILES_SIDEBAR_WIDTH = 460
 
-function escapeHtml(str) {
-  return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-}
-
-function highlightCodeLine(line, lang = '') {
-  const l = String(lang || '').toLowerCase()
-  if (!line || line.length > 600 || l === 'text' || l === 'txt' || l === 'binary') {
-    return escapeHtml(line || ' ')
+function CodeFileBadge({ fileName = '', className = '' }) {
+  const badge = resolveCodeFileBadge(fileName)
+  if (!badge.tag) {
+    return <FileIcon size={13} className={'uaw-files-file-ic ' + className} />
   }
-  const tokenRe =
-    /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)/g
-  let out = ''
-  let last = 0
-  let m
-  while ((m = tokenRe.exec(line)) !== null) {
-    const before = escapeHtml(line.slice(last, m.index))
-    out += before
-      .replace(CODE_KEYWORDS, '<span class="uaw-tok-kw">$1</span>')
-      .replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="uaw-tok-num">$1</span>')
-    const tok = m[0]
-    const isComment =
-      tok.startsWith('//') || tok.startsWith('/*') || (tok.startsWith('#') && !['css', 'html'].includes(l))
-    out += `<span class="${isComment ? 'uaw-tok-comment' : 'uaw-tok-str'}">${escapeHtml(tok)}</span>`
-    last = m.index + tok.length
-  }
-  const tail = escapeHtml(line.slice(last))
-  out += tail
-    .replace(CODE_KEYWORDS, '<span class="uaw-tok-kw">$1</span>')
-    .replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="uaw-tok-num">$1</span>')
-  return out || ' '
+  return (
+    <span className={'uaw-file-ext-ic is-' + badge.tone + (className ? ' ' + className : '')} aria-hidden="true">
+      {badge.tag}
+    </span>
+  )
 }
 
 function isMarkdownPreview(preview) {
@@ -92,6 +94,54 @@ function isMarkdownPreview(preview) {
   return /\.(md|markdown|mdx)$/i.test(String(preview.name || preview.path || ''))
 }
 
+function readStoredSidebarWidth(key, fallback, min, max) {
+  try {
+    const val = Number(localStorage.getItem(key))
+    if (Number.isFinite(val) && val >= min && val <= max) return val
+  } catch {
+    // ignore
+  }
+  return fallback
+}
+
+function readSearchHistory() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(GLOBAL_SEARCH_HISTORY_KEY) || '[]')
+    return Array.isArray(raw) ? raw.filter((s) => typeof s === 'string' && s.trim()).slice(0, 8) : []
+  } catch {
+    return []
+  }
+}
+
+function pushSearchHistory(term) {
+  const clean = String(term || '').trim()
+  if (clean.length < 2) return readSearchHistory()
+  const next = [clean, ...readSearchHistory().filter((s) => s !== clean)].slice(0, 8)
+  try {
+    localStorage.setItem(GLOBAL_SEARCH_HISTORY_KEY, JSON.stringify(next))
+  } catch {
+    // ignore
+  }
+  return next
+}
+
+function renderGrepSnippetHtml(text = '', ranges = [], fallbackMatcher = null) {
+  const raw = String(text || '')
+  const trimmedStart = raw.length - raw.trimStart().length
+  const trimmed = raw.trim()
+  if (!trimmed) return '&nbsp;'
+  let adjusted = []
+  if (Array.isArray(ranges) && ranges.length > 0) {
+    adjusted = ranges
+      .map((r) => ({ start: r.start - trimmedStart, end: r.end - trimmedStart }))
+      .filter((r) => r.end > 0 && r.start < trimmed.length)
+      .map((r) => ({ start: Math.max(0, r.start), end: Math.min(trimmed.length, r.end) }))
+  } else if (fallbackMatcher) {
+    adjusted = findLineMatchRanges(trimmed, fallbackMatcher, { maxPerLine: 20 })
+  }
+  return renderHighlightedMatchLine(trimmed, adjusted, -1)
+}
+
 function FileTreeBranch({
   dirPath,
   depth = 0,
@@ -99,7 +149,8 @@ function FileTreeBranch({
   expandedDirs,
   loadingDirs,
   activePreviewPath,
-  dirtyPathSet,
+  dirtyStatusMap,
+  dirtyDirSet,
   repoRoot,
   cwd,
   onToggleDir,
@@ -116,6 +167,8 @@ function FileTreeBranch({
       {dirs.map((d) => {
         const isExpanded = Boolean(expandedDirs[d.path])
         const isLoading = Boolean(loadingDirs[d.path])
+        const disp = formatDisplayPath(d.path, repoRoot, cwd)
+        const dirDirty = dirtyDirSet.has(disp.relPath) || dirtyDirSet.has(d.path)
         return (
           <React.Fragment key={d.path}>
             <div className="uaw-tree-row-wrap" style={{ '--uaw-tree-depth': depth }}>
@@ -146,6 +199,7 @@ function FileTreeBranch({
                     <GitBranchIcon size={10} />
                   </span>
                 )}
+                {dirDirty && <span className="uaw-tree-dirty-dot" title="包含未提交变更" />}
               </button>
             </div>
             {isExpanded && (
@@ -156,7 +210,8 @@ function FileTreeBranch({
                 expandedDirs={expandedDirs}
                 loadingDirs={loadingDirs}
                 activePreviewPath={activePreviewPath}
-                dirtyPathSet={dirtyPathSet}
+                dirtyStatusMap={dirtyStatusMap}
+                dirtyDirSet={dirtyDirSet}
                 repoRoot={repoRoot}
                 cwd={cwd}
                 onToggleDir={onToggleDir}
@@ -170,7 +225,8 @@ function FileTreeBranch({
       {files.map((f) => {
         const isActive = activePreviewPath === f.path
         const disp = formatDisplayPath(f.path, repoRoot, cwd)
-        const isDirty = dirtyPathSet.has(disp.relPath) || dirtyPathSet.has(f.path)
+        const statusRaw = dirtyStatusMap.get(disp.relPath) || dirtyStatusMap.get(f.path) || ''
+        const statusPill = statusRaw ? normalizeStatusPill(statusRaw) : null
         return (
           <div
             key={f.path}
@@ -181,12 +237,16 @@ function FileTreeBranch({
               type="button"
               className={'uaw-tree-row is-file' + (isActive ? ' is-active' : '')}
               title={f.path}
-              onClick={() => onOpenFile?.({ filePath: f.path })}
+              onClick={() => onOpenFile?.({ filePath: f.path, cwd })}
             >
               <span className="uaw-tree-chev" />
-              <FileIcon size={13} className="uaw-files-file-ic" />
-              <span className="uaw-tree-name">{f.name}</span>
-              {isDirty && <span className="uaw-tree-dirty-dot" title="有未提交变更" />}
+              <CodeFileBadge fileName={f.name} />
+              <span className={'uaw-tree-name' + (statusPill ? ` is-git-${statusPill.tone}` : '')}>{f.name}</span>
+              {statusPill && (
+                <span className={'uaw-vsc-status-letter is-' + statusPill.tone} title={statusPill.label}>
+                  {statusPill.letter === '?' ? 'U' : statusPill.letter}
+                </span>
+              )}
             </button>
             {onInsertToComposer && (
               <button
@@ -210,7 +270,7 @@ function FileTreeBranch({
 }
 
 function FileExplorerPane({
-  cwd = '',
+  cwd: sessionCwd = '',
   repoRoot = '',
   targetId = 'local',
   gitInfo = null,
@@ -218,15 +278,53 @@ function FileExplorerPane({
   filePreview = null,
   filePreviewLoading = false,
   filePreviewError = '',
+  isWide = false,
+  findTrigger = null,
+  globalSearchTrigger = null,
+  tabCommand = null,
+  goToLineTrigger = null,
+  onOpenTabsChange,
+  onToggleExpandWidth,
   onOpenFile,
   onInsertToComposer,
 }) {
+  const [browseCwdOverride, setBrowseCwdOverride] = useState('')
   const [query, setQuery] = useState('')
-  const [explorerMode, setExplorerMode] = useState('tree') // 'tree' | 'files' | 'grep' | 'session'
+  const [explorerMode, setExplorerMode] = useState('tree') // 'tree' | 'grep' | 'files' | 'session'
   const [explorerCollapsed, setExplorerCollapsed] = useState(false)
   const [searchItems, setSearchItems] = useState([])
   const [searchLoading, setSearchLoading] = useState(false)
   const [searchError, setSearchError] = useState('')
+
+  // VS Code Multi-Tab Open Files state
+  const [openTabs, setOpenTabs] = useState([]) // Array<{ path, name, language, relativePath, preview }>
+  const [activeTabPath, setActiveTabPath] = useState('')
+  const [wordWrap, setWordWrap] = useState(false)
+  const [jumpHighlightLine, setJumpHighlightLine] = useState(null)
+
+  // In-Tab Code Find Bar (`⌘F`) state
+  const [codeFindOpen, setCodeFindOpen] = useState(false)
+  const [codeFindQuery, setCodeFindQuery] = useState('')
+  const [codeFindCase, setCodeFindCase] = useState(false)
+  const [codeFindWord, setCodeFindWord] = useState(false)
+  const [codeFindRegex, setCodeFindRegex] = useState(false)
+  const [codeFindFocusNonce, setCodeFindFocusNonce] = useState(0)
+  const [codeFindActiveIdx, setCodeFindActiveIdx] = useState(0)
+  const [mdFindCount, setMdFindCount] = useState(0)
+  const mdPreviewRef = useRef(null)
+  const mdFindRangesRef = useRef([])
+  const activeFindLineRef = useRef(null)
+
+  // Resizable internal left explorer width in wide split mode
+  const [sidebarWidth, setSidebarWidth] = useState(() =>
+    readStoredSidebarWidth(
+      FILES_SIDEBAR_WIDTH_KEY,
+      DEFAULT_FILES_SIDEBAR_WIDTH,
+      MIN_FILES_SIDEBAR_WIDTH,
+      MAX_FILES_SIDEBAR_WIDTH,
+    ),
+  )
+  const [resizingSplit, setResizingSplit] = useState(false)
 
   // Lazy File Tree state (`files.listEntries`)
   const [entriesByDir, setEntriesByDir] = useState({})
@@ -234,25 +332,165 @@ function FileExplorerPane({
   const [loadingDirs, setLoadingDirs] = useState({})
   const [treeError, setTreeError] = useState('')
 
-  // Workspace Content Grep state (`files.grep`)
+  // Mature Global Search (`files.grep`) state
   const [grepCaseSensitive, setGrepCaseSensitive] = useState(false)
+  const [grepWholeWord, setGrepWholeWord] = useState(false)
+  const [grepRegex, setGrepRegex] = useState(false)
+  const [grepInclude, setGrepInclude] = useState('')
+  const [grepExclude, setGrepExclude] = useState('')
+  const [grepFiltersOpen, setGrepFiltersOpen] = useState(false)
   const [grepMatches, setGrepMatches] = useState([])
+  const [grepFileCount, setGrepFileCount] = useState(0)
   const [grepTruncated, setGrepTruncated] = useState(false)
   const [grepLoading, setGrepLoading] = useState(false)
   const [grepError, setGrepError] = useState('')
+  const [grepRefreshTick, setGrepRefreshTick] = useState(0)
+  const [collapsedGrepFiles, setCollapsedGrepFiles] = useState({})
+  const [selectedGrepFlatIdx, setSelectedGrepFlatIdx] = useState(-1)
+  const [searchHistory, setSearchHistory] = useState(() => readSearchHistory())
+
+  const searchInputRef = useRef(null)
+  const searchImeRef = useRef(null)
+  if (!searchImeRef.current) searchImeRef.current = createImeCompositionTracker()
+  const searchIme = searchImeRef.current
 
   // Previewer Markdown render toggle & feedback
   const [previewRenderMd, setPreviewRenderMd] = useState(false)
   const [copiedKey, setCopiedKey] = useState('')
   const highlightRef = useRef(null)
 
-  const dirtyPathSet = useMemo(() => {
-    const set = new Set()
-    for (const f of gitInfo?.stagedFiles || []) set.add(f.path)
-    for (const f of gitInfo?.unstagedFiles || []) set.add(f.path)
-    for (const f of gitInfo?.untrackedFiles || []) set.add(f.path)
-    for (const f of gitInfo?.dirtyFiles || []) set.add(f.path)
-    return set
+  const worktrees = useMemo(() => (Array.isArray(gitInfo?.worktrees) ? gitInfo.worktrees : []), [gitInfo?.worktrees])
+  const cwd = browseCwdOverride || sessionCwd
+
+  useEffect(() => {
+    setBrowseCwdOverride('')
+  }, [sessionCwd, targetId])
+
+  // Notify parent of open tabs (for Quick Open `⌘P` recent/open tabs list)
+  useEffect(() => {
+    onOpenTabsChange?.(openTabs.map((t) => ({ path: t.path, name: t.name, relativePath: t.relativePath })))
+  }, [openTabs, onOpenTabsChange])
+
+  // Sync incoming `filePreview` into VS Code open tabs
+  useEffect(() => {
+    if (!filePreview?.path) return
+    setJumpHighlightLine(null)
+    setActiveTabPath(filePreview.path)
+    setOpenTabs((prev) => {
+      const idx = prev.findIndex((t) => t.path === filePreview.path)
+      const entry = {
+        path: filePreview.path,
+        name: filePreview.name || filePreview.path.split('/').pop() || 'file',
+        language: filePreview.language || '',
+        relativePath: filePreview.relativePath || '',
+        preview: filePreview,
+      }
+      if (idx >= 0) {
+        const next = prev.slice()
+        next[idx] = entry
+        return next
+      }
+      return [...prev.slice(-11), entry]
+    })
+  }, [filePreview])
+
+  const displayedPreview = useMemo(() => {
+    if (activeTabPath) {
+      if (filePreview?.path === activeTabPath) return filePreview
+      const tab = openTabs.find((t) => t.path === activeTabPath)
+      if (tab?.preview) return tab.preview
+    }
+    return filePreview
+  }, [activeTabPath, filePreview, openTabs])
+
+  const canRenderMd = isMarkdownPreview(displayedPreview)
+  const isRenderedMdMode = Boolean(previewRenderMd && canRenderMd)
+
+  // External triggers: In-Tab Find (`⌘F`), Global Search (`⇧⌘F`), Go-to-Line (`⌃G`), Tab Nav (`⌥[`/`⌥]`/`⌥W`)
+  const lastFindNonceRef = useRef(0)
+  useEffect(() => {
+    if (!findTrigger?.nonce || findTrigger.nonce === lastFindNonceRef.current) return
+    lastFindNonceRef.current = findTrigger.nonce
+    if (findTrigger.initialQuery) setCodeFindQuery(findTrigger.initialQuery)
+    setCodeFindOpen(true)
+    setCodeFindFocusNonce((n) => n + 1)
+  }, [findTrigger])
+
+  const lastGlobalSearchNonceRef = useRef(0)
+  useEffect(() => {
+    if (!globalSearchTrigger?.nonce || globalSearchTrigger.nonce === lastGlobalSearchNonceRef.current) return
+    lastGlobalSearchNonceRef.current = globalSearchTrigger.nonce
+    setExplorerCollapsed(false)
+    setExplorerMode('grep')
+    if (globalSearchTrigger.initialQuery) {
+      setQuery(globalSearchTrigger.initialQuery)
+    }
+    requestAnimationFrame(() => {
+      searchInputRef.current?.focus()
+      searchInputRef.current?.select()
+    })
+  }, [globalSearchTrigger])
+
+  const lastGoToLineNonceRef = useRef(0)
+  useEffect(() => {
+    if (!goToLineTrigger?.nonce || goToLineTrigger.nonce === lastGoToLineNonceRef.current) return
+    lastGoToLineNonceRef.current = goToLineTrigger.nonce
+    if (goToLineTrigger.line && displayedPreview) {
+      setPreviewRenderMd(false)
+      setJumpHighlightLine(goToLineTrigger.line)
+    }
+  }, [goToLineTrigger, displayedPreview])
+
+  const handleCloseTab = useCallback(
+    (tabPath, e) => {
+      e?.stopPropagation?.()
+      setOpenTabs((prev) => {
+        const idx = prev.findIndex((t) => t.path === tabPath)
+        const next = prev.filter((t) => t.path !== tabPath)
+        if (activeTabPath === tabPath) {
+          const fallback = next[Math.min(idx, next.length - 1)] || null
+          setActiveTabPath(fallback?.path || '')
+        }
+        return next
+      })
+    },
+    [activeTabPath],
+  )
+
+  const lastTabCmdNonceRef = useRef(0)
+  useEffect(() => {
+    if (!tabCommand?.nonce || tabCommand.nonce === lastTabCmdNonceRef.current) return
+    lastTabCmdNonceRef.current = tabCommand.nonce
+    if (tabCommand.action === 'closeTab') {
+      if (activeTabPath) handleCloseTab(activeTabPath)
+      return
+    }
+    if (openTabs.length <= 1) return
+    const curIdx = Math.max(0, openTabs.findIndex((t) => t.path === activeTabPath))
+    const delta = tabCommand.action === 'prevTab' ? -1 : 1
+    const nextTab = openTabs[(curIdx + delta + openTabs.length) % openTabs.length]
+    if (nextTab) setActiveTabPath(nextTab.path)
+  }, [tabCommand, openTabs, activeTabPath, handleCloseTab])
+
+  const { dirtyStatusMap, dirtyDirSet } = useMemo(() => {
+    const map = new Map()
+    const dirs = new Set()
+    const record = (p, status) => {
+      if (!p) return
+      const norm = String(p).replace(/\\/g, '/').replace(/^\/+/, '')
+      if (!map.has(norm)) map.set(norm, status)
+      const segs = norm.split('/')
+      let acc = ''
+      for (let i = 0; i < segs.length - 1; i++) {
+        acc = acc ? `${acc}/${segs[i]}` : segs[i]
+        dirs.add(acc)
+      }
+    }
+    for (const f of gitInfo?.unstagedFiles || []) record(f.path, f.status || 'M')
+    for (const f of gitInfo?.untrackedFiles || []) record(f.path, '??')
+    for (const f of gitInfo?.stagedFiles || []) record(f.path, f.status || 'A')
+    for (const f of gitInfo?.dirtyFiles || []) record(f.path, f.status || 'M')
+    return { dirtyStatusMap: map, dirtyDirSet: dirs }
   }, [gitInfo])
 
   const loadDirEntries = useCallback(
@@ -273,28 +511,31 @@ function FileExplorerPane({
   )
 
   useEffect(() => {
-    setQuery('')
     setEntriesByDir({})
     setExpandedDirs({})
     setTreeError('')
     setGrepMatches([])
+    setGrepFileCount(0)
     if (cwd) void loadDirEntries(cwd)
   }, [cwd, targetId, loadDirEntries])
 
   useEffect(() => {
-    if (filePreview) {
-      setPreviewRenderMd(Boolean(filePreview.preferRender && isMarkdownPreview(filePreview)))
+    if (displayedPreview) {
+      setPreviewRenderMd(Boolean(displayedPreview.preferRender && isMarkdownPreview(displayedPreview)))
     }
-  }, [filePreview])
+  }, [displayedPreview])
 
-  // Auto-scroll highlighted line into view when file preview updates
+  const effectiveHighlightLine = jumpHighlightLine || displayedPreview?.highlightLine || null
+  const effectiveHighlightEndLine = jumpHighlightLine ? jumpHighlightLine : displayedPreview?.highlightEndLine || null
+
+  // Auto-scroll highlighted line into view when file preview or jump line updates
   useEffect(() => {
-    if (filePreview?.highlightLine && !previewRenderMd) {
+    if (effectiveHighlightLine && !isRenderedMdMode) {
       requestAnimationFrame(() => {
         highlightRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
       })
     }
-  }, [filePreview, previewRenderMd])
+  }, [effectiveHighlightLine, displayedPreview?.path, isRenderedMdMode])
 
   const toggleTreeDir = useCallback(
     (dirPath) => {
@@ -307,6 +548,36 @@ function FileExplorerPane({
       })
     },
     [entriesByDir, loadDirEntries],
+  )
+
+  const startSplitResize = useCallback(
+    (event) => {
+      event.preventDefault()
+      const startX = event.clientX
+      const startWidth = sidebarWidth
+      setResizingSplit(true)
+      let latest = startWidth
+
+      const onMove = (e) => {
+        latest = Math.round(
+          Math.min(MAX_FILES_SIDEBAR_WIDTH, Math.max(MIN_FILES_SIDEBAR_WIDTH, startWidth + (e.clientX - startX))),
+        )
+        setSidebarWidth(latest)
+      }
+      const onUp = () => {
+        setResizingSplit(false)
+        try {
+          localStorage.setItem(FILES_SIDEBAR_WIDTH_KEY, String(latest))
+        } catch {
+          // ignore
+        }
+        window.removeEventListener('pointermove', onMove)
+        window.removeEventListener('pointerup', onUp)
+      }
+      window.addEventListener('pointermove', onMove)
+      window.addEventListener('pointerup', onUp)
+    },
+    [sidebarWidth],
   )
 
   // Debounced filename search (`files.search`)
@@ -342,14 +613,36 @@ function FileExplorerPane({
     }
   }, [cwd, query, explorerMode, targetId])
 
-  // Debounced workspace content grep (`files.grep`)
+  // Client-side validation for global regex before calling backend
+  const globalMatcherState = useMemo(() => {
+    if (explorerMode !== 'grep') return { ok: true, regex: null, error: '' }
+    const q = query.trim()
+    if (!q) return { ok: true, regex: null, error: '' }
+    return compileSearchMatcher(q, {
+      caseSensitive: grepCaseSensitive,
+      wholeWord: grepWholeWord,
+      regex: grepRegex,
+    })
+  }, [explorerMode, query, grepCaseSensitive, grepWholeWord, grepRegex])
+
+  // Debounced mature workspace content grep (`files.grep`)
   useEffect(() => {
     if (explorerMode !== 'grep') return
     const q = query.trim()
-    if (!cwd || q.length < 2) {
+    const minLen = grepRegex ? 1 : 2
+    if (!cwd || q.length < minLen) {
       setGrepMatches([])
+      setGrepFileCount(0)
       setGrepTruncated(false)
       setGrepError('')
+      setGrepLoading(false)
+      return
+    }
+    if (!globalMatcherState.ok) {
+      setGrepMatches([])
+      setGrepFileCount(0)
+      setGrepTruncated(false)
+      setGrepError(globalMatcherState.error)
       setGrepLoading(false)
       return
     }
@@ -357,39 +650,188 @@ function FileExplorerPane({
     const timer = setTimeout(() => {
       setGrepLoading(true)
       setGrepError('')
-      uawRpc('files.grep', { cwd, query: q, caseSensitive: grepCaseSensitive, limit: 120, targetId })
+      uawRpc('files.grep', {
+        cwd,
+        query: q,
+        caseSensitive: grepCaseSensitive,
+        wholeWord: grepWholeWord,
+        regex: grepRegex,
+        include: grepInclude.trim(),
+        exclude: grepExclude.trim(),
+        limit: 400,
+        targetId,
+      })
         .then((res) => {
           if (!alive) return
-          setGrepMatches(Array.isArray(res?.matches) ? res.matches : [])
+          const list = Array.isArray(res?.matches) ? res.matches : []
+          setGrepMatches(list)
+          setGrepFileCount(typeof res?.fileCount === 'number' ? res.fileCount : 0)
           setGrepTruncated(Boolean(res?.truncated))
+          setCollapsedGrepFiles({})
+          setSelectedGrepFlatIdx(list.length > 0 ? 0 : -1)
         })
         .catch((err) => {
           if (!alive) return
           setGrepMatches([])
-          setGrepError(err?.message || '内容搜索失败')
+          setGrepFileCount(0)
+          setGrepError(err?.message || '全局搜索失败')
         })
         .finally(() => {
           if (alive) setGrepLoading(false)
         })
-    }, 200)
+    }, 180)
 
     return () => {
       alive = false
       clearTimeout(timer)
     }
-  }, [explorerMode, cwd, query, grepCaseSensitive, targetId])
+  }, [
+    explorerMode,
+    cwd,
+    query,
+    grepCaseSensitive,
+    grepWholeWord,
+    grepRegex,
+    grepInclude,
+    grepExclude,
+    grepRefreshTick,
+    globalMatcherState.ok,
+    globalMatcherState.error,
+    targetId,
+  ])
+
+  const groupedGrepFiles = useMemo(
+    () => groupGrepMatchesByFile(grepMatches, browseCwdOverride || repoRoot, cwd),
+    [grepMatches, browseCwdOverride, repoRoot, cwd],
+  )
+
+  const visibleGrepFlatList = useMemo(() => {
+    const out = []
+    for (const g of groupedGrepFiles) {
+      if (collapsedGrepFiles[g.key]) continue
+      for (const m of g.matches) {
+        out.push({ group: g, match: m })
+      }
+    }
+    return out
+  }, [groupedGrepFiles, collapsedGrepFiles])
+
+  const allGrepCollapsed =
+    groupedGrepFiles.length > 0 && groupedGrepFiles.every((g) => Boolean(collapsedGrepFiles[g.key]))
+
+  const toggleAllGrepGroups = () => {
+    if (allGrepCollapsed) {
+      setCollapsedGrepFiles({})
+    } else {
+      const next = {}
+      for (const g of groupedGrepFiles) next[g.key] = true
+      setCollapsedGrepFiles(next)
+    }
+  }
+
+  const openGrepMatch = useCallback(
+    (m) => {
+      if (!m) return
+      if (query.trim().length >= 2) {
+        setSearchHistory(pushSearchHistory(query.trim()))
+      }
+      onOpenFile?.({ filePath: m.absolutePath || m.path, cwd, line: m.line })
+    },
+    [cwd, onOpenFile, query],
+  )
+
+  const rawCodeLines = useMemo(() => {
+    if (!displayedPreview || displayedPreview.binary || !displayedPreview.content) return []
+    return displayedPreview.content.split(/\r?\n/)
+  }, [displayedPreview])
+
+  // In-Tab Code Find matcher & index (for Source Code View)
+  const compiledCodeFind = useMemo(
+    () =>
+      codeFindOpen && codeFindQuery
+        ? compileSearchMatcher(codeFindQuery, {
+            caseSensitive: codeFindCase,
+            wholeWord: codeFindWord,
+            regex: codeFindRegex,
+          })
+        : { ok: true, regex: null, error: '' },
+    [codeFindOpen, codeFindQuery, codeFindCase, codeFindWord, codeFindRegex],
+  )
+
+  const codeFindIndex = useMemo(() => {
+    const map = new Map() // lineIdx -> { ranges, baseGlobalIdx }
+    const flat = []
+    if (isRenderedMdMode || !compiledCodeFind.ok || !compiledCodeFind.regex) {
+      return { map, total: 0, flat }
+    }
+    for (let i = 0; i < rawCodeLines.length; i++) {
+      const ranges = findLineMatchRanges(rawCodeLines[i], compiledCodeFind.regex)
+      if (ranges.length > 0) {
+        map.set(i, { ranges, baseGlobalIdx: flat.length })
+        for (let r = 0; r < ranges.length; r++) flat.push(i)
+      }
+    }
+    return { map, total: flat.length, flat }
+  }, [isRenderedMdMode, compiledCodeFind, rawCodeLines])
+
+  // Rendered Markdown in-tab find via CSS Custom Highlight API
+  useEffect(() => {
+    if (!isRenderedMdMode || !codeFindOpen || !codeFindQuery || !mdPreviewRef.current) {
+      if (isRenderedMdMode) {
+        mdFindRangesRef.current = []
+        setMdFindCount(0)
+        clearCssHighlights()
+      }
+      return
+    }
+    const { ranges, totalCount } = findTextRangesInContainer(mdPreviewRef.current, codeFindQuery, {
+      caseSensitive: codeFindCase,
+    })
+    mdFindRangesRef.current = ranges
+    setMdFindCount(totalCount)
+    const idx = totalCount > 0 ? Math.min(Math.max(0, codeFindActiveIdx), totalCount - 1) : -1
+    applyCssHighlights(ranges, idx)
+    if (idx >= 0 && ranges[idx]) {
+      scrollRangeIntoView(ranges[idx], mdPreviewRef.current)
+    }
+  }, [isRenderedMdMode, codeFindOpen, codeFindQuery, codeFindCase, codeFindActiveIdx, displayedPreview?.path])
+
+  useEffect(() => {
+    setCodeFindActiveIdx(0)
+  }, [codeFindQuery, codeFindCase, codeFindWord, codeFindRegex, displayedPreview?.path])
+
+  const totalFindMatches = isRenderedMdMode ? mdFindCount : codeFindIndex.total
+  const clampedCodeFindIdx =
+    totalFindMatches > 0 ? ((codeFindActiveIdx % totalFindMatches) + totalFindMatches) % totalFindMatches : -1
+  const activeFindLineIdx =
+    !isRenderedMdMode && clampedCodeFindIdx >= 0 ? codeFindIndex.flat[clampedCodeFindIdx] ?? -1 : -1
+
+  useEffect(() => {
+    if (activeFindLineIdx >= 0 && !isRenderedMdMode) {
+      requestAnimationFrame(() => {
+        activeFindLineRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      })
+    }
+  }, [activeFindLineIdx, clampedCodeFindIdx, isRenderedMdMode])
+
+  const stepCodeFind = useCallback(
+    (delta) => {
+      if (totalFindMatches <= 0) return
+      setCodeFindActiveIdx((cur) => computeNextMatchIndex(cur, totalFindMatches, delta))
+    },
+    [totalFindMatches],
+  )
 
   const previewLines = useMemo(() => {
-    if (!filePreview || filePreview.binary || !filePreview.content) return []
-    const rawLines = filePreview.content.split(/\r?\n/)
-    const enableHighlight = filePreview.content.length <= 150_000 && rawLines.length <= 3500
-    const lang = filePreview.language || ''
-    return rawLines.map((text, idx) => ({
+    if (!rawCodeLines.length) return []
+    const enableHighlight = (displayedPreview?.content?.length || 0) <= 150_000 && rawCodeLines.length <= 3500
+    const lang = displayedPreview?.language || inferLanguageFromPath(displayedPreview?.path)
+    return rawCodeLines.map((text, idx) => ({
       no: idx + 1,
       text,
       html: enableHighlight ? highlightCodeLine(text, lang) : null,
     }))
-  }, [filePreview])
+  }, [rawCodeLines, displayedPreview?.content, displayedPreview?.language, displayedPreview?.path])
 
   const copyText = (text, key) => {
     navigator.clipboard
@@ -401,30 +843,98 @@ function FileExplorerPane({
       .catch(() => {})
   }
 
-  const activePreviewPath = filePreview?.path || ''
+  const activePreviewPath = displayedPreview?.path || ''
   const previewDisp = useMemo(
-    () => formatDisplayPath(filePreview?.path || filePreview?.relativePath || '', repoRoot, cwd),
-    [filePreview?.path, filePreview?.relativePath, repoRoot, cwd],
+    () => formatDisplayPath(displayedPreview?.path || displayedPreview?.relativePath || '', repoRoot, cwd),
+    [displayedPreview?.path, displayedPreview?.relativePath, repoRoot, cwd],
   )
-  const canRenderMd = isMarkdownPreview(filePreview)
 
   const handleRevealInFinder = async () => {
-    if (!filePreview?.path || targetId !== 'local') return
+    if (!displayedPreview?.path || targetId !== 'local') return
     try {
-      await uawRpc('files.reveal', { filePath: filePreview.path, cwd, targetId })
+      await uawRpc('files.reveal', { filePath: displayedPreview.path, cwd, targetId })
     } catch {
       // Ignore reveal errors gracefully
     }
   }
 
+  const hasActiveGrepFilters = Boolean(grepInclude.trim() || grepExclude.trim())
+  const explorerStyle = isWide && !explorerCollapsed ? { width: `${sidebarWidth}px` } : undefined
+
   return (
-    <div className="uaw-files-pane" data-uaw-files-pane>
-      {/* Top File Explorer Card */}
-      <section className={'uaw-files-explorer' + (explorerCollapsed && filePreview ? ' is-collapsed' : '')}>
+    <div
+      className={
+        'uaw-files-pane' +
+        (isWide ? ' is-split' : '') +
+        (resizingSplit ? ' is-resizing-split' : '')
+      }
+      data-uaw-files-pane
+      data-uaw-files-layout={isWide ? 'split' : 'stacked'}
+    >
+      {/* Left Explorer & Global Search Sidebar */}
+      <section
+        className={'uaw-files-explorer' + (explorerCollapsed && displayedPreview ? ' is-collapsed' : '')}
+        style={explorerStyle}
+      >
+        {/* Mode Switcher Pills */}
+        <div className="uaw-files-mode-bar">
+          <button
+            type="button"
+            data-uaw-files-mode="tree"
+            className={'uaw-files-mode-pill' + (explorerMode === 'tree' ? ' is-active' : '')}
+            onClick={() => setExplorerMode('tree')}
+          >
+            目录树
+          </button>
+          <button
+            type="button"
+            data-uaw-files-mode="grep"
+            title="全局搜索工作区代码内容 (⇧⌘F)"
+            className={'uaw-files-mode-pill' + (explorerMode === 'grep' ? ' is-active' : '')}
+            onClick={() => {
+              setExplorerMode('grep')
+              requestAnimationFrame(() => searchInputRef.current?.focus())
+            }}
+          >
+            全局搜索
+          </button>
+          <button
+            type="button"
+            data-uaw-files-mode="files"
+            className={'uaw-files-mode-pill' + (explorerMode === 'files' ? ' is-active' : '')}
+            onClick={() => setExplorerMode('files')}
+          >
+            全部文件
+          </button>
+          {sessionChanges.length > 0 && (
+            <button
+              type="button"
+              data-uaw-files-mode="session"
+              className={'uaw-files-mode-pill' + (explorerMode === 'session' ? ' is-active' : '')}
+              onClick={() => setExplorerMode('session')}
+            >
+              会话 ({sessionChanges.length})
+            </button>
+          )}
+          {!isWide && displayedPreview && (
+            <button
+              type="button"
+              className="uaw-ghost-icon is-sm uaw-files-reset-dir"
+              title={explorerCollapsed ? '展开文件列表' : '收起文件列表以放大预览'}
+              aria-label={explorerCollapsed ? '展开文件列表' : '收起文件列表'}
+              onClick={() => setExplorerCollapsed((v) => !v)}
+            >
+              {explorerCollapsed ? <ChevronRightIcon size={13} /> : <ChevronDownIcon size={13} />}
+            </button>
+          )}
+        </div>
+
+        {/* Search Input Row (Filename filter OR Mature VS Code Global Search bar) */}
         <div className="uaw-files-search-row">
           <div className="uaw-files-search-box">
             <SearchIcon size={13} className="uaw-files-search-ic" />
             <input
+              ref={searchInputRef}
               type="text"
               className="uaw-files-search-input"
               data-uaw-files-search
@@ -432,27 +942,81 @@ function FileExplorerPane({
                 !cwd
                   ? '当前会话未绑定目录'
                   : explorerMode === 'grep'
-                    ? '全文搜索代码内容（至少 2 个字符）…'
-                    : '搜索工作区文件名…'
+                    ? '全局搜索代码内容 (⇧⌘F)…'
+                    : '搜索工作区文件名 (⌘P)…'
               }
-              aria-label={explorerMode === 'grep' ? '全文搜索代码内容' : '搜索工作区文件'}
+              aria-label={explorerMode === 'grep' ? '全局搜索代码内容' : '搜索工作区文件'}
               value={query}
               disabled={!cwd}
               onChange={(e) => {
                 setQuery(e.target.value)
                 if (explorerCollapsed) setExplorerCollapsed(false)
               }}
+              onCompositionStart={searchIme.onCompositionStart}
+              onCompositionUpdate={searchIme.onCompositionUpdate}
+              onCompositionEnd={searchIme.onCompositionEnd}
+              onBlur={searchIme.reset}
+              onKeyDown={(e) => {
+                if (searchIme.shouldIgnoreKeyDown(e)) return
+                if (explorerMode === 'grep' && visibleGrepFlatList.length > 0) {
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault()
+                    setSelectedGrepFlatIdx((cur) => (cur + 1) % visibleGrepFlatList.length)
+                    return
+                  }
+                  if (e.key === 'ArrowUp') {
+                    e.preventDefault()
+                    setSelectedGrepFlatIdx((cur) =>
+                      cur <= 0 ? visibleGrepFlatList.length - 1 : cur - 1,
+                    )
+                    return
+                  }
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    const target = visibleGrepFlatList[Math.max(0, selectedGrepFlatIdx)]
+                    if (target) openGrepMatch(target.match)
+                    return
+                  }
+                }
+                if (e.key === 'Escape' && query) {
+                  e.preventDefault()
+                  setQuery('')
+                }
+              }}
             />
             {explorerMode === 'grep' && (
-              <button
-                type="button"
-                className={'uaw-files-case-btn' + (grepCaseSensitive ? ' is-active' : '')}
-                title="区分大小写"
-                aria-pressed={grepCaseSensitive}
-                onClick={() => setGrepCaseSensitive((v) => !v)}
-              >
-                Aa
-              </button>
+              <div className="uaw-grep-toggles">
+                <button
+                  type="button"
+                  className={'uaw-files-case-btn' + (grepCaseSensitive ? ' is-active' : '')}
+                  data-uaw-grep-case=""
+                  title="区分大小写 (Aa)"
+                  aria-pressed={grepCaseSensitive}
+                  onClick={() => setGrepCaseSensitive((v) => !v)}
+                >
+                  Aa
+                </button>
+                <button
+                  type="button"
+                  className={'uaw-files-case-btn' + (grepWholeWord ? ' is-active' : '')}
+                  data-uaw-grep-word=""
+                  title="全词匹配 (ab)"
+                  aria-pressed={grepWholeWord}
+                  onClick={() => setGrepWholeWord((v) => !v)}
+                >
+                  ab
+                </button>
+                <button
+                  type="button"
+                  className={'uaw-files-case-btn' + (grepRegex ? ' is-active' : '')}
+                  data-uaw-grep-regex=""
+                  title="使用正则表达式 (.*)"
+                  aria-pressed={grepRegex}
+                  onClick={() => setGrepRegex((v) => !v)}
+                >
+                  .*
+                </button>
+              </div>
             )}
             {query && (
               <button
@@ -465,6 +1029,36 @@ function FileExplorerPane({
               </button>
             )}
           </div>
+
+          {explorerMode === 'grep' && cwd && !explorerCollapsed && (
+            <>
+              <button
+                type="button"
+                className={
+                  'uaw-ghost-icon is-sm' +
+                  (grepFiltersOpen || hasActiveGrepFilters ? ' is-active' : '')
+                }
+                data-uaw-grep-filter-toggle=""
+                title="包含 / 排除文件过滤规则"
+                aria-label="文件过滤规则"
+                aria-expanded={grepFiltersOpen}
+                onClick={() => setGrepFiltersOpen((v) => !v)}
+              >
+                <FilterIcon size={12} />
+              </button>
+              <button
+                type="button"
+                className={'uaw-ghost-icon is-sm' + (grepLoading ? ' is-spinning' : '')}
+                disabled={grepLoading}
+                title="重新执行全局搜索"
+                aria-label="刷新全局搜索"
+                onClick={() => setGrepRefreshTick((n) => n + 1)}
+              >
+                <RefreshIcon size={12} />
+              </button>
+            </>
+          )}
+
           {explorerMode === 'tree' && cwd && !explorerCollapsed && (
             <button
               type="button"
@@ -480,100 +1074,174 @@ function FileExplorerPane({
               <RefreshIcon size={12} />
             </button>
           )}
-          {filePreview && (
-            <button
-              type="button"
-              className="uaw-ghost-icon is-sm"
-              title={explorerCollapsed ? '展开文件列表' : '收起文件列表以放大预览'}
-              aria-label={explorerCollapsed ? '展开文件列表' : '收起文件列表'}
-              onClick={() => setExplorerCollapsed((v) => !v)}
-            >
-              {explorerCollapsed ? <ChevronRightIcon size={13} /> : <ChevronDownIcon size={13} />}
-            </button>
-          )}
         </div>
 
-        {!explorerCollapsed && (
+        {(!explorerCollapsed || isWide) && (
           <>
-            {/* Mode Switcher Pills */}
-            <div className="uaw-files-mode-bar">
-              <button
-                type="button"
-                data-uaw-files-mode="tree"
-                className={'uaw-files-mode-pill' + (explorerMode === 'tree' ? ' is-active' : '')}
-                onClick={() => setExplorerMode('tree')}
-              >
-                目录树
-              </button>
-              <button
-                type="button"
-                data-uaw-files-mode="files"
-                className={'uaw-files-mode-pill' + (explorerMode === 'files' ? ' is-active' : '')}
-                onClick={() => setExplorerMode('files')}
-              >
-                全部文件
-              </button>
-              <button
-                type="button"
-                data-uaw-files-mode="grep"
-                className={'uaw-files-mode-pill' + (explorerMode === 'grep' ? ' is-active' : '')}
-                onClick={() => setExplorerMode('grep')}
-              >
-                全文搜索
-              </button>
-              {sessionChanges.length > 0 && (
+            {/* Mature Global Search Include / Exclude Glob Filters */}
+            {explorerMode === 'grep' && (grepFiltersOpen || hasActiveGrepFilters) && (
+              <div className="uaw-grep-filters" data-uaw-grep-filters="">
+                <label className="uaw-grep-filter-field">
+                  <span>包含文件</span>
+                  <input
+                    type="text"
+                    className="uaw-grep-filter-input"
+                    data-uaw-grep-include=""
+                    placeholder="如 *.py, src/**, apps/workspace"
+                    value={grepInclude}
+                    onChange={(e) => setGrepInclude(e.target.value)}
+                  />
+                </label>
+                <label className="uaw-grep-filter-field">
+                  <span>排除文件</span>
+                  <input
+                    type="text"
+                    className="uaw-grep-filter-input"
+                    data-uaw-grep-exclude=""
+                    placeholder="如 *.test.*, dist/**, *.lock"
+                    value={grepExclude}
+                    onChange={(e) => setGrepExclude(e.target.value)}
+                  />
+                </label>
+              </div>
+            )}
+
+            {/* Optional Worktree Root Switcher when repo has multiple worktrees */}
+            {worktrees.length > 1 && (
+              <div className="uaw-files-wt-switch">
+                <GitBranchIcon size={11} />
+                <select
+                  className="uaw-files-wt-select"
+                  aria-label="切换要浏览或搜索的 Worktree 目录"
+                  value={cwd}
+                  onChange={(e) => setBrowseCwdOverride(e.target.value)}
+                >
+                  {worktrees.map((wt) => (
+                    <option key={wt.path} value={wt.path}>
+                      {wt.branch || (wt.detached ? 'detached' : 'worktree')}
+                      {wt.isPrimary ? ' (主仓库)' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {/* Global Search Summary Bar */}
+            {explorerMode === 'grep' && grepMatches.length > 0 && !grepLoading && (
+              <div className="uaw-grep-summary-bar" data-uaw-grep-summary="">
+                <span className="uaw-tabular">
+                  {grepFileCount || groupedGrepFiles.length} 个文件 · {grepMatches.length} 处匹配
+                  {grepTruncated ? '（已达上限）' : ''}
+                </span>
                 <button
                   type="button"
-                  data-uaw-files-mode="session"
-                  className={'uaw-files-mode-pill' + (explorerMode === 'session' ? ' is-active' : '')}
-                  onClick={() => setExplorerMode('session')}
+                  className="uaw-tiny-btn"
+                  onClick={toggleAllGrepGroups}
                 >
-                  会话 ({sessionChanges.length})
+                  {allGrepCollapsed ? '全部展开' : '全部折叠'}
                 </button>
-              )}
-            </div>
+              </div>
+            )}
 
-            {/* Explorer Scrollable List */}
-            <div className={'uaw-files-list-scroll' + (filePreview ? ' has-preview' : '')}>
+            {/* Explorer / Global Search Scrollable List */}
+            <div className={'uaw-files-list-scroll' + (!isWide && displayedPreview ? ' has-preview' : '')}>
               {explorerMode === 'grep' ? (
-                /* Mode: Workspace Content Grep */
+                /* Mode: Mature VS Code Global Search (Grouped by File + Highlighted Snippets) */
                 !cwd ? (
-                  <div className="uaw-files-empty">选择工作目录后可全文搜索代码内容。</div>
-                ) : query.trim().length < 2 ? (
-                  <div className="uaw-files-empty">输入至少 2 个字符，在工作区文件中快速检索代码位置。</div>
+                  <div className="uaw-files-empty">选择工作目录后可全局搜索代码内容。</div>
+                ) : query.trim().length < (grepRegex ? 1 : 2) ? (
+                  <div className="uaw-grep-idle">
+                    <div className="uaw-files-empty">
+                      输入关键字在全工作区快速检索，支持 <code>Aa</code> 大小写、<code>ab</code> 全词、<code>.*</code> 正则与文件过滤。
+                    </div>
+                    {searchHistory.length > 0 && (
+                      <div className="uaw-grep-history">
+                        <div className="uaw-grep-history-title">最近搜索</div>
+                        <div className="uaw-grep-history-chips">
+                          {searchHistory.map((h) => (
+                            <button
+                              key={h}
+                              type="button"
+                              className="uaw-grep-history-chip"
+                              onClick={() => setQuery(h)}
+                            >
+                              {h}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 ) : grepLoading ? (
                   <div className="uaw-files-empty">
-                    <span className="uaw-spin-xs" /> 正在全文检索…
+                    <span className="uaw-spin-xs" /> 正在全局检索…
                   </div>
                 ) : grepError ? (
                   <div className="uaw-files-empty is-error">{grepError}</div>
-                ) : grepMatches.length === 0 ? (
-                  <div className="uaw-files-empty">未找到包含「{query.trim()}」的内容</div>
+                ) : groupedGrepFiles.length === 0 ? (
+                  <div className="uaw-files-empty">
+                    未找到匹配「{query.trim()}」的内容{hasActiveGrepFilters ? '（已应用文件过滤）' : ''}
+                  </div>
                 ) : (
-                  <>
-                    {grepMatches.map((m, idx) => {
-                      const disp = formatDisplayPath(m.path, repoRoot, cwd)
-                      return (
-                        <button
-                          key={`${m.path}:${m.line}:${idx}`}
-                          type="button"
-                          className="uaw-grep-row"
-                          title={`${m.path}:${m.line}`}
-                          onClick={() => onOpenFile?.({ filePath: m.absolutePath || m.path, line: m.line })}
-                        >
-                          <div className="uaw-grep-row-head">
-                            <span className="uaw-git-fname">{disp.fileName || m.path}</span>
-                            {disp.dirPath && <span className="uaw-git-fdir">{disp.dirPath}</span>}
-                            <span className="uaw-grep-ln uaw-tabular">:{m.line}</span>
+                  <div className="uaw-grep-tree" data-uaw-grep-results="">
+                    {(() => {
+                      let flatCursor = 0
+                      return groupedGrepFiles.map((group) => {
+                        const isOpen = !collapsedGrepFiles[group.key]
+                        return (
+                          <div key={group.key} className="uaw-grep-file-group">
+                            <button
+                              type="button"
+                              className="uaw-grep-file-head"
+                              aria-expanded={isOpen}
+                              title={group.relPath}
+                              onClick={() =>
+                                setCollapsedGrepFiles((prev) => ({
+                                  ...prev,
+                                  [group.key]: !prev[group.key],
+                                }))
+                              }
+                            >
+                              <span className="uaw-vsc-tree-chev">
+                                {isOpen ? <ChevronDownIcon size={11} /> : <ChevronRightIcon size={11} />}
+                              </span>
+                              <CodeFileBadge fileName={group.fileName} />
+                              <span className="uaw-grep-file-name">{group.fileName}</span>
+                              {group.dirPath && <span className="uaw-grep-file-dir">{group.dirPath}</span>}
+                              <span className="uaw-vsc-group-count uaw-tabular">{group.matches.length}</span>
+                            </button>
+                            {isOpen && (
+                              <div className="uaw-grep-file-hits">
+                                {group.matches.map((m, idx) => {
+                                  const myIdx = flatCursor++
+                                  const isSelected = myIdx === selectedGrepFlatIdx
+                                  const html = renderGrepSnippetHtml(m.text, m.ranges, globalMatcherState.regex)
+                                  return (
+                                    <button
+                                      key={`${m.path}:${m.line}:${idx}`}
+                                      type="button"
+                                      className={'uaw-grep-hit-row' + (isSelected ? ' is-selected' : '')}
+                                      title={`${group.relPath}:${m.line}`}
+                                      onClick={() => {
+                                        setSelectedGrepFlatIdx(myIdx)
+                                        openGrepMatch(m)
+                                      }}
+                                    >
+                                      <span className="uaw-grep-hit-ln uaw-tabular">{m.line}</span>
+                                      <code
+                                        className="uaw-grep-hit-code"
+                                        dangerouslySetInnerHTML={{ __html: html }}
+                                      />
+                                    </button>
+                                  )
+                                })}
+                              </div>
+                            )}
                           </div>
-                          <code className="uaw-grep-snippet">{m.text.trim()}</code>
-                        </button>
-                      )
-                    })}
-                    {grepTruncated && (
-                      <div className="uaw-files-empty">结果较多，已显示前 {grepMatches.length} 条匹配。</div>
-                    )}
-                  </>
+                        )
+                      })
+                    })()}
+                  </div>
                 )
               ) : !query.trim() && explorerMode === 'session' ? (
                 /* Mode: Session Changes */
@@ -589,21 +1257,16 @@ function FileExplorerPane({
                       <button
                         key={ch.key}
                         type="button"
-                        className={'uaw-files-row' + (isActive ? ' is-active' : '')}
+                        className={'uaw-files-row is-compact' + (isActive ? ' is-active' : '')}
                         title={ch.path}
-                        onClick={() => onOpenFile?.({ filePath: ch.path })}
+                        onClick={() => onOpenFile?.({ filePath: ch.path, cwd })}
                       >
-                        <span className={'uaw-git-status-pill is-' + pill.tone}>{pill.letter}</span>
-                        <span className="uaw-files-row-copy">
+                        <CodeFileBadge fileName={ch.fileName} />
+                        <span className="uaw-files-row-single">
                           <span className="uaw-git-fname">{ch.fileName}</span>
                           {ch.dirPath && <span className="uaw-git-fdir">{ch.dirPath}</span>}
                         </span>
-                        {(ch.additions > 0 || ch.deletions > 0) && (
-                          <span className="uaw-git-file-stats uaw-tabular">
-                            {ch.additions > 0 && <span className="uaw-stat-add">+{ch.additions}</span>}
-                            {ch.deletions > 0 && <span className="uaw-stat-del">-{ch.deletions}</span>}
-                          </span>
-                        )}
+                        <span className={'uaw-vsc-status-letter is-' + pill.tone}>{pill.letter}</span>
                       </button>
                     )
                   })
@@ -631,8 +1294,9 @@ function FileExplorerPane({
                       expandedDirs={expandedDirs}
                       loadingDirs={loadingDirs}
                       activePreviewPath={activePreviewPath}
-                      dirtyPathSet={dirtyPathSet}
-                      repoRoot={repoRoot}
+                      dirtyStatusMap={dirtyStatusMap}
+                      dirtyDirSet={dirtyDirSet}
+                      repoRoot={browseCwdOverride || repoRoot}
                       cwd={cwd}
                       onToggleDir={toggleTreeDir}
                       onOpenFile={onOpenFile}
@@ -661,12 +1325,12 @@ function FileExplorerPane({
                     <div key={targetFile} className="uaw-tree-row-wrap">
                       <button
                         type="button"
-                        className={'uaw-files-row' + (isActive ? ' is-active' : '')}
+                        className={'uaw-files-row is-compact' + (isActive ? ' is-active' : '')}
                         title={targetFile}
-                        onClick={() => onOpenFile?.({ filePath: targetFile })}
+                        onClick={() => onOpenFile?.({ filePath: targetFile, cwd })}
                       >
-                        <FileIcon size={13} className="uaw-files-file-ic" />
-                        <span className="uaw-files-row-copy">
+                        <CodeFileBadge fileName={disp.fileName || item.name} />
+                        <span className="uaw-files-row-single">
                           <span className="uaw-git-fname">{disp.fileName || item.name}</span>
                           {disp.dirPath && <span className="uaw-git-fdir">{disp.dirPath}</span>}
                         </span>
@@ -693,75 +1357,203 @@ function FileExplorerPane({
         )}
       </section>
 
-      {/* Code & Markdown Previewer Card */}
+      {/* Resizable Internal Splitter in Wide Split Layout */}
+      {isWide && (
+        <div
+          className={'uaw-split-resizer' + (resizingSplit ? ' is-active' : '')}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="拖拽调整文件树与代码画幅宽度"
+          title="拖拽调整侧边栏宽度（双击恢复默认）"
+          onPointerDown={startSplitResize}
+          onDoubleClick={() => {
+            setSidebarWidth(DEFAULT_FILES_SIDEBAR_WIDTH)
+            try { localStorage.setItem(FILES_SIDEBAR_WIDTH_KEY, String(DEFAULT_FILES_SIDEBAR_WIDTH)) } catch {}
+          }}
+        />
+      )}
+
+      {/* Right Main Canvas: Open File Tabs + In-Tab Find Bar + Syntax-Highlighted Code / Markdown Reader */}
       <section className="uaw-files-preview-card" data-uaw-file-preview>
+        {/* VS Code-style Editor Tab Bar when multiple files are opened */}
+        {openTabs.length > 0 && (
+          <div className="uaw-editor-tabs" role="tablist" aria-label="已打开的文件标签">
+            {openTabs.map((t) => {
+              const isActive = t.path === activePreviewPath
+              const disp = formatDisplayPath(t.path, repoRoot, cwd)
+              const stRaw = dirtyStatusMap.get(disp.relPath) || ''
+              const stPill = stRaw ? normalizeStatusPill(stRaw) : null
+              return (
+                <div
+                  key={t.path}
+                  role="tab"
+                  aria-selected={isActive}
+                  className={'uaw-editor-tab' + (isActive ? ' is-active' : '')}
+                  title={`${disp.relPath || t.path}（⌥[ / ⌥] 切换，⌥W 关闭）`}
+                  onClick={() => {
+                    setActiveTabPath(t.path)
+                    if (filePreview?.path !== t.path && !t.preview) {
+                      onOpenFile?.({ filePath: t.path, cwd })
+                    }
+                  }}
+                >
+                  <CodeFileBadge fileName={t.name} />
+                  <span className={'uaw-editor-tab-name' + (stPill ? ` is-git-${stPill.tone}` : '')}>
+                    {t.name}
+                  </span>
+                  {stPill && (
+                    <span className={'uaw-vsc-status-letter is-tab is-' + stPill.tone}>
+                      {stPill.letter === '?' ? 'U' : stPill.letter}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="uaw-editor-tab-close"
+                    aria-label={`关闭 ${t.name}`}
+                    onClick={(e) => handleCloseTab(t.path, e)}
+                  >
+                    <CloseIcon size={10} />
+                  </button>
+                </div>
+              )
+            })}
+          </div>
+        )}
+
         <div className="uaw-files-preview-head">
           <div className="uaw-files-preview-title">
             <FileCodeIcon size={13} className="uaw-files-file-ic" />
-            <strong title={filePreview?.path || ''}>{filePreview ? filePreview.name : '文件预览'}</strong>
-            {filePreview?.language && filePreview.language !== 'text' && (
-              <span className="uaw-tag">{filePreview.language}</span>
+            <strong title={displayedPreview?.path || ''}>
+              {displayedPreview ? displayedPreview.name : '代码阅读画幅'}
+            </strong>
+            {displayedPreview?.language && displayedPreview.language !== 'text' && (
+              <span className="uaw-tag">{displayedPreview.language}</span>
             )}
-            {filePreview?.highlightLine && (
+            {effectiveHighlightLine && (
               <span className="uaw-files-line-badge uaw-tabular">
-                L{filePreview.highlightLine}
-                {filePreview.highlightEndLine ? `–L${filePreview.highlightEndLine}` : ''}
+                L{effectiveHighlightLine}
+                {effectiveHighlightEndLine && effectiveHighlightEndLine !== effectiveHighlightLine
+                  ? `–L${effectiveHighlightEndLine}`
+                  : ''}
               </span>
             )}
           </div>
-          {filePreview && !filePreview.binary && (
-            <div className="uaw-files-preview-acts">
-              {canRenderMd && (
+          <div className="uaw-files-preview-acts">
+            {displayedPreview && !displayedPreview.binary && (
+              <>
                 <button
                   type="button"
-                  className={'uaw-tiny-btn' + (previewRenderMd ? ' is-accent' : '')}
-                  title="切换 Markdown 渲染视图 / 源码视图"
-                  onClick={() => setPreviewRenderMd((v) => !v)}
-                >
-                  <BookOpenIcon size={11} />
-                  <span>{previewRenderMd ? '源码' : '渲染'}</span>
-                </button>
-              )}
-              {onInsertToComposer && (
-                <button
-                  type="button"
-                  className="uaw-tiny-btn is-accent"
-                  title="插入 @文件 引用到对话输入框"
+                  className={'uaw-ghost-icon is-sm' + (codeFindOpen ? ' is-active' : '')}
+                  data-uaw-code-find-toggle=""
+                  title="在当前文件中查找关键词 (⌘F)"
+                  aria-label="在当前文件中查找"
                   onClick={() => {
-                    const base = previewDisp.relPath || filePreview.path
-                    const ref = filePreview.highlightLine ? `@${base}:${filePreview.highlightLine} ` : `@${base} `
-                    onInsertToComposer(ref)
+                    setCodeFindOpen((v) => !v)
+                    setCodeFindFocusNonce((n) => n + 1)
                   }}
                 >
-                  <AtSignIcon size={11} />
-                  <span>引用</span>
+                  <SearchIcon size={12} />
                 </button>
-              )}
+                {canRenderMd && (
+                  <button
+                    type="button"
+                    className={'uaw-tiny-btn' + (previewRenderMd ? ' is-accent' : '')}
+                    title="切换 Markdown 渲染视图 / 源码视图"
+                    onClick={() => setPreviewRenderMd((v) => !v)}
+                  >
+                    <BookOpenIcon size={11} />
+                    <span>{previewRenderMd ? '源码' : '渲染'}</span>
+                  </button>
+                )}
+                {!isRenderedMdMode && (
+                  <button
+                    type="button"
+                    className={'uaw-ghost-icon is-sm' + (wordWrap ? ' is-active' : '')}
+                    title={wordWrap ? '关闭自动换行' : '开启代码自动换行'}
+                    aria-pressed={wordWrap}
+                    onClick={() => setWordWrap((v) => !v)}
+                  >
+                    <WrapTextIcon size={12} />
+                  </button>
+                )}
+                {onInsertToComposer && (
+                  <button
+                    type="button"
+                    className="uaw-tiny-btn is-accent"
+                    title="插入 @文件 引用到对话输入框"
+                    onClick={() => {
+                      const base = previewDisp.relPath || displayedPreview.path
+                      const ref = effectiveHighlightLine
+                        ? `@${base}:${effectiveHighlightLine} `
+                        : `@${base} `
+                      onInsertToComposer(ref)
+                    }}
+                  >
+                    <AtSignIcon size={11} />
+                    <span>引用</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="uaw-tiny-btn"
+                  title="复制相对路径"
+                  onClick={() => copyText(previewDisp.relPath || displayedPreview.path, 'path')}
+                >
+                  {copiedKey === 'path' ? <CheckIcon size={11} /> : <CopyIcon size={11} />}
+                  <span>{copiedKey === 'path' ? '已复制' : '路径'}</span>
+                </button>
+                {targetId === 'local' && (
+                  <button
+                    type="button"
+                    className="uaw-ghost-icon is-sm"
+                    title="在 Finder 中显示"
+                    aria-label="在 Finder 中显示"
+                    onClick={() => void handleRevealInFinder()}
+                  >
+                    <ExternalLinkIcon size={12} />
+                  </button>
+                )}
+              </>
+            )}
+            {!isWide && onToggleExpandWidth && (
               <button
                 type="button"
                 className="uaw-tiny-btn"
-                title="复制相对路径"
-                onClick={() => copyText(previewDisp.relPath || filePreview.path, 'path')}
+                title="拉宽切换为左右分栏阅读代码"
+                onClick={onToggleExpandWidth}
               >
-                {copiedKey === 'path' ? <CheckIcon size={11} /> : <CopyIcon size={11} />}
-                <span>{copiedKey === 'path' ? '已复制' : '路径'}</span>
+                <ColumnsIcon size={11} />
+                <span>分栏</span>
               </button>
-              {targetId === 'local' && (
-                <button
-                  type="button"
-                  className="uaw-ghost-icon is-sm"
-                  title="在 Finder 中显示"
-                  aria-label="在 Finder 中显示"
-                  onClick={() => void handleRevealInFinder()}
-                >
-                  <ExternalLinkIcon size={12} />
-                </button>
-              )}
-            </div>
-          )}
+            )}
+          </div>
         </div>
 
-        {filePreviewLoading ? (
+        {/* In-Tab Code / Markdown Find Bar (`⌘F`) */}
+        <UawCodeFindBar
+          open={codeFindOpen && Boolean(displayedPreview && !displayedPreview.binary)}
+          query={codeFindQuery}
+          caseSensitive={codeFindCase}
+          wholeWord={codeFindWord}
+          regex={codeFindRegex}
+          error={isRenderedMdMode ? '' : compiledCodeFind.error}
+          activeIndex={clampedCodeFindIdx}
+          totalCount={totalFindMatches}
+          focusNonce={codeFindFocusNonce}
+          placeholder="在当前文件中查找 (⌘F)…"
+          onQueryChange={setCodeFindQuery}
+          onToggleCaseSensitive={() => setCodeFindCase((v) => !v)}
+          onToggleWholeWord={() => setCodeFindWord((v) => !v)}
+          onToggleRegex={() => setCodeFindRegex((v) => !v)}
+          onPrev={() => stepCodeFind(-1)}
+          onNext={() => stepCodeFind(1)}
+          onClose={() => {
+            setCodeFindOpen(false)
+            if (isRenderedMdMode) clearCssHighlights()
+          }}
+        />
+
+        {filePreviewLoading && (!displayedPreview || displayedPreview.path !== activeTabPath) ? (
           <div className="uaw-files-preview-state">
             <span className="uaw-spin-xs" />
             <span>正在读取文件内容…</span>
@@ -770,41 +1562,60 @@ function FileExplorerPane({
           <div className="uaw-files-preview-pad">
             <div className="uaw-notice is-error">{filePreviewError}</div>
           </div>
-        ) : !filePreview ? (
+        ) : !displayedPreview ? (
           <div className="uaw-files-preview-empty">
             <p>
-              从上方目录树或全文搜索结果中选择文件，或点击对话与 Git 差异中的任意 <code>file:line</code>，即可预览源码/Markdown 并一键 <code>@引用</code> 到对话。
+              从{isWide ? '左侧' : '上方'}目录树或全局搜索中选择文件，或按 <code>⌘P</code> 快速打开文件、<code>⇧⌘F</code> 全局搜索、<code>⌘F</code> 在标签页内检索关键字。
             </p>
           </div>
-        ) : filePreview.binary ? (
+        ) : displayedPreview.binary ? (
           <div className="uaw-files-preview-state">
-            二进制文件（{filePreview.size} bytes），暂不支持文本预览。
+            二进制文件（{displayedPreview.size} bytes），暂不支持文本预览。
           </div>
         ) : (
           <>
-            <div className="uaw-preview-path uaw-files-crumb-bar" title={filePreview.path}>
-              <span>{previewDisp.relPath || filePreview.relativePath || filePreview.path}</span>
-              <span className="uaw-tabular">{filePreview.lineCount || previewLines.length} 行</span>
+            <div className="uaw-preview-path uaw-files-crumb-bar" title={displayedPreview.path}>
+              <span>{previewDisp.relPath || displayedPreview.relativePath || displayedPreview.path}</span>
+              <span className="uaw-tabular">{displayedPreview.lineCount || previewLines.length} 行</span>
             </div>
-            {filePreview.truncated && (
+            {displayedPreview.truncated && (
               <div className="uaw-git-diff-trunc">文件较大，已截断至前 256 KB。</div>
             )}
-            {previewRenderMd && canRenderMd ? (
-              <div className="uaw-files-md-preview" data-uaw-md-preview>
-                <UawMarkdown text={filePreview.content || ''} onOpenFile={onOpenFile} />
+            {isRenderedMdMode ? (
+              <div ref={mdPreviewRef} className="uaw-files-md-preview" data-uaw-md-preview>
+                <UawMarkdown text={displayedPreview.content || ''} onOpenFile={onOpenFile} />
               </div>
             ) : (
-              <div className="uaw-code-preview uaw-files-code-box">
-                {previewLines.map((ln) => {
-                  const start = filePreview.highlightLine
-                  const end = filePreview.highlightEndLine || start
+              <div className={'uaw-code-preview uaw-files-code-box' + (wordWrap ? ' is-wrap' : '')}>
+                {previewLines.map((ln, idx) => {
+                  const start = effectiveHighlightLine
+                  const end = effectiveHighlightEndLine || start
                   const isHit = Boolean(start && ln.no >= start && ln.no <= end)
-                  const lineRef = `${previewDisp.relPath || filePreview.name}:${ln.no}`
+                  const matchEntry = codeFindIndex.map.get(idx)
+                  const localActiveIdx =
+                    matchEntry &&
+                    clampedCodeFindIdx >= matchEntry.baseGlobalIdx &&
+                    clampedCodeFindIdx < matchEntry.baseGlobalIdx + matchEntry.ranges.length
+                      ? clampedCodeFindIdx - matchEntry.baseGlobalIdx
+                      : -1
+                  const isFindActiveLine = activeFindLineIdx === idx
+                  const lineHtml = matchEntry
+                    ? renderHighlightedMatchLine(ln.text, matchEntry.ranges, localActiveIdx)
+                    : ln.html
+                  const lineRef = `${previewDisp.relPath || displayedPreview.name}:${ln.no}`
+                  const assignRef = (el) => {
+                    if (ln.no === start) highlightRef.current = el
+                    if (isFindActiveLine) activeFindLineRef.current = el
+                  }
                   return (
                     <div
                       key={ln.no}
-                      ref={ln.no === start ? highlightRef : undefined}
-                      className={'uaw-code-line' + (isHit ? ' is-hit' : '')}
+                      ref={ln.no === start || isFindActiveLine ? assignRef : undefined}
+                      className={
+                        'uaw-code-line' +
+                        (isHit ? ' is-hit' : '') +
+                        (isFindActiveLine ? ' is-find-active' : '')
+                      }
                     >
                       <button
                         type="button"
@@ -820,8 +1631,8 @@ function FileExplorerPane({
                       >
                         {ln.no}
                       </button>
-                      {ln.html != null ? (
-                        <span className="uaw-line-text" dangerouslySetInnerHTML={{ __html: ln.html }} />
+                      {lineHtml != null ? (
+                        <span className="uaw-line-text" dangerouslySetInnerHTML={{ __html: lineHtml }} />
                       ) : (
                         <span className="uaw-line-text">{ln.text || ' '}</span>
                       )}
@@ -842,8 +1653,18 @@ export function UawInspector({
   onTabChange,
   width,
   isExpandedWidth = false,
+  isFocusMode = false,
   onToggleExpandWidth,
+  onToggleFocusMode,
+  findTrigger = null,
+  globalSearchTrigger = null,
+  tabCommand = null,
+  goToLineTrigger = null,
+  onOpenGlobalSearch,
+  onOpenQuickOpen,
+  onOpenTabsChange,
   session = null,
+  providerMeta = null,
   sessions = [],
   parallelActiveSessions = [],
   pendingRequests = [],
@@ -858,6 +1679,10 @@ export function UawInspector({
   filePreviewError = '',
   onOpenFile,
   onInsertToComposer,
+  onQuoteToComposer,
+  sideQuestion = null,
+  onClearSideQuestionQuote,
+  onCloseSideQuestion,
   onSelectSession,
   onCreateSubtopic,
   onNewSessionInCwd,
@@ -866,10 +1691,50 @@ export function UawInspector({
   onUpdateWorktreeMeta,
   onClose,
 }) {
-  const validTabs = new Set(['git', 'files', 'terminal', 'artifacts'])
+  const validTabs = new Set(['git', 'files', 'terminal', 'artifacts', 'side-question'])
   const activeTab = validTabs.has(tab) ? tab : 'git'
 
+  const asideRef = useRef(null)
+  const [measuredWidth, setMeasuredWidth] = useState(() => (typeof width === 'number' ? width : 0))
   const [terminalOverrideCwd, setTerminalOverrideCwd] = useState('')
+  const [sqActivity, setSqActivity] = useState({ turnCount: 0, busy: false, hasQuote: false })
+  const [shortcutsHelpOpen, setShortcutsHelpOpen] = useState(false)
+  const shortcutsRef = useRef(null)
+
+  useEffect(() => {
+    if (!shortcutsHelpOpen) return
+    const onDown = (e) => {
+      if (shortcutsRef.current && !shortcutsRef.current.contains(e.target)) {
+        setShortcutsHelpOpen(false)
+      }
+    }
+    const onKey = (e) => {
+      if (e.key === 'Escape') setShortcutsHelpOpen(false)
+    }
+    document.addEventListener('pointerdown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('pointerdown', onDown)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [shortcutsHelpOpen])
+
+  useEffect(() => {
+    const el = asideRef.current
+    if (!el) return
+    const sync = () => {
+      const w = el.getBoundingClientRect().width
+      if (w > 0) setMeasuredWidth(Math.round(w))
+    }
+    sync()
+    if (typeof ResizeObserver !== 'function') return
+    const ro = new ResizeObserver(sync)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [isFocusMode])
+
+  const effectivePanelWidth = measuredWidth || (typeof width === 'number' ? width : 0)
+  const isWideLayout = Boolean(isFocusMode) || effectivePanelWidth >= INSPECTOR_WIDE_THRESHOLD
 
   const effectiveCwd = cwd || session?.cwd || gitInfo?.cwd || ''
   const effectiveTargetId = targetId || session?.targetId || 'local'
@@ -926,12 +1791,18 @@ export function UawInspector({
 
   return (
     <aside
-      className="uaw-inspector uaw-inspector-v2"
-      style={width ? { width: `${width}px` } : undefined}
-      aria-label="右侧检视器与辅助工作面板"
+      ref={asideRef}
+      className={
+        'uaw-inspector uaw-inspector-v2' +
+        (isWideLayout ? ' is-wide' : '') +
+        (isFocusMode ? ' is-focus' : '')
+      }
+      style={!isFocusMode && width ? { width: `${width}px` } : undefined}
+      aria-label="右侧检视器与代码阅读画幅"
       data-uaw-inspector
+      data-uaw-inspector-layout={isFocusMode ? 'focus' : isWideLayout ? 'wide' : 'compact'}
     >
-      {/* 4-Tab Auxiliary Rail Header (Git · 文件 · 终端 · 产出) */}
+      {/* 5-Tab Auxiliary Rail Header (Git · 文件 · 终端 · 产出 · 追问) */}
       <header className="uaw-insp-tabs uaw-insp-header-v2">
         <div className="uaw-insp-seg" role="tablist" aria-label="右侧检视器视图">
           <button
@@ -942,7 +1813,7 @@ export function UawInspector({
             className={'uaw-insp-tab' + (activeTab === 'git' ? ' is-active' : '')}
             onClick={() => onTabChange?.('git')}
           >
-            <GitBranchIcon size={13} />
+            <GitBranchIcon size={12} />
             <span>Git</span>
             {totalChangedFilesCount > 0 && (
               <span className="uaw-insp-tab-badge uaw-tabular">{totalChangedFilesCount}</span>
@@ -957,7 +1828,7 @@ export function UawInspector({
             className={'uaw-insp-tab' + (activeTab === 'files' ? ' is-active' : '')}
             onClick={() => onTabChange?.('files')}
           >
-            <FileIcon size={13} />
+            <FileIcon size={12} />
             <span>文件</span>
           </button>
 
@@ -969,7 +1840,7 @@ export function UawInspector({
             className={'uaw-insp-tab' + (activeTab === 'terminal' ? ' is-active' : '')}
             onClick={() => onTabChange?.('terminal')}
           >
-            <TerminalIcon size={13} />
+            <TerminalIcon size={12} />
             <span>终端</span>
             {failedCmdCount > 0 ? (
               <span className="uaw-insp-tab-badge is-danger uaw-tabular">{failedCmdCount}</span>
@@ -986,7 +1857,7 @@ export function UawInspector({
             className={'uaw-insp-tab' + (activeTab === 'artifacts' ? ' is-active' : '')}
             onClick={() => onTabChange?.('artifacts')}
           >
-            <LayersIcon size={13} />
+            <LayersIcon size={12} />
             <span>产出</span>
             {artifactsBadgeCount > 0 && (
               <span className={'uaw-insp-tab-badge uaw-tabular' + (inboxCount > 0 ? ' is-warn' : '')}>
@@ -994,19 +1865,138 @@ export function UawInspector({
               </span>
             )}
           </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'side-question'}
+            data-uaw-insp-tab="side-question"
+            title="侧边追问（选中对话文本按 ⌘E）"
+            className={'uaw-insp-tab' + (activeTab === 'side-question' ? ' is-active' : '')}
+            onClick={() => onTabChange?.('side-question')}
+          >
+            <SideQuestionIcon size={12} />
+            <span>追问</span>
+            {sqActivity.busy ? (
+              <span className="uaw-insp-tab-dot is-busy" aria-label="追问回答中" />
+            ) : sqActivity.turnCount > 0 ? (
+              <span className="uaw-insp-tab-badge uaw-tabular">{sqActivity.turnCount}</span>
+            ) : sqActivity.hasQuote && activeTab !== 'side-question' ? (
+              <span className="uaw-insp-tab-dot" aria-label="有待追问片段" />
+            ) : null}
+          </button>
         </div>
 
         <div className="uaw-insp-head-acts">
+          {onOpenGlobalSearch && (
+            <button
+              type="button"
+              className="uaw-ghost-icon is-sm"
+              data-uaw-insp-global-search=""
+              title="全局搜索工作区代码 (⇧⌘F)"
+              aria-label="全局搜索工作区代码"
+              onClick={() => onOpenGlobalSearch()}
+            >
+              <SearchIcon size={12} />
+            </button>
+          )}
+          <div className="uaw-shortcuts-pop-wrap" ref={shortcutsRef}>
+            <button
+              type="button"
+              className={'uaw-ghost-icon is-sm uaw-kbd-hint-btn' + (shortcutsHelpOpen ? ' is-active' : '')}
+              title="查看代码阅读与搜索快捷键"
+              aria-label="快捷键列表"
+              aria-expanded={shortcutsHelpOpen}
+              onClick={() => setShortcutsHelpOpen((v) => !v)}
+            >
+              <span>?</span>
+            </button>
+            {shortcutsHelpOpen && (
+              <div className="uaw-shortcuts-pop" role="dialog" aria-label="代码阅读快捷键">
+                <div className="uaw-shortcuts-pop-title">代码与搜索快捷键</div>
+                <div className="uaw-shortcuts-list">
+                  <div className="uaw-shortcut-row">
+                    <span>当前标签页内查找</span>
+                    <kbd>⌘F</kbd>
+                  </div>
+                  <div className="uaw-shortcut-row">
+                    <span>下一个 / 上一个匹配</span>
+                    <kbd>⌘G / ⇧⌘G</kbd>
+                  </div>
+                  <div className="uaw-shortcut-row">
+                    <span>全局搜索工作区</span>
+                    <kbd>⇧⌘F</kbd>
+                  </div>
+                  <div className="uaw-shortcut-row">
+                    <span>快速打开文件</span>
+                    <kbd>⌘P</kbd>
+                  </div>
+                  <div className="uaw-shortcut-row">
+                    <span>跳转到指定行</span>
+                    <kbd>⌃G</kbd>
+                  </div>
+                  <div className="uaw-shortcut-row">
+                    <span>切换上/下标签页</span>
+                    <kbd>⌥[ / ⌥]</kbd>
+                  </div>
+                  <div className="uaw-shortcut-row">
+                    <span>关闭当前代码标签</span>
+                    <kbd>⌥W</kbd>
+                  </div>
+                  <div className="uaw-shortcut-row">
+                    <span>隐藏 / 显示对话全画幅</span>
+                    <kbd>⇧⌘\</kbd>
+                  </div>
+                </div>
+                {onOpenQuickOpen && (
+                  <button
+                    type="button"
+                    className="uaw-tiny-btn is-accent uaw-shortcuts-quick-btn"
+                    onClick={() => {
+                      setShortcutsHelpOpen(false)
+                      onOpenQuickOpen('')
+                    }}
+                  >
+                    打开快速跳转 (⌘P)
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+          {onToggleFocusMode && (
+            <button
+              type="button"
+              className={
+                isFocusMode
+                  ? 'uaw-tiny-btn is-accent uaw-insp-focus-pill'
+                  : 'uaw-ghost-icon is-sm'
+              }
+              data-uaw-insp-focus=""
+              title={isFocusMode ? '恢复显示对话区域 (⇧⌘\\)' : '临时隐藏对话，让代码与 Git 占据主画幅 (⇧⌘\\)'}
+              aria-label={isFocusMode ? '恢复显示对话' : '隐藏对话全画幅看代码'}
+              aria-pressed={isFocusMode}
+              onClick={onToggleFocusMode}
+            >
+              {isFocusMode ? <MinimizeIcon size={12} /> : <MaximizeIcon size={12} />}
+              {isFocusMode && <span>显示对话</span>}
+            </button>
+          )}
           {onToggleExpandWidth && (
             <button
               type="button"
-              className={'uaw-ghost-icon is-sm' + (isExpandedWidth ? ' is-active' : '')}
+              className={'uaw-ghost-icon is-sm' + (isExpandedWidth && !isFocusMode ? ' is-active' : '')}
               data-uaw-insp-expand
-              title={isExpandedWidth ? '还原检视器宽度' : '加宽检视器以审阅代码与产出'}
-              aria-label={isExpandedWidth ? '还原检视器宽度' : '加宽检视器'}
+              title={
+                isFocusMode
+                  ? '退出全画幅，切换为对话 + 代码左右分栏'
+                  : isExpandedWidth
+                    ? '还原默认侧栏宽度'
+                    : '展开为左右分栏阅读代码'
+              }
+              aria-label={isExpandedWidth ? '还原检视器宽度' : '展开左右分栏'}
               onClick={onToggleExpandWidth}
             >
-              <PanelRightIcon size={13} />
+              <ColumnsIcon size={13} />
             </button>
           )}
           <button
@@ -1026,6 +2016,10 @@ export function UawInspector({
           <UawGitPanel
             gitInfo={gitInfo}
             gitLoading={gitLoading}
+            isWide={isWideLayout}
+            findTrigger={activeTab === 'git' ? findTrigger : null}
+            tabCommand={activeTab === 'git' ? tabCommand : null}
+            onToggleExpandWidth={onToggleExpandWidth}
             session={session}
             cwd={effectiveCwd}
             targetId={effectiveTargetId}
@@ -1048,6 +2042,13 @@ export function UawInspector({
             filePreview={filePreview}
             filePreviewLoading={filePreviewLoading}
             filePreviewError={filePreviewError}
+            isWide={isWideLayout}
+            findTrigger={activeTab === 'files' ? findTrigger : null}
+            globalSearchTrigger={globalSearchTrigger}
+            tabCommand={activeTab === 'files' ? tabCommand : null}
+            goToLineTrigger={goToLineTrigger}
+            onOpenTabsChange={onOpenTabsChange}
+            onToggleExpandWidth={onToggleExpandWidth}
             onOpenFile={onOpenFile}
             onInsertToComposer={onInsertToComposer}
           />
@@ -1061,7 +2062,7 @@ export function UawInspector({
             onInsertToComposer={onInsertToComposer}
             onCommandCompleted={() => onRefreshGit?.()}
           />
-        ) : (
+        ) : activeTab === 'artifacts' ? (
           <UawArtifactsPanel
             session={session}
             cwd={effectiveCwd}
@@ -1075,7 +2076,23 @@ export function UawInspector({
             onCreateSubtopic={onCreateSubtopic}
             onInsertToComposer={onInsertToComposer}
           />
-        )}
+        ) : null}
+
+        <UawSideQuestionPanel
+          variant="docked"
+          keepMounted={true}
+          open={activeTab === 'side-question'}
+          quote={sideQuestion?.quote || ''}
+          turnId={sideQuestion?.turnId || ''}
+          nonce={sideQuestion?.nonce || 0}
+          session={session}
+          providerMeta={providerMeta}
+          onClose={onCloseSideQuestion || onClose}
+          onClearQuote={onClearSideQuestionQuote}
+          onQuoteToComposer={onQuoteToComposer}
+          onOpenFile={onOpenFile}
+          onActivityChange={setSqActivity}
+        />
       </div>
     </aside>
   )

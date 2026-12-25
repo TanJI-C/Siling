@@ -17,7 +17,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { formatRelativeTime, uawRpc } from './uaw-api.mjs'
+import { formatRelativeTime, prefetchSessionDetail, uawRpc } from './uaw-api.mjs'
 import { createImeCompositionTracker, isImeComposingEvent } from '../shell/ime-guard.mjs'
 import { UawContextMenu } from './uaw-context-menu.jsx'
 import { SettingsIcon } from '../shell/workbench.jsx'
@@ -68,6 +68,7 @@ import {
   deriveProjectGroups,
   getWorkspaceSectionMeta,
   groupProjectSessionsByWorktree,
+  hasActiveSubtopicDescendant,
   isSessionInExplicitWorkspaces,
   normalizePosixPath,
   pathBasename,
@@ -233,10 +234,12 @@ function isChatGptSession(s, providerMap) {
   return s.providerId === 'chatgpt-web' || Boolean(providerMap?.get(s.providerId)?.capabilities?.webCompanion)
 }
 
-function countTreeSessions(node) {
-  let n = node.sessions.length
-  for (const child of node.children || []) n += countTreeSessions(child)
-  return n
+function countTreeSessions(node, seen = new Set()) {
+  for (const s of node?.sessions || []) {
+    if (s?.sessionKey) seen.add(s.sessionKey)
+  }
+  for (const child of node?.children || []) countTreeSessions(child, seen)
+  return seen.size
 }
 
 function formatOriginBadgeForContext(origin, containerWorkspaceId = '', containerFeatureModule = '') {
@@ -335,6 +338,7 @@ const EMPTY_SSH_FORM = {
   remoteCwd: '',
   codexBin: '',
   agyBin: '',
+  agyAppDataDir: '',
 }
 
 /* ============================================================================
@@ -599,7 +603,13 @@ function AddWorkspaceDialog({
         ? await onSyncTarget(tid)
         : await uawRpc('targets.sync', { targetId: tid, force: true })
       const count = Array.isArray(res?.targetSessions) ? res.targetSessions.length : 0
-      setRemoteNotice(`已连接并同步远端 Codex / Antigravity CLI（共 ${count} 条会话）`)
+      const agyStatus = res?.runtimes?.antigravity?.status
+      const agyHint = agyStatus?.error || (agyStatus?.sharedDirNeedsAuth ? agyStatus?.detail : '')
+      setRemoteNotice(
+        agyHint
+          ? `已同步远端 CLI（共 ${count} 条会话）。${agyHint}`
+          : `已连接并同步远端 Codex / Antigravity CLI（共 ${count} 条会话）`,
+      )
     } catch (err) {
       setError(err?.message || '同步远端会话失败')
     } finally {
@@ -626,6 +636,7 @@ function AddWorkspaceDialog({
       remoteCwd: sshDraft.remoteCwd.trim(),
       codexBin: sshDraft.codexBin.trim(),
       agyBin: sshDraft.agyBin.trim(),
+      agyAppDataDir: sshDraft.agyAppDataDir.trim(),
     }
     setSavingSsh(true)
     setError('')
@@ -670,7 +681,10 @@ function AddWorkspaceDialog({
   const effectiveRemotePath = normalizePosixPath(remotePathInput || remoteCurrentPath)
   const selectedRt = selectedTargetId ? targetRuntimes?.[selectedTargetId] || {} : {}
   const remoteCodexState = selectedRt.codex?.status?.state || ''
-  const remoteAgyState = selectedRt.antigravity?.status?.state || ''
+  const remoteAgyStatus = selectedRt.antigravity?.status || null
+  const remoteAgyState = remoteAgyStatus?.state || ''
+  const remoteAgyHint =
+    remoteAgyStatus?.error || (remoteAgyStatus?.sharedDirNeedsAuth ? remoteAgyStatus?.detail : '')
 
   return createPortal(
     <div
@@ -1080,6 +1094,18 @@ function AddWorkspaceDialog({
                         </label>
                       </div>
                       <label className="uaw-field">
+                        <span>Antigravity 数据目录（--app-data-dir）</span>
+                        <select
+                          className="uaw-input"
+                          value={sshDraft.agyAppDataDir || ''}
+                          onChange={(e) => setSshDraft((d) => ({ ...d, agyAppDataDir: e.target.value }))}
+                        >
+                          <option value="">自动探测（优先 antigravity，未登录时回退 antigravity-cli）</option>
+                          <option value="antigravity">antigravity（与远端 IDE / Hub 共用会话）</option>
+                          <option value="antigravity-cli">antigravity-cli（仅 CLI 独立会话）</option>
+                        </select>
+                      </label>
+                      <label className="uaw-field">
                         <span>SSH 私钥文件路径（可选）</span>
                         <input
                           className="uaw-input"
@@ -1175,16 +1201,18 @@ function AddWorkspaceDialog({
                           <span
                             className={
                               'uaw-ws-badge ' +
-                              (remoteAgyState === 'ready' || probeResult?.agyPath
-                                ? 'is-git'
-                                : remoteAgyState === 'auth_required'
-                                  ? 'is-warn'
+                              (remoteAgyState === 'auth_required' || remoteAgyStatus?.sharedDirNeedsAuth
+                                ? 'is-warn'
+                                : remoteAgyState === 'ready' || probeResult?.agyPath
+                                  ? 'is-git'
                                   : 'is-muted')
                             }
                           >
-                            Antigravity CLI:{' '}
+                            Antigravity CLI{remoteAgyStatus?.appDataDir ? ` (${remoteAgyStatus.appDataDir})` : ''}:{' '}
                             {remoteAgyState === 'ready'
-                              ? '在线'
+                              ? remoteAgyStatus?.sharedDirNeedsAuth
+                                ? '在线·IDE会话需登录'
+                                : '在线'
                               : remoteAgyState === 'auth_required'
                                 ? '需登录'
                                 : probeResult?.agyPath
@@ -1224,12 +1252,32 @@ function AddWorkspaceDialog({
                           {probeResult.hostname && ` · ${probeResult.hostname}`}
                           {' · '}Codex: <code>{probeResult.codexPath || '未检测到'}</code>
                           {' · '}Antigravity: <code>{probeResult.agyPath || '未检测到'}</code>
+                          {probeResult.agySharedDirExists && (
+                            <div>
+                              IDE/Hub 目录 <code>~/.gemini/antigravity</code>：
+                              {probeResult.agySharedAuth ? (
+                                <span>已就绪（自动同步）</span>
+                              ) : (
+                                <span>
+                                  未登录 CLI（请在远端运行{' '}
+                                  <code>{`${selectedTarget?.agyBin || 'agy'} acp --app-data-dir antigravity --login`}</code>
+                                  ）
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </>
                       ) : (
                         <>
                           <strong>连接失败：</strong> {probeResult.error}
                         </>
                       )}
+                    </div>
+                  )}
+
+                  {remoteAgyHint && !remoteNotice && (
+                    <div className={'uaw-notice ' + (remoteAgyState === 'auth_required' ? 'is-error' : 'is-info')}>
+                      {remoteAgyHint}
                     </div>
                   )}
 
@@ -1927,7 +1975,7 @@ function WorkspaceCleanupModal({
  * Main Sidebar (`UawSidebar`)
  * ============================================================================ */
 
-export function UawSidebar({
+export const UawSidebar = React.memo(function UawSidebar({
   width = 272,
   providers = [],
   sessions = [],
@@ -2019,6 +2067,7 @@ export function UawSidebar({
   const [sessionOrderMap, setSessionOrderMap] = useState(() => loadStoredJson(SESSION_ORDER_STORAGE_KEY, {}))
   const [watermarks, setWatermarks] = useState({})
   const [renamingKey, setRenamingKey] = useState('')
+  const [renamingGroupKey, setRenamingGroupKey] = useState('')
   const renameImeRef = useRef(null)
   if (!renameImeRef.current) renameImeRef.current = createImeCompositionTracker()
   const renameIme = renameImeRef.current
@@ -2416,29 +2465,58 @@ export function UawSidebar({
   const expandPathForSession = useCallback(
     (sessionKey) => {
       let owningKey = ''
+      let fallbackKey = ''
       for (const [k, g] of tree.byKey.entries()) {
         if (g.sessions.some((s) => s.sessionKey === sessionKey)) {
-          owningKey = k
-          break
+          if (!g.isWorkspaceGroup) {
+            owningKey = k
+            break
+          }
+          if (!fallbackKey) fallbackKey = k
         }
       }
-      if (!owningKey) return
-      setExpansionMap((prev) => {
-        const next = { ...prev }
-        let cur = owningKey
-        let changed = false
-        while (cur) {
-          if (next[cur] !== true) {
-            next[cur] = true
-            changed = true
+      const targetKey = owningKey || fallbackKey
+      if (targetKey) {
+        setExpansionMap((prev) => {
+          const next = { ...prev }
+          let cur = targetKey
+          let changed = false
+          while (cur) {
+            if (next[cur] !== true) {
+              next[cur] = true
+              changed = true
+            }
+            cur = tree.parentOf.get(cur) || ''
           }
-          cur = tree.parentOf.get(cur) || ''
-        }
-        if (changed) saveStoredJson(EXPANSION_STORAGE_KEY, next)
-        return changed ? next : prev
-      })
+          if (changed) saveStoredJson(EXPANSION_STORAGE_KEY, next)
+          return changed ? next : prev
+        })
+      }
+
+      const byKey = new Map(effectiveSessions.map((s) => [s.sessionKey, s]))
+      const ancestorParents = []
+      const visited = new Set([sessionKey])
+      let cur = byKey.get(sessionKey)?.parentSessionKey || ''
+      while (cur && !visited.has(cur)) {
+        visited.add(cur)
+        ancestorParents.push(cur)
+        cur = byKey.get(cur)?.parentSessionKey || ''
+      }
+      if (ancestorParents.length > 0) {
+        setExpandedSubtopics((prev) => {
+          let changed = false
+          const next = { ...prev }
+          for (const parentKey of ancestorParents) {
+            if (next[parentKey] !== true) {
+              next[parentKey] = true
+              changed = true
+            }
+          }
+          return changed ? next : prev
+        })
+      }
     },
-    [tree],
+    [tree, effectiveSessions],
   )
 
   const handlePinSession = useCallback(
@@ -2535,7 +2613,19 @@ export function UawSidebar({
           : await uawRpc('targets.sync', { targetId, force: true })
         const name = targetMap.get(targetId)?.name || targetId
         const count = Array.isArray(res?.targetSessions) ? res.targetSessions.length : 0
-        showToast(`已同步「${name}」远端 CLI（${count} 条会话）`)
+        const agyStatus = res?.runtimes?.antigravity?.status
+        const agyWarn = Array.isArray(res?.warnings)
+          ? res.warnings.find((w) => w?.providerId === 'antigravity')?.error
+          : ''
+        if (agyWarn) {
+          showToast(`「${name}」Antigravity 同步失败：${agyWarn}`)
+        } else if (agyStatus?.sharedDirNeedsAuth) {
+          showToast(
+            `已同步「${name}」（${count} 条）；远端 ~/.gemini/antigravity 未完成 CLI 登录，请运行 ${agyStatus.loginCommand || 'agy acp --app-data-dir antigravity --login'}`,
+          )
+        } else {
+          showToast(`已同步「${name}」远端 CLI（${count} 条会话）`)
+        }
         return res
       } catch (err) {
         showToast(err?.message || '同步远端服务器失败')
@@ -2552,7 +2642,7 @@ export function UawSidebar({
   )
 
   const openSessionContextMenu = useCallback(
-    (e, s) => {
+    (e, s, groupKey = '') => {
       e.preventDefault()
       e.stopPropagation()
       const p = providerMap.get(s.providerId)
@@ -2571,6 +2661,7 @@ export function UawSidebar({
           icon: <EditIcon size={14} />,
           onSelect: () => {
             setRenamingKey(s.sessionKey)
+            setRenamingGroupKey(groupKey)
             setRenameDraft(s.title || '')
           },
         },
@@ -2731,6 +2822,7 @@ export function UawSidebar({
         x: e.clientX,
         y: e.clientY,
         targetKey: s.sessionKey,
+        targetGroupKey: groupKey,
         ariaLabel: `会话操作：${s.title}`,
         items,
       })
@@ -3052,6 +3144,7 @@ export function UawSidebar({
   const commitRename = async (sessionKey) => {
     const next = renameDraft.trim()
     setRenamingKey('')
+    setRenamingGroupKey('')
     if (!next) return
     await onRenameSession?.(sessionKey, next)
   }
@@ -3063,6 +3156,7 @@ export function UawSidebar({
       groupKey = '__flat__',
       groupSessions = [],
       inProject = false,
+      isWorkspacePin = false,
       subtopicNode = null,
       isChildSubtopic = false,
       containerWorkspaceId = '',
@@ -3071,19 +3165,34 @@ export function UawSidebar({
   ) => {
     const p = providerMap.get(s.providerId)
     const isSelected = s.sessionKey === activeSessionKey && !activeBotStudioId && !automationsOpen
-    const isRenaming = renamingKey === s.sessionKey
+    const isRenaming = renamingKey === s.sessionKey && (!renamingGroupKey || renamingGroupKey === groupKey)
     const isWaiting = s.status === 'waiting_approval' || s.status === 'waiting_input'
     const isRunning = s.status === 'running'
     const isPinned = Boolean(s.pinned) && !s.archived
-    const isContextOpen = contextMenu?.targetKey === s.sessionKey
+    const isContextOpen =
+      contextMenu?.targetKey === s.sessionKey &&
+      (!contextMenu?.targetGroupKey || contextMenu.targetGroupKey === groupKey)
     const isChatGpt = isChatGptSession(s, providerMap)
     const badge = isChatGpt ? 'GPT' : p?.badge || s.providerId.slice(0, 3).toUpperCase()
-    const abbrCwd = s.cwd ? abbreviateHomePath(s.cwd, homeDir) : ''
-    const hasSubtopics = Boolean(subtopicNode && subtopicNode.children?.length > 0)
+    const isRemoteSession = Boolean(s.targetId && s.targetId !== 'local')
+    const remoteTargetName = isRemoteSession ? targetMap.get(s.targetId)?.name || s.targetId : ''
+    const location = isRemoteSession
+      ? [remoteTargetName, s.cwd].filter(Boolean).join(' · ')
+      : abbreviateHomePath(s.cwd, homeDir)
+    const pinProjectLabel = isWorkspacePin && !s.workspaceOrigin
+      ? (() => {
+          const projPath = canonicalProjectPath(s.cwd, isRemoteSession ? '' : homeDir)
+          if (!projPath) return isRemoteSession ? remoteTargetName : ''
+          const base = pathBasename(projPath)
+          return isRemoteSession ? `${remoteTargetName} · ${base}` : base
+        })()
+      : ''
+    const hasSubtopics = !isChildSubtopic && Boolean(subtopicNode && subtopicNode.children?.length > 0)
     const subtopicsOpen = hasSubtopics
       ? Object.prototype.hasOwnProperty.call(expandedSubtopics, s.sessionKey)
         ? Boolean(expandedSubtopics[s.sessionKey])
-        : subtopicNode.children.some((c) => c.session.sessionKey === activeSessionKey) ||
+        : hasActiveSubtopicDescendant(subtopicNode, activeSessionKey) ||
+          (subtopicNode.pinnedChildren || 0) > 0 ||
           subtopicNode.waitingChildren > 0 ||
           subtopicNode.runningChildren > 0
       : false
@@ -3101,8 +3210,9 @@ export function UawSidebar({
           data-session-key={s.sessionKey}
           data-provider-id={s.providerId}
           data-pinned={isPinned ? 'true' : undefined}
+          data-workspace-pin={isWorkspacePin ? 'true' : undefined}
           draggable={!isRenaming}
-          onContextMenu={(e) => openSessionContextMenu(e, s)}
+          onContextMenu={(e) => openSessionContextMenu(e, s, groupKey)}
           onDragStart={(e) => {
             e.stopPropagation()
             e.dataTransfer.effectAllowed = 'move'
@@ -3149,7 +3259,7 @@ export function UawSidebar({
             (isWaiting ? ' is-waiting' : '') +
             (s.archived ? ' is-archived' : '') +
             (isContextOpen ? ' is-context-open' : '') +
-            (dragSession?.sessionKey === s.sessionKey ? ' is-dragging' : '') +
+            (dragSession?.sessionKey === s.sessionKey && dragSession?.groupKey === groupKey ? ' is-dragging' : '') +
             (dropMarker === 'before' ? ' is-drop-before' : '') +
             (dropMarker === 'after' ? ' is-drop-after' : '')
           }
@@ -3171,7 +3281,8 @@ export function UawSidebar({
           <button
             type="button"
             className="uaw-session-main"
-            title={`${p?.name || s.providerId} · ${s.title}${abbrCwd ? `\n${abbrCwd}` : ''}`}
+            title={`${p?.name || s.providerId} · ${s.title}${location ? `\n${location}` : ''}`}
+            onPointerDown={() => prefetchSessionDetail(s.sessionKey)}
             onClick={() => onSelectSession?.(s.sessionKey)}
           >
             <span className="uaw-session-lead" aria-hidden="true">
@@ -3179,7 +3290,7 @@ export function UawSidebar({
                 <span className="uaw-spin-xs" />
               ) : isWaiting ? (
                 <span className="uaw-dot is-auth_required" />
-              ) : isChildSubtopic ? (
+              ) : isChildSubtopic || (isWorkspacePin && s.topicKind === 'branch') ? (
                 s.topicKind === 'branch' ? (
                   <ForkIcon size={12} className="uaw-subtopic-branch-ic" />
                 ) : (
@@ -3220,6 +3331,7 @@ export function UawSidebar({
                   } else if (e.key === 'Escape') {
                     e.stopPropagation()
                     setRenamingKey('')
+                    setRenamingGroupKey('')
                   }
                 }}
               />
@@ -3240,6 +3352,11 @@ export function UawSidebar({
                   title={`${subtopicNode.totalDescendants} 个子话题`}
                 >
                   +{subtopicNode.totalDescendants}
+                </span>
+              )}
+              {pinProjectLabel && (
+                <span className="uaw-pin-project-tag" title={location || pinProjectLabel}>
+                  {pinProjectLabel}
                 </span>
               )}
               {isPinned && (
@@ -3335,12 +3452,6 @@ export function UawSidebar({
     const isContextOpen = contextMenu?.targetKey === node.key
 
     const baseMark = watermarks[node.key] ?? SESSION_WATERMARK_BASE
-    const autoReq = requiredWatermark(node.sessions, activeSessionKey)
-    const effectiveMark = Math.max(baseMark, autoReq)
-    const visible = watermarkRows(node.sessions, effectiveMark)
-    const collapsedBaseline = watermarkRows(node.sessions, Math.max(SESSION_WATERMARK_BASE, autoReq))
-    const canToggleOverflow = collapsedBaseline.hiddenCount > 0
-    const allShown = visible.hiddenCount === 0
 
     const canDragProject = !node.isUngrouped && !isAgentGroup
     const compatibleProjectDrop =
@@ -3584,6 +3695,8 @@ export function UawSidebar({
               : { primarySessions: node.sessions, worktrees: [] }
 
           const primaryForest = buildSessionSubtopicForest(split.primarySessions)
+          const autoReq = requiredWatermark(primaryForest, activeSessionKey)
+          const effectiveMark = Math.max(baseMark, autoReq)
           const visibleForest = watermarkRows(primaryForest, effectiveMark)
           const hasOverflow =
             watermarkRows(primaryForest, Math.max(SESSION_WATERMARK_BASE, autoReq)).hiddenCount > 0
@@ -3966,13 +4079,25 @@ export function UawSidebar({
 
         {expanded && (
           <div className="uaw-ws-section-body" role="group">
+            {wsId === AGENT_WORKSPACE_ID && wsNode.sessions.length > 0 && (
+              <div className="uaw-workspace-pins" role="group" aria-label="置顶会话">
+                {wsNode.sessions.map((s) =>
+                  renderSessionRow(s, {
+                    groupKey: wsNode.key,
+                    groupSessions: wsNode.sessions,
+                    isWorkspacePin: true,
+                    containerWorkspaceId: wsId,
+                  }),
+                )}
+              </div>
+            )}
             {(wsNode.children || []).map((child) =>
               renderProjectGroup(child, 0, wsNode.key, wsNode.children, { containerWorkspaceId: wsId }),
             )}
-            {(wsNode.sessions || []).length > 0 && (() => {
+            {wsNode.isQuickChat && wsNode.sessions.length > 0 && (() => {
               const directForest = buildSessionSubtopicForest(wsNode.sessions)
               const baseMark = watermarks[wsNode.key] ?? SESSION_WATERMARK_BASE
-              const autoReq = requiredWatermark(wsNode.sessions, activeSessionKey)
+              const autoReq = requiredWatermark(directForest, activeSessionKey)
               const effectiveMark = Math.max(baseMark, autoReq)
               const visibleDirect = watermarkRows(directForest, effectiveMark)
               const hasDirectOverflow =
@@ -4622,6 +4747,7 @@ export function UawSidebar({
                     type="button"
                     className={'uaw-search-result-row' + (isSelected ? ' is-active' : '')}
                     onContextMenu={(e) => openSessionContextMenu(e, s)}
+                    onPointerDown={() => prefetchSessionDetail(s.sessionKey)}
                     onClick={() => {
                       expandPathForSession(s.sessionKey)
                       setQuery('')
@@ -4784,4 +4910,4 @@ export function UawSidebar({
       />
     </aside>
   )
-}
+})

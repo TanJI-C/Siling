@@ -151,16 +151,20 @@ export function registerNews(ctx, papers, belongs, scope, prompts, options = {})
     const date = entityId || loc?.date || ''
     const version = extra?.version || (date && date === loc?.date ? loc.version : 'archive')
     const guide = prompts ? prompts.getTextSyncFallback('news.chat') : getDefaultPromptText('news.chat')
+    const compact = Boolean(extra?.promptCompact)
+    const bodyCap = compact ? 1200 : 4000
     let preview = null
     if (date) {
       try {
         const value = await load({ op: 'read', date, version })
+        const bodyStr = value.body || ''
         preview = {
           date,
           version: value.version,
           status: value.status,
-          bodyLength: (value.body || '').length,
-          bodyPreview: (value.body || '').slice(0, 4000),
+          bodyLength: bodyStr.length,
+          bodyPreview: bodyStr.slice(0, bodyCap),
+          ...(bodyStr.length > bodyCap ? { bodyTruncated: true, fullReadHint: '调用 news.read 分页读取完整日报' } : {}),
         }
       } catch {}
     }

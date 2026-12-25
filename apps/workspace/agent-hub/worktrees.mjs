@@ -276,6 +276,40 @@ export async function resolveWorktreeSharedDirectories(repoRoot, configured = nu
 }
 
 /**
+ * Lightweight worktree listing for session-load reconciliation.
+ * Runs ONLY `git worktree list --porcelain` (skipping branch refs, `.worktreeinclude`,
+ * `git check-ignore`, and per-worktree config reads).
+ */
+export async function listRepoWorktreesLight(cwd) {
+  const primaryRoot = await resolvePrimaryRepoRoot(cwd)
+  const wtRes = await runGit(['worktree', 'list', '--porcelain'], { cwd: primaryRoot })
+  const rawWorktrees = []
+  let cur = null
+  for (const line of wtRes.stdout.split(/\r?\n/)) {
+    if (!line.trim()) {
+      if (cur?.path) rawWorktrees.push(cur)
+      cur = null
+      continue
+    }
+    if (line.startsWith('worktree ')) {
+      if (cur?.path) rawWorktrees.push(cur)
+      cur = { path: normalizePosix(line.slice(9).trim()), branch: '' }
+    } else if (cur && line.startsWith('branch ')) {
+      cur.branch = line.slice(7).trim().replace(/^refs\/heads\//, '')
+    }
+  }
+  if (cur?.path) rawWorktrees.push(cur)
+  return {
+    repoRoot: primaryRoot,
+    worktrees: rawWorktrees.map((wt, index) => ({
+      ...wt,
+      repoRoot: primaryRoot,
+      isPrimary: wt.path === primaryRoot || index === 0,
+    })),
+  }
+}
+
+/**
  * Inspect all worktrees, branches, setup config, and `.worktreeinclude` for a Git repository.
  */
 export async function listRepoWorktrees(cwd, worktreeMetaMap = {}) {

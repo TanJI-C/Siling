@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect, useLayoutEffect, useCallback } from
 import { diffLines } from 'diff'
 import { ClipView, clipApi } from '../capture/clip-view.jsx'
 import { JournalView, NOTES_SPACE, PaperJournalLinks } from '../notes/journal-view.jsx'
+import { ScratchpadView, scratchpadApi } from '../notes/scratchpad-view.jsx'
 import { MeetingView, meetingApi } from '../capture/meeting-view.jsx'
 import { NewsView } from './news-view.jsx'
 import { PromptsView } from './prompts-view.jsx'
@@ -1879,6 +1880,14 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
       }
       return 'meeting'
     }
+    if (window.location.hash === '#section=scratchpad') {
+      try {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search)
+      } catch {
+        // ignore history error
+      }
+      return 'scratchpad'
+    }
     if (fromJournal) return 'journal'
     if (fromNotes) return 'notes'
     if (fromNews) return 'news'
@@ -1890,7 +1899,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
     if (sessionStorage.getItem('siling.currentPaper')) return 'papers'
     try {
       const last = localStorage.getItem('siling.workspace.lastSection')
-      if (last && ['papers', 'journal', 'notes', 'clip', 'meeting', 'news', 'survey', 'prompts'].includes(last)) return last
+      if (last && ['papers', 'journal', 'notes', 'scratchpad', 'clip', 'meeting', 'news', 'survey', 'prompts'].includes(last)) return last
     } catch {
       // ignore storage error
     }
@@ -1898,6 +1907,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
   })
   const [clipEnabled, setClipEnabled] = useState(true)
   const [clipCount, setClipCount] = useState(0)
+  const [scratchpadCount, setScratchpadCount] = useState(0)
   useEffect(() => {
     const onClipCfg = (e) => {
       const cfg = e?.detail
@@ -1921,6 +1931,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
   const lastMeetingFocusSeq = useRef(null)
   const journal = section === 'journal'
   const notes = section === 'notes'
+  const scratchpad = section === 'scratchpad'
   const news = section === 'news'
   const clip = section === 'clip'
   const meeting = section === 'meeting'
@@ -1954,9 +1965,9 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
     primaryVisible,
   } = useAgentPage(
     folder,
-    survey ? '调研对话' : news ? '资讯对话' : journal ? '日志对话' : notes ? '笔记对话' : clip ? '剪藏对话' : meeting ? '会议助手' : prompts ? '' : id ? '论文对话' : '',
-    journal || notes || news || survey ? undefined : clip || meeting ? true : prompts ? false : Boolean(id),
-    !journal && !notes && !news && !clip && !meeting && !survey && !prompts && id && tab === 'PDF' ? 'docked' : 'floating',
+    survey ? '调研对话' : news ? '资讯对话' : journal ? '日志对话' : notes ? '笔记对话' : clip ? '剪藏对话' : meeting ? '会议助手' : scratchpad || prompts ? '' : id ? '论文对话' : '',
+    journal || notes || news || survey ? undefined : clip || meeting ? true : scratchpad || prompts ? false : Boolean(id),
+    !journal && !notes && !scratchpad && !news && !clip && !meeting && !survey && !prompts && id && tab === 'PDF' ? 'docked' : 'floating',
   )
   const search = useCatalogSearch({ ctx, binding, folder, registerSearchChat })
   const inspector = usePromptInspector()
@@ -2063,12 +2074,25 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
         }, 80)
         return
       }
+      if (rawHash === '#section=scratchpad') {
+        area('scratchpad')
+        try {
+          window.history.replaceState(null, '', window.location.pathname + window.location.search)
+        } catch {
+          // ignore
+        }
+        setTimeout(() => {
+          window.dispatchEvent(new CustomEvent('siling:scratchpad-focus'))
+        }, 80)
+        return
+      }
       if (rawHash.startsWith('#workspace=library&')) {
         const hp = new URLSearchParams(rawHash.slice(1))
         const targetPaper = (hp.get('paper') || '').trim()
         const targetTab = (hp.get('tab') || '').trim()
         const targetSection = (hp.get('section') || '').trim()
         const targetDoc = (hp.get('doc') || '').trim()
+        const targetPage = (hp.get('page') || '').trim()
         try {
           window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#workspace=library`)
         } catch {
@@ -2084,11 +2108,23 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
           }
           return
         }
-        if (targetSection && ['papers', 'journal', 'notes', 'clip', 'meeting', 'news', 'survey', 'prompts'].includes(targetSection)) {
+        if (targetSection && ['papers', 'journal', 'notes', 'scratchpad', 'clip', 'meeting', 'news', 'survey', 'prompts'].includes(targetSection)) {
           if (targetSection === 'notes') {
             openNotes(targetDoc || undefined)
           } else if (targetSection === 'journal') {
             openJournal(targetDoc || undefined)
+          } else if (targetSection === 'scratchpad') {
+            if (targetPage) {
+              try {
+                sessionStorage.setItem('siling.scratchpad.pendingPageId', targetPage)
+              } catch {
+                // ignore
+              }
+            }
+            area('scratchpad')
+            setTimeout(() => {
+              window.dispatchEvent(new CustomEvent('siling:scratchpad-focus', { detail: { pageId: targetPage } }))
+            }, 80)
           } else {
             area(targetSection)
           }
@@ -2126,17 +2162,34 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
     const meetingTimer = setInterval(() => {
       if (!document.hidden) loadMeetingMeta()
     }, 3000)
+    const loadScratchpadMeta = () => {
+      scratchpadApi(binding, 'view')
+        .then((res) => {
+          if (!alive) return
+          setScratchpadCount(Number(res?.nonEmptyCount) || 0)
+        })
+        .catch(() => {})
+    }
+    loadScratchpadMeta()
+    const unsubScratchpad = subscribeWorkspaceUpdates((detail) => {
+      if (detail?.workspace === 'library' && detail?.module === 'scratchpad') {
+        loadScratchpadMeta()
+      }
+    })
     window.addEventListener('siling:clip-updated', loadClipMeta)
     window.addEventListener('focus', loadClipMeta)
     window.addEventListener('focus', loadMeetingMeta)
+    window.addEventListener('focus', loadScratchpadMeta)
     window.addEventListener('hashchange', onHash)
     return () => {
       alive = false
       clearInterval(timer)
       clearInterval(meetingTimer)
+      unsubScratchpad?.()
       window.removeEventListener('siling:clip-updated', loadClipMeta)
       window.removeEventListener('focus', loadClipMeta)
       window.removeEventListener('focus', loadMeetingMeta)
+      window.removeEventListener('focus', loadScratchpadMeta)
       window.removeEventListener('hashchange', onHash)
     }
   }, [binding])
@@ -2413,6 +2466,14 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
           ))}
           <button className="rd-nav-section" aria-current={journal ? 'page' : undefined} onClick={() => openJournal()}>具身日志</button>
           <button aria-current={notes ? 'page' : undefined} onClick={() => openNotes()}>普通笔记</button>
+          <button
+            aria-current={scratchpad ? 'page' : undefined}
+            title="随手记：类似 VS Code 临时标签页，热退出自动保存（全局快捷键 ⌥N）"
+            onClick={() => area('scratchpad')}
+          >
+            随手记
+            {scratchpadCount > 0 && <small>{scratchpadCount}</small>}
+          </button>
           {(clipEnabled || clip) && (
             <button aria-current={clip ? 'page' : undefined} onClick={() => area('clip')}>
               随手剪藏
@@ -2524,6 +2585,13 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
           <JournalView key="journal" {...{binding,chat,ctx,SessionProvider,renderSlot,cards}} openPaper={open} openAssistant={() => selectAgent('main')}/>
         ) : notes ? (
           <JournalView key="notes" {...{binding,ctx,SessionProvider,renderSlot,cards}} chat={notesChat} space={NOTES_SPACE} openPaper={open} openAssistant={() => selectAgent('main')}/>
+        ) : scratchpad ? (
+          <ScratchpadView
+            binding={binding}
+            onOpenNotes={openNotes}
+            onOpenJournal={openJournal}
+            onCountChange={setScratchpadCount}
+          />
         ) : id && cards ? (
           <Reading
             key={id}

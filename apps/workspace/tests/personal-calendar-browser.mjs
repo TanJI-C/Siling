@@ -56,6 +56,8 @@ await writeFile(join(tempLib, 'papers/待读/待读清单.md'), '| [ ] | Sample 
 const today = todayInShanghai()
 const tomorrow = addDays(today, 1)
 const nextWeek = addDays(today, 6)
+const inTwoDays = addDays(today, 2)
+const billingDate = inTwoDays.slice(0, 7) === today.slice(0, 7) ? inTwoDays : addDays(today, -1)
 
 await writeFile(
   probePath,
@@ -274,12 +276,26 @@ async function assertNoHorizontalOverflow(page, label) {
   )
 }
 
+async function assertOverviewFits(calendar, label) {
+  const overflowing = await calendar.locator('.pmw-cal-surface').evaluate((surface) =>
+    [...surface.querySelectorAll('*')].filter((el) => el.clientHeight
+      && /auto|scroll/.test(getComputedStyle(el).overflowY)
+      && el.scrollHeight > el.clientHeight + 1
+    ).map((el) => ({ visible: el.clientHeight, content: el.scrollHeight })),
+  )
+  assert.deepEqual(overflowing, [], `${label} must fit without scrolling the calendar`)
+}
+
 try {
   const entryUrl = await urlPromise
   browser = await chromium.launch(
     process.platform === 'darwin' ? { channel: 'chrome', headless: true, args: ['--disable-gpu'] } : { headless: true },
   )
   const page = await browser.newPage({ locale: 'zh-CN', viewport: { width: 1440, height: 900 } })
+  await page.addInitScript(() => {
+    if (!sessionStorage.getItem('personal.calendar.todayView')) sessionStorage.setItem('personal.calendar.todayView', 'timeGridDay')
+    if (!sessionStorage.getItem('personal.calendar.fullView')) sessionStorage.setItem('personal.calendar.fullView', 'timeGridWeek')
+  })
   page.setDefaultTimeout(15_000)
   page.on('pageerror', (e) => pageErrors.push(e.message))
 
@@ -305,7 +321,7 @@ try {
   await root.getByPlaceholder('如：Cursor Pro / iCloud+').fill('Cursor Pro')
   await root.getByPlaceholder('20').fill('20')
   await root.locator('form select').first().selectOption('USD')
-  await root.locator('form input[type="date"]').fill(addDays(today, 2))
+  await root.locator('form input[type="date"]').fill(billingDate)
   await root.getByRole('button', { name: '保存订阅' }).click()
   await root.getByText('Cursor Pro').first().waitFor()
 
@@ -320,7 +336,7 @@ try {
   const compactCal = root.locator('[data-personal-calendar="compact"]')
   await compactCal.waitFor()
   await compactCal.locator('.pmw-fc-host').waitFor()
-  await page.waitForTimeout(300)
+  await compactCal.getByText('当天暂无安排').waitFor()
 
   // 1. Create a calendar event right from Today's calendar
   await compactCal.getByRole('button', { name: '＋ 安排日程' }).click()
@@ -334,8 +350,28 @@ try {
   await dialog.waitFor({ state: 'hidden' })
   await compactCal.getByText(/上午论文精读与复盘/).first().waitFor()
 
+  for (const [title, start] of [['清晨出发', '00:15'], ['夜间返程', '23:30']]) {
+    await compactCal.getByRole('button', { name: '＋ 安排日程' }).click()
+    await dialog.getByPlaceholder(/和王老师讨论实验/).fill(title)
+    await dialog.locator('input[type="time"]').first().fill(start)
+    await dialog.getByRole('button', { name: '加入日历' }).click()
+    await dialog.waitFor({ state: 'hidden' })
+  }
+  await compactCal.getByText('23:30–次日 00:30', { exact: true }).waitFor()
+  assert.deepEqual(await compactCal.locator('.pmw-entry-day .pmw-fc-chip-title').allTextContents(), [
+    '清晨出发', '上午论文精读与复盘', '夜间返程',
+  ])
+  await assertOverviewFits(compactCal, 'Day overview')
   await assertNoHorizontalOverflow(page, 'Today Day calendar')
   await shot(page, '01-today-day-light.png')
+
+  await compactCal.getByRole('button', { name: '下一周期' }).click()
+  await compactCal.getByText('前一日 23:30–00:30', { exact: true }).waitFor()
+  await compactCal.getByRole('button', { name: '今天', exact: true }).click()
+  await compactCal.getByRole('button', { name: '时间轴', exact: true }).click()
+  await compactCal.locator('.pmw-fc-tg-card').first().waitFor()
+  await compactCal.getByRole('button', { name: '返回概览' }).click()
+  await compactCal.locator('.pmw-entry-day').first().waitFor()
 
   // Verify Left-Right layout (calendar strictly on left, focus/radar on right) AND 0px shift across Day/Week/Month/List
   const calCard = root.locator('.pmw-today-cal-card')
@@ -358,6 +394,7 @@ try {
     const switchBox = await viewSwitch.boundingBox()
     const focusBox = await focusCard.boundingBox()
     const radarBox = await radarCol.boundingBox()
+    if (label !== '列表') await assertOverviewFits(compactCal, label)
     assert.ok(
       Math.abs(cardBox.width - baseCardBox.width) <= 1 && Math.abs(cardBox.height - baseCardBox.height) <= 1,
       `Calendar card jumped in "${label}" view: ${JSON.stringify(baseCardBox)} -> ${JSON.stringify(cardBox)}`,
@@ -371,6 +408,8 @@ try {
       `Right-column cards jumped in "${label}" view: focus ${JSON.stringify(baseFocusBox)}->${JSON.stringify(focusBox)}`,
     )
     if (label === '周') {
+      assert.equal(await compactCal.locator('.pmw-fc-dayhdr').count(), 7)
+      await compactCal.locator('.pmw-entry-week').getByText('夜间返程').waitFor()
       await assertNoHorizontalOverflow(page, 'Today Week left-column calendar')
       await shot(page, '02-today-week-wide.png')
     }
@@ -446,13 +485,13 @@ try {
   await page.waitForTimeout(200)
   await shot(page, '03-agent-sync-and-proposal.png')
 
-  // Verify compact toolbar & card height stay tight (2-row compact header + 340px calendar body)
+  // Adding events or a conflict must not push the toolbar or enlarge the card.
   const toolbarBox = await compactCal.locator('.pmw-cal-toolbar').boundingBox()
   assert.ok(toolbarBox && toolbarBox.height <= 36, `Compact toolbar should stay single-line and tight (got ${toolbarBox?.height}px)`)
   const compactCardBoxNow = await root.locator('.pmw-today-cal-card').boundingBox()
   assert.ok(
-    compactCardBoxNow && compactCardBoxNow.height <= 450,
-    `Compact Today calendar card should stay concise (got ${compactCardBoxNow?.height}px)`,
+    compactCardBoxNow && Math.abs(compactCardBoxNow.height - baseCardBox.height) <= 1,
+    `Calendar height changed after scheduling events: ${baseCardBox.height} -> ${compactCardBoxNow?.height}`,
   )
 
   // Verify delete_item in Proposal is unchecked by default (safety gate)
@@ -495,6 +534,7 @@ try {
   await dialog.waitFor({ state: 'hidden' })
   await fullCal.locator('.pmw-fc-host').getByText(/凌晨海外组会/).first().waitFor({ state: 'attached' })
 
+  await assertOverviewFits(fullCal, 'Full week')
   await assertNoHorizontalOverflow(page, 'Full calendar week view light')
   await shot(page, '04-full-calendar-week-light.png')
 
@@ -513,6 +553,7 @@ try {
   await fullCal.getByRole('group', { name: '日历视图切换' }).getByRole('button', { name: '月', exact: true }).click()
   await page.waitForTimeout(250)
   await fullCal.locator('.pmw-fc-host').getByText(/Cursor Pro/).first().waitFor()
+  await assertOverviewFits(fullCal, 'Full month')
   await shot(page, '06-full-calendar-month-light.png')
 
   // 4. Test Dark Mode (`body[data-ds-dark-theme]`)
@@ -531,6 +572,7 @@ try {
   await pmPanel.getByRole('button', { name: '吸附停靠到右侧' }).click()
   await page.waitForTimeout(350)
   await assertNoHorizontalOverflow(page, 'Narrow 1024x768 docked full calendar')
+  await assertOverviewFits(fullCal, 'Narrow docked week')
   await shot(page, '08-narrow-docked-calendar.png')
 
   // 6. Reload persistence check
@@ -540,6 +582,46 @@ try {
   await root.locator('[data-personal-calendar="full"]').waitFor()
   await root.locator('.pmw-fc-host').getByText(/和王老师讨论实验/).first().waitFor()
   await root.locator('.pmw-fc-host').getByText(/上午论文精读与复盘/).first().waitFor()
+
+  // A busy last day of a six-row month must still fit in a short Today card.
+  if (await pmPanel.isVisible()) await pmPanel.getByRole('button', { name: /最小化/ }).click()
+  await nav.getByRole('button', { name: /今日/ }).click()
+  await page.setViewportSize({ width: 760, height: 560 })
+  const monthEnd = '2026-03-31'
+  await compactCal.getByRole('button', { name: '＋ 安排日程' }).click()
+  await dialog.getByPlaceholder(/和王老师讨论实验/).fill('月底汇总')
+  await dialog.locator('input[type="date"]').first().fill(monthEnd)
+  await dialog.getByRole('button', { name: '加入日历' }).click()
+  await dialog.waitFor({ state: 'hidden' })
+  for (const hour of ['06', '07', '08', '09', '11', '12', '13', '14', '19', '22']) {
+    const response = await page.request.post(new URL('api/siling.personal', page.url()).href, {
+      data: { session: personalChatSession, op: 'scheduleEvent', event: {
+        title: `月底安排 ${hour}`, dueDate: monthEnd, dueTime: hour + ':15', durationMin: 30,
+      } },
+    })
+    assert.ok(response.ok())
+  }
+  await viewSwitch.getByRole('button', { name: '月', exact: true }).click()
+  const monthCells = compactCal.locator('[role="cell"][data-date]')
+  const lastCell = monthCells.last()
+  await compactCal.getByText(/当月 \d+ 项安排/).waitFor()
+  const syncNotice = root.getByRole('button', { name: '关闭同步提示' })
+  if (await syncNotice.isVisible()) await syncNotice.click()
+  assert.equal(await monthCells.count(), 31)
+  assert.equal(await lastCell.getAttribute('data-date'), monthEnd)
+  await assertOverviewFits(compactCal, 'Six-row month in a short window')
+  await assertNoHorizontalOverflow(page, 'Short window with month overview')
+  const more = lastCell.getByRole('button').filter({ hasText: /^\+\d+/ })
+  await more.waitFor()
+  const monthEndBox = await more.boundingBox()
+  const mobileNav = await root.locator('.lw-ws-switch').boundingBox()
+  assert.ok(monthEndBox.y + monthEndBox.height <= mobileNav.y + 1, 'Month end must be visible above the mobile navigation')
+  await shot(page, '09-busy-month-compact.png')
+  await more.click()
+  const dayDetails = page.locator(`[role="dialog"][data-date="${monthEnd}"]`)
+  await dayDetails.getByText('月底安排 22', { exact: true }).click()
+  await dialog.getByRole('heading', { name: '编辑日程安排' }).waitFor()
+  await dialog.getByRole('button', { name: '关闭日程窗口' }).click()
 
   assert.equal(pageErrors.length, 0, `Unexpected page errors: ${pageErrors.join(' | ')}`)
   console.log('Passed: Personal Manager Calendar E2E (Today compact/wide, Full Calendar, Unscheduled tray, Event modal conflict + Esc, Agent schedule/calendar/propose sync, Light/Dark, Narrow Docked, Reload).')

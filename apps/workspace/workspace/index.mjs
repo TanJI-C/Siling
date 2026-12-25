@@ -1,4 +1,6 @@
 import { join } from 'node:path'
+import { StorageHost } from './personal/storage-host.mjs'
+import { registerPwaAssets } from './shell/pwa-host.mjs'
 import { registerWorkspaceUpdate } from './shell/workspace-update-host.mjs'
 
 export const name = 'siling-workspace'
@@ -18,6 +20,9 @@ const string = { type: 'string' }
 export function apply(ctx) {
   const papers = ctx.libraryPapers
   const viewsDir = join(process.env.DSH_HOME || join(papers.root, 'data/runtime/dsh-siling'), 'library-views')
+  registerPwaAssets(ctx)
+  const storage = new StorageHost(papers.root)
+  storage.start(ctx)
   ctx.inject?.(['clientModules'], (webCtx) => registerWorkspaceUpdate(webCtx))
 
   const belongs = (session) => session && ctx.workingDirectory.get(session) === papers.root
@@ -120,6 +125,20 @@ export function apply(ctx) {
       })
     })
 
+  const ensureScratchpad = () =>
+    once('scratchpad', async () => {
+      const [journal, notes, { registerScratchpad }] = await Promise.all([
+        ensureEmbodied(),
+        ensureNotes(),
+        import('./notes/scratchpad.mjs'),
+      ])
+      const mod = registerScratchpad(proxyCtx, papers, belongs, scope, {
+        journals: { journal, notes },
+      })
+      await mod.store.ensureLoaded().catch(() => {})
+      return mod
+    })
+
   const ensureClip = () =>
     once('clip', async () => {
       const [prompts, journal, notes, { registerClip }] = await Promise.all([
@@ -161,7 +180,7 @@ export function apply(ctx) {
   const ensurePersonal = () =>
     once('personal', async () => {
       const [prompts, { registerPersonal }] = await Promise.all([ensurePrompts(), import('./personal/personal.mjs')])
-      return registerPersonal(proxyCtx, papers, belongs, scope, { prompts })
+      return registerPersonal(proxyCtx, papers, belongs, scope, { prompts, storage })
     })
 
   const ensureNews = () =>
@@ -413,7 +432,7 @@ export function apply(ctx) {
       throw new Error(`未知个人管家动作: ${String(params?.action)}`)
     }
     const disposePersonal = hubCtx.agentHub.registerWorkspaceAdapter('personal', {
-      actions: ['snapshot', 'search', 'capture', 'log_checkin', 'propose'],
+      actions: ['snapshot', 'search', 'storage', 'calendar', 'schedule', 'capture', 'log_checkin', 'propose'],
       getContext: lazyPersonalGetContext,
       executeAction: lazyPersonalExecute,
     })
@@ -455,6 +474,7 @@ export function apply(ctx) {
   registerLazyRoute('/api/siling.journal-asset', ['GET'], ensureEmbodied)
   registerLazyRoute('/api/siling.notes', ['POST'], ensureNotes)
   registerLazyRoute('/api/siling.notes-asset', ['GET'], ensureNotes)
+  registerLazyRoute('/api/siling.scratchpad', ['POST'], ensureScratchpad)
   registerLazyRoute('/api/siling.clip', ['POST'], ensureClip)
   registerLazyRoute('/api/siling.clipper', ['POST'], ensureClipperControl)
   registerLazyRoute('/api/siling.meeting', ['POST'], ensureMeeting)

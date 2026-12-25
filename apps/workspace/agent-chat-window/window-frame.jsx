@@ -15,8 +15,8 @@ import { ACW_DOCK_WIDTH_KEY, ACW_FLOAT_RECT_KEY } from './contract.mjs'
 
 const MIN_DOCK = 320
 const MAX_DOCK = 960
-const MIN_FLOAT_W = 360
-const MIN_FLOAT_H = 320
+const MIN_FLOAT_W = 380
+const MIN_FLOAT_H = 440
 const FLOAT_GAP = 10
 const SNAP_EDGE = 20
 const KEY_STEP = 16
@@ -132,7 +132,9 @@ export function useChatWindowLayout({ defaultOpen = false, defaultMode = 'floati
   }, [defaultMode])
 
   const setDockWidth = useCallback((w) => {
-    const clamped = clamp(Math.round(w), MIN_DOCK, MAX_DOCK)
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1440
+    const dynamicMax = Math.max(MIN_DOCK, Math.min(MAX_DOCK, Math.floor(vw * 0.65)))
+    const clamped = clamp(Math.round(w), MIN_DOCK, dynamicMax)
     sharedState = { ...sharedState, dockWidth: clamped }
     try {
       localStorage.setItem(ACW_DOCK_WIDTH_KEY, String(clamped))
@@ -386,6 +388,7 @@ export function WindowFrame({
         window.removeEventListener('pointermove', onMove)
         window.removeEventListener('pointerup', onUp)
         window.removeEventListener('pointercancel', onUp)
+        window.removeEventListener('blur', onUp)
         setDragging(false)
         if (detached) {
           const cur = rectRef.current
@@ -401,6 +404,7 @@ export function WindowFrame({
       window.addEventListener('pointermove', onMove)
       window.addEventListener('pointerup', onUp)
       window.addEventListener('pointercancel', onUp)
+      window.addEventListener('blur', onUp)
       return
     }
 
@@ -432,6 +436,7 @@ export function WindowFrame({
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onUp)
+      window.removeEventListener('blur', onUp)
       setDragging(false)
       setSnapPreview(false)
       if (wantSnap) {
@@ -444,6 +449,7 @@ export function WindowFrame({
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
     window.addEventListener('pointercancel', onUp)
+    window.addEventListener('blur', onUp)
   }
 
   const startDockResize = (startEvent) => {
@@ -459,11 +465,13 @@ export function WindowFrame({
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onUp)
+      window.removeEventListener('blur', onUp)
       setResizingDock(false)
     }
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
     window.addEventListener('pointercancel', onUp)
+    window.addEventListener('blur', onUp)
   }
 
   const onDragKeyDown = (e) => {
@@ -481,6 +489,12 @@ export function WindowFrame({
     commitFloatRect({ ...cur, x: cur.x + delta[0], y: cur.y + delta[1] }, true)
   }
 
+  const vwNow = typeof window !== 'undefined' ? window.innerWidth : 1280
+  const effectiveDockWidth = clamp(
+    layout.dockWidth,
+    MIN_DOCK,
+    Math.max(MIN_DOCK, Math.min(MAX_DOCK, Math.floor(vwNow * 0.65))),
+  )
   const resolvedRect = layout.floatRect || { x: 420, y: 80, width: 440, height: 600 }
   const styleVars =
     layout.mode === 'floating'
@@ -491,7 +505,7 @@ export function WindowFrame({
           '--acw-h': `${resolvedRect.height}px`,
         }
       : layout.mode === 'docked'
-        ? { '--acw-dock-width': `${layout.dockWidth}px` }
+        ? { '--acw-dock-width': `${effectiveDockWidth}px` }
         : undefined
 
   // Attached left session sub-window geometry:
@@ -515,11 +529,15 @@ export function WindowFrame({
         height: `${resolvedRect.height}px`,
       }
     }
-    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+    const maxSubW = Math.min(SUBWIN_W, Math.max(200, vwNow - FLOAT_GAP * 2))
+    const rightLeft = Math.max(
+      FLOAT_GAP,
+      Math.min(vwNow - maxSubW - FLOAT_GAP, resolvedRect.x + resolvedRect.width + SUBWIN_GAP),
+    )
     return {
-      left: `${Math.min(vw - SUBWIN_W - FLOAT_GAP, resolvedRect.x + resolvedRect.width + SUBWIN_GAP)}px`,
+      left: `${rightLeft}px`,
       top: `${resolvedRect.y}px`,
-      width: `${SUBWIN_W}px`,
+      width: `${maxSubW}px`,
       height: `${resolvedRect.height}px`,
     }
   }
@@ -529,10 +547,10 @@ export function WindowFrame({
       ? computeFloatSubwinStyle()
       : layout.mode === 'docked'
         ? {
-            right: `${layout.dockWidth + SUBWIN_GAP}px`,
+            right: `${effectiveDockWidth + SUBWIN_GAP}px`,
             top: '52px',
             bottom: '12px',
-            width: `${SUBWIN_W}px`,
+            width: `${Math.min(SUBWIN_W, Math.max(200, vwNow - effectiveDockWidth - SUBWIN_GAP - FLOAT_GAP))}px`,
           }
         : undefined
 
@@ -541,7 +559,7 @@ export function WindowFrame({
       {snapPreview && (
         <div
           className="acw-snap-preview"
-          style={{ width: `${layout.dockWidth}px` }}
+          style={{ width: `${effectiveDockWidth}px` }}
           aria-live="polite"
           data-acw-snap-preview=""
         >
@@ -552,7 +570,7 @@ export function WindowFrame({
       {layout.docked && (
         <div
           className={'acw-dock-splitter' + (resizingDock ? ' is-dragging' : '')}
-          style={{ right: `${layout.dockWidth}px` }}
+          style={{ right: `${effectiveDockWidth}px` }}
           role="separator"
           aria-orientation="vertical"
           aria-label="调整右侧 Agent Chat 宽度"

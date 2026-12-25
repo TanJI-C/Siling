@@ -12,6 +12,7 @@ import {
   KIND_LABELS,
   weekdayLabel,
 } from './personal-parser.mjs'
+import { StorageView } from './storage-view.jsx'
 import { PersonalCalendar } from './personal-calendar.jsx'
 
 export async function personalApi(session, op, payload = {}, signal) {
@@ -32,6 +33,7 @@ const TABS = [
   { id: 'tasks', label: '事项与承诺' },
   { id: 'subs', label: '订阅与生活' },
   { id: 'goals', label: '目标与防偏航' },
+  { id: 'storage', label: '存储管理' },
 ]
 
 const TASK_FILTERS = [
@@ -710,6 +712,15 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [tab, setTab] = useState(() => sessionStorage.getItem('personal.tab') || 'today')
+  const [lowStorage, setLowStorage] = useState(null)
+  useEffect(() => {
+    if (!binding) return
+    const check = () => personalApi(binding, 'storage', { command: { op: 'warning' } })
+      .then(result => { if (result.low) setLowStorage(result.threshold) }).catch(() => {})
+    check()
+    const timer = setInterval(check, 3600000)
+    return () => clearInterval(timer)
+  }, [binding])
   const [checkinNote, setCheckinNote] = useState('')
   const [taskFilter, setTaskFilter] = useState('open')
   const [taskGoalFilter, setTaskGoalFilter] = useState('')
@@ -1116,6 +1127,14 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
                 onDismiss={(proposalId) => runOp('dismissProposal', { proposalId })}
               />
 
+              {lowStorage != null && (
+                <div className="pmw-card pmw-card-warn pms-line" role="status">
+                  本机可用空间低于 {lowStorage} GiB
+                  <button onClick={() => { setLowStorage(null); switchTab('storage') }}>查看存储建议</button>
+                  <button onClick={() => setLowStorage(null)}>知道了</button>
+                </div>
+              )}
+              {tab === 'storage' && <StorageView session={binding} api={personalApi} />}
               {tab === 'today' && (
                 <div className="pmw-today">
                   <section className="pmw-brief-bar">
@@ -1167,7 +1186,6 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
                     <section className="pmw-card pmw-today-cal-card" aria-label="今日日程日历表">
                       <PersonalCalendar
                         mode="compact"
-                        todayEventCount={tv.todayEvents.length}
                         items={data.items || []}
                         subscriptions={data.subscriptions || []}
                         goals={goals}

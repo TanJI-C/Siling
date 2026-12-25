@@ -162,6 +162,16 @@ function buildRenderer() {
     )
   }
 
+  // Wrap GFM tables in a horizontal scroll container so wide tables stay readable
+  const defaultTableOpen =
+    md.renderer.rules.table_open || ((tokens, i, options, env, self) => self.renderToken(tokens, i, options))
+  const defaultTableClose =
+    md.renderer.rules.table_close || ((tokens, i, options, env, self) => self.renderToken(tokens, i, options))
+  md.renderer.rules.table_open = (tokens, i, options, env, self) =>
+    `<div class="uaw-table-wrap">${defaultTableOpen(tokens, i, options, env, self)}`
+  md.renderer.rules.table_close = (tokens, i, options, env, self) =>
+    `${defaultTableClose(tokens, i, options, env, self).trimEnd()}</div>\n`
+
   // Safe image rendering
   md.renderer.rules.image = (tokens, i) => {
     const t = tokens[i]
@@ -177,10 +187,36 @@ function buildRenderer() {
 }
 
 const uawMd = buildRenderer()
+const MAX_MD_HTML_CACHE = 64
+const _mdHtmlCache = new Map()
 
-export function UawMarkdown({ text = '', onOpenFile, streaming = false }) {
+function renderMarkdownCached(raw, streaming = false) {
+  const str = String(raw || '')
+  if (!str) return ''
+  if (streaming || str.length > 24_000) return uawMd.render(str)
+  const hit = _mdHtmlCache.get(str)
+  if (hit !== undefined) {
+    _mdHtmlCache.delete(str)
+    _mdHtmlCache.set(str, hit)
+    return hit
+  }
+  const html = uawMd.render(str)
+  _mdHtmlCache.set(str, html)
+  while (_mdHtmlCache.size > MAX_MD_HTML_CACHE) {
+    const oldest = _mdHtmlCache.keys().next().value
+    if (oldest === undefined) break
+    _mdHtmlCache.delete(oldest)
+  }
+  return html
+}
+
+export function renderUawMarkdownHtml(raw, streaming = false) {
+  return renderMarkdownCached(raw, streaming)
+}
+
+export const UawMarkdown = React.memo(function UawMarkdown({ text = '', onOpenFile, streaming = false }) {
   const hostRef = useRef(null)
-  const html = useMemo(() => uawMd.render(String(text || '')), [text])
+  const html = useMemo(() => renderMarkdownCached(text, streaming), [text, streaming])
 
   const handleClick = useCallback(
     (event) => {
@@ -221,4 +257,4 @@ export function UawMarkdown({ text = '', onOpenFile, streaming = false }) {
       dangerouslySetInnerHTML={{ __html: html }}
     />
   )
-}
+})

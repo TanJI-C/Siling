@@ -302,11 +302,22 @@ test('Persistent Bots, Preamble Injection, Sub-topics, Items, Auto-Journal, Safe
     assert.equal(subRes.session.botId, bot.id)
     assert.equal(mockB.promptsSent.length, 1)
 
+    // 3b. Spawning another subtopic from a derived subtopic stays flat under the root home session (max 2 levels)
+    const nestedSubRes = await hub.createSubtopic({
+      parentSessionKey: subRes.session.sessionKey,
+      botId: bot.id,
+      title: '深入检查重连退避',
+      mode: 'clean',
+      providerId: 'antigravity',
+    })
+    assert.equal(nestedSubRes.session.parentSessionKey, homeSession.sessionKey)
+
     const chatTree = await hub.getBotChatTree({ botId: bot.id })
     assert.equal(chatTree.chats.length, 1)
     assert.equal(chatTree.chats[0].isHome, true)
-    assert.equal(chatTree.chats[0].workers.length, 1)
-    assert.equal(chatTree.chats[0].workers[0].title, '排查 SSE 断连')
+    assert.equal(chatTree.chats[0].workers.length, 2)
+    assert.ok(chatTree.chats[0].workers.some((w) => w.title === '排查 SSE 断连'))
+    assert.ok(chatTree.chats[0].workers.some((w) => w.title === '深入检查重连退避'))
 
     // 4. Items lifecycle: Needs You -> Answer -> Done -> Auto-Journal!
     const { item } = await hub.createItem({
@@ -421,6 +432,26 @@ test('uaw-project-tree subtopic forest & worktree sub-grouping work cleanly', ()
   assert.equal(forest[0].totalDescendants, 2)
   assert.equal(forest[0].runningChildren, 1)
   assert.equal(forest[0].waitingChildren, 1)
+  // Transitive descendants (root -> sub1 -> sub2) are flattened to max 2 levels
+  assert.deepEqual(
+    forest[0].children.map((c) => c.session.sessionKey),
+    ['codex:local:sub1', 'antigravity:local:sub2'],
+  )
+  assert.equal(forest[0].children[0].children.length, 0)
+  assert.equal(forest[0].children[1].children.length, 0)
+
+  // Cycle safety: pure parent cycles never drop sessions and still stay within 2 levels
+  const cyclicForest = buildSessionSubtopicForest([
+    { sessionKey: 'codex:local:cycA', parentSessionKey: 'codex:local:cycB', status: 'idle', title: 'A' },
+    { sessionKey: 'codex:local:cycB', parentSessionKey: 'codex:local:cycA', status: 'idle', title: 'B' },
+  ])
+  assert.equal(cyclicForest.length, 1)
+  assert.equal(cyclicForest[0].session.sessionKey, 'codex:local:cycA')
+  assert.deepEqual(
+    cyclicForest[0].children.map((c) => c.session.sessionKey),
+    ['codex:local:cycB'],
+  )
+  assert.equal(cyclicForest[0].children[0].children.length, 0)
 })
 
 test('Dynamic in-session Worktree auto-binding (Option A): live detect, undo dismiss, historical load & removal fallback', async () => {

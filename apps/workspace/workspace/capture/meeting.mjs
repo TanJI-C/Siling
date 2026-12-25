@@ -1408,8 +1408,20 @@ export function registerMeeting(ctx, papers, belongs, scope, options = {}) {
     }
   }
 
-  function buildMeetingContextPayload(meeting) {
-    return {
+  function buildMeetingContextPayload(meeting, { compact = false } = {}) {
+    const prune = (obj) => {
+      const out = {}
+      for (const [k, v] of Object.entries(obj || {})) {
+        if (v === '' || v === null || v === undefined || v === false) continue
+        if (Array.isArray(v) && v.length === 0) continue
+        if (typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length === 0) continue
+        out[k] = v
+      }
+      return out
+    }
+    const allMarkers = Array.isArray(meeting.markers) ? meeting.markers : []
+    const markerCap = compact ? 20 : allMarkers.length
+    return prune({
       meetingId: meeting.id,
       title: meeting.title,
       date: meeting.date,
@@ -1423,17 +1435,18 @@ export function registerMeeting(ctx, papers, belongs, scope, options = {}) {
       relatedNotes: meeting.relatedNotes,
       preferredTarget: meeting.target,
       preferredGroup: meeting.group,
-      markers: (meeting.markers || []).map((m) => ({
+      markers: allMarkers.slice(0, markerCap).map((m) => ({
         time: formatTimestampMs(m.timeMs),
-        timeMs: m.timeMs,
+        ...(compact ? {} : { timeMs: m.timeMs }),
         text: m.text,
       })),
+      ...(allMarkers.length > markerCap ? { markersTruncated: allMarkers.length - markerCap } : {}),
       transcriptMeta: meeting.transcriptMeta,
       pendingProposal: meeting.proposal
-        ? { id: meeting.proposal.id, mode: meeting.proposal.mode, target: meeting.proposal.target, title: meeting.proposal.title }
+        ? prune({ id: meeting.proposal.id, mode: meeting.proposal.mode, target: meeting.proposal.target, title: meeting.proposal.title })
         : null,
       savedReceipt: meeting.savedReceipt || null,
-    }
+    })
   }
 
   async function executeMeetingToolAction(args = {}, { sessionId = '' } = {}) {
@@ -1644,24 +1657,25 @@ export function registerMeeting(ctx, papers, belongs, scope, options = {}) {
     throw Error('未知操作')
   }
 
-  async function getBridgeContext({ entityId = '', sessionId = '' } = {}) {
+  async function getBridgeContext({ entityId = '', sessionId = '', extra = {} } = {}) {
     await store.ensureLoaded()
     const meeting =
       (entityId && store.meetings.has(entityId) ? store.get(entityId) : null) ||
       (sessionId ? store.findByChat(sessionId) : null) ||
       store.get('')
     const guide = prompts ? prompts.getTextSyncFallback('meeting.minutes') : getDefaultPromptText('meeting.minutes')
+    const compact = Boolean(extra?.promptCompact)
     if (!meeting) {
       const list = await store.summaryList()
       return {
         promptGuide: guide,
-        summaryText: JSON.stringify({ activeMeeting: null, meetings: list.slice(0, 10) }),
+        summaryText: JSON.stringify({ activeMeeting: null, meetings: list.slice(0, compact ? 6 : 10) }),
         bridgeSessionId: sessionId || '',
       }
     }
     return {
       promptGuide: guide,
-      summaryText: JSON.stringify(buildMeetingContextPayload(meeting)),
+      summaryText: JSON.stringify(buildMeetingContextPayload(meeting, { compact })),
       bridgeSessionId: meeting.chatSessionId || sessionId || '',
     }
   }

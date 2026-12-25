@@ -6,12 +6,23 @@
  * on DeepSeek Harness's native connection layer.
  */
 
+import { spawn } from 'node:child_process'
+import { closeSync, openSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { CompanionServer } from './companion-server.mjs'
 import { AgentDesktopNotifier } from './desktop-bridge.mjs'
+import {
+  appendCrashLog,
+  appendDiagnosticRecord,
+  createSlidingRateLimiter,
+  redactSecrets,
+  safeExtractStack,
+  safeFormatError,
+} from './diagnostics-log.mjs'
 import { AgentHub } from './hub.mjs'
+import { RemoteRelayManager } from './remote-relay.mjs'
 
 const _require = createRequire(import.meta.url)
 let _wfsMod = null
@@ -44,6 +55,24 @@ async function writeBridgeDescriptor(hub, origin) {
   } catch {}
 }
 
+const LONG_RUNNING_RPC_OPS = new Set([
+  'turns.send',
+  'turns.editResend',
+  'turns.queue.sendNow',
+  'agents.consult',
+  'sideQuestion.ask',
+  'sessions.sync',
+  'targets.sync',
+  'providers.quota',
+  'terminal.exec',
+  'handoff.create',
+  'bots.schedules.runNow',
+  'automations.runNow',
+])
+const SLOW_RPC_WARN_MS = 3000
+const MAX_CLIENT_LOG_BODY_BYTES = 32 * 1024
+const MAX_CLIENT_LOG_BATCH = 10
+
 export async function apply(ctx, config = {}) {
   const defaultCwd = config.defaultCwd || config.root || process.cwd()
   const dataDir =
@@ -52,6 +81,18 @@ export async function apply(ctx, config = {}) {
 
   const autoWarmup = Boolean(config.autoWarmup || process.env.UAW_AUTO_WARMUP === '1')
   const hub = new AgentHub({ defaultCwd, dataDir, autoWarmup })
+  const onUncaughtExceptionMonitor = (err, origin) => {
+    appendCrashLog(dataDir, `uncaughtException (${origin || 'unknown'})`, err)
+  }
+  const onUnhandledRejection = (reason) => {
+    appendCrashLog(dataDir, 'unhandledRejection', reason)
+    try {
+      const summary = safeFormatError(reason).split('\n', 1)[0].slice(0, 500)
+      hub.recordDiagnostic('process', 'error', `unhandledRejection: ${summary}`)
+    } catch {}
+  }
+  process.on('uncaughtExceptionMonitor', onUncaughtExceptionMonitor)
+  process.on('unhandledRejection', onUnhandledRejection)
   await hub.init()
   const desktopNotifier = new AgentDesktopNotifier({
     libraryRoot: defaultCwd,
@@ -65,6 +106,20 @@ export async function apply(ctx, config = {}) {
   await companion.start().catch((err) => {
     hub.recordDiagnostic('companion', 'warn', `CompanionServer failed to start: ${err?.message || err}`)
   })
+
+  const remoteRelay = new RemoteRelayManager({
+    dshHome: process.env.DSH_HOME || '',
+    defaultCwd,
+    onStateChange: (status) => {
+      hub.emitEvent?.('remoteRelay.status', { status })
+    },
+  })
+  hub._remoteRelay = remoteRelay
+  if (config.enableRemoteRelay !== false) {
+    void remoteRelay.init().catch((err) => {
+      hub.recordDiagnostic('remote-relay', 'warn', `RemoteRelay failed to init: ${err?.message || err}`)
+    })
+  }
 
   // Keep the dedicated loopback bridge server (`hub._bridgeServer`) authoritative
   // because DSH's main webserver protects `/api/*` with cookie/session auth while
@@ -87,8 +142,11 @@ export async function apply(ctx, config = {}) {
   }
 
   ctx.effect(() => () => {
+    process.off('uncaughtExceptionMonitor', onUncaughtExceptionMonitor)
+    process.off('unhandledRejection', onUnhandledRejection)
     if (warmupTimer) clearTimeout(warmupTimer)
     desktopNotifier.dispose()
+    void remoteRelay.dispose()
     void companion.stop()
     void hub.dispose()
   })
@@ -121,6 +179,14 @@ export async function apply(ctx, config = {}) {
 
           write(`retry: 2000\n: connected seq=${hub.seq}\n\n`)
           if (sinceSeq > 0) {
+            if (typeof hub.hasReplayGap === 'function' && hub.hasReplayGap(sinceSeq)) {
+              sendEvent({
+                seq: hub.seq,
+                type: 'stream.gap',
+                timestamp: new Date().toISOString(),
+                payload: { sinceSeq, latestSeq: hub.seq },
+              })
+            }
             for (const ev of hub.replaySince(sinceSeq)) sendEvent(ev)
           }
 
@@ -164,16 +230,35 @@ export async function apply(ctx, config = {}) {
     methods: ['POST'],
     requestBody: 'buffered',
     async fetch(request) {
+      const startedAt = Date.now()
+      let op = ''
       try {
         if (!hub._bridgeServer) {
           const origin = new URL(request.url).origin
           if (origin && origin !== hub.bridgeBaseUrl) void writeBridgeDescriptor(hub, origin)
         }
         const body = await request.json()
-        const op = body?.op
+        op = typeof body?.op === 'string' ? body.op : ''
         const result = await dispatchRpc(hub, op, body)
+        const durationMs = Date.now() - startedAt
+        if (durationMs >= SLOW_RPC_WARN_MS && !LONG_RUNNING_RPC_OPS.has(op)) {
+          appendDiagnosticRecord(dataDir, {
+            level: 'warn',
+            source: 'uaw.rpc.slow',
+            message: `slow rpc op=${op || 'unknown'} durationMs=${durationMs}`,
+            details: { op, durationMs },
+          })
+        }
         return Response.json(result, { headers: { 'Cache-Control': 'no-store' } })
       } catch (err) {
+        const durationMs = Date.now() - startedAt
+        appendDiagnosticRecord(dataDir, {
+          level: 'error',
+          source: 'uaw.rpc',
+          message: `op=${op || 'unknown'} failed (${durationMs}ms): ${safeFormatError(err, 1024).split('\n', 1)[0]}`,
+          details: { op, durationMs },
+          stack: safeExtractStack(err),
+        })
         return Response.json(
           { error: err?.message || String(err) },
           { status: 400, headers: { 'Cache-Control': 'no-store' } },
@@ -190,12 +275,15 @@ export async function apply(ctx, config = {}) {
     methods: ['POST'],
     requestBody: 'buffered',
     async fetch(request) {
+      const startedAt = Date.now()
+      let actionLabel = ''
       try {
         const auth = request.headers.get('authorization') || ''
         if (auth && auth !== `Bearer ${hub.bridgeToken}`) {
           return Response.json({ error: 'Invalid bridge token' }, { status: 403 })
         }
         const body = await request.json()
+        actionLabel = body?.op || `${body?.workspace || ''}:${body?.action || ''}`
         if (body?.op === 'list') {
           return Response.json({ workspaces: hub.listWorkspaceAdapters() }, { headers: { 'Cache-Control': 'no-store' } })
         }
@@ -211,6 +299,14 @@ export async function apply(ctx, config = {}) {
         })
         return Response.json({ ok: true, result }, { headers: { 'Cache-Control': 'no-store' } })
       } catch (err) {
+        const durationMs = Date.now() - startedAt
+        appendDiagnosticRecord(dataDir, {
+          level: 'error',
+          source: 'uaw.workspace-bridge',
+          message: `${actionLabel || 'bridge'} failed (${durationMs}ms): ${safeFormatError(err, 1024).split('\n', 1)[0]}`,
+          details: { action: actionLabel, durationMs },
+          stack: safeExtractStack(err),
+        })
         return Response.json(
           { error: err?.message || String(err) },
           { status: 400, headers: { 'Cache-Control': 'no-store' } },
@@ -225,13 +321,73 @@ export async function apply(ctx, config = {}) {
     methods: ['POST'],
     requestBody: 'buffered',
     async fetch(request) {
+      const startedAt = Date.now()
       try {
         const body = await request.json()
         const uploaded = await hub.saveUpload(body || {})
         return Response.json(uploaded, { headers: { 'Cache-Control': 'no-store' } })
       } catch (err) {
+        const durationMs = Date.now() - startedAt
+        appendDiagnosticRecord(dataDir, {
+          level: 'error',
+          source: 'uaw.upload',
+          message: `upload failed (${durationMs}ms): ${safeFormatError(err, 1024).split('\n', 1)[0]}`,
+          details: { durationMs },
+          stack: safeExtractStack(err),
+        })
         return Response.json(
           { error: err?.message || String(err) },
+          { status: 400, headers: { 'Cache-Control': 'no-store' } },
+        )
+      }
+    },
+  })
+
+  // 3b. Owner-authenticated Client Error Reporter (`/api/siling.client-log`)
+  const allowClientLog = createSlidingRateLimiter({ maxEvents: 30, windowMs: 60_000 })
+  ctx.connection.fetch.register({
+    path: '/api/siling.client-log',
+    methods: ['POST'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      try {
+        const raw = await request.text()
+        if (Buffer.byteLength(raw, 'utf8') > MAX_CLIENT_LOG_BODY_BYTES) {
+          return Response.json({ error: 'Payload too large' }, { status: 413, headers: { 'Cache-Control': 'no-store' } })
+        }
+        const parsed = JSON.parse(raw || '{}')
+        const rawEntries = Array.isArray(parsed?.entries) ? parsed.entries.slice(0, MAX_CLIENT_LOG_BATCH) : [parsed]
+        let accepted = 0
+        for (const item of rawEntries) {
+          if (!item || typeof item !== 'object') continue
+          if (!allowClientLog()) {
+            return Response.json(
+              { error: 'Rate limit exceeded', accepted },
+              { status: 429, headers: { 'Cache-Control': 'no-store' } },
+            )
+          }
+          const src = redactSecrets(String(item.source || 'ui')).slice(0, 60)
+          const level = item.level === 'warn' || item.level === 'info' ? item.level : 'error'
+          const stackParts = [
+            typeof item.stack === 'string' ? item.stack : '',
+            typeof item.componentStack === 'string' ? `ComponentStack:\n${item.componentStack}` : '',
+          ].filter(Boolean)
+          appendDiagnosticRecord(dataDir, {
+            level,
+            source: `client:${src}`,
+            message: typeof item.message === 'string' ? item.message : safeFormatError(item.message, 1500),
+            stack: stackParts.join('\n\n'),
+            details: {
+              ...(typeof item.url === 'string' && item.url ? { url: redactSecrets(item.url).slice(0, 300) } : {}),
+              ...(item.extra && typeof item.extra === 'object' ? { extra: item.extra } : {}),
+            },
+          })
+          accepted += 1
+        }
+        return Response.json({ ok: true, accepted }, { headers: { 'Cache-Control': 'no-store' } })
+      } catch (err) {
+        return Response.json(
+          { error: safeFormatError(err, 256) },
           { status: 400, headers: { 'Cache-Control': 'no-store' } },
         )
       }
@@ -283,6 +439,18 @@ export async function apply(ctx, config = {}) {
             headers: {
               'Content-Type': stored.ref?.mediaType || mediaType,
               'Cache-Control': 'private, max-age=86400, immutable',
+            },
+          })
+        }
+
+        const inlineAsset = url.searchParams.get('inline') || ''
+        if (inlineAsset) {
+          const { buffer, mimeType } = await hub.readInlineImageAsset(inlineAsset)
+          return new Response(buffer, {
+            status: 200,
+            headers: {
+              'Content-Type': mimeType,
+              'Cache-Control': 'private, max-age=31536000, immutable',
             },
           })
         }
@@ -386,6 +554,43 @@ export async function apply(ctx, config = {}) {
       })
     },
   })
+
+  // 6. Authenticated Local CA Certificate / iOS Profile Download (`/api/uaw.remote-relay.ca`)
+  ctx.connection.fetch.register({
+    path: '/api/uaw.remote-relay.ca',
+    methods: ['GET'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      try {
+        const url = new URL(request.url)
+        const format = (url.searchParams.get('format') || 'mobileconfig').toLowerCase()
+        const artifacts = await remoteRelay.getCaArtifacts()
+        if (artifacts.custom || !artifacts.caPem) {
+          return Response.json({ error: '当前使用自定义 TLS 证书，无需下载本地 CA 描述文件' }, { status: 404 })
+        }
+        if (format === 'crt' || format === 'pem') {
+          return new Response(artifacts.caPem, {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/x-x509-ca-cert',
+              'Content-Disposition': 'attachment; filename="siling-local-ca.crt"',
+              'Cache-Control': 'no-store',
+            },
+          })
+        }
+        return new Response(artifacts.mobileConfigXml, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/x-apple-aspen-config; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="siling-local-ca.mobileconfig"',
+            'Cache-Control': 'no-store',
+          },
+        })
+      } catch (err) {
+        return Response.json({ error: err?.message || '生成本地 CA 描述文件失败' }, { status: 500 })
+      }
+    },
+  })
 }
 
 const uiFocusState = { seq: 0, sessionKey: '', at: 0 }
@@ -457,8 +662,14 @@ async function dispatchRpc(hub, op, body = {}) {
       })
     case 'sessions.create':
       return hub.createSession(body)
+    case 'sessions.prewarm':
+      return hub.prewarmSession(body)
     case 'sessions.load':
-      return hub.loadSession(body.sessionKey, { cwd: body.cwd || '', optional: Boolean(body.optional) })
+      return hub.loadSession(body.sessionKey, {
+        cwd: body.cwd || '',
+        optional: Boolean(body.optional),
+        fast: Boolean(body.fast),
+      })
     case 'sessions.fork':
       return hub.forkSession(body.sessionKey, {
         turnId: body.turnId || null,
@@ -515,13 +726,38 @@ async function dispatchRpc(hub, op, body = {}) {
       })
     case 'turns.send':
       return hub.sendPrompt(body.sessionKey, body)
+    case 'turns.enqueue':
+      return hub.enqueuePrompt(body.sessionKey, body)
+    case 'turns.preempt':
+      return hub.preemptPrompt(body.sessionKey, body)
+    case 'turns.queue.list':
+      return { sessionKey: body.sessionKey, queue: hub.getQueuedMessages(body.sessionKey) }
+    case 'turns.queue.remove':
+      return hub.removeQueuedPrompt(body.sessionKey, body.itemId)
+    case 'turns.queue.update':
+      return hub.updateQueuedPrompt(body.sessionKey, body.itemId, {
+        text: body.text,
+        attachments: body.attachments,
+        references: body.references,
+        quotes: body.quotes,
+      })
+    case 'turns.queue.reorder':
+      return hub.reorderQueuedPrompt(body.sessionKey, body.itemId, body.toIndex)
+    case 'turns.queue.clear':
+      return hub.clearQueuedPrompts(body.sessionKey)
+    case 'turns.queue.sendNow':
+      return hub.sendQueuedPromptNow(body.sessionKey, body.itemId || '', {
+        mode: body.mode || 'auto',
+      })
     case 'turns.editResend':
       return hub.editAndResendTurn(body.sessionKey, {
         turnId: body.turnId || null,
         turnIndex: typeof body.turnIndex === 'number' ? body.turnIndex : null,
+        turnSource: body.turnSource === 'inherited' ? 'inherited' : null,
         text: body.text || '',
         attachments: Array.isArray(body.attachments) ? body.attachments : [],
         references: Array.isArray(body.references) ? body.references : [],
+        quotes: Array.isArray(body.quotes) ? body.quotes : [],
         model: body.model,
         effort: body.effort,
         mode: body.mode,
@@ -671,6 +907,10 @@ async function dispatchRpc(hub, op, body = {}) {
         cwd: body.cwd || '',
         query: body.query || '',
         caseSensitive: Boolean(body.caseSensitive),
+        wholeWord: Boolean(body.wholeWord),
+        regex: Boolean(body.regex),
+        include: body.include || '',
+        exclude: body.exclude || '',
         limit: body.limit,
         targetId: body.targetId || 'local',
       })
@@ -747,6 +987,10 @@ async function dispatchRpc(hub, op, body = {}) {
       return hub.consultAgent(body)
     case 'agents.consultLog':
       return { items: hub.getConsultLog(body.limit) }
+    case 'sideQuestion.ask':
+      return hub.askSideQuestion(body)
+    case 'sideQuestion.cancel':
+      return hub.cancelSideQuestion(body.requestId)
     case 'companion.info':
       return hub.getCompanionInfo()
     case 'chatgpt.import':
@@ -755,6 +999,43 @@ async function dispatchRpc(hub, op, body = {}) {
       return hub.deleteChatGptConversation(body.sessionKey || body.conversationId || body.id || '')
     case 'diagnostics.get':
       return hub.getDiagnostics()
+    case 'remoteRelay.status':
+      return hub._remoteRelay ? hub._remoteRelay.getStatus() : { state: 'stopped', running: false }
+    case 'remoteRelay.probe':
+      if (!hub._remoteRelay) throw new Error('远程中继模块未就绪')
+      return hub._remoteRelay.probe()
+    case 'remoteRelay.logs':
+      if (!hub._remoteRelay) return { lines: [] }
+      return { lines: await hub._remoteRelay.readTailLogs(body.limit || 30) }
+    case 'remoteRelay.saveConfig':
+      if (!hub._remoteRelay) throw new Error('远程中继模块未就绪')
+      return hub._remoteRelay.saveConfig(body.config || {}, {
+        restartIfRunning: body.restartIfRunning !== false,
+      })
+    case 'remoteRelay.start':
+      if (!hub._remoteRelay) throw new Error('远程中继模块未就绪')
+      return hub._remoteRelay.start()
+    case 'remoteRelay.stop':
+      if (!hub._remoteRelay) throw new Error('远程中继模块未就绪')
+      return hub._remoteRelay.stop()
+    case 'remoteRelay.restartHost': {
+      const args = JSON.parse(process.env.SILING_WORKSPACE_RESTART_ARGS || 'null')
+      if (!Array.isArray(args) || args.length === 0 || !process.env.DSH_HOME) {
+        throw new Error('当前工作台非由 launch.py 启动，请手动重启 Siling 以生效新的可信主机配置。')
+      }
+      const logFd = openSync(join(process.env.DSH_HOME, 'remote-relay-restart.log'), 'w', 0o600)
+      try {
+        const [python, ...launchArgs] = args
+        const child = spawn(python, [...launchArgs, '--restart'], {
+          detached: true,
+          stdio: ['ignore', logFd, logFd],
+        })
+        child.unref()
+      } finally {
+        closeSync(logFd)
+      }
+      return { ok: true, restarting: true }
+    }
     default:
       throw new Error(`未知 UAW RPC 操作: ${String(op)}`)
   }

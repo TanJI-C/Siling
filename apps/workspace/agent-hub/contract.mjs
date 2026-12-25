@@ -235,18 +235,89 @@ export function inferWorkspaceOrigin(nativeSessionId = '') {
   return null
 }
 
+export const BRANCH_CONTEXT_START = '<!-- uaw-branch-context:start -->'
+export const BRANCH_CONTEXT_END = '<!-- uaw-branch-context:end -->'
+export const BOT_CONTEXT_START = '<!-- uaw-bot-context:start -->'
+export const BOT_CONTEXT_END = '<!-- uaw-bot-context:end -->'
+
+const BRANCH_CONTEXT_RE = /^\s*<!-- uaw-branch-context:start -->[\s\S]*?<!-- uaw-branch-context:end -->\s*(?:---\s*)?/
+const BOT_CONTEXT_RE = /^\s*<!-- uaw-bot-context:start -->[\s\S]*?<!-- uaw-bot-context:end -->\s*(?:---\s*)?/
+const LEGACY_BOT_CONTEXT_RE = /^\s*\[UAW Persistent Bot Context\][\s\S]*?\n---\n+/
+const WORKSPACE_CONTEXT_RE = /^\s*<workspace_context\b[^>]*>[\s\S]*?<\/workspace_context>\s*/i
+const TRUNCATED_ENVELOPE_PREFIX_RE =
+  /^\s*(?:<workspace_context\b|<!-- uaw-(?:branch|bot)-context:start -->|\[UAW Persistent Bot Context\])/i
+
+export function stripBranchContextEnvelope(text = '') {
+  const s = String(text ?? '')
+  if (!s.includes(BRANCH_CONTEXT_START)) return s
+  return s.replace(BRANCH_CONTEXT_RE, '')
+}
+
+export function stripWorkspaceContextEnvelope(text = '') {
+  let s = String(text ?? '')
+  while (WORKSPACE_CONTEXT_RE.test(s)) {
+    const next = s.replace(WORKSPACE_CONTEXT_RE, '')
+    if (next === s) break
+    s = next
+  }
+  return s
+}
+
+export function stripBotContextEnvelope(text = '') {
+  let s = String(text ?? '')
+  if (s.includes(BOT_CONTEXT_START)) {
+    s = s.replace(BOT_CONTEXT_RE, '')
+  } else if (/^\s*\[UAW Persistent Bot Context\]/.test(s)) {
+    s = s.replace(LEGACY_BOT_CONTEXT_RE, '')
+  }
+  return s
+}
+
+/**
+ * Strip leading UAW-injected prompt envelopes (`<workspace_context>`,
+ * `<!-- uaw-bot-context -->`, `<!-- uaw-branch-context -->`, or legacy bot preamble)
+ * in arbitrary nesting order so chat bubbles, edit boxes, session titles/previews,
+ * and exports only surface the user's real message.
+ */
+export function stripInjectedPromptEnvelopes(text = '') {
+  let s = String(text ?? '')
+  for (let i = 0; i < 6; i++) {
+    const before = s
+    s = stripWorkspaceContextEnvelope(s)
+    s = stripBotContextEnvelope(s)
+    s = stripBranchContextEnvelope(s)
+    if (s === before) break
+  }
+  return s
+}
+
+/**
+ * Clean a session title or preview that may have been derived from an injected prompt
+ * envelope (including SQLite/RPC previews truncated mid-envelope).
+ */
+export function cleanSessionSnippet(text = '', maxLen = 240) {
+  const cleaned = stripInjectedPromptEnvelopes(String(text ?? '')).trim()
+  if (!cleaned || TRUNCATED_ENVELOPE_PREFIX_RE.test(cleaned)) return ''
+  return cleaned.slice(0, maxLen)
+}
+
 export function normalizeSessionSummary(providerId, targetId, raw = {}) {
   const nativeSessionId = String(raw.nativeSessionId || raw.id || '')
   if (!nativeSessionId) return null
   const workspaceOrigin =
     normalizeWorkspaceOrigin(raw.workspaceOrigin) || inferWorkspaceOrigin(nativeSessionId)
+  const cleanPreview = cleanSessionSnippet(raw.preview || '', 240)
+  const cleanTitle =
+    cleanSessionSnippet(raw.title || raw.name || '', 160) ||
+    (cleanPreview ? cleanPreview.split(/\r?\n/)[0].slice(0, 90) : '') ||
+    '新会话'
   return {
     sessionKey: makeSessionKey(providerId, targetId, nativeSessionId),
     providerId,
     targetId,
     nativeSessionId,
-    title: String(raw.title || raw.name || raw.preview || '新会话').trim().slice(0, 160),
-    preview: String(raw.preview || '').trim().slice(0, 240),
+    title: cleanTitle,
+    preview: cleanPreview,
     cwd: raw.cwd || '',
     createdAt: raw.createdAt || null,
     updatedAt: raw.updatedAt || raw.createdAt || null,

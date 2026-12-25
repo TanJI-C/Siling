@@ -16,13 +16,20 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { extractClipContent } from '../capture/clip-markdown.mjs'
 import { Markdown } from './markdown.jsx'
 import {
+  appendOptimisticTurn,
   applyLiveEventToSession,
+  createOptimisticTurn,
   getCachedBootstrap,
+  getCachedSessionDetail,
+  mergeOptimisticTurnsIntoSession,
+  mergeSessionSnapshotSafely,
   prefetchUawBootstrap,
+  removeOptimisticTurn,
   subscribeUawStream,
   uawRpc,
 } from '../agents/uaw-api.mjs'
 import { UawComposer } from '../agents/uaw-composer.jsx'
+import { UawFileDropOverlay, useFileDropZone } from '../agents/uaw-file-drop-zone.jsx'
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -223,10 +230,16 @@ export function QuickChatView() {
   const imageUploadRef = useRef(null)
 
   const inputRef = useRef(null)
-  const activeKeyRef = useRef(sessionKey)
-  activeKeyRef.current = sessionKey
+  const composerRef = useRef(null)
   const sessionRef = useRef(session)
   sessionRef.current = session
+  const activeKeyRef = useRef(sessionKey)
+  activeKeyRef.current = sessionKey || sessionRef.current?.sessionKey || ''
+  const loadSeqRef = useRef(0)
+  const loadAbortRef = useRef(null)
+  const creatingSessionRef = useRef(null)
+  const configPatchSeqRef = useRef(0)
+  const configPatchQueueRef = useRef(Promise.resolve())
   const noticeTimerRef = useRef(null)
   const isNativeWebView = Boolean(
     typeof window !== 'undefined' && window.webkit?.messageHandlers?.quickChat,
@@ -275,6 +288,11 @@ export function QuickChatView() {
     return (Array.isArray(pendingRequests) ? pendingRequests : []).filter((r) => r.sessionKey === key)
   }, [pendingRequests, session?.sessionKey, sessionKey])
 
+  const hasOnlyNextTurnInput =
+    sessionPendingRequests.length > 0 &&
+    sessionPendingRequests.every((r) => r.nextTurnReply) &&
+    session?.status !== 'running'
+
   const applyConfigSnapshot = useCallback((cfg, fallback = null, ownerProviderId = '') => {
     if (!cfg) return
     setConfig(cfg)
@@ -319,42 +337,86 @@ export function QuickChatView() {
     }
   }, [])
 
+  const effectiveProviderIdRef = useRef(effectiveProviderId)
+  effectiveProviderIdRef.current = effectiveProviderId
+  const defaultCwdRef = useRef(defaultCwd)
+  defaultCwdRef.current = defaultCwd
+  const applyConfigSnapshotRef = useRef(applyConfigSnapshot)
+  applyConfigSnapshotRef.current = applyConfigSnapshot
+
   // Load selected Quick Chat session detail
   useEffect(() => {
     let alive = true
+    const seq = ++loadSeqRef.current
+    try { loadAbortRef.current?.abort() } catch {}
+    loadAbortRef.current = null
     if (!sessionKey) {
+      if (sessionRef.current?.__optimisticCreate) {
+        setLoading(false)
+        return undefined
+      }
+      sessionRef.current = null
+      activeKeyRef.current = ''
       setSession(null)
       setLoading(false)
       return undefined
     }
-    if (sessionRef.current?.sessionKey === sessionKey) {
+    if (sessionRef.current?.sessionKey === sessionKey && !sessionRef.current?.__optimisticCreate) {
       setLoading(false)
       return undefined
     }
-    setLoading(true)
+    const cachedEntry = getCachedSessionDetail(sessionKey)
+    const hasCached = Boolean(cachedEntry?.data && cachedEntry.data.sessionKey === sessionKey)
+    if (hasCached) {
+      setSession((prev) => {
+        const next = mergeSessionSnapshotSafely(prev, cachedEntry.data)
+        sessionRef.current = next
+        return next
+      })
+      setLoading(false)
+    } else {
+      setLoading(true)
+    }
     setError('')
-    uawRpc('sessions.load', { sessionKey, cwd: defaultCwd || undefined, optional: true })
+    const controller = typeof AbortController === 'function' ? new AbortController() : null
+    loadAbortRef.current = controller
+    uawRpc('sessions.load', { sessionKey, cwd: defaultCwd || undefined, optional: true, fast: true }, controller?.signal || null)
       .then((detail) => {
-        if (!alive) return
+        if (!alive || loadSeqRef.current !== seq || controller?.signal?.aborted) return
         if (!detail || detail.exists === false) {
+          if (sessionRef.current?.__optimisticCreate) return
+          sessionRef.current = null
           setSession(null)
           return
         }
-        setSession(detail)
+        setSession((prev) => {
+          const next = mergeSessionSnapshotSafely(prev, detail)
+          sessionRef.current = next
+          return next
+        })
+        if (Array.isArray(detail.pendingRequests)) {
+          setPendingRequests((prev) => [
+            ...prev.filter((r) => r.sessionKey !== detail.sessionKey),
+            ...detail.pendingRequests,
+          ])
+        }
         if (detail.providerId) setProviderId(detail.providerId)
         if (detail.config) {
-          applyConfigSnapshot(detail.config, detail, detail.providerId || effectiveProviderId)
+          applyConfigSnapshot(detail.config, detail, detail.providerId || effectiveProviderIdRef.current)
         }
       })
       .catch((err) => {
-        if (!alive) return
-        setError(err?.message || '加载随心聊会话失败')
+        if (!alive || loadSeqRef.current !== seq || controller?.signal?.aborted || err?.name === 'AbortError') return
+        if (!hasCached) setError(err?.message || '加载随心聊会话失败')
       })
       .finally(() => {
-        if (alive) setLoading(false)
+        if (loadAbortRef.current === controller) loadAbortRef.current = null
+        if (alive && loadSeqRef.current === seq) setLoading(false)
       })
     return () => {
       alive = false
+      try { controller?.abort() } catch {}
+      if (loadAbortRef.current === controller) loadAbortRef.current = null
     }
   }, [sessionKey, defaultCwd, applyConfigSnapshot])
 
@@ -367,11 +429,13 @@ export function QuickChatView() {
       setConfig(null)
       setSelectedModel('')
       setSelectedEffort('')
+      setSelectedMode('')
+      setSelectedSandbox('')
     }
     uawRpc('config.get', {
       providerId: effectiveProviderId,
       targetId: 'local',
-      sessionKey: session?.sessionKey || null,
+      sessionKey: session?.__optimisticCreate ? null : session?.sessionKey || null,
     })
       .then((cfg) => {
         if (!alive || !cfg) return
@@ -381,54 +445,125 @@ export function QuickChatView() {
     return () => {
       alive = false
     }
-  }, [effectiveProviderId, session?.sessionKey, providerStatusState, applyConfigSnapshot])
+  }, [effectiveProviderId, session?.sessionKey, session?.__optimisticCreate, providerStatusState, applyConfigSnapshot])
 
-  // Subscribe to UAW real-time SSE stream
+  // Subscribe once per mount to UAW real-time SSE stream
   useEffect(() => {
     return subscribeUawStream({
       onEvent(ev) {
         if (!ev) return
         const { type, payload } = ev
         const curKey = activeKeyRef.current || sessionRef.current?.sessionKey
+        const curProviderId = effectiveProviderIdRef.current
         if (type === 'session.event' && payload?.sessionKey && payload.sessionKey === curKey) {
           setSession((prev) => {
-            if (!prev) {
-              const base = {
-                sessionKey: payload.sessionKey,
-                providerId: effectiveProviderId,
-                targetId: 'local',
-                cwd: defaultCwd,
-                status: 'running',
-                turns: [],
-                workspaceOrigin: QUICK_CHAT_ORIGIN,
-              }
-              return applyLiveEventToSession(base, payload.event)
+            const base = prev || {
+              sessionKey: payload.sessionKey,
+              providerId: curProviderId,
+              targetId: 'local',
+              cwd: defaultCwdRef.current,
+              status: 'running',
+              turns: [],
+              workspaceOrigin: QUICK_CHAT_ORIGIN,
             }
-            return applyLiveEventToSession(prev, payload.event)
+            const next = applyLiveEventToSession(base, payload.event)
+            sessionRef.current = next
+            return next
           })
           if (payload.event?.type === 'session.config' && payload.event.config) {
-            applyConfigSnapshot(payload.event.config)
+            applyConfigSnapshotRef.current(payload.event.config)
           }
         } else if (type === 'provider.config' && payload?.config) {
           if (
             (curKey && payload.sessionKey === curKey) ||
-            (!payload.sessionKey && payload.providerId === effectiveProviderId)
+            (!payload.sessionKey && payload.providerId === curProviderId)
           ) {
-            applyConfigSnapshot(payload.config)
+            applyConfigSnapshotRef.current(payload.config)
           }
+        } else if (type === 'session.replaced' && payload?.session?.sessionKey && payload.previousSessionKey === curKey) {
+          const nextSession = payload.session
+          sessionRef.current = nextSession
+          activeKeyRef.current = nextSession.sessionKey
+          setSession(nextSession)
+          setSessionKey(nextSession.sessionKey)
+          if (Array.isArray(nextSession.pendingRequests)) {
+            setPendingRequests((prev) => [
+              ...prev.filter((r) => r.sessionKey !== curKey && r.sessionKey !== nextSession.sessionKey),
+              ...nextSession.pendingRequests,
+            ])
+          }
+        } else if (type === 'session.reloaded' && payload?.sessionKey === curKey && payload.session) {
+          setSession((prev) => {
+            const next = mergeSessionSnapshotSafely(prev, payload.session, { allowCompletion: true })
+            sessionRef.current = next
+            return next
+          })
+          if (Array.isArray(payload.session?.pendingRequests)) {
+            setPendingRequests((prev) => [
+              ...prev.filter((r) => r.sessionKey !== curKey),
+              ...payload.session.pendingRequests,
+            ])
+          }
+        } else if (type === 'stream.gap' && curKey) {
+          void uawRpc('sessions.load', { sessionKey: curKey, fast: false })
+            .then((fresh) => {
+              if (fresh && (activeKeyRef.current || sessionRef.current?.sessionKey) === curKey) {
+                setSession((prev) => {
+                  const next = mergeSessionSnapshotSafely(prev, fresh, { allowCompletion: true })
+                  sessionRef.current = next
+                  return next
+                })
+                if (Array.isArray(fresh.pendingRequests)) {
+                  setPendingRequests((prev) => [
+                    ...prev.filter((r) => r.sessionKey !== curKey),
+                    ...fresh.pendingRequests,
+                  ])
+                }
+              }
+            })
+            .catch(() => {})
         } else if (type === 'session.updated' && payload?.sessionKey === curKey && payload.patch) {
-          setSession((prev) => (prev ? { ...prev, ...payload.patch } : prev))
-        } else if (type === 'approval.requested' && payload?.request) {
+          setSession((prev) => {
+            const next = prev ? { ...prev, ...payload.patch } : prev
+            sessionRef.current = next
+            return next
+          })
+        } else if (type === 'session.queue' && payload?.sessionKey === curKey && Array.isArray(payload?.queue)) {
+          setSession((prev) => {
+            const next = prev ? { ...prev, queuedMessages: payload.queue, queuedCount: payload.queue.length } : prev
+            sessionRef.current = next
+            return next
+          })
+          if (payload.error) {
+            setError(`待发队列消息发送失败：${payload.error}`)
+          }
+        } else if (type === 'interaction.requested' && payload?.request) {
+          const req = payload.request
           setPendingRequests((prev) => [
-            ...prev.filter((r) => r.requestId !== payload.request.requestId),
-            payload.request,
+            ...prev.filter((r) => r.requestId !== req.requestId),
+            req,
           ])
-        } else if (type === 'approval.resolved' && payload?.requestId) {
+          if (req.sessionKey === curKey) {
+            const nextStatus = req.kind === 'user_input' ? 'waiting_input' : 'waiting_approval'
+            setSession((prev) => {
+              const next = prev ? { ...prev, status: nextStatus } : prev
+              sessionRef.current = next
+              return next
+            })
+          }
+        } else if (type === 'interaction.resolved' && payload?.requestId) {
           setPendingRequests((prev) => prev.filter((r) => r.requestId !== payload.requestId))
+          if (payload.sessionKey === curKey && payload.nextStatus) {
+            setSession((prev) => {
+              const next = prev ? { ...prev, status: payload.nextStatus } : prev
+              sessionRef.current = next
+              return next
+            })
+          }
         }
       },
     })
-  }, [effectiveProviderId, defaultCwd, applyConfigSnapshot])
+  }, [])
 
   // Handle native Swift context injection (Entry A = no context, Entry C = rich HTML + text, F1 = screenshot, Chrome = webpage)
   const applyIncomingContext = useCallback(
@@ -524,27 +659,44 @@ export function QuickChatView() {
   }, [applyIncomingContext, focusInput])
 
   const handleConfigPatch = useCallback(
-    async (patch) => {
+    (patch) => {
+      if (!patch || typeof patch !== 'object') return Promise.resolve()
       if (patch.model !== undefined) setSelectedModel(patch.model)
       if (patch.effort !== undefined) setSelectedEffort(patch.effort)
       if (patch.mode !== undefined) setSelectedMode(patch.mode)
       if (patch.sandbox !== undefined) setSelectedSandbox(patch.sandbox)
-      try {
-        const updated = await uawRpc('config.update', {
-          providerId: effectiveProviderId,
-          targetId: 'local',
-          sessionKey: sessionRef.current?.sessionKey || null,
-          patch,
+      const targetProvider = effectiveProviderId
+      const targetSessionKey = sessionRef.current?.sessionKey || null
+      const seq = ++configPatchSeqRef.current
+      configPatchQueueRef.current = configPatchQueueRef.current
+        .catch(() => {})
+        .then(async () => {
+          try {
+            const updated = await uawRpc('config.update', {
+              providerId: targetProvider,
+              targetId: 'local',
+              sessionKey: targetSessionKey,
+              patch,
+            })
+            if (updated && configPatchSeqRef.current === seq) {
+              applyConfigSnapshot(updated)
+            }
+          } catch (err) {
+            if (configPatchSeqRef.current === seq) {
+              setError(err?.message || '更新配置失败')
+            }
+          }
         })
-        if (updated) applyConfigSnapshot(updated)
-      } catch (err) {
-        setError(err?.message || '更新配置失败')
-      }
+      return configPatchQueueRef.current
     },
     [effectiveProviderId, applyConfigSnapshot],
   )
 
   const handleNewSession = useCallback(() => {
+    loadSeqRef.current += 1
+    try { loadAbortRef.current?.abort() } catch {}
+    loadAbortRef.current = null
+    creatingSessionRef.current = null
     setError('')
     setSessionKey('')
     setSession(null)
@@ -558,11 +710,19 @@ export function QuickChatView() {
     (nextId) => {
       if (!nextId || nextId === effectiveProviderId) return
       // Start a clean session on the newly picked runtime while keeping existing session intact
+      loadSeqRef.current += 1
+      try { loadAbortRef.current?.abort() } catch {}
+      loadAbortRef.current = null
+      creatingSessionRef.current = null
       setError('')
       setSessionKey('')
       setSession(null)
       activeKeyRef.current = ''
       sessionRef.current = null
+      setSelectedModel('')
+      setSelectedEffort('')
+      setSelectedMode('')
+      setSelectedSandbox('')
       setProviderId(nextId)
       focusInput()
     },
@@ -571,9 +731,19 @@ export function QuickChatView() {
 
   const ensureSessionForSend = useCallback(async () => {
     const existing = sessionRef.current
-    if (existing?.sessionKey) return existing
+    if (existing?.sessionKey && !existing.__optimisticCreate) return existing
     const targetProvider = providerId || 'dsh'
-    const created = await uawRpc('sessions.create', {
+    if (
+      creatingSessionRef.current &&
+      creatingSessionRef.current.providerId === targetProvider &&
+      creatingSessionRef.current.promise
+    ) {
+      return creatingSessionRef.current.promise
+    }
+    loadSeqRef.current += 1
+    try { loadAbortRef.current?.abort() } catch {}
+    loadAbortRef.current = null
+    const createPromise = uawRpc('sessions.create', {
       providerId: targetProvider,
       targetId: 'local',
       sessionId: targetProvider === 'dsh' ? makeQuickChatNativeId() : undefined,
@@ -583,29 +753,118 @@ export function QuickChatView() {
       mode: selectedMode || undefined,
       sandbox: selectedSandbox || undefined,
       workspaceOrigin: QUICK_CHAT_ORIGIN,
+      rememberAsInitial: true,
     })
-    setSession(created)
-    setSessionKey(created.sessionKey)
-    activeKeyRef.current = created.sessionKey
-    sessionRef.current = created
-    return created
+      .then((created) => {
+        const prev = sessionRef.current
+        const hydrated = prev
+          ? mergeOptimisticTurnsIntoSession(created, {
+              ...prev,
+              turns: (prev.turns || []).map((t) =>
+                t?.__optimistic ? { ...t, __optimisticStage: 'sending' } : t,
+              ),
+            })
+          : created
+        sessionRef.current = hydrated
+        activeKeyRef.current = created.sessionKey
+        setSession(hydrated)
+        setSessionKey(created.sessionKey)
+        return created
+      })
+      .finally(() => {
+        if (creatingSessionRef.current?.promise === createPromise) {
+          creatingSessionRef.current = null
+        }
+      })
+    creatingSessionRef.current = { providerId: targetProvider, promise: createPromise }
+    return createPromise
   }, [providerId, defaultCwd, selectedModel, selectedEffort, selectedMode, selectedSandbox])
 
   const sendMessage = useCallback(
     async ({ text = '', attachments = [], references = [] } = {}) => {
       const cleanAsk = String(text || '').trim()
-      const activeSel = selectionCtx?.text ? String(selectionCtx.text).trim() : ''
+      const activeSelObj = selectionCtx
+      const activeSel = activeSelObj?.text ? String(activeSelObj.text).trim() : ''
       const activeImg = imageCtx
-      if (!cleanAsk && !activeSel && !activeImg && !attachments.length) return
+      if (!cleanAsk && !activeSel && !activeImg && !attachments.length && !references.length) return
 
       setError('')
+      loadSeqRef.current += 1
+      try { loadAbortRef.current?.abort() } catch {}
+      loadAbortRef.current = null
+
+      const sourceLine =
+        activeImg && (activeImg.sourceApp || activeImg.windowTitle)
+          ? `[截图来源：${[activeImg.sourceApp, activeImg.windowTitle].filter(Boolean).join(' · ')}]\n\n`
+          : ''
+      const basePrompt = activeSel
+        ? formatQuotedSelectionPrompt(activeSelObj, cleanAsk)
+        : cleanAsk || (activeImg ? '请查看这张截图并说明其中的核心内容。' : '')
+      const finalPrompt = sourceLine ? `${sourceLine}${basePrompt}` : basePrompt
+
+      const optimisticAtts = [
+        ...(activeImg
+          ? [
+              activeImg.attachment || {
+                id: 'opt-img',
+                name: activeImg.name || 'screenshot.png',
+                mimeType: activeImg.mimeType || 'image/png',
+                isImage: true,
+                dataUrl: activeImg.dataUrl,
+              },
+            ]
+          : []),
+        ...(Array.isArray(attachments) ? attachments : []),
+      ]
+      const hasRealSession = Boolean(sessionRef.current?.sessionKey && !sessionRef.current?.__optimisticCreate)
+      const optTurn = createOptimisticTurn({
+        text: finalPrompt,
+        attachments: optimisticAtts,
+        references,
+        stage: hasRealSession ? 'sending' : 'creating',
+      })
+
+      // Clear pending selection & screenshot immediately so follow-ups feel instant
+      if (activeSel) {
+        setSelectionCtx(null)
+        setSelectionExpanded(false)
+      }
+      const prevImageUpload = imageUploadRef.current
+      if (activeImg) {
+        imageUploadRef.current = null
+        setImageCtx(null)
+      }
+
+      if (hasRealSession) {
+        setSession((prev) => {
+          const next = appendOptimisticTurn(prev, optTurn)
+          sessionRef.current = next
+          return next
+        })
+      } else {
+        const pendingShell = {
+          sessionKey: '',
+          providerId: effectiveProviderId,
+          targetId: 'local',
+          title: cleanAsk.split(/\r?\n/)[0].slice(0, 60) || '随心聊',
+          cwd: defaultCwd,
+          status: 'running',
+          turns: [optTurn],
+          commands: config?.commands || [],
+          workspaceOrigin: QUICK_CHAT_ORIGIN,
+          __optimisticCreate: true,
+        }
+        sessionRef.current = pendingShell
+        setSession(pendingShell)
+      }
+
       try {
         let mergedAttachments = Array.isArray(attachments) ? [...attachments] : []
         if (activeImg) {
           let uploaded = activeImg.attachment
           if (!uploaded) {
-            if (imageUploadRef.current?.token === activeImg.token) {
-              uploaded = await imageUploadRef.current.promise
+            if (prevImageUpload?.token === activeImg.token) {
+              uploaded = await prevImageUpload.promise
             } else {
               uploaded = await uploadQuickChatDataUrl({
                 dataBase64: activeImg.dataUrl,
@@ -619,26 +878,8 @@ export function QuickChatView() {
           }
         }
 
-        const sourceLine =
-          activeImg && (activeImg.sourceApp || activeImg.windowTitle)
-            ? `[截图来源：${[activeImg.sourceApp, activeImg.windowTitle].filter(Boolean).join(' · ')}]\n\n`
-            : ''
-        const basePrompt = activeSel
-          ? formatQuotedSelectionPrompt(selectionCtx, cleanAsk)
-          : cleanAsk || (activeImg ? '请查看这张截图并说明其中的核心内容。' : '')
-        const finalPrompt = sourceLine ? `${sourceLine}${basePrompt}` : basePrompt
-
         const active = await ensureSessionForSend()
-        // Clear pending selection & screenshot immediately after attaching to this turn so follow-ups stay clean
-        if (activeSel) {
-          setSelectionCtx(null)
-          setSelectionExpanded(false)
-        }
-        if (activeImg) {
-          imageUploadRef.current = null
-          setImageCtx(null)
-        }
-        await uawRpc('turns.send', {
+        const res = await uawRpc('turns.send', {
           sessionKey: active.sessionKey,
           text: finalPrompt,
           attachments: mergedAttachments,
@@ -649,7 +890,27 @@ export function QuickChatView() {
           sandbox: selectedSandbox || undefined,
           workspaceOrigin: QUICK_CHAT_ORIGIN,
         })
+        if (res?.command && !res?.turnId) {
+          setSession((prev) => removeOptimisticTurn(prev, optTurn.id))
+        }
       } catch (err) {
+        setSession((prev) => {
+          if (!prev) return null
+          if (prev.__optimisticCreate) {
+            sessionRef.current = null
+            return null
+          }
+          const rolled = removeOptimisticTurn(prev, optTurn.id)
+          sessionRef.current = rolled
+          return rolled
+        })
+        if (activeSel) {
+          setSelectionCtx((prev) => prev || activeSelObj)
+        }
+        if (activeImg) {
+          setImageCtx((prev) => prev || activeImg)
+          if (!imageUploadRef.current && prevImageUpload) imageUploadRef.current = prevImageUpload
+        }
         setError(err?.message || '发送失败')
         throw err
       }
@@ -657,6 +918,9 @@ export function QuickChatView() {
     [
       selectionCtx,
       imageCtx,
+      effectiveProviderId,
+      defaultCwd,
+      config?.commands,
       ensureSessionForSend,
       selectedModel,
       selectedEffort,
@@ -742,6 +1006,116 @@ export function QuickChatView() {
     [sendMessage, handleClipPendingImage, handleClipPendingWebpage],
   )
 
+  const enqueueMessage = useCallback(
+    async ({ text = '', attachments = [], references = [] } = {}) => {
+      const cleanAsk = String(text || '').trim()
+      if (!cleanAsk && !attachments.length && !references.length) return
+      setError('')
+      try {
+        const active = await ensureSessionForSend()
+        const res = await uawRpc('turns.enqueue', {
+          sessionKey: active.sessionKey,
+          text: cleanAsk,
+          attachments,
+          references,
+          model: selectedModel || undefined,
+          effort: selectedEffort || undefined,
+          mode: selectedMode || undefined,
+          sandbox: selectedSandbox || undefined,
+          workspaceOrigin: QUICK_CHAT_ORIGIN,
+        })
+        if (Array.isArray(res?.queue)) {
+          setSession((prev) =>
+            prev && prev.sessionKey === active.sessionKey
+              ? { ...prev, queuedMessages: res.queue, queuedCount: res.queue.length }
+              : prev,
+          )
+        }
+      } catch (err) {
+        setError(err?.message || '加入队列失败')
+        throw err
+      }
+    },
+    [ensureSessionForSend, selectedModel, selectedEffort, selectedMode, selectedSandbox],
+  )
+
+  const preemptMessage = useCallback(
+    async ({ text = '', attachments = [], references = [] } = {}) => {
+      const cleanAsk = String(text || '').trim()
+      if (!cleanAsk && !attachments.length && !references.length) return
+      setError('')
+      try {
+        const active = await ensureSessionForSend()
+        const res = await uawRpc('turns.preempt', {
+          sessionKey: active.sessionKey,
+          text: cleanAsk,
+          attachments,
+          references,
+          model: selectedModel || undefined,
+          effort: selectedEffort || undefined,
+          mode: selectedMode || undefined,
+          sandbox: selectedSandbox || undefined,
+          workspaceOrigin: QUICK_CHAT_ORIGIN,
+        })
+        if (Array.isArray(res?.queue)) {
+          setSession((prev) =>
+            prev && prev.sessionKey === active.sessionKey
+              ? { ...prev, queuedMessages: res.queue, queuedCount: res.queue.length }
+              : prev,
+          )
+        }
+      } catch (err) {
+        setError(err?.message || '插队发送失败')
+        throw err
+      }
+    },
+    [ensureSessionForSend, selectedModel, selectedEffort, selectedMode, selectedSandbox],
+  )
+
+  const handleRemoveQueued = useCallback(async (itemId) => {
+    const key = sessionRef.current?.sessionKey || activeKeyRef.current
+    if (!key) return
+    const res = await uawRpc('turns.queue.remove', { sessionKey: key, itemId })
+    if (Array.isArray(res?.queue)) {
+      setSession((prev) => (prev ? { ...prev, queuedMessages: res.queue, queuedCount: res.queue.length } : prev))
+    }
+  }, [])
+
+  const handleUpdateQueued = useCallback(async (itemId, patch) => {
+    const key = sessionRef.current?.sessionKey || activeKeyRef.current
+    if (!key) return
+    const res = await uawRpc('turns.queue.update', { sessionKey: key, itemId, ...patch })
+    if (Array.isArray(res?.queue)) {
+      setSession((prev) => (prev ? { ...prev, queuedMessages: res.queue, queuedCount: res.queue.length } : prev))
+    }
+  }, [])
+
+  const handleSendQueuedNow = useCallback(async (itemId, opts = {}) => {
+    const key = sessionRef.current?.sessionKey || activeKeyRef.current
+    if (!key) return
+    setError('')
+    const res = await uawRpc('turns.queue.sendNow', { sessionKey: key, itemId, mode: opts.mode || 'auto' })
+    if (Array.isArray(res?.queue)) {
+      setSession((prev) => (prev ? { ...prev, queuedMessages: res.queue, queuedCount: res.queue.length } : prev))
+    }
+  }, [])
+
+  const handleMoveQueued = useCallback(async (itemId, toIndex) => {
+    const key = sessionRef.current?.sessionKey || activeKeyRef.current
+    if (!key) return
+    const res = await uawRpc('turns.queue.reorder', { sessionKey: key, itemId, toIndex })
+    if (Array.isArray(res?.queue)) {
+      setSession((prev) => (prev ? { ...prev, queuedMessages: res.queue, queuedCount: res.queue.length } : prev))
+    }
+  }, [])
+
+  const handleClearQueue = useCallback(async () => {
+    const key = sessionRef.current?.sessionKey || activeKeyRef.current
+    if (!key) return
+    await uawRpc('turns.queue.clear', { sessionKey: key })
+    setSession((prev) => (prev ? { ...prev, queuedMessages: [], queuedCount: 0 } : prev))
+  }, [])
+
   const handleSteer = useCallback(async ({ text = '', attachments = [], references = [] } = {}) => {
     const key = sessionRef.current?.sessionKey || activeKeyRef.current
     if (!key) return
@@ -822,8 +1196,23 @@ export function QuickChatView() {
   const isWebpageContext = Boolean(selectionCtx?.contextKind === 'webpage' || selectionCtx?.pageUrl)
   const activeSelectionActions = isWebpageContext ? WEBPAGE_QUICK_ACTIONS : SELECTION_QUICK_ACTIONS
 
+  const { isDragActive: isQuickChatFileDrag, dropZoneProps: quickChatDropProps } = useFileDropZone({
+    enabled: true,
+    preventNavigation: true,
+    stopPropagation: true,
+    onDropFiles: (dropRes) => {
+      void composerRef.current?.addFiles?.(dropRes)
+    },
+  })
+
   return (
-    <div className="qchat-root" data-quick-chat="true" data-acw-provider={effectiveProviderId}>
+    <div
+      className={'qchat-root' + (isQuickChatFileDrag ? ' is-file-dragging' : '')}
+      data-quick-chat="true"
+      data-acw-provider={effectiveProviderId}
+      {...quickChatDropProps}
+    >
+      <UawFileDropOverlay active={isQuickChatFileDrag} compact />
       {/* Compact Header */}
       <header className="qchat-header">
         <div className="qchat-header-left">
@@ -1061,9 +1450,11 @@ export function QuickChatView() {
         )}
 
         <UawComposer
+          ref={composerRef}
           variant="docked"
           compact
           inputRef={inputRef}
+          externalDragActive={isQuickChatFileDrag}
           providerMeta={providerMeta}
           session={displaySession}
           config={config}
@@ -1078,7 +1469,17 @@ export function QuickChatView() {
           onPermissionChange={(patch) => void handleConfigPatch(patch)}
           draftText={draft}
           onDraftChange={setDraft}
+          submitDisabled={Boolean(session?.__optimisticCreate)}
+          allowReplyWhileWaiting={hasOnlyNextTurnInput}
           onSend={sendMessage}
+          onEnqueue={enqueueMessage}
+          onPreempt={preemptMessage}
+          queuedMessages={displaySession?.queuedMessages || []}
+          onRemoveQueued={handleRemoveQueued}
+          onUpdateQueued={handleUpdateQueued}
+          onSendQueuedNow={handleSendQueuedNow}
+          onMoveQueued={handleMoveQueued}
+          onClearQueue={handleClearQueue}
           onSteer={handleSteer}
           onInterrupt={handleInterrupt}
           placeholder={

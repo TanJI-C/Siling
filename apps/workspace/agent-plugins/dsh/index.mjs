@@ -547,6 +547,7 @@ export class DshProvider {
     this._disposers = []
     this._createdIds = new Set()
     this._activeTurnBySession = new Map()
+    this._pendingTurnReuseSessions = new Set()
     this._streamStateBySession = new Map()
     this._pendingCallsBySession = new Map()
     this._pendingApprovals = new Map()
@@ -573,6 +574,7 @@ export class DshProvider {
     for (const [, pending] of this._pendingQuestions) {
       pending.reject(this._makeCancelledError())
     }
+    this._pendingTurnReuseSessions.clear()
     this._pendingQuestions.clear()
   }
 
@@ -668,6 +670,14 @@ export class DshProvider {
           const data = ev.data || {}
           switch (ev.type) {
             case 'turn/start': {
+              // If `user/message` just opened a pending turn right before `turn/start`,
+              // reuse that turnId so user_message + assistant stay in one turn and
+              // `turn/end` completes it without leaving an orphaned spinning turn.
+              if (this._pendingTurnReuseSessions.has(sid)) {
+                this._pendingTurnReuseSessions.delete(sid)
+                this._streamStateBySession.delete(sid)
+                break
+              }
               const turnId = `dsh-turn-${data.turn || 1}-${ev.seq}`
               this._activeTurnBySession.set(sid, turnId)
               this._streamStateBySession.delete(sid)
@@ -688,6 +698,7 @@ export class DshProvider {
               if (!turnId) {
                 turnId = `dsh-turn-pending-${ev.seq}`
                 this._activeTurnBySession.set(sid, turnId)
+                this._pendingTurnReuseSessions.add(sid)
                 this.hostApi.emitSessionEvent('local', sid, { type: 'turn.started', turnId })
               }
               this.hostApi.emitSessionEvent('local', sid, {
@@ -819,6 +830,7 @@ export class DshProvider {
                 error,
               })
               this._activeTurnBySession.delete(sid)
+              this._pendingTurnReuseSessions.delete(sid)
               this._streamStateBySession.delete(sid)
               break
             }
@@ -1236,9 +1248,22 @@ export class DshProvider {
   async updateConfig(patch = {}, _targetId = 'local', nativeSessionId = null) {
     const current = await this.getConfig('local', nativeSessionId)
     const nextModelComposite = patch.model !== undefined ? patch.model : current.model
-    const nextEffort = patch.effort !== undefined ? patch.effort : current.effort
+    const targetModelMeta = (current.models || []).find((m) => m.id === nextModelComposite) || null
+    const targetEfforts = Array.isArray(targetModelMeta?.supportedEfforts) ? targetModelMeta.supportedEfforts : []
+    let nextEffort = patch.effort !== undefined ? patch.effort : current.effort
+    if (
+      patch.model !== undefined &&
+      patch.effort === undefined &&
+      targetEfforts.length > 0 &&
+      !targetEfforts.some((e) => e.id === nextEffort)
+    ) {
+      nextEffort = targetModelMeta?.defaultEffort || targetEfforts[0]?.id || ''
+    }
 
-    if (patch.model !== undefined || patch.effort !== undefined) {
+    const modelOrEffortChanged =
+      !nativeSessionId || nextModelComposite !== current.model || nextEffort !== current.effort
+    const appliedModelChange = Boolean((patch.model !== undefined || patch.effort !== undefined) && modelOrEffortChanged)
+    if (appliedModelChange) {
       const { provider, model } = decodeDshModelId(nextModelComposite, this.ctx.agentDefaultModel?.currentSelection?.()?.provider || '')
       if (provider && model) {
         const selection = {
@@ -1261,6 +1286,9 @@ export class DshProvider {
       patch,
       current.permissionProfile || this._defaultPermissionProfile || 'default',
     )
+    if (!appliedModelChange && !permResolution.changed) {
+      return current
+    }
     if (permResolution.changed) {
       const nextProfile = normalizeUnifiedPermissionProfile(permResolution.profile, 'default')
       if (!nativeSessionId) {
@@ -1450,6 +1478,11 @@ export class DshProvider {
       }
     }
     return content
+  }
+
+  async prewarm({ nativeSessionId = '' } = {}) {
+    if (!nativeSessionId) return
+    await this.ctx.sessionController?.resolveAgent?.(nativeSessionId).catch(() => {})
   }
 
   async sendPrompt(nativeSessionId, input = {}, opts = {}) {

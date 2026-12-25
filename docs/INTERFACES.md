@@ -875,7 +875,7 @@ authenticated via `X-Recorder-Token` written to `data/runtime/meetings/recorder-
   `screenshotHotkeysEnabled`, `screenshotAutoDetectElements`, `pinnedImagesCount`,
   `screenRecordingTrusted`, `petRestReminderRemainingSeconds`, `petRestBreakActive`,
   `petRestBreakRemainingSeconds`, `recordingState`,
-  `agentState`, `accessibilityTrusted`, `apiRunning`, `apiPort`, `dshRunning`, `dshPort`,
+  `agentState`, `accessibilityTrusted`, `hotkeyBindings`, `hotkeyStatuses`, `apiRunning`, `apiPort`, `dshRunning`, `dshPort`,
   `loginItemTarget`, `launcherLogPath`, and active config.
 - Live config patch (`POST /assistant/config`) accepts sanitized toggles for dock/pet
   (including `petRestReminderEnabled`, `petRestReminderIntervalMinutes` clamped `1..240`
@@ -885,7 +885,11 @@ authenticated via `X-Recorder-Token` written to `data/runtime/meetings/recorder-
   default `"auto"` or any pet action ID),
   workspace port (`port` in `3081|3082`), lifecycle, clip hotkeys (`hotkeysEnabled`),
   visual screenshot/pin settings (`screenshotHotkeysEnabled`,
-  `screenshotAutoDetectElements`), and native Quick Launcher / Clipboard History settings
+  `screenshotAutoDetectElements`), customizable global shortcut overrides (`hotkeyBindings`,
+  a full-map replacement keyed by `HotKeyActionID` where missing keys use defaults,
+  `{ disabled: true }` or `null` explicitly unbinds a shortcut, and bare non-function keys
+  or reserved `⌘`-only combos are rejected; `⌘X × 2` double-tap has been removed), and
+  native Quick Launcher / Clipboard History settings
   (`launcherEnabled`, `launcherAnchorMode` in `auto|center|dock`,
   `clipboardHistoryEnabled`, `clipboardHistoryMaxItems` clamped `20..1000`,
   `clipboardHistoryRetentionDays` clamped `1..365`, `clipboardAutoPaste`).
@@ -936,3 +940,81 @@ loopback + `chrome-extension://*` CORS) delegates full-web upstream endpoints to
   gracefully to queuing the link with a warning when direct PDF download is unavailable.
 - `POST /companion/web/open`: Routes a Library/workspace deep-link `#workspace=...` to
   native `Siling.app` (`openWorkspace`) or returns `mode: "web"` for browser tab opening.
+
+### Library Scratchpad / 「随手记」 (`POST /api/siling.scratchpad` & `?view=scratchpad`)
+
+`apps/workspace/workspace/notes/scratchpad.mjs` + `scratchpad-view.jsx` provide a VS Code-style
+multi-tab temporary editor (`Untitled-1`, `Untitled-2`, ...) with local Hot Exit persistence under
+`Data/data/runtime/scratchpad/` (`state.json` + atomic `pages/<id>.txt`).
+
+- Operations: `view`, `get`, `create`, `save`, `activate`, `rename`, `close` (non-empty tabs move
+  into the bounded `closed` recently-closed trash; closing the last open tab spawns a fresh empty
+  tab), `restore` (reopens a specific or most-recently-closed tab, `⌘⇧T`), `purgeClosed`, `reorder`,
+  and `promote` (creates a durable Markdown note in `普通笔记` or `具身学习日志` via `Journal.create`,
+  wrapping non-Markdown code tabs in fenced code blocks and optionally closing the scratch tab).
+- Dual-entry live sync: renders inside the Library workspace (`#section=scratchpad` /
+  `#workspace=library&section=scratchpad`) and as a standalone always-on-top macOS floating panel
+  (`/?view=scratchpad`, `QuickNotePanel.swift`), triggered globally via `⌥N`, the floating dock,
+  Quick Launcher (`quick-note`), menu bar, or `POST /assistant/action` (`action: "openQuickNote"`).
+  Mutations emit `workspace.updated` (`workspace: "library", module: "scratchpad"`) with `clientId`
+  deduplication for real-time cross-window synchronization.
+
+### Built-in Remote Relay & Mobile PWA (`remoteRelay.*`, `/api/uaw.remote-relay.ca`, `/api/siling.pwa/*`)
+
+`apps/workspace/agent-hub/remote-relay.mjs`, `apps/workspace/workspace/shell/remote-relay-panel.jsx`,
+`apps/workspace/workspace/shell/pwa-host.mjs`, and `apps/workspace/workspace/shell/mobile.css` enable
+mobile browser / PWA access to Siling without external container runtimes (Docker / OrbStack).
+
+- **Local TLS Gateway + Managed `frpc` (`remote-relay.mjs`)**:
+  - Persists configuration (`0600`) and local CA + 730-day SAN server certificates under
+    `Data/data/runtime/dsh-siling/remote-relay/` (gitignored).
+  - Runs an in-process Node `https` reverse proxy on `127.0.0.1:<tlsPort>` (default `3089`) targeting
+    `127.0.0.1:<dshPort>` (`3081`), preserving browser-visible `Host`/`Origin` headers for DSH's
+    `--trusted-host` gate, appending `; Secure` to `Set-Cookie`, streaming SSE without buffering, and
+    forwarding WebSocket `Upgrade` sockets bidirectionally. `Library API (8787)` remains loopback-only.
+  - Manages the `frpc` child process within the Siling lifecycle (cleanly disposed on Siling exit).
+  - `apps/workspace/launch.py` reads `remote-relay/config.json` and passes `--trusted-host <host>`
+    to DSH so public browser access and device pairing approval pass DSH's authority boundary.
+- **UAW RPC (`POST /api/uaw.rpc`)**: `remoteRelay.status`, `remoteRelay.probe`, `remoteRelay.logs`,
+  `remoteRelay.saveConfig`, `remoteRelay.start`, `remoteRelay.stop`, and `remoteRelay.restartHost`
+  (delegates only to the launcher-provided `SILING_WORKSPACE_RESTART_ARGS`).
+- **CA Profile Download**: Authenticated `GET /api/uaw.remote-relay.ca?format=mobileconfig|crt` (and
+  gateway public CA-only path `/__siling_ca__/siling-local-ca.mobileconfig` / `.crt`) serves the
+  public local Root CA (never private keys or tokens) for one-time mobile trust installation.
+- **PWA Assets (`pwa-host.mjs`)**: `GET /api/siling.pwa/manifest.webmanifest`, `/api/siling.pwa/icon.png`,
+  `/api/siling.pwa/icon.svg`, and `/api/siling.pwa/sw.js` (minimal pass-through Service Worker with
+  `Service-Worker-Allowed: /`, no sensitive API caching). Paired with `<= 768px` responsive mobile
+  bottom-tab navigation, slide-over sidebar/inspector drawers, and full-screen mobile settings sheet.
+
+### Personal Manager storage (macOS)
+
+The local DSH owner UI calls `POST /api/siling.personal` with JSON
+`{session, op: "storage", command: {op, ...}}`. Storage checks the workspace session
+and loopback Host/Origin. The agent action `storage` (DSH `personal_manager` and the
+Personal workspace adapter) exposes only a read-only aggregate summary. It does
+not accept GUI commands, return paths, or grant transfer or cleanup permission.
+
+| command.op | Inputs and effects |
+| --- | --- |
+| `view` | Local capacity, drive identity status, previous scan, local archive index, pending and review counts, task history. No implicit scan. |
+| `choose` | Opens the macOS folder picker. A selection alone does not grant transfer permission. |
+| `settings` | `config` with `roots: [{path,kind}]` (downloads, exports, work), `apps`, `days`, `mib`, `warning`, `reserve`, `overrides: [{field,value,days,mib}]`, `daily`, `reconnect`, `auto`. Changing scan rules invalidates the scan and pending copies. |
+| `scan` | Reads directory entries and file attributes in the configured scope. Returns inaccessible paths separately. Never transfers a file. |
+| `mark` | `field` is keep, exclude or trip. Supply `path` and optional `remove: true`. Invalidates outstanding plans. |
+| `prepare` | `action: "bind"` plus an existing external `path`, or `copy`, `restore`, `trash` plus 1–500 scan/index `ids` and optional restore `destination`. Returns a preview and a session-bound two-minute token. |
+| `confirm` | Consumes the matching `token`, `action`, `approved: true`. The host uses its own revision-bound plan. Trash authorizations never enter a durable queue. |
+| `resume`, `cancel`, `cancelPending` | Resume confirmed transfers, interrupt the current operation, or withdraw queued transfer requests. Completed records remain queryable. |
+| `warning` | Returns a local low-space notice at most once per local calendar day. |
+
+`workspace/personal/storage.py` runs in an isolated Python 3 process. Its local state is
+`$SILING_HOME/data/user/personal-manager/storage/index.json` (atomic replacement, mode 0600,
+exclusive writer lock). The workspace timer checks opt-in daily scans and reconnections
+while the host is running. Automatic continuation only applies to previously confirmed
+items. No newly discovered file is auto-authorized.
+
+The archive must be an existing subdirectory of a mounted external volume with a
+stable VolumeUUID and matching `.siling-archive-id`. Reads and writes reject symlink
+ancestors. Copies and restores use private partial files, SHA-256 read-back and
+exclusive naming. Cleanup verifies both files and the current connection before
+using macOS Trash. Application storage is advisory only. Coverage is limited to the
+known application paths in `storage_scan.py` and the locally indexed archives.

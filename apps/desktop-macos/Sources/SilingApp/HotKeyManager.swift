@@ -4,74 +4,148 @@ import Carbon
 import Foundation
 import SilingCore
 
-enum HotKeyAction {
-    case clipSelection           // ⌥C（Option + C）：静默收集当前划词
-    case summonWorkbench         // ⌥X（Option + X）或授权后 ⌘X×2：唤出 Web 工作台
-    case clipClipboard           // ⌥V（Option + V）：零权限直接收集当前剪贴板
-    case quickChatWithSelection  // ⌥S（Option + S）：唤出随心聊并附带当前划词
-    case toggleLauncher          // ⌥Space（Option + Space）：唤出/收起 Siling 快捷启动器
-    case openClipboardHistory    // ⌥A（Option + A）：直达剪贴板历史
-    case captureScreenshot       // F1：低延迟框选截屏（自动识别窗口/UI/视觉区块框）
-    case pinClipboardImage       // F3：从剪贴板最新一条贴图置顶（截屏编辑态按 F3 直接贴出当前选区）
+enum HotKeyAction: String, CaseIterable {
+    case clipSelection
+    case summonWorkbench
+    case clipClipboard
+    case quickChatWithSelection
+    case toggleQuickNote
+    case toggleLauncher
+    case openClipboardHistory
+    case captureScreenshot
+    case pinClipboardImage
+
+    var actionID: HotKeyActionID {
+        HotKeyActionID(rawValue: rawValue)!
+    }
+
+    fileprivate var carbonID: UInt32 {
+        switch self {
+        case .clipSelection: return 1
+        case .summonWorkbench: return 2
+        case .clipClipboard: return 3
+        case .quickChatWithSelection: return 4
+        case .toggleLauncher: return 5
+        case .openClipboardHistory: return 6
+        case .captureScreenshot: return 7
+        case .pinClipboardImage: return 8
+        case .toggleQuickNote: return 9
+        }
+    }
+
+    fileprivate static func fromCarbonID(_ id: UInt32) -> HotKeyAction? {
+        allCases.first { $0.carbonID == id }
+    }
 }
 
-/// Global shortcut manager combining zero-permission Carbon hotkeys
-/// (`F1`, `F3`, `⌥C`, `⌥X`, `⌥V`, `⌥S`, `⌥Space`, `⌥A`)
-/// with optional `⌘X × 2` double-tap detection when Accessibility permission is granted.
+struct HotKeyRegistrationStatus {
+    let actionID: HotKeyActionID
+    let binding: HotKeyBinding
+    let isDefault: Bool
+    let groupEnabled: Bool
+    let active: Bool
+    let registrationFailed: Bool
+    let conflictWith: String?
+
+    func toDictionary() -> [String: Any] {
+        var dict: [String: Any] = [
+            "id": actionID.rawValue,
+            "group": actionID.group,
+            "label": actionID.displayName,
+            "binding": binding.toDictionary(),
+            "display": binding.displayString,
+            "defaultBinding": actionID.defaultBinding.toDictionary(),
+            "defaultDisplay": actionID.defaultBinding.displayString,
+            "isDefault": isDefault,
+            "isDisabled": binding.disabled,
+            "groupEnabled": groupEnabled,
+            "active": active,
+            "registrationFailed": registrationFailed,
+            "requiresAccessibility": actionID.requiresAccessibility,
+            "requiresScreenRecording": actionID.requiresScreenRecording,
+        ]
+        if let conflictWith, !conflictWith.isEmpty {
+            dict["conflictWith"] = conflictWith
+        }
+        return dict
+    }
+}
+
+/// Global shortcut manager backed purely by Carbon `RegisterEventHotKey`.
+/// Supports user-customizable bindings, explicit deletion (unbinding), conflict detection,
+/// and live registration-failure reporting. (`⌘X × 2` double-tap has been removed.)
 final class HotKeyManager {
     private static let carbonSignature: OSType = 0x4C51434C // 'LQCL'
-    private static let carbonOptionCID: UInt32 = 1
-    private static let carbonOptionXID: UInt32 = 2
-    private static let carbonOptionVID: UInt32 = 3
-    private static let carbonOptionSID: UInt32 = 4
-    private static let carbonOptionSpaceID: UInt32 = 5
-    private static let carbonOptionAID: UInt32 = 6
-    private static let carbonF1ID: UInt32 = 7
-    private static let carbonF3ID: UInt32 = 8
 
-    private let detector: DoubleTapDetector
     private let onAction: (HotKeyAction) -> Void
     private let onStatusChange: ((Bool, String) -> Void)?
 
     private var carbonHandler: EventHandlerRef?
-    private var carbonHotKeyRefs: [EventHotKeyRef] = []
-    private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
+    private var carbonHotKeyRefs: [HotKeyAction: EventHotKeyRef] = [:]
     private var permissionRetryTimer: Timer?
     private var clipHotkeysEnabled = false
     private var launcherHotkeysEnabled = false
     private var screenshotHotkeysEnabled = false
+    private var customBindings: [String: HotKeyBinding] = [:]
+    private var registrationStatuses: [String: HotKeyRegistrationStatus] = [:]
     private var wasTrusted = false
 
     private var anyEnabled: Bool { clipHotkeysEnabled || launcherHotkeysEnabled || screenshotHotkeysEnabled }
-    var isTapActive: Bool { eventTap != nil }
     var isCarbonActive: Bool { !carbonHotKeyRefs.isEmpty }
 
     var statusDescription: String {
         guard anyEnabled else { return "已暂停" }
         var parts: [String] = []
-        if screenshotHotkeysEnabled {
-            parts.append("F1 截屏 · F3 贴图")
-        }
-        if launcherHotkeysEnabled {
-            parts.append("⌥Space 启动器 · ⌥A 剪贴板历史")
-        }
-        if clipHotkeysEnabled {
-            if AXIsProcessTrusted() {
-                parts.append(isTapActive ? "⌥C 划词 · ⌥S 随心聊 · ⌥X / ⌘X×2 工作台 · ⌥V 剪贴板" : "⌥C · ⌥S · ⌥X · ⌥V")
-            } else {
-                parts.append("⌥S / ⌥X / ⌥V 零权限可用（⌥C 划词与自动粘贴需辅助功能）")
+        let activeForGroup: (String) -> [String] = { group in
+            HotKeyActionID.allCases.compactMap { aid in
+                guard aid.group == group,
+                      let st = self.registrationStatuses[aid.rawValue],
+                      st.active,
+                      !st.binding.displayString.isEmpty else { return nil }
+                return "\(st.binding.displayString) \(Self.shortLabel(for: aid))"
             }
+        }
+        let shot = activeForGroup("screenshot")
+        if !shot.isEmpty { parts.append(shot.joined(separator: " · ")) }
+        let launch = activeForGroup("launcher")
+        if !launch.isEmpty { parts.append(launch.joined(separator: " · ")) }
+        let clip = activeForGroup("clip")
+        if !clip.isEmpty { parts.append(clip.joined(separator: " · ")) }
+        if parts.isEmpty {
+            return "当前无已激活的全局快捷键"
+        }
+        if !AXIsProcessTrusted() && (registrationStatuses[HotKeyActionID.clipSelection.rawValue]?.active == true) {
+            parts.append("划词与自动粘贴需辅助功能")
         }
         return parts.joined(separator: "；")
     }
 
+    func statusesDictionary() -> [String: [String: Any]] {
+        var out: [String: [String: Any]] = [:]
+        for (k, v) in registrationStatuses {
+            out[k] = v.toDictionary()
+        }
+        return out
+    }
+
+    private static func shortLabel(for id: HotKeyActionID) -> String {
+        switch id {
+        case .captureScreenshot: return "截屏"
+        case .pinClipboardImage: return "贴图"
+        case .toggleLauncher: return "启动器"
+        case .openClipboardHistory: return "剪贴板历史"
+        case .toggleQuickNote: return "随手记"
+        case .clipSelection: return "划词"
+        case .quickChatWithSelection: return "随心聊"
+        case .summonWorkbench: return "剪藏页"
+        case .clipClipboard: return "剪贴板"
+        }
+    }
+
     init(
-        thresholdMs: Int = 420,
         onStatusChange: ((Bool, String) -> Void)? = nil,
         onAction: @escaping (HotKeyAction) -> Void
     ) {
-        self.detector = DoubleTapDetector(thresholdMs: thresholdMs)
         self.onStatusChange = onStatusChange
         self.onAction = onAction
         installCarbonHandler()
@@ -87,40 +161,26 @@ final class HotKeyManager {
     func configure(
         clipHotkeysEnabled: Bool,
         launcherHotkeysEnabled: Bool,
-        screenshotHotkeysEnabled: Bool = true
+        screenshotHotkeysEnabled: Bool = true,
+        customBindings: [String: HotKeyBinding] = [:]
     ) {
         self.clipHotkeysEnabled = clipHotkeysEnabled
         self.launcherHotkeysEnabled = launcherHotkeysEnabled
         self.screenshotHotkeysEnabled = screenshotHotkeysEnabled
+        self.customBindings = customBindings
         wasTrusted = AXIsProcessTrusted()
-        detector.reset()
-        registerCarbonDefaults()
-        if clipHotkeysEnabled {
-            let ok = installTapIfPossible()
-            if !ok || !wasTrusted {
-                schedulePermissionRetry()
-            }
-        } else {
-            teardownTap()
-            if !launcherHotkeysEnabled && !screenshotHotkeysEnabled {
-                permissionRetryTimer?.invalidate()
-                permissionRetryTimer = nil
-            }
+        registerCarbonAll()
+        if anyEnabled && !wasTrusted {
+            schedulePermissionRetry()
+        } else if !anyEnabled {
+            permissionRetryTimer?.invalidate()
+            permissionRetryTimer = nil
         }
-        onStatusChange?(anyEnabled && (wasTrusted || isCarbonActive), statusDescription)
-    }
-
-    func start() {
-        configure(
-            clipHotkeysEnabled: true,
-            launcherHotkeysEnabled: launcherHotkeysEnabled,
-            screenshotHotkeysEnabled: screenshotHotkeysEnabled
-        )
+        onStatusChange?(anyEnabled && isCarbonActive, statusDescription)
     }
 
     func ensurePermissionMonitoring() {
         if AXIsProcessTrusted() {
-            if clipHotkeysEnabled { _ = installTapIfPossible() }
             if !wasTrusted {
                 wasTrusted = true
                 onStatusChange?(true, statusDescription)
@@ -139,13 +199,28 @@ final class HotKeyManager {
         screenshotHotkeysEnabled = false
         permissionRetryTimer?.invalidate()
         permissionRetryTimer = nil
-        detector.reset()
         unregisterCarbonAll()
-        teardownTap()
+        registrationStatuses.removeAll()
         onStatusChange?(false, "已暂停")
     }
 
-    // MARK: - Zero-Permission Carbon Global HotKeys (⌥C / ⌥X / ⌥V / ⌥S)
+    private func isGroupEnabled(_ group: String) -> Bool {
+        switch group {
+        case "clip": return clipHotkeysEnabled
+        case "launcher": return launcherHotkeysEnabled
+        case "screenshot": return screenshotHotkeysEnabled
+        default: return true
+        }
+    }
+
+    private func resolvedBinding(for id: HotKeyActionID) -> HotKeyBinding {
+        if let override = customBindings[id.rawValue], override.isValid {
+            return override
+        }
+        return id.defaultBinding
+    }
+
+    // MARK: - Carbon Global HotKeys
 
     private func installCarbonHandler() {
         var spec = EventTypeSpec(
@@ -168,37 +243,15 @@ final class HotKeyManager {
                     &hotKeyID
                 )
                 guard status == noErr,
-                      hotKeyID.signature == HotKeyManager.carbonSignature else {
+                      hotKeyID.signature == HotKeyManager.carbonSignature,
+                      let action = HotKeyAction.fromCarbonID(hotKeyID.id) else {
                     return noErr
                 }
                 let manager = Unmanaged<HotKeyManager>.fromOpaque(userData).takeUnretainedValue()
-                let action: HotKeyAction?
-                switch hotKeyID.id {
-                case HotKeyManager.carbonOptionCID: action = .clipSelection
-                case HotKeyManager.carbonOptionXID: action = .summonWorkbench
-                case HotKeyManager.carbonOptionVID: action = .clipClipboard
-                case HotKeyManager.carbonOptionSID: action = .quickChatWithSelection
-                case HotKeyManager.carbonOptionSpaceID: action = .toggleLauncher
-                case HotKeyManager.carbonOptionAID: action = .openClipboardHistory
-                case HotKeyManager.carbonF1ID: action = .captureScreenshot
-                case HotKeyManager.carbonF3ID: action = .pinClipboardImage
-                default: action = nil
-                }
-                if let action {
-                    DispatchQueue.main.async {
-                        let allowed: Bool
-                        switch action {
-                        case .toggleLauncher, .openClipboardHistory:
-                            allowed = manager.launcherHotkeysEnabled
-                        case .captureScreenshot, .pinClipboardImage:
-                            allowed = manager.screenshotHotkeysEnabled
-                        case .clipSelection, .summonWorkbench, .clipClipboard, .quickChatWithSelection:
-                            allowed = manager.clipHotkeysEnabled
-                        }
-                        if allowed {
-                            manager.onAction(action)
-                        }
-                    }
+                DispatchQueue.main.async {
+                    guard manager.isGroupEnabled(action.actionID.group) else { return }
+                    guard let st = manager.registrationStatuses[action.rawValue], st.active else { return }
+                    manager.onAction(action)
                 }
                 return noErr
             },
@@ -209,42 +262,109 @@ final class HotKeyManager {
         )
     }
 
-    private func registerCarbonDefaults() {
+    private func registerCarbonAll() {
         unregisterCarbonAll()
-        let opt = UInt32(optionKey)
-        if clipHotkeysEnabled {
-            registerCarbon(id: Self.carbonOptionCID, keyCode: UInt32(kVK_ANSI_C), modifiers: opt)
-            registerCarbon(id: Self.carbonOptionXID, keyCode: UInt32(kVK_ANSI_X), modifiers: opt)
-            registerCarbon(id: Self.carbonOptionVID, keyCode: UInt32(kVK_ANSI_V), modifiers: opt)
-            registerCarbon(id: Self.carbonOptionSID, keyCode: UInt32(kVK_ANSI_S), modifiers: opt)
+        var nextStatuses: [String: HotKeyRegistrationStatus] = [:]
+        var claimedCombos: [String: String] = [:] // canonicalCombo -> first actionId
+
+        for action in HotKeyAction.allCases {
+            let aid = action.actionID
+            let binding = resolvedBinding(for: aid)
+            let isDefault = (customBindings[aid.rawValue] == nil) || (binding == aid.defaultBinding && customBindings[aid.rawValue] == nil)
+            let groupOn = isGroupEnabled(aid.group)
+
+            if binding.disabled || !binding.isValid || binding.key.isEmpty {
+                nextStatuses[aid.rawValue] = HotKeyRegistrationStatus(
+                    actionID: aid,
+                    binding: .unbound,
+                    isDefault: false,
+                    groupEnabled: groupOn,
+                    active: false,
+                    registrationFailed: false,
+                    conflictWith: nil
+                )
+                continue
+            }
+
+            if !groupOn {
+                nextStatuses[aid.rawValue] = HotKeyRegistrationStatus(
+                    actionID: aid,
+                    binding: binding,
+                    isDefault: isDefault,
+                    groupEnabled: false,
+                    active: false,
+                    registrationFailed: false,
+                    conflictWith: nil
+                )
+                continue
+            }
+
+            let combo = binding.canonicalCombo
+            if let existingOwner = claimedCombos[combo] {
+                nextStatuses[aid.rawValue] = HotKeyRegistrationStatus(
+                    actionID: aid,
+                    binding: binding,
+                    isDefault: isDefault,
+                    groupEnabled: true,
+                    active: false,
+                    registrationFailed: true,
+                    conflictWith: existingOwner
+                )
+                continue
+            }
+
+            guard let keyCode = Self.carbonKeyCode(for: binding.key) else {
+                nextStatuses[aid.rawValue] = HotKeyRegistrationStatus(
+                    actionID: aid,
+                    binding: binding,
+                    isDefault: isDefault,
+                    groupEnabled: true,
+                    active: false,
+                    registrationFailed: true,
+                    conflictWith: nil
+                )
+                continue
+            }
+
+            let modifiers = Self.carbonModifiers(for: binding.modifiers)
+            let ok = registerCarbon(action: action, keyCode: keyCode, modifiers: modifiers)
+            if ok {
+                claimedCombos[combo] = aid.rawValue
+            }
+            nextStatuses[aid.rawValue] = HotKeyRegistrationStatus(
+                actionID: aid,
+                binding: binding,
+                isDefault: isDefault,
+                groupEnabled: true,
+                active: ok,
+                registrationFailed: !ok,
+                conflictWith: nil
+            )
         }
-        if launcherHotkeysEnabled {
-            registerCarbon(id: Self.carbonOptionSpaceID, keyCode: UInt32(kVK_Space), modifiers: opt)
-            registerCarbon(id: Self.carbonOptionAID, keyCode: UInt32(kVK_ANSI_A), modifiers: opt)
-        }
-        if screenshotHotkeysEnabled {
-            registerCarbon(id: Self.carbonF1ID, keyCode: UInt32(kVK_F1), modifiers: 0)
-            registerCarbon(id: Self.carbonF3ID, keyCode: UInt32(kVK_F3), modifiers: 0)
-        }
+
+        registrationStatuses = nextStatuses
     }
 
-    private func registerCarbon(id: UInt32, keyCode: UInt32, modifiers: UInt32) {
-        let hotKeyID = EventHotKeyID(signature: Self.carbonSignature, id: id)
+    @discardableResult
+    private func registerCarbon(action: HotKeyAction, keyCode: UInt32, modifiers: UInt32) -> Bool {
+        let hotKeyID = EventHotKeyID(signature: Self.carbonSignature, id: action.carbonID)
         var ref: EventHotKeyRef?
         let status = RegisterEventHotKey(keyCode, modifiers, hotKeyID, GetApplicationEventTarget(), 0, &ref)
         if status == noErr, let ref {
-            carbonHotKeyRefs.append(ref)
+            carbonHotKeyRefs[action] = ref
+            return true
         }
+        return false
     }
 
     private func unregisterCarbonAll() {
-        for ref in carbonHotKeyRefs {
+        for ref in carbonHotKeyRefs.values {
             UnregisterEventHotKey(ref)
         }
         carbonHotKeyRefs.removeAll()
     }
 
-    // MARK: - Optional CGEventTap (enables ⌘X × 2 when Accessibility is granted)
+    // MARK: - Accessibility Permission Monitoring
 
     private func schedulePermissionRetry() {
         permissionRetryTimer?.invalidate()
@@ -255,13 +375,10 @@ final class HotKeyManager {
             }
             let trustedNow = AXIsProcessTrusted()
             if trustedNow {
-                let tapReady = self.clipHotkeysEnabled ? self.installTapIfPossible() : true
-                if !self.wasTrusted || tapReady {
+                if !self.wasTrusted {
                     self.wasTrusted = true
-                    if tapReady {
-                        timer.invalidate()
-                        self.permissionRetryTimer = nil
-                    }
+                    timer.invalidate()
+                    self.permissionRetryTimer = nil
                     self.onStatusChange?(true, self.statusDescription)
                 }
             } else {
@@ -270,77 +387,108 @@ final class HotKeyManager {
         }
     }
 
-    @discardableResult
-    func installTapIfPossible() -> Bool {
-        if eventTap != nil { return true }
-        guard AXIsProcessTrusted() else { return false }
+    // MARK: - Carbon Keycode / Modifier Mapping
 
-        let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
-        let userInfo = Unmanaged.passUnretained(self).toOpaque()
-        guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: mask,
-            callback: { _, type, event, userInfo -> Unmanaged<CGEvent>? in
-                guard let userInfo else { return Unmanaged.passUnretained(event) }
-                let manager = Unmanaged<HotKeyManager>.fromOpaque(userInfo).takeUnretainedValue()
-                return manager.handleTapEvent(type: type, event: event)
-            },
-            userInfo: userInfo
-        ) else {
-            return false
-        }
-
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
-        self.eventTap = tap
-        self.runLoopSource = source
-        return true
-    }
-
-    private func teardownTap() {
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-        }
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-        }
-        eventTap = nil
-        runLoopSource = nil
-    }
-
-    private func handleTapEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap, clipHotkeysEnabled {
-                CGEvent.tapEnable(tap: tap, enable: true)
+    private static func carbonModifiers(for names: [String]) -> UInt32 {
+        var mask: UInt32 = 0
+        for name in names {
+            switch name {
+            case "control": mask |= UInt32(controlKey)
+            case "option": mask |= UInt32(optionKey)
+            case "shift": mask |= UInt32(shiftKey)
+            case "command": mask |= UInt32(cmdKey)
+            default: break
             }
-            return Unmanaged.passUnretained(event)
         }
-        guard type == .keyDown, clipHotkeysEnabled else {
-            return Unmanaged.passUnretained(event)
-        }
-
-        let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
-        let isAutoRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
-        let relevantModifiers: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
-        let commandOnly = event.flags.intersection(relevantModifiers) == .maskCommand
-        let now = ProcessInfo.processInfo.systemUptime
-
-        let trigger = detector.handleKeyDown(
-            keyCode: keyCode,
-            commandOnly: commandOnly,
-            isAutoRepeat: isAutoRepeat,
-            timestamp: now
-        )
-
-        if trigger == .doubleCommandX {
-            DispatchQueue.main.async { [weak self] in
-                self?.onAction(.summonWorkbench)
-            }
-            return nil
-        }
-        return Unmanaged.passUnretained(event)
+        return mask
     }
+
+    private static func carbonKeyCode(for key: String) -> UInt32? {
+        guard let code = keyCodeMap[key] else { return nil }
+        return UInt32(code)
+    }
+
+    private static let keyCodeMap: [String: Int] = [
+        "a": kVK_ANSI_A,
+        "b": kVK_ANSI_B,
+        "c": kVK_ANSI_C,
+        "d": kVK_ANSI_D,
+        "e": kVK_ANSI_E,
+        "f": kVK_ANSI_F,
+        "g": kVK_ANSI_G,
+        "h": kVK_ANSI_H,
+        "i": kVK_ANSI_I,
+        "j": kVK_ANSI_J,
+        "k": kVK_ANSI_K,
+        "l": kVK_ANSI_L,
+        "m": kVK_ANSI_M,
+        "n": kVK_ANSI_N,
+        "o": kVK_ANSI_O,
+        "p": kVK_ANSI_P,
+        "q": kVK_ANSI_Q,
+        "r": kVK_ANSI_R,
+        "s": kVK_ANSI_S,
+        "t": kVK_ANSI_T,
+        "u": kVK_ANSI_U,
+        "v": kVK_ANSI_V,
+        "w": kVK_ANSI_W,
+        "x": kVK_ANSI_X,
+        "y": kVK_ANSI_Y,
+        "z": kVK_ANSI_Z,
+        "0": kVK_ANSI_0,
+        "1": kVK_ANSI_1,
+        "2": kVK_ANSI_2,
+        "3": kVK_ANSI_3,
+        "4": kVK_ANSI_4,
+        "5": kVK_ANSI_5,
+        "6": kVK_ANSI_6,
+        "7": kVK_ANSI_7,
+        "8": kVK_ANSI_8,
+        "9": kVK_ANSI_9,
+        "space": kVK_Space,
+        "return": kVK_Return,
+        "tab": kVK_Tab,
+        "escape": kVK_Escape,
+        "delete": kVK_Delete,
+        "forwarddelete": kVK_ForwardDelete,
+        "left": kVK_LeftArrow,
+        "right": kVK_RightArrow,
+        "up": kVK_UpArrow,
+        "down": kVK_DownArrow,
+        "home": kVK_Home,
+        "end": kVK_End,
+        "pageup": kVK_PageUp,
+        "pagedown": kVK_PageDown,
+        "minus": kVK_ANSI_Minus,
+        "equal": kVK_ANSI_Equal,
+        "leftbracket": kVK_ANSI_LeftBracket,
+        "rightbracket": kVK_ANSI_RightBracket,
+        "backslash": kVK_ANSI_Backslash,
+        "semicolon": kVK_ANSI_Semicolon,
+        "quote": kVK_ANSI_Quote,
+        "comma": kVK_ANSI_Comma,
+        "period": kVK_ANSI_Period,
+        "slash": kVK_ANSI_Slash,
+        "grave": kVK_ANSI_Grave,
+        "f1": kVK_F1,
+        "f2": kVK_F2,
+        "f3": kVK_F3,
+        "f4": kVK_F4,
+        "f5": kVK_F5,
+        "f6": kVK_F6,
+        "f7": kVK_F7,
+        "f8": kVK_F8,
+        "f9": kVK_F9,
+        "f10": kVK_F10,
+        "f11": kVK_F11,
+        "f12": kVK_F12,
+        "f13": kVK_F13,
+        "f14": kVK_F14,
+        "f15": kVK_F15,
+        "f16": kVK_F16,
+        "f17": kVK_F17,
+        "f18": kVK_F18,
+        "f19": kVK_F19,
+        "f20": kVK_F20,
+    ]
 }
