@@ -26,24 +26,115 @@ const PROCESS_ITEM_TYPES = new Set([
   'plan',
 ])
 
+const ACTIVE_ITEM_STATUSES = new Set(['running', 'in_progress', 'pending'])
+const STREAMING_ONLY_TYPES = new Set(['reasoning', 'assistant_message'])
+const STREAMING_BARRIER_TYPES = new Set([
+  'user_message',
+  'assistant_message',
+  'reasoning',
+  'command_execution',
+  'tool_call',
+  'file_change',
+  'web_search',
+])
+const TOOL_BARRIER_TYPES = new Set([
+  'user_message',
+  'assistant_message',
+  'reasoning',
+])
+
 export function isProcessItem(item) {
   return Boolean(item && PROCESS_ITEM_TYPES.has(item.type))
 }
 
+export function isActiveItemStatus(status) {
+  if (typeof status !== 'string') return false
+  return ACTIVE_ITEM_STATUSES.has(status.trim().toLowerCase())
+}
+
+export function isItemActive(item) {
+  if (!item || typeof item !== 'object') return false
+  if (item.streaming) return true
+  return isActiveItemStatus(item.status)
+}
+
 /**
- * Partition a turn's items into segments of `{ kind: 'item', item }` and
- * `{ kind: 'process_group', id, items, summary, running, runningLabel }`.
+ * Determine whether `items[index]` is genuinely running/generating right now.
+ *
+ * - Never true once the enclosing turn is no longer running (`!isTurnRunning`).
+ * - A `reasoning` or `assistant_message` item can only still be streaming if no
+ *   later substantive turn item (message, thought, or tool step) started after it.
+ * - A tool/command/file_change item can only still be running if no later
+ *   `user_message`, `assistant_message`, or `reasoning` step started after it
+ *   (parallel tool calls in the same trailing batch can remain active together).
+ */
+export function isItemEffectivelyRunning(items = [], index = -1, isTurnRunning = false) {
+  if (!isTurnRunning) return false
+  const list = Array.isArray(items) ? items : []
+  if (index < 0 || index >= list.length) return false
+  const item = list[index]
+  if (!isItemActive(item)) return false
+
+  const barriers = STREAMING_ONLY_TYPES.has(item.type) ? STREAMING_BARRIER_TYPES : TOOL_BARRIER_TYPES
+  for (let j = index + 1; j < list.length; j++) {
+    if (barriers.has(list[j]?.type)) return false
+  }
+  return true
+}
+
+/**
+ * Find the id of the final assistant message in a turn that should host the
+ * turn-end action row (Copy / Clip / Branch / footer meta).
+ *
+ * Prefers the last assistant_message with non-empty text so a trailing empty
+ * placeholder item does not hide the copy action, falling back to the last
+ * assistant_message if all of them are empty.
+ */
+export function findLastAssistantItemId(items = []) {
+  const list = Array.isArray(items) ? items : []
+  let fallbackId = null
+  for (let i = list.length - 1; i >= 0; i--) {
+    const it = list[i]
+    if (it?.type !== 'assistant_message') continue
+    if (fallbackId === null) fallbackId = it.id ?? null
+    if (String(it.text || '').trim()) return it.id ?? null
+  }
+  return fallbackId
+}
+
+/**
+ * Assistant reply action bar (Copy / Clip / Branch / meta) is only rendered
+ * once on the final assistant message after the turn has finished answering,
+ * never on intermediate commentary segments or while the turn is still running.
+ */
+export function shouldShowAssistantActions({
+  item = null,
+  isLastAssistantInTurn = false,
+  isTurnRunning = false,
+  canBranch = false,
+  hasFooterMeta = false,
+} = {}) {
+  if (!isLastAssistantInTurn || isTurnRunning || item?.streaming) return false
+  const hasText = Boolean(String(item?.text || '').trim())
+  return hasText || Boolean(canBranch) || Boolean(hasFooterMeta)
+}
+
+/**
+ * Partition a turn's items into segments of `{ kind: 'item', item, running }` and
+ * `{ kind: 'process_group', id, items, summary, running, runningLabel, runningFlags }`.
  */
 export function segmentTurnItems(items = [], { detailMode = 'standard', isTurnRunning = false, isLatestTurn = false } = {}) {
   const list = Array.isArray(items) ? items : []
+  const itemRunningFlags = list.map((_, idx) => isItemEffectivelyRunning(list, idx, isTurnRunning))
+
   if (detailMode === 'verbose') {
-    return list.map((item) => ({ kind: 'item', item }))
+    return list.map((item, idx) => ({ kind: 'item', item, running: itemRunningFlags[idx] }))
   }
 
   // `detailed` keeps the latest turn completely flat while folding historical turns
   const keepFlat = detailMode === 'detailed' && (isTurnRunning || isLatestTurn)
   if (keepFlat) {
-    return list.map((item) => ({ kind: 'item', item }))
+    return list.map((item, idx) => ({ kind: 'item', item, running: itemRunningFlags[idx] }))
   }
 
   // Minimum run length to group:
@@ -53,31 +144,44 @@ export function segmentTurnItems(items = [], { detailMode = 'standard', isTurnRu
 
   const segments = []
   let buffer = []
+  let bufferFlags = []
 
   const flush = () => {
     if (!buffer.length) return
     if (buffer.length >= minGroupSize) {
-      const runningItem = [...buffer].reverse().find((it) => it.streaming || it.status === 'running')
+      let runningItem = null
+      for (let i = buffer.length - 1; i >= 0; i--) {
+        if (bufferFlags[i]) {
+          runningItem = buffer[i]
+          break
+        }
+      }
       segments.push({
         kind: 'process_group',
         id: `grp-${buffer[0].id}-${buffer.length}`,
         items: buffer,
+        runningFlags: bufferFlags,
         summary: summarizeProcessRun(buffer),
         running: Boolean(runningItem),
         runningLabel: runningItem ? describeRunningStep(runningItem) : '',
       })
     } else {
-      for (const item of buffer) segments.push({ kind: 'item', item })
+      for (let i = 0; i < buffer.length; i++) {
+        segments.push({ kind: 'item', item: buffer[i], running: bufferFlags[i] })
+      }
     }
     buffer = []
+    bufferFlags = []
   }
 
-  for (const item of list) {
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i]
     if (isProcessItem(item)) {
       buffer.push(item)
+      bufferFlags.push(itemRunningFlags[i])
     } else {
       flush()
-      segments.push({ kind: 'item', item })
+      segments.push({ kind: 'item', item, running: itemRunningFlags[i] })
     }
   }
   flush()

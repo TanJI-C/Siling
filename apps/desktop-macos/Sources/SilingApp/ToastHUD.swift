@@ -1,31 +1,45 @@
 import AppKit
 import SilingCore
 
+enum ClipToastAutoBucketMode: Equatable {
+    case disabled
+    case pending(itemId: String)
+    case moved(ClipAutoBucketResult)
+    case kept(reason: String)
+    case error(message: String)
+}
+
 struct ClipToastPresentation {
     let headerTitle: String
+    let autoBucketHeaderTitle: String?
     let itemIds: [String]
     let currentBasketId: String
     let currentBasketTitle: String
     let currentBasketCount: Int
     let baskets: [ClipBasketSummary]
     let warningNote: String?
+    let autoBucketMode: ClipToastAutoBucketMode
 
     init(
         headerTitle: String,
+        autoBucketHeaderTitle: String? = nil,
         itemIds: [String],
         currentBasketId: String,
         currentBasketTitle: String,
         currentBasketCount: Int,
         baskets: [ClipBasketSummary],
-        warningNote: String? = nil
+        warningNote: String? = nil,
+        autoBucketMode: ClipToastAutoBucketMode = .disabled
     ) {
         self.headerTitle = headerTitle
+        self.autoBucketHeaderTitle = autoBucketHeaderTitle
         self.itemIds = itemIds
         self.currentBasketId = currentBasketId
         self.currentBasketTitle = currentBasketTitle
         self.currentBasketCount = currentBasketCount
         self.baskets = baskets
         self.warningNote = warningNote
+        self.autoBucketMode = autoBucketMode
     }
 }
 
@@ -50,6 +64,19 @@ struct ClipToastCallbacks {
         _ itemIds: [String],
         _ completion: @escaping (Result<ClipToastActionResult, Error>) -> Void
     ) -> Void
+    let onPollAutoBucket: (
+        _ itemId: String,
+        _ completion: @escaping (Result<ClipAutoBucketStatusResponse, Error>) -> Void
+    ) -> Void
+    let onRetryAutoBucket: (
+        _ basketId: String,
+        _ itemId: String,
+        _ completion: @escaping (Result<ClipAutoBucketStatusResponse, Error>) -> Void
+    ) -> Void
+    let onUndoMove: (
+        _ undoId: String,
+        _ completion: @escaping (Result<ClipBasketsSnapshot, Error>) -> Void
+    ) -> Void
     let onOpenWorkbench: () -> Void
 }
 
@@ -63,6 +90,13 @@ private final class ToastPanel: NSPanel {
 
     override var canBecomeKey: Bool { allowsKeyFocus }
     override var canBecomeMain: Bool { false }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if allowsKeyFocus && handleStandardEditKeyEquivalent(event) {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
 private final class HoverTrackingEffectView: NSVisualEffectView {
@@ -377,6 +411,10 @@ final class ToastHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private var isMenuOpen = false
     private var isCreatingNewBucket = false
     private var isMoveInFlight = false
+    private var isManualBucketsExpanded = true
+    private var autoBucketMode: ClipToastAutoBucketMode = .disabled
+    private var autoBucketPollTimer: Timer?
+    private var autoBucketPollStartedAt: CFTimeInterval = 0
     private var previousFrontApp: NSRunningApplication?
     private var previousSilingWindow: NSWindow?
 
@@ -388,10 +426,18 @@ final class ToastHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private static let clipCardWidth: CGFloat = 388
     private static let clipPaddingH: CGFloat = 14
     private static let clipInitialDuration: TimeInterval = 4.8
+    private static let clipAutoDoneDuration: TimeInterval = 4.2
+    private static let clipAutoErrorDuration: TimeInterval = 6.0
     private static let clipAfterMoveDuration: TimeInterval = 2.5
+    private static let clipAutoPollMaxWait: TimeInterval = 70.0
+
+    private var isAutoBucketPending: Bool {
+        if case .pending = autoBucketMode { return true }
+        return false
+    }
 
     private var isClipDismissPaused: Bool {
-        isHovered || isMenuOpen || isCreatingNewBucket || isMoveInFlight
+        isHovered || isMenuOpen || isCreatingNewBucket || isMoveInFlight || isAutoBucketPending
     }
 
     // MARK: - Public API
@@ -705,17 +751,15 @@ final class ToastHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             )
             currentBaskets = [synthetic] + presentation.baskets
         }
+        stopAutoBucketPolling()
         pinnedBucketOrder = []
         isMoveInFlight = false
         isMenuOpen = false
+        autoBucketMode = presentation.autoBucketMode
+        isManualBucketsExpanded = (autoBucketMode == .disabled)
 
         let panel = ensureClipPanel()
-        clipHeaderLabel?.stringValue = presentation.headerTitle
-        if let warn = presentation.warningNote, !warn.isEmpty {
-            setStatusText("已入「\(currentBasketTitle)」(#\(presentation.currentBasketCount)) · \(warn)", tone: .normal)
-        } else {
-            setStatusText("已入「\(currentBasketTitle)」(#\(presentation.currentBasketCount)) · 点选切换桶，无操作保留", tone: .normal)
-        }
+        applyAutoBucketHeaderAndStatus(presentation: presentation, count: presentation.currentBasketCount)
 
         rebuildBucketPills()
 
@@ -742,7 +786,165 @@ final class ToastHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             panel.orderFrontRegardless()
         }
 
-        startClipDismissTimer(duration: Self.clipInitialDuration)
+        switch autoBucketMode {
+        case .pending(let itemId):
+            startClipDismissTimer(duration: Self.clipAutoDoneDuration)
+            startAutoBucketPolling(itemId: itemId, token: clipSessionToken)
+        case .moved:
+            startClipDismissTimer(duration: Self.clipAutoDoneDuration)
+        case .error:
+            startClipDismissTimer(duration: Self.clipAutoErrorDuration)
+        case .kept:
+            startClipDismissTimer(duration: Self.clipAutoDoneDuration)
+        case .disabled:
+            startClipDismissTimer(duration: Self.clipInitialDuration)
+        }
+    }
+
+    private func formatAutoBucketReasonSuffix(method: String?, confidence: Double?, reason: String?) -> String {
+        var bits: [String] = []
+        if method == "rule" {
+            bits.append("规则")
+        } else if method == "llm" {
+            if let conf = confidence, conf > 0 {
+                bits.append("AI \(Int((conf * 100).rounded()))%")
+            } else {
+                bits.append("AI")
+            }
+        }
+        let cleanReason = (reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanReason.isEmpty {
+            bits.append(cleanReason)
+        }
+        return bits.joined(separator: " · ")
+    }
+
+    private func applyAutoBucketHeaderAndStatus(presentation: ClipToastPresentation, count: Int) {
+        switch autoBucketMode {
+        case .pending:
+            clipHeaderLabel?.stringValue = presentation.headerTitle
+            setStatusText("✦ 正在自动分桶（暂存「\(currentBasketTitle)」#\(count)）…", tone: .normal)
+        case .moved(let res):
+            clipHeaderLabel?.stringValue = presentation.autoBucketHeaderTitle ?? presentation.headerTitle
+            let suffix = formatAutoBucketReasonSuffix(method: res.method, confidence: res.confidence, reason: res.reason)
+            let destTitle = ClipBucketPicker.resolveBasketTitle(
+                basketId: res.toBasketId ?? currentBasketId,
+                explicitTitle: res.toBasketTitle ?? currentBasketTitle,
+                baskets: currentBaskets
+            )
+            let destCount = res.basketCount ?? count
+            let tail = suffix.isEmpty ? "" : " · \(suffix)"
+            setStatusText("✦ 已自动分入「\(destTitle)」(#\(destCount))\(tail)", tone: .success)
+        case .kept(let reason):
+            clipHeaderLabel?.stringValue = presentation.headerTitle
+            let clean = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            let tail = clean.isEmpty ? "" : " · \(clean)"
+            setStatusText("已留在「\(currentBasketTitle)」(#\(count))\(tail)", tone: .normal)
+        case .error(let message):
+            clipHeaderLabel?.stringValue = presentation.headerTitle
+            let clean = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            let short = clean.count > 42 ? String(clean.prefix(41)) + "…" : clean
+            setStatusText("⚠ 自动分桶失败：\(short)", tone: .error)
+        case .disabled:
+            clipHeaderLabel?.stringValue = presentation.headerTitle
+            if let warn = presentation.warningNote, !warn.isEmpty {
+                setStatusText("已入「\(currentBasketTitle)」(#\(count)) · \(warn)", tone: .normal)
+            } else {
+                setStatusText("已入「\(currentBasketTitle)」(#\(count)) · 点选切换桶，无操作保留", tone: .normal)
+            }
+        }
+    }
+
+    private func stopAutoBucketPolling() {
+        autoBucketPollTimer?.invalidate()
+        autoBucketPollTimer = nil
+    }
+
+    private func startAutoBucketPolling(itemId: String, token: Int) {
+        stopAutoBucketPolling()
+        autoBucketPollStartedAt = CACurrentMediaTime()
+        var inFlight = false
+        let timer = Timer(timeInterval: 0.85, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            guard self.clipSessionToken == token, self.isAutoBucketPending else {
+                self.stopAutoBucketPolling()
+                return
+            }
+            if CACurrentMediaTime() - self.autoBucketPollStartedAt > Self.clipAutoPollMaxWait {
+                self.stopAutoBucketPolling()
+                self.autoBucketMode = .error(message: "等待超时，可点重试或改桶")
+                if let p = self.activeClipPresentation {
+                    self.applyAutoBucketHeaderAndStatus(presentation: p, count: p.currentBasketCount)
+                }
+                self.rebuildBucketPills()
+                self.layoutClipCard(animateFrame: true)
+                self.startClipDismissTimer(duration: Self.clipAutoErrorDuration)
+                return
+            }
+            guard !inFlight, let cb = self.activeClipCallbacks else { return }
+            inFlight = true
+            cb.onPollAutoBucket(itemId) { [weak self] result in
+                DispatchQueue.main.async {
+                    inFlight = false
+                    guard let self, self.clipSessionToken == token, self.isAutoBucketPending else { return }
+                    if case .success(let res) = result, let entry = res.status, entry.state != "pending" {
+                        self.applyAutoBucketStatusResponse(res, fallbackItemId: itemId)
+                    }
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        autoBucketPollTimer = timer
+    }
+
+    private func applyAutoBucketStatusResponse(_ res: ClipAutoBucketStatusResponse, fallbackItemId: String) {
+        stopAutoBucketPolling()
+        if let updatedBaskets = res.baskets, !updatedBaskets.isEmpty {
+            currentBaskets = updatedBaskets
+        }
+        guard let entry = res.status else { return }
+        guard let presentation = activeClipPresentation else { return }
+
+        if entry.state == "moved" {
+            let destId = entry.toBasketId ?? currentBasketId
+            let destTitle = ClipBucketPicker.resolveBasketTitle(
+                basketId: destId,
+                explicitTitle: entry.toBasketTitle,
+                baskets: currentBaskets
+            )
+            let destCount = entry.basketCount ?? currentBaskets.first(where: { $0.id == destId })?.count ?? presentation.currentBasketCount
+            currentBasketId = destId
+            currentBasketTitle = destTitle
+            let ab = ClipAutoBucketResult(
+                fromBasketId: entry.fromBasketId,
+                toBasketId: destId,
+                toBasketTitle: destTitle,
+                basketCount: destCount,
+                method: entry.method,
+                confidence: entry.confidence,
+                reason: entry.reason,
+                undoId: entry.undoId,
+                pending: false
+            )
+            autoBucketMode = .moved(ab)
+            applyAutoBucketHeaderAndStatus(presentation: presentation, count: destCount)
+            rebuildBucketPills()
+            layoutClipCard(animateFrame: true)
+            startClipDismissTimer(duration: Self.clipAutoDoneDuration)
+        } else if entry.state == "error" {
+            autoBucketMode = .error(message: entry.error ?? "模型调用失败")
+            applyAutoBucketHeaderAndStatus(presentation: presentation, count: entry.basketCount ?? presentation.currentBasketCount)
+            rebuildBucketPills()
+            layoutClipCard(animateFrame: true)
+            startClipDismissTimer(duration: Self.clipAutoErrorDuration)
+        } else if entry.state == "kept" {
+            let count = entry.basketCount ?? presentation.currentBasketCount
+            autoBucketMode = .kept(reason: entry.reason ?? "保留原桶")
+            applyAutoBucketHeaderAndStatus(presentation: presentation, count: count)
+            rebuildBucketPills()
+            layoutClipCard(animateFrame: true)
+            startClipDismissTimer(duration: Self.clipAutoDoneDuration)
+        }
     }
 
     private enum StatusTone {
@@ -766,6 +968,94 @@ final class ToastHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
 
     private func rebuildBucketPills() {
         guard let flow = clipFlowView else { return }
+
+        var views: [NSView] = []
+
+        // When auto-bucketing is enabled, default to clean compact controls instead of dumping all manual bucket pills
+        if autoBucketMode != .disabled {
+            if case .moved(let res) = autoBucketMode, let undoId = res.undoId, !undoId.isEmpty {
+                let undoBtn = ToastPillButton()
+                undoBtn.configure(
+                    title: "↩ 撤销",
+                    tooltip: "撤销自动分桶，将片段还原回原桶",
+                    style: .activeBucket,
+                    height: 25,
+                    horizontalPadding: 9,
+                    fontSize: 11.5,
+                    weight: .semibold
+                )
+                undoBtn.isEnabled = !isMoveInFlight
+                undoBtn.target = self
+                undoBtn.action = #selector(undoAutoBucketAction)
+                views.append(undoBtn)
+            } else if case .error = autoBucketMode {
+                let retryBtn = ToastPillButton()
+                retryBtn.configure(
+                    title: "✦ 重试分桶",
+                    tooltip: "重新调用自动分桶模型",
+                    style: .activeBucket,
+                    height: 25,
+                    horizontalPadding: 9,
+                    fontSize: 11.5,
+                    weight: .semibold
+                )
+                retryBtn.isEnabled = !isMoveInFlight
+                retryBtn.target = self
+                retryBtn.action = #selector(retryAutoBucketAction)
+                views.append(retryBtn)
+            } else if case .kept = autoBucketMode {
+                let retryBtn = ToastPillButton()
+                retryBtn.configure(
+                    title: "✦ 重试分桶",
+                    tooltip: "重新调用自动分桶模型",
+                    style: .bucket,
+                    height: 25,
+                    horizontalPadding: 9,
+                    fontSize: 11.5,
+                    weight: .medium
+                )
+                retryBtn.isEnabled = !isMoveInFlight
+                retryBtn.target = self
+                retryBtn.action = #selector(retryAutoBucketAction)
+                views.append(retryBtn)
+            }
+
+            let toggleManualBtn = ToastPillButton()
+            toggleManualBtn.configure(
+                title: isManualBucketsExpanded ? "收起桶列表 ▴" : "改桶 ▾",
+                tooltip: isManualBucketsExpanded ? "收起手动选桶列表" : "展开手动切换目标桶",
+                style: .moreMenu,
+                height: 25,
+                horizontalPadding: 9,
+                fontSize: 11.5,
+                weight: .medium
+            )
+            toggleManualBtn.isEnabled = !isMoveInFlight
+            toggleManualBtn.target = self
+            toggleManualBtn.action = #selector(toggleManualBucketsAction)
+            views.append(toggleManualBtn)
+
+            if !isManualBucketsExpanded {
+                let newBtn = ToastPillButton()
+                newBtn.configure(
+                    title: isCreatingNewBucket ? "新桶…" : "＋ 新桶",
+                    tooltip: "新建一个收集篮并将本次剪藏移入其中",
+                    style: .newBucket,
+                    height: 25,
+                    horizontalPadding: 9,
+                    fontSize: 11.5,
+                    weight: .medium
+                )
+                newBtn.isEnabled = !isMoveInFlight
+                newBtn.target = self
+                newBtn.action = #selector(toggleNewBucketInputAction)
+                views.append(newBtn)
+
+                flow.setArrangedViews(views)
+                return
+            }
+        }
+
         let partition = ClipBucketPicker.partition(
             baskets: currentBaskets,
             currentBasketId: currentBasketId,
@@ -775,7 +1065,6 @@ final class ToastHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         pinnedBucketOrder = partition.orderedIds
         overflowBaskets = partition.overflow
 
-        var views: [NSView] = []
         for basket in partition.inline {
             let isCurrent = basket.id == currentBasketId
             let shortTitle = ClipBucketPicker.pillTitle(for: basket, maxChars: 11)
@@ -990,6 +1279,7 @@ final class ToastHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private func fadeOutClipPanel() {
         clipTimer?.invalidate()
         clipTimer = nil
+        stopAutoBucketPolling()
         if isCreatingNewBucket {
             closeNewBucketInput(restoreFocus: true, relayout: false)
         }
@@ -1010,6 +1300,7 @@ final class ToastHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private func hideClipImmediately(restoreFocus: Bool) {
         clipTimer?.invalidate()
         clipTimer = nil
+        stopAutoBucketPolling()
         if isCreatingNewBucket {
             closeNewBucketInput(restoreFocus: restoreFocus, relayout: false)
         }
@@ -1093,7 +1384,6 @@ final class ToastHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
 
         panel.allowsKeyFocus = true
         panel.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
         panel.makeFirstResponder(field)
     }
 
@@ -1109,7 +1399,7 @@ final class ToastHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         if restoreFocus {
             if let silingWin = previousSilingWindow, silingWin.isVisible {
                 silingWin.makeKeyAndOrderFront(nil)
-            } else if let prev = previousFrontApp, !prev.isTerminated {
+            } else if NSApp.isActive, let prev = previousFrontApp, !prev.isTerminated {
                 if #available(macOS 14.0, *) {
                     NSApp.yieldActivation(to: prev)
                 }
@@ -1146,12 +1436,105 @@ final class ToastHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         hideClipImmediately(restoreFocus: true)
     }
 
+    @objc private func toggleManualBucketsAction() {
+        isManualBucketsExpanded.toggle()
+        rebuildBucketPills()
+        layoutClipCard(animateFrame: true)
+        clipLastTickTime = CACurrentMediaTime()
+        if !isClipDismissPaused && clipRemainingDuration < 3.0 {
+            clipRemainingDuration = min(clipTotalDuration, 3.0)
+            updateProgressBarWidth()
+        }
+    }
+
+    @objc private func undoAutoBucketAction() {
+        guard !isMoveInFlight,
+              case .moved(let res) = autoBucketMode,
+              let undoId = res.undoId, !undoId.isEmpty,
+              let callbacks = activeClipCallbacks else {
+            return
+        }
+        let token = clipSessionToken
+        isMoveInFlight = true
+        setStatusText("正在撤销自动分桶…", tone: .normal)
+        rebuildBucketPills()
+        callbacks.onUndoMove(undoId) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self, self.clipSessionToken == token else { return }
+                self.isMoveInFlight = false
+                switch result {
+                case .success(let snap):
+                    self.currentBaskets = snap.baskets
+                    let origId = res.fromBasketId ?? snap.activeBasketId
+                    self.currentBasketId = origId
+                    self.currentBasketTitle = ClipBucketPicker.resolveBasketTitle(
+                        basketId: origId,
+                        explicitTitle: nil,
+                        baskets: snap.baskets
+                    )
+                    let origCount = snap.baskets.first(where: { $0.id == origId })?.count ?? 0
+                    self.autoBucketMode = .disabled
+                    self.isManualBucketsExpanded = true
+                    self.setStatusText("已撤销，还原至「\(self.currentBasketTitle)」(#\(origCount))", tone: .success)
+                    self.rebuildBucketPills()
+                    self.layoutClipCard(animateFrame: true)
+                    self.startClipDismissTimer(duration: Self.clipAfterMoveDuration + 1.0)
+                case .failure(let error):
+                    self.setStatusText("撤销失败：\(error.localizedDescription)", tone: .error)
+                    self.rebuildBucketPills()
+                    self.startClipDismissTimer(duration: Self.clipAutoErrorDuration)
+                }
+            }
+        }
+    }
+
+    @objc private func retryAutoBucketAction() {
+        guard !isMoveInFlight,
+              let presentation = activeClipPresentation,
+              let itemId = presentation.itemIds.first,
+              let callbacks = activeClipCallbacks else {
+            return
+        }
+        let token = clipSessionToken
+        autoBucketMode = .pending(itemId: itemId)
+        setStatusText("✦ 正在重试自动分桶…", tone: .normal)
+        rebuildBucketPills()
+        layoutClipCard(animateFrame: true)
+
+        callbacks.onRetryAutoBucket(currentBasketId, itemId) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self, self.clipSessionToken == token else { return }
+                switch result {
+                case .success(let res):
+                    if res.status != nil {
+                        self.applyAutoBucketStatusResponse(res, fallbackItemId: itemId)
+                    } else if let err = res.llmError, !err.isEmpty {
+                        self.autoBucketMode = .error(message: err)
+                        self.applyAutoBucketHeaderAndStatus(presentation: presentation, count: presentation.currentBasketCount)
+                        self.rebuildBucketPills()
+                        self.layoutClipCard(animateFrame: true)
+                        self.startClipDismissTimer(duration: Self.clipAutoErrorDuration)
+                    }
+                case .failure(let error):
+                    self.autoBucketMode = .error(message: error.localizedDescription)
+                    self.applyAutoBucketHeaderAndStatus(presentation: presentation, count: presentation.currentBasketCount)
+                    self.rebuildBucketPills()
+                    self.layoutClipCard(animateFrame: true)
+                    self.startClipDismissTimer(duration: Self.clipAutoErrorDuration)
+                }
+            }
+        }
+    }
+
     private func performMoveToExistingBucket(_ targetId: String) {
         guard !isMoveInFlight,
               let presentation = activeClipPresentation,
               let callbacks = activeClipCallbacks else {
             return
         }
+        stopAutoBucketPolling()
+        autoBucketMode = .disabled
+        isManualBucketsExpanded = true
         if targetId == currentBasketId {
             setStatusText("✓ 已在「\(currentBasketTitle)」（下次默认此桶）", tone: .success)
             startClipDismissTimer(duration: Self.clipAfterMoveDuration)
@@ -1161,6 +1544,9 @@ final class ToastHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         let targetTitle = currentBaskets.first(where: { $0.id == targetId })?.displayTitle ?? "目标桶"
         let fromId = currentBasketId
         let token = clipSessionToken
+        stopAutoBucketPolling()
+        autoBucketMode = .disabled
+        isManualBucketsExpanded = true
         isMoveInFlight = true
         setStatusText("正在分入「\(targetTitle)」…", tone: .normal)
         rebuildBucketPills()
@@ -1201,6 +1587,9 @@ final class ToastHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         }
         let fromId = currentBasketId
         let token = clipSessionToken
+        stopAutoBucketPolling()
+        autoBucketMode = .disabled
+        isManualBucketsExpanded = true
         isMoveInFlight = true
         setStatusText(title.isEmpty ? "正在新建收集篮并移入…" : "正在新建「\(title)」并移入…", tone: .normal)
         rebuildBucketPills()

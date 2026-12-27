@@ -39,4 +39,38 @@ test('built client.js bundles Siling crimson tokens, favicon installer, and appe
   assert.match(clientJs, /data-siling-favicon/, 'built client.js should inject the Siling SVG favicon')
   assert.match(clientJs, /data-settings-accent/, 'built client.js should render the accent selector in Appearance settings')
   assert.match(clientJs, /司灵绯红|\\u53F8\\u7075\\u7EEF\\u7EA2/i, 'built client.js should expose the crimson accent option in Appearance settings')
+  assert.match(clientJs, /--siling-caret-color:\s*#e02424/i, 'built client.js should bundle light crimson caret token')
+  assert.match(clientJs, /--siling-caret-color:\s*#ff6464/i, 'built client.js should bundle high-luminance dark crimson caret token')
+  assert.match(clientJs, /--siling-selection-bg:\s*rgba\(255,\s*77,\s*79,\s*0?\.56\)/i, 'built client.js should bundle high-contrast dark selection token')
+})
+
+test('high-visibility cursors and text selection highlights cover global UI, CodeMirror, Crepe, PDF, terminal, and mail', () => {
+  const themeCss = fs.readFileSync(path.join(ROOT, 'workspace/shell/siling-theme.css'), 'utf8')
+  const shellCss = fs.readFileSync(path.join(ROOT, 'workspace/shell/style.css'), 'utf8')
+  const scratchCss = fs.readFileSync(path.join(ROOT, 'workspace/notes/scratchpad.css'), 'utf8')
+  const scratchJs = fs.readFileSync(path.join(ROOT, 'workspace/notes/scratchpad-editor.mjs'), 'utf8')
+  const journalJs = fs.readFileSync(path.join(ROOT, 'workspace/notes/journal-editor.jsx'), 'utf8')
+  const termJs = fs.readFileSync(path.join(ROOT, 'workspace/agents/uaw-inspector-terminal.jsx'), 'utf8')
+  const mailJs = fs.readFileSync(path.join(ROOT, 'workspace/mail/mail-reader.jsx'), 'utf8')
+
+  assert.match(themeCss, /--siling-caret-color:\s*#E02424;/, 'light crimson caret token defined')
+  assert.match(themeCss, /--siling-caret-color:\s*#FF6464;/, 'dark crimson caret token boosted for dark surfaces')
+  assert.match(themeCss, /--siling-caret-color:\s*#2563EB;/, 'light blue caret token defined')
+  assert.match(themeCss, /--siling-caret-color:\s*#60A5FA;/, 'dark blue caret token defined')
+  assert.match(themeCss, /::selection\s*\{[\s\S]*background-color:\s*var\(--siling-selection-bg\);[\s\S]*color:\s*var\(--siling-selection-text\);/, 'global ::selection uses semantic background and text tokens')
+  assert.match(themeCss, /:where\([\s\S]*input[\s\S]*textarea[\s\S]*contenteditable[\s\S]*caret-color:\s*var\(--siling-caret-color\);/, 'universal zero-specificity caret rule covers all editable controls')
+
+  assert.match(scratchJs, /\bdrawSelection\(/, 'scratchpad CodeMirror enables drawSelection for crisp custom cursor and selection')
+  assert.match(scratchJs, /\bdropCursor\(/, 'scratchpad CodeMirror enables dropCursor')
+  assert.match(scratchJs, /\bhighlightSelectionMatches\(/, 'scratchpad CodeMirror highlights matching words on selection')
+  assert.match(journalJs, /\bdrawSelection\(/, 'journal source CodeMirror enables drawSelection')
+  assert.match(scratchCss, /\.sp-cm-host \.cm-editor \.cm-cursor[\s\S]*border-left:\s*2\.2px solid var\(--siling-caret-color/, 'scratchpad CM6 cursor uses crisp 2.2px width')
+  assert.doesNotMatch(scratchCss, /\.sp-cm-host \.cm-content ::selection\s*\{[^}]*!important/, 'scratchpad native ::selection fallback must not override CM6 drawSelection hideNativeSelection with !important')
+
+  assert.match(shellCss, /--crepe-color-selected:\s*var\(--siling-selection-bg/, 'Crepe rich editor uses high-contrast selection token')
+  assert.match(shellCss, /\.pdf-text-host ::selection\s*\{[\s\S]*--siling-doc-selection-bg[\s\S]*color:\s*transparent;/, 'PDF textLayer keeps transparent ink with translucent highlight')
+
+  assert.match(termJs, /selectionInactiveBackground/, 'xterm terminal sets visible inactive selection highlight')
+  assert.match(termJs, /data-siling-accent/, 'xterm terminal syncs live with Siling accent changes')
+  assert.match(mailJs, /::selection\s*\{[\s\S]*rgba\(/, 'sandboxed mail HTML iframe injects crisp ::selection highlight')
 })

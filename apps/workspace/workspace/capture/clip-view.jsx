@@ -1,11 +1,23 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { diffLines } from 'diff'
 import { AgentConversation, PrimaryConversation } from '../shell/agent-workspace.jsx'
-import { createImeCompositionTracker, isImeComposingEvent } from '../shell/ime-guard.mjs'
-import { Markdown } from '../shell/markdown.jsx'
+import { createImeCompositionTracker, isImeComposingEvent } from '../shared/ime-guard.mjs'
+import { Markdown } from '../shared/markdown.jsx'
 import { PromptPin } from '../library/prompt-inspector.jsx'
+import { LibraryActionPopover, LibraryDocumentTabs, LibraryStripTabs } from '../library/library-tabs.jsx'
+import {
+  buildCardIdentityMap,
+  extractPaperLinksFromClip,
+  matchPaperCard,
+  suggestTitleForAcademicLink,
+} from '../library/paper-link-utils.mjs'
 import { subscribeWorkspaceUpdates } from '../agents/uaw-api.mjs'
-import { openWorkspaceSettings } from '../shell/workbench.jsx'
+import { DocumentDialog, openWorkspaceSettings } from '../shell/workbench.jsx'
+import {
+  ClipBucketModal,
+  ClipItemMoveMenu,
+  formatBucketMetaTooltip,
+} from './clip-bucket-tools.jsx'
 
 const CLIP_ITEM_DRAG_MIME = 'application/x-siling-clip-item'
 const PREVIEW_MAX_HEIGHT = 132
@@ -158,8 +170,19 @@ function fillComposerInput(container, text) {
 function ClipCard({
   item,
   basketId,
+  baskets = [],
+  binding,
+  cardMap = null,
+  onOpenPaper,
+  onQuickAddPaper,
+  onOpenWebUrl,
   index,
   total,
+  multiSelect = false,
+  selected = false,
+  onToggleSelect,
+  onMoveToBasket,
+  onClassified,
   onUpdate,
   onRemove,
   onMove,
@@ -177,11 +200,15 @@ function ClipCard({
   const [draftNote, setDraftNote] = useState(item.note || '')
   const [copied, setCopied] = useState(false)
   const [copiedPath, setCopiedPath] = useState(false)
+  const [moveMenuOpen, setMoveMenuOpen] = useState(false)
+  const [addingPaperKey, setAddingPaperKey] = useState('')
   const cardRef = useRef(null)
   const bodyRef = useRef(null)
+  const moveBtnRef = useRef(null)
   const noteImeRef = useRef(null)
   if (!noteImeRef.current) noteImeRef.current = createImeCompositionTracker()
   const noteIme = noteImeRef.current
+  const paperLinks = useMemo(() => extractPaperLinksFromClip(item, 3), [item.source?.url, item.markdown])
 
   useEffect(() => {
     setDraftMd(item.markdown)
@@ -279,6 +306,15 @@ function ClipCard({
         title="按住标题栏拖动到上方其他收集篮"
       >
         <div className="qc-card-meta">
+          {multiSelect && (
+            <input
+              type="checkbox"
+              className="qc-card-select"
+              aria-label={`选择片段 #${index + 1}`}
+              checked={selected}
+              onChange={() => onToggleSelect?.(item.id)}
+            />
+          )}
           <span className="qc-drag-handle" aria-hidden="true" title="拖到其他收集篮">
             ⠿
           </span>
@@ -295,6 +331,16 @@ function ClipCard({
           <span className="qc-source-badge" title={item.source?.windowTitle || item.source?.appName || ''}>
             {item.source?.label || '摘录'}
           </span>
+          {item.bucketMeta && (item.bucketMeta.method === 'rule' || item.bucketMeta.method === 'llm') && (
+            <span
+              className={'qc-bucket-method-pill is-' + item.bucketMeta.method}
+              title={formatBucketMetaTooltip(item.bucketMeta)}
+            >
+              {item.bucketMeta.method === 'rule'
+                ? '规则'
+                : `AI${typeof item.bucketMeta.confidence === 'number' ? ' ' + Math.round(item.bucketMeta.confidence * 100) + '%' : ''}`}
+            </span>
+          )}
           {(item.features || []).slice(0, 4).map((f) => (
             <span key={f} className="qc-feature-tag">
               {FEATURE_LABELS[f] || f}
@@ -312,6 +358,17 @@ function ClipCard({
               {expanded ? '收起预览' : '展开全部'}
             </button>
           )}
+          <button
+            ref={moveBtnRef}
+            type="button"
+            disabled={busy}
+            aria-haspopup="dialog"
+            aria-expanded={moveMenuOpen}
+            title="移动到其他桶或用 AI 推荐分桶"
+            onClick={() => setMoveMenuOpen((v) => !v)}
+          >
+            移桶
+          </button>
           <button
             type="button"
             disabled={busy || index === 0}
@@ -359,7 +416,7 @@ function ClipCard({
         </div>
       </header>
 
-      {(item.source?.windowTitle || item.attachment) && (
+      {(item.source?.windowTitle || item.attachment || paperLinks.length > 0) && (
         <div className="qc-card-sub">
           <span
             title={
@@ -389,9 +446,48 @@ function ClipCard({
                 ]
                   .filter(Boolean)
                   .join(' · ')
-              : item.source.windowTitle}
+              : item.source?.windowTitle || ''}
           </span>
           <div className="qc-card-sub-links">
+            {paperLinks.map((link) => {
+              const matched = cardMap ? matchPaperCard(link, cardMap) : null
+              if (matched && onOpenPaper) {
+                return (
+                  <button
+                    key={link.identity}
+                    type="button"
+                    className="qc-paper-link-btn is-in-library"
+                    title={`在媒体页打开馆藏论文：${matched.title}`}
+                    onClick={() => onOpenPaper(matched.id, matched.hasPdf ? 'PDF' : '速览')}
+                  >
+                    {matched.hasPdf ? '打开 PDF' : '打开论文'} · {link.label}
+                  </button>
+                )
+              }
+              if (!matched && onQuickAddPaper) {
+                const pending = addingPaperKey === link.identity
+                return (
+                  <button
+                    key={link.identity}
+                    type="button"
+                    className="qc-paper-link-btn"
+                    disabled={pending}
+                    title={`加入待读清单并在媒体页打开：${link.url}`}
+                    onClick={async () => {
+                      setAddingPaperKey(link.identity)
+                      try {
+                        await onQuickAddPaper(link, suggestTitleForAcademicLink(link, item.source?.windowTitle))
+                      } finally {
+                        setAddingPaperKey((cur) => (cur === link.identity ? '' : cur))
+                      }
+                    }}
+                  >
+                    {pending ? '加入中…' : `＋ 待读并打开 · ${link.label}`}
+                  </button>
+                )
+              }
+              return null
+            })}
             {(item.attachment?.originalPath || item.attachment?.storedPath || item.source?.filePath) && (
               <button
                 type="button"
@@ -412,9 +508,21 @@ function ClipCard({
               </button>
             )}
             {item.source?.url && /^https?:\/\//i.test(item.source.url) && (
-              <a href={item.source.url} target="_blank" rel="noreferrer">
-                来源链接 ↗
-              </a>
+              <>
+                {onOpenWebUrl && paperLinks.length === 0 && (
+                  <button
+                    type="button"
+                    className="qc-link-btn"
+                    title="在媒体页的网页容器内尝试打开（预览位）"
+                    onClick={() => onOpenWebUrl(item.source.url)}
+                  >
+                    媒体页打开
+                  </button>
+                )}
+                <a href={item.source.url} target="_blank" rel="noreferrer">
+                  来源链接 ↗
+                </a>
+              </>
             )}
           </div>
         </div>
@@ -516,6 +624,18 @@ function ClipCard({
           />
         </div>
       )}
+      {moveMenuOpen && (
+        <ClipItemMoveMenu
+          anchorEl={moveBtnRef.current}
+          item={item}
+          basketId={basketId}
+          baskets={baskets}
+          binding={binding}
+          onClose={() => setMoveMenuOpen(false)}
+          onMoveToBasket={onMoveToBasket}
+          onClassified={onClassified}
+        />
+      )}
     </article>
   )
 }
@@ -573,19 +693,18 @@ function ProposalPanel({ proposal, busy, onSave, onDismiss }) {
           <strong>待审阅草稿</strong>
           {proposal.reason && <span className="qc-proposal-reason">· {proposal.reason}</span>}
         </div>
-        <div className="qc-proposal-tabs" role="tablist">
-          <button type="button" aria-pressed={tab === 'preview'} onClick={() => setTab('preview')}>
-            预览
-          </button>
-          <button type="button" aria-pressed={tab === 'edit'} onClick={() => setTab('edit')}>
-            编辑
-          </button>
-          {proposal.mode !== 'create' && (
-            <button type="button" aria-pressed={tab === 'diff'} onClick={() => setTab('diff')}>
-              差异 Diff
-            </button>
-          )}
-        </div>
+        <LibraryStripTabs
+          className="qc-proposal-tabs"
+          label="草稿视图切换"
+          size="sm"
+          items={[
+            { id: 'preview', label: '预览' },
+            { id: 'edit', label: '编辑' },
+            ...(proposal.mode !== 'create' ? [{ id: 'diff', label: '差异 Diff' }] : []),
+          ]}
+          activeId={tab}
+          onSelect={setTab}
+        />
       </header>
 
       <div className="qc-proposal-fields">
@@ -832,13 +951,21 @@ function DirectSaveDrawer({ binding, basket, busy, onQuickSave, onClose }) {
 export function ClipView({
   binding,
   ctx,
+  cards = [],
+  embedded = false,
+  showChat = !embedded,
   chatOverride = '',
   onActiveChatChange,
+  onBasketChange,
   SessionProvider,
   renderSlot,
   compact = false,
   onOpenNotes,
   onOpenJournal,
+  onOpenResearchNote,
+  onOpenPaper,
+  onQuickAddPaper,
+  onOpenWebUrl,
   onOpenAssistant,
   onConfigChange,
 }) {
@@ -853,7 +980,21 @@ export function ClipView({
   const [draggingItem, setDraggingItem] = useState(null)
   const [dropBasketId, setDropBasketId] = useState('')
   const [lastMovedTarget, setLastMovedTarget] = useState(null)
+  const [lastUndoAction, setLastUndoAction] = useState(null)
+  const [bucketModalState, setBucketModalState] = useState({ open: false, tab: 'smart' })
+  const [multiSelectMode, setMultiSelectMode] = useState(false)
+  const [selectedItemIds, setSelectedItemIds] = useState([])
+  const [batchTargetId, setBatchTargetId] = useState('')
+  const [batchNewTitle, setBatchNewTitle] = useState('')
+  const [showArchivedStrip, setShowArchivedStrip] = useState(true)
+  const [stripQuery, setStripQuery] = useState('')
   const [expandAllSignal, setExpandAllSignal] = useState({ version: 0, expanded: false })
+  const [savedLinksExpanded, setSavedLinksExpanded] = useState(false)
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false)
+  const moreBtnRef = useRef(null)
+  const [localResearchNote, setLocalResearchNote] = useState(null)
+  const [localRnState, setLocalRnState] = useState({ loading: false, note: null, error: '' })
+  const cardMap = useMemo(() => buildCardIdentityMap(cards), [cards])
   const draggingItemRef = useRef(null)
   const dragDepthRef = useRef(0)
   const [splitRatio, setSplitRatio] = useState(() => {
@@ -861,6 +1002,7 @@ export function ClipView({
     return Number.isFinite(saved) && saved >= 24 && saved <= 76 ? saved : 48
   })
   const knownRevision = useRef(-1)
+  const seenAutoBucketErrorRef = useRef('')
   const chatWrapRef = useRef(null)
   const rootRef = useRef(null)
 
@@ -923,6 +1065,72 @@ export function ClipView({
   const basket = data?.basket
   const config = data?.config
   const root = data?.root || ''
+  const autoBucketCfg = config?.autoBucket || null
+
+  // Drop stale selections when switching baskets or removing items
+  useEffect(() => {
+    if (!basket) {
+      setSelectedItemIds([])
+      return
+    }
+    const valid = new Set(basket.items.map((x) => x.id))
+    setSelectedItemIds((prev) => {
+      const next = prev.filter((id) => valid.has(id))
+      return next.length === prev.length ? prev : next
+    })
+  }, [basket?.id, basket?.items?.length])
+
+  // Sync undo affordance from backend snapshot
+  useEffect(() => {
+    if (data?.lastUndo?.id) {
+      setLastUndoAction((cur) => (cur?.id === data.lastUndo.id ? cur : data.lastUndo))
+    }
+  }, [data?.lastUndo?.id])
+
+  // Surface background auto-bucket failures instead of failing silently
+  useEffect(() => {
+    const ab = data?.lastAutoBucket
+    if (ab?.state === 'error' && ab.updatedAt && seenAutoBucketErrorRef.current !== ab.updatedAt) {
+      seenAutoBucketErrorRef.current = ab.updatedAt
+      setError(`自动分桶失败：${ab.error || '未知错误'}（可在「自动分桶」设置中调整超时或切换模型）`)
+    }
+  }, [data?.lastAutoBucket?.updatedAt, data?.lastAutoBucket?.state, data?.lastAutoBucket?.error])
+
+  const stripBaskets = useMemo(() => {
+    const all = data?.baskets || []
+    const q = stripQuery.trim().toLowerCase()
+    return all.filter((b) => {
+      if (!showArchivedStrip && b.status === 'archived' && b.id !== basket?.id) return false
+      if (!q) return true
+      return (
+        String(b.title || '').toLowerCase().includes(q) ||
+        (b.keywords || []).some((k) => k.toLowerCase().includes(q))
+      )
+    })
+  }, [data?.baskets, showArchivedStrip, stripQuery, basket?.id])
+
+  const archivedCount = useMemo(
+    () => (data?.baskets || []).filter((b) => b.status === 'archived').length,
+    [data?.baskets],
+  )
+
+  const handleApplySnapshot = useCallback(
+    (res) => {
+      if (res?.basket) {
+        knownRevision.current = res.revision
+        setData(res)
+        onConfigChange?.(res.config)
+      }
+      if (res?.lastUndo) setLastUndoAction(res.lastUndo)
+    },
+    [onConfigChange],
+  )
+
+  const showTransientNotice = useCallback((text, undoInfo = null, ms = 4500) => {
+    if (undoInfo) setLastUndoAction(undoInfo)
+    setNotice(text)
+    setTimeout(() => setNotice((cur) => (cur === text ? '' : cur)), ms)
+  }, [])
 
   const runAction = useCallback(
     async (op, payload = {}, successText = '') => {
@@ -934,6 +1142,8 @@ export function ClipView({
           knownRevision.current = res.revision
           setData(res)
           onConfigChange?.(res.config)
+          if (res.lastUndo) setLastUndoAction(res.lastUndo)
+          else if (op === 'undoMove') setLastUndoAction(null)
         } else {
           await sync(true)
         }
@@ -951,6 +1161,73 @@ export function ClipView({
     },
     [binding, onConfigChange, sync],
   )
+
+  async function handleUndoMove(undoId = '') {
+    const res = await runAction('undoMove', { undoId: undoId || lastUndoAction?.id || '' })
+    if (res) {
+      setLastMovedTarget(null)
+      setLastUndoAction(res.lastUndo || null)
+      showTransientNotice(
+        res.removedEmptyCount > 0
+          ? `已撤销分桶，还原 ${res.restoredCount} 条片段并清理空新桶`
+          : `已撤销，还原 ${res.restoredCount} 条片段`,
+        null,
+        3500,
+      )
+    }
+  }
+
+  async function handleMoveItemMenu({ itemId, toBasketId = '', createNew = false, newTitle = '' }) {
+    if (!basket?.id || !itemId) return
+    const res = await runAction('moveItem', {
+      fromBasketId: basket.id,
+      toBasketId,
+      itemId,
+      createNew,
+      newTitle,
+    })
+    if (res?.movedTo) {
+      setLastMovedTarget(res.movedTo)
+      const label = res.movedTo.createdNew
+        ? `已新建收集篮并移入「${res.movedTo.title}」`
+        : `已移动到「${res.movedTo.title}」（共 ${res.movedTo.count} 条）`
+      showTransientNotice(label, res.undoId ? { id: res.undoId, summary: label } : null, 5000)
+    }
+  }
+
+  async function handleBatchMove({ createNew = false } = {}) {
+    if (!basket?.id || !selectedItemIds.length) return
+    if (createNew && !batchNewTitle.trim()) return
+    if (!createNew && (!batchTargetId || batchTargetId === basket.id)) return
+    const res = await runAction('moveItem', {
+      fromBasketId: basket.id,
+      toBasketId: createNew ? '' : batchTargetId,
+      itemIds: selectedItemIds,
+      createNew,
+      newTitle: createNew ? batchNewTitle.trim() : '',
+    })
+    if (res?.movedTo) {
+      setSelectedItemIds([])
+      setBatchNewTitle('')
+      setMultiSelectMode(false)
+      setLastMovedTarget(res.movedTo)
+      const label = res.movedTo.createdNew
+        ? `已新建「${res.movedTo.title}」并移入 ${res.movedCount} 条`
+        : `已将 ${res.movedCount} 条片段移入「${res.movedTo.title}」`
+      showTransientNotice(label, res.undoId ? { id: res.undoId, summary: label } : null, 5000)
+    }
+  }
+
+  async function handleBatchRemove() {
+    if (!basket?.id || !selectedItemIds.length) return
+    if (!window.confirm(`确认移除已选中的 ${selectedItemIds.length} 条片段？`)) return
+    const res = await runAction('removeItems', { basketId: basket.id, itemIds: selectedItemIds })
+    if (res) {
+      setSelectedItemIds([])
+      setMultiSelectMode(false)
+      showTransientNotice(`已移除 ${res.removedCount} 条片段`, null, 3200)
+    }
+  }
 
   async function uploadBrowserFiles(fileList) {
     const arr = Array.from(fileList || []).slice(0, 12)
@@ -1013,9 +1290,20 @@ export function ClipView({
       basketId: basket?.id,
     })
     if (added) {
-      setNotice(
-        `已加入 #${added.count}（${added.features?.length ? added.features.map((f) => FEATURE_LABELS[f] || f).join(' / ') : '纯文本'}）`,
-      )
+      if (added.autoBucketed?.toBasketTitle) {
+        const abLabel = `已自动分桶至「${added.autoBucketed.toBasketTitle}」（#${added.count}）`
+        setLastMovedTarget({ id: added.autoBucketed.toBasketId, title: added.autoBucketed.toBasketTitle })
+        showTransientNotice(
+          abLabel,
+          added.autoBucketed.undoId ? { id: added.autoBucketed.undoId, summary: abLabel } : null,
+          5000,
+        )
+        await sync(true)
+      } else {
+        setNotice(
+          `已加入 #${added.count}（${added.features?.length ? added.features.map((f) => FEATURE_LABELS[f] || f).join(' / ') : '纯文本'}）${added.autoBucketPending ? ' · 后台自动分桶中…' : ''}`,
+        )
+      }
     }
   }
 
@@ -1082,10 +1370,7 @@ export function ClipView({
       const label = res.movedTo.createdNew
         ? `已新建收集篮并移入「${res.movedTo.title}」`
         : `已移动到「${res.movedTo.title}」（共 ${res.movedTo.count} 条）`
-      setNotice(label)
-      setTimeout(() => {
-        setNotice((cur) => (cur === label ? '' : cur))
-      }, 4500)
+      showTransientNotice(label, res.undoId ? { id: res.undoId, summary: label } : null, 4500)
     }
   }
 
@@ -1214,14 +1499,35 @@ export function ClipView({
       window.open(window.location.origin + '/', '_blank', 'noopener')
       return
     }
-    if (receipt.target === 'notes') onOpenNotes?.(receipt.id)
-    else if (receipt.target === 'journal') onOpenJournal?.(receipt.id)
+    if (receipt.target === 'notes') onOpenNotes?.(receipt.id, receipt)
+    else if (receipt.target === 'journal') onOpenJournal?.(receipt.id, receipt)
+    else if (receipt.target === 'research-notes') {
+      if (onOpenResearchNote) {
+        onOpenResearchNote(receipt)
+      } else {
+        setLocalResearchNote(receipt)
+        setLocalRnState({ loading: true, note: null, error: '' })
+        clipApi(binding, 'readNote', { target: 'research-notes', id: receipt.id })
+          .then((res) => setLocalRnState({ loading: false, note: res.note || null, error: '' }))
+          .catch((err) => setLocalRnState({ loading: false, note: null, error: err?.message || '读取失败' }))
+      }
+    }
   }
 
   const resolvedChatId = chatOverride || basket?.chatSessionId || ''
   useEffect(() => {
     if (resolvedChatId) onActiveChatChange?.(resolvedChatId)
   }, [resolvedChatId, onActiveChatChange])
+  useEffect(() => {
+    if (basket) {
+      onBasketChange?.({
+        basket,
+        config,
+        root,
+        resolvedChatId,
+      })
+    }
+  }, [basket, config, root, resolvedChatId, onBasketChange])
   const chatSession = useMemo(
     () => (resolvedChatId && root ? { id: resolvedChatId, root } : null),
     [resolvedChatId, root],
@@ -1230,17 +1536,21 @@ export function ClipView({
   return (
     <div
       ref={rootRef}
-      className={'qc-shell' + (compact ? ' qc-compact' : ' qc-full')}
+      className={'qc-shell' + (compact ? ' qc-compact' : ' qc-full') + (embedded ? ' is-embedded' : '')}
       data-agent-enabled={config?.agentEnabled ? 'true' : 'false'}
       style={{ '--qc-split': splitRatio + '%' }}
       onPaste={handlePaste}
     >
+      {!embedded && (
       <header className="qc-topbar">
         <div className="qc-topbar-left">
-          <strong className="qc-brand-title">
-            随手剪藏
-            {basket && <span className="qc-count-pill">{basket.items.length}</span>}
-          </strong>
+          {!embedded && (
+            <strong className="qc-brand-title">
+              随手剪藏
+              {basket && <span className="qc-count-pill">{basket.items.length}</span>}
+            </strong>
+          )}
+          {embedded && basket && <span className="qc-count-pill" title="当前篮片段数">{basket.items.length} 条</span>}
           {data?.baskets && (
             <select
               className="qc-basket-select"
@@ -1310,16 +1620,33 @@ export function ClipView({
               {config.agentEnabled ? '✦ Agent 开' : 'Agent 关'}
             </button>
           )}
-          {!compact && config?.agentEnabled && onOpenAssistant && (
+          {!compact && !embedded && config?.agentEnabled && onOpenAssistant && (
             <button type="button" onClick={onOpenAssistant} title="唤出或聚焦右下角浮动/贴边「剪藏对话」窗口">
               剪藏对话
+            </button>
+          )}
+          {autoBucketCfg && (
+            <button
+              type="button"
+              className={'qc-ab-status-pill' + (autoBucketCfg.enabled ? ' is-on' : '')}
+              title={
+                autoBucketCfg.enabled
+                  ? `自动分桶已开启（${autoBucketCfg.mode === 'rules-only' ? '仅规则' : autoBucketCfg.source}）· 点击调整模型与规则`
+                  : '点击配置自动分桶、模型来源与分桶规则'
+              }
+              onClick={() => setBucketModalState({ open: true, tab: 'settings' })}
+            >
+              {autoBucketCfg.enabled ? '✦ 自动分桶开' : '自动分桶'}
             </button>
           )}
           <PromptPin id="clip.chat" label="随手剪藏 Prompt" />
           <button
             type="button"
-            title="在 Siling 设置中管理随手剪藏选项"
-            onClick={() => openWorkspaceSettings({ workspace: 'library', tab: 'ws-library', section: 'clip' })}
+            title={compact ? '打开分桶与模型设置' : '在 Siling 设置中管理随手剪藏选项'}
+            onClick={() => {
+              if (compact) setBucketModalState({ open: true, tab: 'settings' })
+              else openWorkspaceSettings({ workspace: 'library', tab: 'ws-library', section: 'clip' })
+            }}
           >
             ⚙
           </button>
@@ -1336,6 +1663,7 @@ export function ClipView({
           )}
         </div>
       </header>
+      )}
 
       {error && (
         <div className="lw-error qc-banner" role="alert">
@@ -1349,20 +1677,32 @@ export function ClipView({
       {notice && (
         <div className="qc-notice" role="status">
           <span>{notice}</span>
-          {lastMovedTarget && lastMovedTarget.id && lastMovedTarget.id !== basket?.id && (
-            <button
-              type="button"
-              className="qc-notice-action"
-              onClick={() => {
-                const targetId = lastMovedTarget.id
-                setLastMovedTarget(null)
-                setNotice('')
-                runAction('selectBasket', { basketId: targetId })
-              }}
-            >
-              前往查看 ↗
-            </button>
-          )}
+          <div className="qc-notice-actions">
+            {lastUndoAction?.id && (
+              <button
+                type="button"
+                className="qc-notice-action"
+                disabled={busy}
+                onClick={() => handleUndoMove(lastUndoAction.id)}
+              >
+                撤销
+              </button>
+            )}
+            {lastMovedTarget && lastMovedTarget.id && lastMovedTarget.id !== basket?.id && (
+              <button
+                type="button"
+                className="qc-notice-action"
+                onClick={() => {
+                  const targetId = lastMovedTarget.id
+                  setLastMovedTarget(null)
+                  setNotice('')
+                  runAction('selectBasket', { basketId: targetId })
+                }}
+              >
+                前往查看 ↗
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -1386,75 +1726,108 @@ export function ClipView({
               </div>
             )}
             {data?.baskets && (
-              <div
+              <LibraryDocumentTabs
                 className={'qc-basket-strip' + (draggingItem ? ' is-card-dragging' : '')}
-                role="tablist"
-                aria-label="收集篮列表（可将卡片拖入目标篮）"
-              >
-                {data.baskets.map((b) => {
+                label="收集篮列表（可将卡片拖入目标篮）"
+                activeId={basket?.id || ''}
+                items={stripBaskets.map((b) => {
                   const isCurrent = b.id === basket?.id
                   const isDropTarget = Boolean(draggingItem && !isCurrent)
                   const isHovering = dropBasketId === b.id
-                  return (
-                    <button
-                      key={b.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={isCurrent}
-                      data-basket-drop-id={b.id}
-                      className={
-                        'qc-basket-pill' +
-                        (isCurrent ? ' is-active' : '') +
-                        (isDropTarget ? ' is-drop-ready' : '') +
-                        (isHovering ? ' is-drop-hover' : '')
-                      }
-                      title={
-                        isDropTarget
-                          ? `松手将片段移入「${b.title}」`
-                          : `${b.status === 'archived' ? '[已归档] ' : ''}${b.title}（${b.count} 条）`
-                      }
-                      onClick={() => {
-                        if (!isCurrent) {
-                          setLastMovedTarget(null)
-                          runAction('selectBasket', { basketId: b.id })
-                        }
-                      }}
-                      onDragOver={(e) => handleBasketPillDragOver(e, b.id)}
-                      onDragEnter={(e) => handleBasketPillDragOver(e, b.id)}
-                      onDragLeave={(e) => handleBasketPillDragLeave(e, b.id)}
-                      onDrop={(e) => handleBasketPillDrop(e, b.id)}
-                    >
-                      {b.status === 'archived' && <span className="qc-basket-pill-arch">归档</span>}
-                      <span className="qc-basket-pill-title">{b.title}</span>
-                      <span className="qc-basket-pill-count">{b.count}</span>
-                    </button>
-                  )
-                })}
-                <button
-                  type="button"
-                  data-basket-drop-id="__new__"
-                  className={
-                    'qc-basket-pill qc-basket-pill-new' +
-                    (draggingItem ? ' is-drop-ready' : '') +
-                    (dropBasketId === '__new__' ? ' is-drop-hover' : '')
+                  return {
+                    id: b.id,
+                    kind: 'basket',
+                    dataAttrs: { 'data-basket-drop-id': b.id },
+                    label: b.title || '未命名篮',
+                    badge: b.status === 'archived' ? '归档' : undefined,
+                    badgeTone: b.status === 'archived' ? 'muted' : undefined,
+                    count: b.count,
+                    closable: false,
+                    dropReady: isDropTarget,
+                    dropHover: isHovering,
+                    titleAttr: isDropTarget
+                      ? `松手将片段移入「${b.title}」`
+                      : `${b.status === 'archived' ? '[已归档] ' : ''}${b.title}（${b.count} 条）${b.description ? '\n' + b.description : ''}`,
+                    onDragOver: (e) => handleBasketPillDragOver(e, b.id),
+                    onDragEnter: (e) => handleBasketPillDragOver(e, b.id),
+                    onDragLeave: (e) => handleBasketPillDragLeave(e, b.id),
+                    onDrop: (e) => handleBasketPillDrop(e, b.id),
                   }
-                  title={draggingItem ? '松手新建收集篮并移入此片段' : '归档当前篮子并新建空收集篮'}
-                  disabled={busy && !draggingItem}
-                  onClick={() => runAction('newBasket', { archiveCurrent: true }, '已开启新收集篮')}
-                  onDragOver={(e) => handleBasketPillDragOver(e, '__new__')}
-                  onDragEnter={(e) => handleBasketPillDragOver(e, '__new__')}
-                  onDragLeave={(e) => handleBasketPillDragLeave(e, '__new__')}
-                  onDrop={(e) => handleBasketPillDrop(e, '__new__')}
-                >
-                  {draggingItem ? '＋ 拖此建新篮' : '＋ 新篮'}
-                </button>
-              </div>
+                })}
+                onSelect={(nextId) => {
+                  if (nextId !== basket?.id) {
+                    setLastMovedTarget(null)
+                    runAction('selectBasket', { basketId: nextId })
+                  }
+                }}
+                actions={
+                  <div className="qc-basket-strip-actions">
+                    {data.baskets.length > 6 && (
+                      <input
+                        className="qc-basket-strip-search"
+                        aria-label="筛选收集篮"
+                        placeholder="搜桶…"
+                        value={stripQuery}
+                        onChange={(e) => setStripQuery(e.target.value)}
+                      />
+                    )}
+                    {archivedCount > 0 && (
+                      <button
+                        type="button"
+                        className="qc-basket-filter-btn"
+                        aria-pressed={!showArchivedStrip}
+                        title={showArchivedStrip ? '隐藏已归档收集篮' : `显示已归档收集篮（${archivedCount} 个）`}
+                        onClick={() => setShowArchivedStrip((v) => !v)}
+                      >
+                        {showArchivedStrip ? '隐藏归档' : `归档(${archivedCount})`}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-basket-drop-id="__new__"
+                      className={
+                        'qc-basket-new-btn' +
+                        (draggingItem ? ' is-drop-ready' : '') +
+                        (dropBasketId === '__new__' ? ' is-drop-hover' : '')
+                      }
+                      title={draggingItem ? '松手新建收集篮并移入此片段' : '归档当前篮子并新建空收集篮'}
+                      disabled={busy && !draggingItem}
+                      onClick={() => runAction('newBasket', { archiveCurrent: true }, '已开启新收集篮')}
+                      onDragOver={(e) => handleBasketPillDragOver(e, '__new__')}
+                      onDragEnter={(e) => handleBasketPillDragOver(e, '__new__')}
+                      onDragLeave={(e) => handleBasketPillDragLeave(e, '__new__')}
+                      onDrop={(e) => handleBasketPillDrop(e, '__new__')}
+                    >
+                      {draggingItem ? '＋ 拖此建新篮' : '＋ 新篮'}
+                    </button>
+                  </div>
+                }
+              />
             )}
 
-            <div className="qc-basket-toolbar">
+            <div className={'qc-basket-toolbar' + (embedded ? ' is-embedded' : '')}>
               <div className="qc-toolbar-group">
                 <button type="button" onClick={() => setManualOpen((v) => !v)}>
-                  {manualOpen ? '取消手动添加' : '＋手动贴入'}
+                  {manualOpen ? '取消贴入' : embedded ? '＋贴入' : '＋手动贴入'}
+                </button>
+                <button
+                  type="button"
+                  className="qc-bucket-trigger-btn"
+                  disabled={busy || !basket.items.length}
+                  data-open-smart-bucket=""
+                  title="用本地规则或选定 AI 模型为当前篮预览并自动分桶"
+                  onClick={() => setBucketModalState({ open: true, tab: 'smart' })}
+                >
+                  ✦ 智能分桶
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  data-open-bucket-manager=""
+                  title="管理收集篮（重命名/主题说明/合并/归档/删除）、分桶规则与模型来源"
+                  onClick={() => setBucketModalState({ open: true, tab: 'manage' })}
+                >
+                  管理桶
                 </button>
                 <button
                   type="button"
@@ -1462,54 +1835,307 @@ export function ClipView({
                   aria-pressed={directSaveOpen}
                   onClick={() => setDirectSaveOpen((v) => !v)}
                 >
-                  直接保存
+                  {embedded ? '保存' : '直接保存'}
                 </button>
+                {embedded && basket && (
+                  <select
+                    className="qc-embedded-target"
+                    aria-label="默认落点"
+                    title="选择笔记落点（普通笔记 / 具身日志 / 研究笔记库 / 自动推荐）"
+                    value={basket.target}
+                    onChange={(e) => runAction('setOptions', { basketId: basket.id, target: e.target.value })}
+                  >
+                    {TARGET_OPTIONS.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.short}
+                      </option>
+                    ))}
+                  </select>
+                )}
               </div>
               <div className="qc-toolbar-group">
-                {basket.items.length > 0 && (
+                {lastUndoAction?.id && !notice && (
                   <button
                     type="button"
-                    title={expandAllSignal.expanded ? '全部切回前段预览' : '展开篮内所有片段全部内容'}
-                    onClick={() =>
-                      setExpandAllSignal((prev) => ({
-                        version: prev.version + 1,
-                        expanded: !prev.expanded,
-                      }))
-                    }
+                    disabled={busy}
+                    title={lastUndoAction.summary || '撤销上次分桶或移动'}
+                    onClick={() => handleUndoMove(lastUndoAction.id)}
                   >
-                    {expandAllSignal.expanded ? '全部预览' : '全部展开'}
+                    撤销
                   </button>
                 )}
-                <button type="button" disabled={busy} onClick={() => sync(true)}>
-                  刷新
-                </button>
-                <button
-                  type="button"
-                  disabled={busy || !basket.items.length}
-                  onClick={() => {
-                    if (window.confirm('清空当前收集篮里的所有片段？')) {
-                      runAction('clear', { basketId: basket.id }, '已清空收集篮')
-                    }
-                  }}
-                >
-                  清空
-                </button>
+                {embedded ? (
+                  <>
+                    <button
+                      ref={moreBtnRef}
+                      type="button"
+                      aria-haspopup="dialog"
+                      aria-expanded={moreMenuOpen}
+                      title="分类、多选、展开、刷新、清空与剪藏设置"
+                      onClick={() => setMoreMenuOpen((v) => !v)}
+                    >
+                      ⋯
+                    </button>
+                    <LibraryActionPopover
+                      open={moreMenuOpen}
+                      anchorEl={moreBtnRef.current}
+                      onClose={() => setMoreMenuOpen(false)}
+                      label="随手剪藏更多操作"
+                    >
+                      {basket && (basket.target === 'notes' || basket.target === 'journal' || basket.target === 'auto') && (
+                        <>
+                          <label className="lib-pop-field">
+                            <span>笔记分类</span>
+                            <select
+                              aria-label="笔记分类"
+                              value={basket.group}
+                              onChange={(e) => runAction('setOptions', { basketId: basket.id, group: e.target.value })}
+                            >
+                              {GROUP_OPTIONS.map((g) => (
+                                <option key={g} value={g}>
+                                  {g}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <div className="lib-pop-divider" />
+                        </>
+                      )}
+                      <div className="lib-pop-group">
+                        {basket.items.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMoreMenuOpen(false)
+                              setMultiSelectMode((v) => {
+                                if (v) setSelectedItemIds([])
+                                return !v
+                              })
+                            }}
+                          >
+                            {multiSelectMode ? '退出多选' : '多选片段'}
+                          </button>
+                        )}
+                        {basket.items.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMoreMenuOpen(false)
+                              setExpandAllSignal((prev) => ({
+                                version: prev.version + 1,
+                                expanded: !prev.expanded,
+                              }))
+                            }}
+                          >
+                            {expandAllSignal.expanded ? '全部切回预览' : '全部展开'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => {
+                            setMoreMenuOpen(false)
+                            void sync(true)
+                          }}
+                        >
+                          刷新收集篮
+                        </button>
+                        {config && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const next = !config.agentEnabled
+                              void runAction('config', { agentEnabled: next })
+                              setMoreMenuOpen(false)
+                              if (next) onOpenAssistant?.()
+                            }}
+                          >
+                            {config.agentEnabled ? '✦ 关闭剪藏 Agent' : '开启剪藏 Agent'}
+                          </button>
+                        )}
+                        {autoBucketCfg && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMoreMenuOpen(false)
+                              setBucketModalState({ open: true, tab: 'settings' })
+                            }}
+                          >
+                            {autoBucketCfg.enabled ? '✦ 自动分桶设置（已开）' : '自动分桶设置'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMoreMenuOpen(false)
+                            openWorkspaceSettings({ workspace: 'library', tab: 'ws-library', section: 'clip' })
+                          }}
+                        >
+                          剪藏全局设置
+                        </button>
+                        <button
+                          type="button"
+                          className="qc-danger-btn"
+                          disabled={busy || !basket.items.length}
+                          onClick={() => {
+                            setMoreMenuOpen(false)
+                            if (window.confirm('清空当前收集篮里的所有片段？')) {
+                              void runAction('clear', { basketId: basket.id }, '已清空收集篮')
+                            }
+                          }}
+                        >
+                          清空收集篮
+                        </button>
+                      </div>
+                      <div className="lib-pop-divider" />
+                      <div className="lib-pop-pins">
+                        <PromptPin id="clip.chat" label="随手剪藏 Prompt" />
+                      </div>
+                    </LibraryActionPopover>
+                  </>
+                ) : (
+                  <>
+                    {basket.items.length > 0 && (
+                      <button
+                        type="button"
+                        aria-pressed={multiSelectMode}
+                        onClick={() => {
+                          setMultiSelectMode((v) => {
+                            if (v) setSelectedItemIds([])
+                            return !v
+                          })
+                        }}
+                      >
+                        {multiSelectMode ? '退出多选' : '多选'}
+                      </button>
+                    )}
+                    {basket.items.length > 0 && (
+                      <button
+                        type="button"
+                        title={expandAllSignal.expanded ? '全部切回前段预览' : '展开篮内所有片段全部内容'}
+                        onClick={() =>
+                          setExpandAllSignal((prev) => ({
+                            version: prev.version + 1,
+                            expanded: !prev.expanded,
+                          }))
+                        }
+                      >
+                        {expandAllSignal.expanded ? '全部预览' : '全部展开'}
+                      </button>
+                    )}
+                    <button type="button" disabled={busy} onClick={() => sync(true)}>
+                      刷新
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy || !basket.items.length}
+                      onClick={() => {
+                        if (window.confirm('清空当前收集篮里的所有片段？')) {
+                          runAction('clear', { basketId: basket.id }, '已清空收集篮')
+                        }
+                      }}
+                    >
+                      清空
+                    </button>
+                  </>
+                )}
               </div>
             </div>
 
-            {basket.savedLinks?.length > 0 && (
-              <div className="qc-saved-strip">
-                <span>已保存：</span>
-                {basket.savedLinks.slice(0, 3).map((link, idx) => (
+            {multiSelectMode && basket.items.length > 0 && (
+              <div className="qc-batch-bar" role="region" aria-label="批量分桶操作">
+                <div className="qc-toolbar-group">
                   <button
-                    key={link.id + idx}
+                    type="button"
+                    onClick={() =>
+                      setSelectedItemIds(
+                        selectedItemIds.length === basket.items.length ? [] : basket.items.map((x) => x.id),
+                      )
+                    }
+                  >
+                    {selectedItemIds.length === basket.items.length ? '取消全选' : '全选'}
+                  </button>
+                  <span className="qc-batch-count">已选 {selectedItemIds.length} 条</span>
+                </div>
+                <div className="qc-toolbar-group">
+                  <select
+                    aria-label="批量移入目标桶"
+                    value={batchTargetId}
+                    onChange={(e) => setBatchTargetId(e.target.value)}
+                  >
+                    <option value="">移至已有桶…</option>
+                    {(data?.baskets || [])
+                      .filter((b) => b.id !== basket.id)
+                      .map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.status === 'archived' ? '[归档] ' : ''}
+                          {b.title}（{b.count}）
+                        </option>
+                      ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={busy || !selectedItemIds.length || !batchTargetId}
+                    onClick={() => handleBatchMove({ createNew: false })}
+                  >
+                    移动
+                  </button>
+                  <input
+                    className="qc-batch-new-input"
+                    aria-label="批量新建桶名称"
+                    placeholder="新桶名…"
+                    value={batchNewTitle}
+                    onChange={(e) => setBatchNewTitle(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    disabled={busy || !selectedItemIds.length || !batchNewTitle.trim()}
+                    onClick={() => handleBatchMove({ createNew: true })}
+                  >
+                    新建移入
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy || !selectedItemIds.length}
+                    onClick={() => setBucketModalState({ open: true, tab: 'smart' })}
+                  >
+                    ✦ AI分桶
+                  </button>
+                  <button
+                    type="button"
+                    className="qc-danger-btn"
+                    disabled={busy || !selectedItemIds.length}
+                    onClick={handleBatchRemove}
+                  >
+                    移除
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {basket.savedLinks?.length > 0 && (
+              <div className="qc-saved-strip" aria-label="本篮已保存笔记">
+                <span className="qc-saved-label">已保存 ({basket.savedLinks.length})</span>
+                {(savedLinksExpanded ? basket.savedLinks : basket.savedLinks.slice(0, 6)).map((link, idx) => (
+                  <button
+                    key={`${link.target}:${link.id}:${idx}`}
                     type="button"
                     className="qc-saved-pill"
+                    title={`${link.targetLabel || link.target} · ${link.title}（点击打开并切到该笔记的独立会话）`}
                     onClick={() => openSavedNote(link)}
                   >
-                    ✓ {link.targetLabel} · {link.title}
+                    ✓ {link.targetLabel || (link.target === 'journal' ? '日志' : link.target === 'research-notes' ? '研究笔记' : '笔记')} · {link.title}
                   </button>
                 ))}
+                {basket.savedLinks.length > 6 && (
+                  <button
+                    type="button"
+                    className="qc-saved-more"
+                    onClick={() => setSavedLinksExpanded((v) => !v)}
+                  >
+                    {savedLinksExpanded ? '收起' : `展开全部 ${basket.savedLinks.length} 篇`}
+                  </button>
+                )}
               </div>
             )}
 
@@ -1580,8 +2206,31 @@ export function ClipView({
                     key={item.id}
                     item={item}
                     basketId={basket.id}
+                    baskets={data?.baskets || []}
+                    binding={binding}
+                    cardMap={cardMap}
+                    onOpenPaper={onOpenPaper}
+                    onQuickAddPaper={onQuickAddPaper}
+                    onOpenWebUrl={onOpenWebUrl}
                     index={idx}
                     total={basket.items.length}
+                    multiSelect={multiSelectMode}
+                    selected={selectedItemIds.includes(item.id)}
+                    onToggleSelect={(id) =>
+                      setSelectedItemIds((prev) =>
+                        prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+                      )
+                    }
+                    onMoveToBasket={handleMoveItemMenu}
+                    onClassified={(res) => {
+                      handleApplySnapshot(res)
+                      const target = res.lastTarget
+                      if (target) {
+                        setLastMovedTarget(target)
+                        const msg = `已按推荐移入「${target.title}」`
+                        showTransientNotice(msg, res.undoId ? { id: res.undoId, summary: msg } : null, 4500)
+                      }
+                    }}
                     busy={busy}
                     isDragging={draggingItem?.itemId === item.id}
                     expandAllSignal={expandAllSignal}
@@ -1654,7 +2303,7 @@ export function ClipView({
         </div>
       )}
 
-      {!compact && data && (
+      {!compact && showChat && data && (
         <PrimaryConversation>
           {config?.agentEnabled ? (
             <div ref={chatWrapRef} className="qc-primary-chat">
@@ -1723,6 +2372,30 @@ export function ClipView({
             </div>
           )}
         </PrimaryConversation>
+      )}
+      <ClipBucketModal
+        open={bucketModalState.open}
+        initialTab={bucketModalState.tab}
+        binding={binding}
+        data={data}
+        selectedItemIds={selectedItemIds}
+        onClose={() => setBucketModalState((s) => ({ ...s, open: false }))}
+        onAppliedSnapshot={handleApplySnapshot}
+        onNotify={(msg, undoInfo) => {
+          showTransientNotice(msg, undoInfo, 5000)
+        }}
+      />
+      {localResearchNote && (
+        <DocumentDialog
+          label="研究笔记预览"
+          title={localRnState.note?.title || localResearchNote.title || '研究笔记'}
+          closeLabel="关闭"
+          close={() => setLocalResearchNote(null)}
+        >
+          {localRnState.loading && <p className="lw-loading" role="status">正在读取…</p>}
+          {localRnState.error && <p className="lw-error" role="alert">{localRnState.error}</p>}
+          {localRnState.note && <Markdown outline text={localRnState.note.body || ''} />}
+        </DocumentDialog>
       )}
     </div>
   )

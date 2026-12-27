@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { subscribeWorkspaceUpdates, uawRpc } from '../agents/uaw-api.mjs'
 import { AgentConversation, PrimaryConversation, useAgentPage } from '../shell/agent-workspace.jsx'
-import { createImeCompositionTracker } from '../shell/ime-guard.mjs'
+import { createImeCompositionTracker } from '../shared/ime-guard.mjs'
 import { PromptInspectBanner, PromptPin, usePromptInspector } from '../library/prompt-inspector.jsx'
 import { SearchField, WorkspaceFrame, WorkspaceToolbarActions, WorkspaceSwitcher, openWorkspaceSettings } from '../shell/workbench.jsx'
 import {
@@ -12,7 +12,10 @@ import {
   KIND_LABELS,
   weekdayLabel,
 } from './personal-parser.mjs'
-import { PersonalCalendar } from './personal-calendar.jsx'
+import { StorageView } from './storage-view.jsx'
+import { createLazyChunkComponent } from '../shared/lazy-chunk.mjs'
+
+const PersonalCalendar = createLazyChunkComponent('calendar', 'PersonalCalendar', { label: '交互日历' })
 
 export async function personalApi(session, op, payload = {}, signal) {
   const res = await fetch('api/siling.personal', {
@@ -32,6 +35,7 @@ const TABS = [
   { id: 'tasks', label: '事项与承诺' },
   { id: 'subs', label: '订阅与生活' },
   { id: 'goals', label: '目标与防偏航' },
+  { id: 'storage', label: '存储管理' },
 ]
 
 const TASK_FILTERS = [
@@ -710,6 +714,15 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [tab, setTab] = useState(() => sessionStorage.getItem('personal.tab') || 'today')
+  const [lowStorage, setLowStorage] = useState(null)
+  useEffect(() => {
+    if (!binding) return
+    const check = () => personalApi(binding, 'storage', { command: { op: 'warning' } })
+      .then(result => { if (result.low) setLowStorage(result.threshold) }).catch(() => {})
+    check()
+    const timer = setInterval(check, 3600000)
+    return () => clearInterval(timer)
+  }, [binding])
   const [checkinNote, setCheckinNote] = useState('')
   const [taskFilter, setTaskFilter] = useState('open')
   const [taskGoalFilter, setTaskGoalFilter] = useState('')
@@ -912,24 +925,6 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
 
   const [historySessionOverride, setHistorySessionOverride] = useState(null)
 
-  const createPersonalChatSession = useCallback(async () => {
-    setActiveChatOverride('')
-    setHistorySessionOverride(null)
-    const res = await runOp('newChat')
-    const nextId = res?.chatSessionId || res?.snapshot?.chatSessionId
-    if (nextId) {
-      const created = await uawRpc('sessions.create', {
-        providerId: 'dsh',
-        targetId: 'local',
-        sessionId: nextId,
-        cwd: res?.snapshot?.root || data?.root || '',
-        workspaceOrigin: { workspace: 'personal', module: 'personal', label: '个人管家' },
-      })
-      return created
-    }
-    return null
-  }, [runOp, data?.root, setActiveChatOverride])
-
   useEffect(() => {
     agent.registerPrimary?.(
       {
@@ -941,8 +936,20 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
       {
         onNewSession: ({ providerId } = {}) => {
           if (!providerId || providerId === 'dsh') {
-            void createPersonalChatSession()
+            return {
+              handled: true,
+              draft: true,
+              nativeSessionId: 'siling-personal-' + crypto.randomUUID(),
+            }
           }
+          return null
+        },
+        onPersistSession: (sid, meta) => {
+          if (sid && (!meta?.kind || meta.kind === 'personal')) {
+            setActiveChatOverride(sid)
+            return true
+          }
+          return false
         },
         onOpenSession: (id, meta) => {
           if (meta?.sessionKey) {
@@ -958,7 +965,7 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
         },
       },
     )
-  }, [agent, effectiveChatId, createPersonalChatSession, setActiveChatOverride])
+  }, [agent, effectiveChatId, setActiveChatOverride])
 
   const today = data?.today || ''
   const goals = data?.goals || []
@@ -1116,6 +1123,14 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
                 onDismiss={(proposalId) => runOp('dismissProposal', { proposalId })}
               />
 
+              {lowStorage != null && (
+                <div className="pmw-card pmw-card-warn pms-line" role="status">
+                  本机可用空间低于 {lowStorage} GiB
+                  <button onClick={() => { setLowStorage(null); switchTab('storage') }}>查看存储建议</button>
+                  <button onClick={() => setLowStorage(null)}>知道了</button>
+                </div>
+              )}
+              {tab === 'storage' && <StorageView session={binding} api={personalApi} />}
               {tab === 'today' && (
                 <div className="pmw-today">
                   <section className="pmw-brief-bar">
@@ -1167,7 +1182,6 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
                     <section className="pmw-card pmw-today-cal-card" aria-label="今日日程日历表">
                       <PersonalCalendar
                         mode="compact"
-                        todayEventCount={tv.todayEvents.length}
                         items={data.items || []}
                         subscriptions={data.subscriptions || []}
                         goals={goals}
@@ -2018,14 +2032,14 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
                 mode: 'prefill',
                 prompt: r.prompt,
               }))}
-              onNewSession={async ({ providerId }) => {
+              onNewSession={({ providerId }) => {
                 setHistorySessionOverride(null)
                 if (providerId === 'dsh') {
-                  const created = await createPersonalChatSession()
-                  if (created?.sessionKey) {
-                    return { sessionKey: created.sessionKey }
+                  return {
+                    handled: true,
+                    draft: true,
+                    nativeSessionId: 'siling-personal-' + crypto.randomUUID(),
                   }
-                  return { handled: true }
                 }
                 return null
               }}

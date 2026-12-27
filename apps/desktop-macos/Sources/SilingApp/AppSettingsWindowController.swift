@@ -510,8 +510,8 @@ final class AppSettingsWindowController: NSObject, NSWindowDelegate {
         addFullWidth(makeSeparator(), to: stack)
 
         addFullWidth(makeSwitchRow(
-            title: "启用全局快捷键（⌥S 随心聊 / ⌥C 划词 / ⌥X 工作台 / ⌥V 剪贴板）",
-            subtitle: "可在任意软件中一键收集片段或带划词呼出随心聊。",
+            title: "启用剪藏全局快捷键（默认 ⌥S / ⌥N / ⌥C / ⌥X / ⌥V）",
+            subtitle: "可在任意软件中一键收集片段或带划词呼出随心聊；在主界面「设置 → 快捷键」可修改或删除。",
             toggle: hotkeysSwitch
         ), to: stack)
 

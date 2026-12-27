@@ -11,16 +11,28 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { WorkspaceSwitcher, WorkspaceToolbarActions, openWorkspaceSettings } from '../shell/workbench.jsx'
-import { SilingMark } from '../shell/siling-brand.jsx'
-import { createImeCompositionTracker } from '../shell/ime-guard.mjs'
+import { openWorkspaceSettings } from '../shell/workbench.jsx'
+import { WorkspaceErrorBoundary } from '../shared/error-boundary.jsx'
 import {
+  appendOptimisticTurn,
   applyLiveEventToSession,
+  applyStreamEventToSessions,
+  createOptimisticTurn,
   formatTokens,
   getCachedBootstrap,
+  getCachedGitInfo,
+  getCachedSessionDetail,
+  getInFlightSessionPrefetch,
+  mergeOptimisticTurnsIntoSession,
+  mergeSessionSnapshotSafely,
+  mergeSessionSummaryIntoDetail,
   patchCachedBootstrap,
   prefetchUawBootstrap,
+  removeOptimisticTurn,
+  setCachedGitInfo,
+  setCachedSessionDetail,
   shortCwd,
+  shouldSkipFreshSessionLoad,
   subscribeUawStream,
   uawGetCompanionInfo,
   uawGetConsultLog,
@@ -28,77 +40,32 @@ import {
   uawRpc,
 } from './uaw-api.mjs'
 import {
-  formatWorkspaceOriginBadge,
-  readSharedDetailMode,
   readSharedRuntime,
-  subscribeSharedDetailMode,
   subscribeSharedRuntime,
-  writeSharedDetailMode,
   writeSharedRuntime,
 } from '../../agent-chat-window/contract.mjs'
 import { UawSidebar } from './uaw-sidebar.jsx'
+import { UawTopbar } from './uaw-topbar.jsx'
+import { UawHero } from './uaw-hero.jsx'
+import { useUawPanelLayout } from './use-uaw-panel-layout.mjs'
 import { UawTimeline } from './uaw-timeline.jsx'
+import { UawFindBar } from './uaw-find-bar.jsx'
+import { appendUniqueQuote, removeQuoteByIdOrIndex } from './uaw-chat-session-core.mjs'
+import { useUawFind } from './use-uaw-find.mjs'
 import { UawComposer } from './uaw-composer.jsx'
+import { UawFileDropOverlay, useFileDropZone } from './uaw-file-drop-zone.jsx'
 import { UawConsultModal } from './uaw-consult-modal.jsx'
 import { UawInspector } from './uaw-inspector.jsx'
+import { UawQuickOpenModal } from './uaw-quick-open.jsx'
+import { INSPECTOR_WIDE_THRESHOLD } from './uaw-inspector-helpers.mjs'
 import { HandoffModal } from './uaw-modals.jsx'
 import { CreateWorktreeModal, DeleteWorktreeModal } from './uaw-worktree-modals.jsx'
 import { CreateSubtopicModal } from './uaw-subtopic-modal.jsx'
-import { BotAvatar, BotStudioView, CreateBotModal } from './uaw-bot-studio.jsx'
+import { BotStudioView, CreateBotModal } from './uaw-bot-studio.jsx'
 import { UawAutomationView } from './uaw-automation-view.jsx'
-import { DshMenuSelect } from './uaw-menu-select.jsx'
-import { DETAIL_MODES } from './uaw-timeline-groups.mjs'
-import {
-  ArrowLeftIcon,
-  CalendarClockIcon,
-  CheckIcon,
-  ChevronDownIcon,
-  CloseIcon,
-  CornerDownRightIcon,
-  FolderIcon,
-  ForkIcon,
-  GitBranchIcon,
-  GlobeIcon,
-  ListChecksIcon,
-  MessageSquareIcon,
-  PanelLeftIcon,
-  PanelRightIcon,
-  RuntimeMark,
-  ServerIcon,
-  SwapIcon,
-  WandIcon,
-} from './uaw-icons.jsx'
+import { CloseIcon, GitBranchIcon } from './uaw-icons.jsx'
 
-const SIDEBAR_WIDTH_KEY = 'uaw.sidebar.width.v1'
-const INSPECTOR_WIDTH_KEY = 'uaw.inspector.width.v1'
-const INSPECTOR_TAB_KEY = 'uaw.inspector.tab.v1'
-const DETAIL_MODE_KEY = 'uaw.timeline.detailMode.v1'
-const DEFAULT_SIDEBAR_WIDTH = 272
-const MIN_SIDEBAR_WIDTH = 210
-const MAX_SIDEBAR_WIDTH = 460
-const DEFAULT_INSPECTOR_WIDTH = 400
-const EXPANDED_INSPECTOR_WIDTH = 580
-const MIN_INSPECTOR_WIDTH = 320
-const MAX_INSPECTOR_WIDTH = 720
-
-function readStoredNumber(key, fallback, min, max) {
-  try {
-    const val = Number(localStorage.getItem(key))
-    if (Number.isFinite(val) && val >= min && val <= max) return val
-  } catch {
-    // ignore
-  }
-  return fallback
-}
-
-function readStoredDetailMode() {
-  return readSharedDetailMode()
-}
-
-function primaryQuotaPct(provider) {
-  const b = provider?.quota?.buckets?.[0]
-  return typeof b?.remainingPercent === 'number' ? Math.round(b.remainingPercent) : null
-}
+const EMPTY_ATTACHMENTS = Object.freeze([])
 
 function baseFolderName(p = '') {
   const parts = String(p || '').split('/').filter(Boolean)
@@ -201,11 +168,18 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     return runnable[0]?.id || 'dsh'
   })
   const [launchTargetId, setLaunchTargetId] = useState('local')
+  const launchProviderIdRef = useRef(launchProviderId)
+  launchProviderIdRef.current = launchProviderId
+  const launchTargetIdRef = useRef(launchTargetId)
+  launchTargetIdRef.current = launchTargetId
+  const launchConfigSeqRef = useRef(0)
+  const launchConfigQueueRef = useRef(Promise.resolve())
+  const launchConfigPendingRef = useRef(0)
+  const sessionConfigSeqRef = useRef(new Map())
+  const sessionConfigQueueRef = useRef(new Map())
+  const sessionConfigPendingRef = useRef(new Map())
   const [launchCwd, setLaunchCwd] = useState(() => initialBoot?.defaultCwd || '')
   const launchCwdClearedRef = useRef(false)
-  const launchCwdImeRef = useRef(null)
-  if (!launchCwdImeRef.current) launchCwdImeRef.current = createImeCompositionTracker()
-  const launchCwdIme = launchCwdImeRef.current
   const [webDraftConfig, setWebDraftConfig] = useState(null)
   const [launchConfig, setLaunchConfig] = useState(null)
   const [launchModel, setLaunchModel] = useState('')
@@ -213,41 +187,62 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   const [launchMode, setLaunchMode] = useState('')
   const [launchSandbox, setLaunchSandbox] = useState('')
   const [launchPrompt, setLaunchPrompt] = useState('')
+  const [launchAttachments, setLaunchAttachments] = useState([])
   const [creating, setCreating] = useState(false)
 
-  // Hero ghost picker popovers
-  const [heroPicker, setHeroPicker] = useState('') // '' | 'agent' | 'workspace'
-  const heroPickerRef = useRef(null)
-
-  // Drafts per sessionKey so switching sessions never loses typed input
+  // Drafts & unsent attachments per sessionKey so switching sessions never loses work or leaks across sessions
   const [drafts, setDrafts] = useState({})
+  const [attachmentsBySession, setAttachmentsBySession] = useState({})
+  const [quotesBySession, setQuotesBySession] = useState({})
+  const heroComposerRef = useRef(null)
+  const sessionComposerRef = useRef(null)
+  const rootRef = useRef(null)
+  const stageRef = useRef(null)
 
-  // Panels, resizable sidebar/inspector widths, and timeline verbosity mode
-  const [sidebarOpen, setSidebarOpen] = useState(true)
-  const [sidebarWidth, setSidebarWidth] = useState(() =>
-    readStoredNumber(SIDEBAR_WIDTH_KEY, DEFAULT_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH),
-  )
-  const [resizingSidebar, setResizingSidebar] = useState(false)
-  const [detailMode, setDetailMode] = useState(() => readStoredDetailMode())
+  const {
+    sidebarOpen,
+    setSidebarOpen,
+    closeDrawerOnMobile,
+    sidebarWidth,
+    resizingSidebar,
+    startSidebarResize,
+    resetSidebarWidth,
+    detailMode,
+    updateDetailMode,
+    inspectorOpen,
+    setInspectorOpen,
+    inspectorTab,
+    setInspectorTab,
+    openOptionalTabs,
+    addInspectorTab,
+    closeInspectorTab,
+    handleInspectorTabChange,
+    inspectorWidth,
+    inspectorFocusMode,
+    setInspectorFocusMode,
+    resizingInspector,
+    startInspectorResize,
+    resetInspectorWidth,
+    handleToggleInspectorExpand,
+    handleToggleInspectorFocus,
+  } = useUawPanelLayout({ bodyRef: rootRef })
 
-  const [inspectorOpen, setInspectorOpen] = useState(false)
-  const [inspectorTab, setInspectorTab] = useState(() => {
-    try {
-      const saved = localStorage.getItem(INSPECTOR_TAB_KEY)
-      if (saved === 'git' || saved === 'files' || saved === 'terminal' || saved === 'artifacts') return saved
-    } catch {}
-    return 'git'
-  })
-  const [inspectorWidth, setInspectorWidth] = useState(() =>
-    readStoredNumber(INSPECTOR_WIDTH_KEY, DEFAULT_INSPECTOR_WIDTH, MIN_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH),
-  )
-  const [resizingInspector, setResizingInspector] = useState(false)
+  const [sideQuestion, setSideQuestion] = useState({ quote: '', turnId: '', nonce: 0 })
+  const sideQuestionReturnRef = useRef(null)
   const [gitInfo, setGitInfo] = useState(null)
   const [gitLoading, setGitLoading] = useState(false)
   const [gitRefreshTick, setGitRefreshTick] = useState(0)
   const [filePreview, setFilePreview] = useState(null)
   const [filePreviewLoading, setFilePreviewLoading] = useState(false)
   const [filePreviewError, setFilePreviewError] = useState('')
+  const [inspectorOpenTabs, setInspectorOpenTabs] = useState([])
+  const [inspectorActiveWt, setInspectorActiveWt] = useState({ cwd: '', repoRoot: '' })
+  const [inspectorFindTrigger, setInspectorFindTrigger] = useState({ nonce: 0, initialQuery: '' })
+  const [globalSearchTrigger, setGlobalSearchTrigger] = useState({ nonce: 0, initialQuery: '' })
+  const [inspectorTabCommand, setInspectorTabCommand] = useState({ nonce: 0, action: '' })
+  const [goToLineTrigger, setGoToLineTrigger] = useState({ nonce: 0, line: null })
+  const [quickOpenState, setQuickOpenState] = useState({ open: false, initialQuery: '' })
+  const lastActiveRegionRef = useRef('stage') // 'stage' | 'inspector'
 
   const [deleteTarget, setDeleteTarget] = useState(null)
   const [deleting, setDeleting] = useState(false)
@@ -265,6 +260,10 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   activeSessionKeyRef.current = activeSessionKey
   const activeSessionRef = useRef(activeSession)
   activeSessionRef.current = activeSession
+  const sessionsRef = useRef(sessions)
+  sessionsRef.current = sessions
+  const sessionLoadAbortRef = useRef(null)
+  const lastGitRefreshTickRef = useRef(0)
   const streamRef = useRef(null)
 
   const orderedProviders = useMemo(() => sortProvidersForDisplay(providers), [providers])
@@ -294,92 +293,6 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     setHandoffTargetProvider(preferredTargetId || '')
     setHandoffSource(sessionObj || null)
   }, [])
-
-  const updateDetailMode = useCallback((nextMode) => {
-    const clean = writeSharedDetailMode(nextMode)
-    setDetailMode(clean)
-  }, [])
-
-  useEffect(() => subscribeSharedDetailMode(setDetailMode), [])
-
-  // Sidebar width pointer-drag handler
-  const startSidebarResize = useCallback(
-    (event) => {
-      event.preventDefault()
-      const startX = event.clientX
-      const startWidth = sidebarWidth
-      setResizingSidebar(true)
-      let latest = startWidth
-
-      const onMove = (e) => {
-        latest = Math.round(Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, startWidth + (e.clientX - startX))))
-        setSidebarWidth(latest)
-      }
-      const onUp = () => {
-        setResizingSidebar(false)
-        try {
-          localStorage.setItem(SIDEBAR_WIDTH_KEY, String(latest))
-        } catch {
-          // ignore
-        }
-        window.removeEventListener('pointermove', onMove)
-        window.removeEventListener('pointerup', onUp)
-      }
-      window.addEventListener('pointermove', onMove)
-      window.addEventListener('pointerup', onUp)
-    },
-    [sidebarWidth],
-  )
-
-  // Right Inspector width pointer-drag handler (dragging left widens inspector)
-  const startInspectorResize = useCallback(
-    (event) => {
-      event.preventDefault()
-      const startX = event.clientX
-      const startWidth = inspectorWidth
-      setResizingInspector(true)
-      let latest = startWidth
-
-      const onMove = (e) => {
-        latest = Math.round(
-          Math.min(MAX_INSPECTOR_WIDTH, Math.max(MIN_INSPECTOR_WIDTH, startWidth + (startX - e.clientX))),
-        )
-        setInspectorWidth(latest)
-      }
-      const onUp = () => {
-        setResizingInspector(false)
-        try {
-          localStorage.setItem(INSPECTOR_WIDTH_KEY, String(latest))
-        } catch {
-          // ignore
-        }
-        window.removeEventListener('pointermove', onMove)
-        window.removeEventListener('pointerup', onUp)
-      }
-      window.addEventListener('pointermove', onMove)
-      window.addEventListener('pointerup', onUp)
-    },
-    [inspectorWidth],
-  )
-
-  // Close hero popovers on outside click / Esc
-  useEffect(() => {
-    if (!heroPicker) return
-    const onDown = (e) => {
-      if (heroPickerRef.current && !heroPickerRef.current.contains(e.target)) {
-        setHeroPicker('')
-      }
-    }
-    const onKey = (e) => {
-      if (e.key === 'Escape') setHeroPicker('')
-    }
-    document.addEventListener('mousedown', onDown)
-    document.addEventListener('keydown', onKey)
-    return () => {
-      document.removeEventListener('mousedown', onDown)
-      document.removeEventListener('keydown', onKey)
-    }
-  }, [heroPicker])
 
   const applyBootstrapData = useCallback((data) => {
     if (!data) return
@@ -505,18 +418,51 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   const openSession = useCallback(async (sessionKey) => {
     setActiveBotStudioId('')
     setAutomationsOpen(false)
+    try { sessionLoadAbortRef.current?.abort() } catch {}
+    sessionLoadAbortRef.current = null
     if (!sessionKey) {
+      activeSessionKeyRef.current = ''
       setActiveSessionKey('')
       setActiveSession(null)
+      setSessionLoading(false)
+      setSessionError('')
       try { sessionStorage.removeItem('uaw.activeSession') } catch {}
       return
     }
+    activeSessionKeyRef.current = sessionKey
     setActiveSessionKey(sessionKey)
     try { sessionStorage.setItem('uaw.activeSession', sessionKey) } catch {}
-    setSessionLoading(true)
     setSessionError('')
+
+    const summary = (sessionsRef.current || []).find((s) => s.sessionKey === sessionKey) || null
+    const cachedEntry = getCachedSessionDetail(sessionKey)
+    const hasCachedDetail = Boolean(cachedEntry?.data && Array.isArray(cachedEntry.data.turns))
+
+    if (hasCachedDetail) {
+      setActiveSession(mergeSessionSummaryIntoDetail(cachedEntry.data, summary))
+      setSessionLoading(false)
+
+      // Skip background round-trip if cache is very fresh and sidebar summary agrees
+      if (shouldSkipFreshSessionLoad(cachedEntry, summary, 5_000)) {
+        return
+      }
+    } else {
+      // Immediately switch stage chrome to the clicked session shell instead of leaving the old session frozen on screen
+      setActiveSession(summary ? { ...summary, turns: [], __optimistic: true } : null)
+      setSessionLoading(true)
+    }
+
+    const controller = typeof AbortController === 'function' ? new AbortController() : null
+    sessionLoadAbortRef.current = controller
     try {
-      const detail = await uawRpc('sessions.load', { sessionKey })
+      const inFlightPrefetch = !hasCachedDetail ? getInFlightSessionPrefetch(sessionKey) : null
+      const detail =
+        (inFlightPrefetch ? await inFlightPrefetch : null) ||
+        (await uawRpc('sessions.load', { sessionKey, fast: true }, controller?.signal || null))
+      if (controller?.signal?.aborted) return
+      if (detail?.sessionKey && Array.isArray(detail?.turns)) {
+        setCachedSessionDetail(detail.sessionKey, detail)
+      }
       if (Array.isArray(detail?.pendingRequests)) {
         setPendingRequests((prev) => [
           ...prev.filter((r) => r.sessionKey !== sessionKey),
@@ -524,18 +470,45 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
         ])
       }
       if (activeSessionKeyRef.current === sessionKey) {
-        setActiveSession(detail)
+        setActiveSession((prev) => {
+          // If a live turn started streaming locally while background revalidation was in flight, keep the live turns
+          if (
+            hasCachedDetail &&
+            prev &&
+            prev.sessionKey === sessionKey &&
+            prev.status === 'running' &&
+            detail?.status !== 'running'
+          ) {
+            return prev
+          }
+          if (prev && prev.sessionKey === sessionKey) {
+            return mergeOptimisticTurnsIntoSession(detail, prev)
+          }
+          return detail
+        })
       }
     } catch (err) {
-      if (activeSessionKeyRef.current === sessionKey) {
+      if (err?.name === 'AbortError' || controller?.signal?.aborted) return
+      if (activeSessionKeyRef.current === sessionKey && !hasCachedDetail) {
         setSessionError(err.message)
       }
     } finally {
+      if (sessionLoadAbortRef.current === controller) {
+        sessionLoadAbortRef.current = null
+      }
       if (activeSessionKeyRef.current === sessionKey) {
         setSessionLoading(false)
       }
     }
   }, [])
+
+  useEffect(
+    () => () => {
+      try { sessionLoadAbortRef.current?.abort() } catch {}
+      sessionLoadAbortRef.current = null
+    },
+    [],
+  )
 
   // Initial bootstrap (instant from cache when available) + SSE live connection
   useEffect(() => {
@@ -548,6 +521,15 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
         onEvent: (ev) => {
           if (!alive || !ev) return
           const { type, payload } = ev
+          // Keep sidebar session list in lockstep using the exact same pure reducer as `_bootstrapCache.sessions`
+          // (skipping stale session-scoped `provider.config` while a user config patch is in-flight).
+          const skipConfigRowSync =
+            type === 'provider.config' &&
+            Boolean(payload?.sessionKey) &&
+            (sessionConfigPendingRef.current.get(payload.sessionKey) || 0) > 0
+          if (!skipConfigRowSync) {
+            setSessions((prev) => applyStreamEventToSessions(prev, ev))
+          }
           if (type === 'provider.status') {
             const evTargetId = payload.targetId || 'local'
             if (evTargetId === 'local') {
@@ -674,8 +656,6 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
             }))
           } else if (type === 'sessions.synced') {
             if (Array.isArray(payload.sessions)) {
-              setSessions(payload.sessions)
-              patchCachedBootstrap((prev) => ({ ...prev, sessions: payload.sessions }))
               const syncedChatGptCount = payload.sessions.filter(
                 (s) => (s.providerId === 'chatgpt-web' || s.readOnly) && !s.archived,
               ).length
@@ -697,26 +677,81 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               ...prev,
               consultLog: [rec, ...(prev.consultLog || []).filter((item) => item.id !== rec.id)].slice(0, 20),
             }))
-          } else if (type === 'session.created' && payload.session) {
-            setSessions((prev) => [
-              payload.session,
-              ...prev.filter((s) => s.sessionKey !== payload.session.sessionKey),
-            ])
-            patchCachedBootstrap((prev) => ({
-              ...prev,
-              sessions: [
-                payload.session,
-                ...(prev.sessions || []).filter((s) => s.sessionKey !== payload.session.sessionKey),
-              ],
-            }))
+          } else if (type === 'session.replaced' && payload.session?.sessionKey) {
+            const prevKey = payload.previousSessionKey
+            const nextSession = payload.session
+            const nextKey = nextSession.sessionKey
+            if (prevKey) {
+              setPendingRequests((prev) => prev.filter((r) => r.sessionKey !== prevKey))
+              setDrafts((prev) => {
+                if (!(prevKey in prev)) return prev
+                const next = { ...prev }
+                if (!(nextKey in next)) next[nextKey] = next[prevKey]
+                delete next[prevKey]
+                return next
+              })
+              setAttachmentsBySession((prev) => {
+                if (!(prevKey in prev)) return prev
+                const next = { ...prev }
+                if (!(nextKey in next)) next[nextKey] = next[prevKey]
+                delete next[prevKey]
+                return next
+              })
+            }
+            if (prevKey && activeSessionKeyRef.current === prevKey) {
+              activeSessionKeyRef.current = nextKey
+              setActiveSessionKey(nextKey)
+              setActiveSession(nextSession)
+              try { sessionStorage.setItem('uaw.activeSession', nextKey) } catch {}
+            }
           } else if (type === 'session.reloaded' && payload.session) {
+            if (Array.isArray(payload.session?.pendingRequests)) {
+              setPendingRequests((prev) => [
+                ...prev.filter((r) => r.sessionKey !== payload.sessionKey),
+                ...payload.session.pendingRequests,
+              ])
+            }
             if (activeSessionKeyRef.current === payload.sessionKey) {
-              setActiveSession(payload.session)
+              setActiveSession((prev) =>
+                prev && prev.sessionKey === payload.sessionKey
+                  ? mergeSessionSnapshotSafely(prev, payload.session, { allowCompletion: true })
+                  : payload.session,
+              )
+            }
+          } else if (type === 'stream.gap') {
+            if (payload?.source !== 'reconnect') {
+              void loadBootstrap({ silent: true })
+            }
+            const curKey = activeSessionKeyRef.current
+            if (curKey && !curKey.startsWith('__creating__:')) {
+              void uawRpc(
+                'sessions.load',
+                { sessionKey: curKey, fast: false },
+                null,
+                { cacheMerge: { allowCompletion: true, authoritative: true } },
+              )
+                .then((fresh) => {
+                  if (!fresh) return
+                  if (Array.isArray(fresh.pendingRequests)) {
+                    setPendingRequests((prev) => [
+                      ...prev.filter((r) => r.sessionKey !== curKey),
+                      ...fresh.pendingRequests,
+                    ])
+                  }
+                  if (activeSessionKeyRef.current === curKey) {
+                    setActiveSession((prev) =>
+                      prev && prev.sessionKey === curKey
+                        ? mergeSessionSnapshotSafely(prev, fresh, {
+                            allowCompletion: true,
+                            authoritative: true,
+                          })
+                        : fresh,
+                    )
+                  }
+                })
+                .catch(() => {})
             }
           } else if (type === 'session.updated') {
-            setSessions((prev) =>
-              prev.map((s) => (s.sessionKey === payload.sessionKey ? { ...s, ...payload.patch } : s)),
-            )
             if (activeSessionKeyRef.current === payload.sessionKey) {
               setActiveSession((prev) => (prev ? { ...prev, ...payload.patch } : prev))
             }
@@ -726,52 +761,65 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               ...prev.filter((r) => r.requestId !== payload.request.requestId),
               payload.request,
             ])
-            setSessions((prev) =>
-              prev.map((s) =>
-                s.sessionKey === payload.request.sessionKey
-                  ? { ...s, status: nextStatus }
-                  : s,
-              ),
-            )
             if (activeSessionKeyRef.current === payload.request.sessionKey) {
               setActiveSession((prev) => (prev ? { ...prev, status: nextStatus } : prev))
             }
           } else if (type === 'interaction.resolved') {
             setPendingRequests((prev) => prev.filter((r) => r.requestId !== payload.requestId))
             if (payload.sessionKey && payload.nextStatus) {
-              setSessions((prev) =>
-                prev.map((s) => (s.sessionKey === payload.sessionKey ? { ...s, status: payload.nextStatus } : s)),
-              )
               if (activeSessionKeyRef.current === payload.sessionKey) {
                 setActiveSession((prev) => (prev ? { ...prev, status: payload.nextStatus } : prev))
               }
             }
+          } else if (type === 'session.queue' && payload?.sessionKey && Array.isArray(payload?.queue)) {
+            if (activeSessionKeyRef.current === payload.sessionKey) {
+              setActiveSession((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      queuedMessages: payload.queue,
+                      queuedCount: payload.queue.length,
+                    }
+                  : prev,
+              )
+              if (payload.error) {
+                setSessionError(`待发队列消息发送失败：${payload.error}`)
+              }
+            }
+          } else if (type === 'provider.config' && payload?.config) {
+            const cfg = payload.config
+            if (payload.sessionKey) {
+              const pending = sessionConfigPendingRef.current.get(payload.sessionKey) || 0
+              if (pending === 0) {
+                if (activeSessionKeyRef.current === payload.sessionKey) {
+                  setActiveSession((prev) =>
+                    prev && prev.sessionKey === payload.sessionKey
+                      ? {
+                          ...prev,
+                          config: cfg,
+                          model: cfg?.current?.model ?? prev.model,
+                          effort: cfg?.current?.effort ?? prev.effort,
+                          mode: cfg?.current?.mode ?? prev.mode,
+                          sandbox: cfg?.current?.sandbox ?? prev.sandbox,
+                        }
+                      : prev,
+                  )
+                }
+              }
+            } else if (
+              !activeSessionKeyRef.current &&
+              launchConfigPendingRef.current === 0 &&
+              payload.providerId === launchProviderIdRef.current &&
+              (payload.targetId || 'local') === (launchTargetIdRef.current || 'local')
+            ) {
+              setLaunchConfig(cfg)
+              setLaunchModel(cfg?.current?.model || '')
+              setLaunchEffort(cfg?.current?.effort || '')
+              setLaunchMode(cfg?.current?.mode || '')
+              setLaunchSandbox(cfg?.current?.sandbox || '')
+            }
           } else if (type === 'session.event') {
             const { sessionKey, event } = payload
-            if (
-              event.type === 'turn.started' ||
-              event.type === 'turn.completed' ||
-              event.type === 'session.status' ||
-              event.type === 'session.meta'
-            ) {
-              setSessions((prev) =>
-                prev.map((s) => {
-                  if (s.sessionKey !== sessionKey) return s
-                  const next = { ...s }
-                  if (event.type === 'turn.started') next.status = 'running'
-                  else if (event.type === 'turn.completed') {
-                    next.status = event.status === 'failed' ? 'error' : 'idle'
-                    next.updatedAt = new Date().toISOString()
-                  } else if (event.type === 'session.status') next.status = event.status
-                  else if (event.type === 'session.meta') {
-                    if (event.title) next.title = event.title
-                    if (event.externalUrl) next.externalUrl = event.externalUrl
-                    if (event.model) next.model = event.model
-                  }
-                  return next
-                }),
-              )
-            }
             if (activeSessionKeyRef.current === sessionKey) {
               setActiveSession((prev) => applyLiveEventToSession(prev, event))
               if (event.type === 'turn.completed') {
@@ -855,9 +903,10 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     setLaunchSandbox('')
     if (launchProviderId === 'chatgpt-web') return
     let alive = true
+    const seqBeforeFetch = launchConfigSeqRef.current
     uawRpc('config.get', { providerId: launchProviderId, targetId: launchTargetId })
       .then((cfg) => {
-        if (!alive) return
+        if (!alive || launchConfigSeqRef.current !== seqBeforeFetch) return
         setLaunchConfig(cfg)
         setLaunchModel(cfg?.current?.model || '')
         setLaunchEffort(cfg?.current?.effort || '')
@@ -879,9 +928,10 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     }
     if (launchConfig?.models?.length || launchConfig?.modes?.length) return
     let alive = true
+    const seqBeforeFetch = launchConfigSeqRef.current
     uawRpc('config.get', { providerId: launchProviderId, targetId: launchTargetId })
       .then((cfg) => {
-        if (!alive || !cfg) return
+        if (!alive || !cfg || launchConfigSeqRef.current !== seqBeforeFetch) return
         setLaunchConfig(cfg)
         setLaunchModel((prev) => prev || cfg?.current?.model || '')
         setLaunchEffort((prev) => prev || cfg?.current?.effort || '')
@@ -923,16 +973,32 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     },
     [],
   )
+  const isOptimisticSession = Boolean(activeSession?.__optimistic)
   useEffect(() => {
     if (!currentCwd) {
       setGitInfo(null)
       setGitLoading(false)
       return
     }
+    const forceRefresh = gitRefreshTick !== lastGitRefreshTickRef.current
+    if (!forceRefresh) {
+      const cached = getCachedGitInfo(currentTargetId, currentCwd, 30_000)
+      if (cached !== undefined) {
+        setGitInfo(cached)
+        setGitLoading(false)
+        return
+      }
+      // Do not fire a slow remote SSH `git.inspect` while `sessions.load` is still in flight
+      if (sessionLoading || isOptimisticSession) {
+        return
+      }
+    }
+    lastGitRefreshTickRef.current = gitRefreshTick
     let alive = true
     setGitLoading(true)
     uawRpc('git.inspect', { cwd: currentCwd, targetId: currentTargetId })
       .then((info) => {
+        setCachedGitInfo(currentTargetId, currentCwd, info || null)
         if (alive) setGitInfo(info)
       })
       .catch(() => {
@@ -944,7 +1010,20 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     return () => {
       alive = false
     }
-  }, [currentCwd, currentTargetId, gitRefreshTick])
+  }, [currentCwd, currentTargetId, gitRefreshTick, sessionLoading, isOptimisticSession])
+
+  const handleJumpSession = useCallback((key) => {
+    void openSession(key)
+  }, [openSession])
+  const handleTimelineOpenHandoff = useCallback((s, preferredTarget) => {
+    openHandoffFor(s, preferredTarget || '')
+  }, [openHandoffFor])
+  const handleRespondApproval = useCallback(async (requestId, decision) => {
+    await uawRpc('approvals.respond', { requestId, decision })
+  }, [])
+  const handleRespondUserInput = useCallback(async (requestId, answers) => {
+    await uawRpc('userInput.respond', { requestId, answers })
+  }, [])
 
   const rawActiveProviderMeta = activeSession
     ? providerMap.get(activeSession.providerId)
@@ -977,17 +1056,53 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     [sessions],
   )
 
-  const handleInspectorTabChange = useCallback((nextTab) => {
-    setInspectorTab(nextTab)
-    try { localStorage.setItem(INSPECTOR_TAB_KEY, nextTab) } catch {}
-  }, [])
+  useEffect(() => {
+    setSideQuestion({ quote: '', turnId: '', nonce: 0 })
+    sideQuestionReturnRef.current = null
+  }, [activeSessionKey])
 
-  const handleToggleInspectorExpand = useCallback(() => {
-    setInspectorWidth((cur) => {
-      const next = cur >= EXPANDED_INSPECTOR_WIDTH - 20 ? DEFAULT_INSPECTOR_WIDTH : EXPANDED_INSPECTOR_WIDTH
-      try { localStorage.setItem(INSPECTOR_WIDTH_KEY, String(next)) } catch {}
-      return next
-    })
+  const handleOpenSideQuestion = useCallback(
+    (sel) => {
+      const clean = String(sel?.text || '').trim()
+      if (!clean) return
+      if (!inspectorOpen || inspectorTab !== 'side-question') {
+        sideQuestionReturnRef.current = {
+          wasOpen: inspectorOpen,
+          prevTab: inspectorTab === 'side-question' ? 'git' : inspectorTab,
+        }
+      }
+      setSideQuestion((prev) => ({
+        quote: clean,
+        turnId: sel?.turnId || '',
+        nonce: prev.nonce + 1,
+      }))
+      setInspectorOpen(true)
+      handleInspectorTabChange('side-question')
+    },
+    [handleInspectorTabChange, inspectorOpen, inspectorTab],
+  )
+
+  const handleCloseSideQuestion = useCallback(() => {
+    const ret = sideQuestionReturnRef.current
+    sideQuestionReturnRef.current = null
+    if (ret) {
+      if (!ret.wasOpen) {
+        setInspectorOpen(false)
+        if (ret.prevTab && ret.prevTab !== 'side-question') {
+          handleInspectorTabChange(ret.prevTab)
+        }
+        return
+      }
+      if (ret.prevTab && ret.prevTab !== 'side-question') {
+        handleInspectorTabChange(ret.prevTab)
+        return
+      }
+    }
+    setInspectorOpen(false)
+  }, [handleInspectorTabChange])
+
+  const handleClearSideQuestionQuote = useCallback(() => {
+    setSideQuestion((prev) => ({ ...prev, quote: '', turnId: '' }))
   }, [])
 
   const handleInsertToComposer = useCallback(
@@ -1020,7 +1135,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
   )
 
   const handleOpenFile = useCallback(
-    async ({ filePath, line = null, endLine = null, preferRender = false }) => {
+    async ({ filePath, cwd: overrideCwd = '', line = null, endLine = null, preferRender = false }) => {
       setInspectorOpen(true)
       handleInspectorTabChange('files')
       setFilePreviewLoading(true)
@@ -1028,7 +1143,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
       try {
         const res = await uawRpc('files.preview', {
           filePath,
-          cwd: currentCwd,
+          cwd: overrideCwd || currentCwd,
           line,
           endLine,
           targetId: currentTargetId,
@@ -1047,61 +1162,316 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     if (creating) return
     setCreating(true)
     setSessionError('')
-    const isWebBridge = launchProviderId === 'chatgpt-web'
-    try {
-      const created = await uawRpc('sessions.create', {
-        providerId: launchProviderId,
-        targetId: isWebBridge ? 'local' : launchTargetId,
-        cwd: isWebBridge ? '' : launchCwd,
-        model: isWebBridge ? webDraftConfig?.current?.model : launchModel || undefined,
-        effort: isWebBridge ? webDraftConfig?.current?.effort : launchEffort || undefined,
-        mode: isWebBridge ? undefined : launchMode || undefined,
-        sandbox: isWebBridge ? undefined : launchSandbox || undefined,
-      })
-      setActiveSessionKey(created.sessionKey)
-      setActiveSession(created)
-      try { sessionStorage.setItem('uaw.activeSession', created.sessionKey) } catch {}
+
+    const pid = launchProviderId
+    const isWebBridge = pid === 'chatgpt-web'
+    const tid = isWebBridge ? 'local' : launchTargetId
+    const cwd = isWebBridge ? '' : launchCwd
+    const model = isWebBridge ? webDraftConfig?.current?.model : launchModel || undefined
+    const effort = isWebBridge ? webDraftConfig?.current?.effort : launchEffort || undefined
+    const mode = isWebBridge ? undefined : launchMode || undefined
+    const sandbox = isWebBridge ? undefined : launchSandbox || undefined
+    const hasInitial = Boolean(
+      initialPayload &&
+        (initialPayload.text ||
+          initialPayload.attachments?.length ||
+          initialPayload.references?.length ||
+          initialPayload.quotes?.length),
+    )
+
+    let tempKey = ''
+    let optTurn = null
+    if (hasInitial) {
+      optTurn = createOptimisticTurn({ ...initialPayload, stage: 'creating' })
+      tempKey = `__creating__:${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+      const firstLine = String(initialPayload.text || '')
+        .trim()
+        .split(/\r?\n/)[0]
+        .slice(0, 60)
+      const pendingSession = {
+        sessionKey: tempKey,
+        providerId: pid,
+        targetId: tid,
+        cwd,
+        title: firstLine || '新会话',
+        status: 'running',
+        model: model || '',
+        effort: effort || '',
+        mode: mode || '',
+        sandbox: sandbox || '',
+        config: isWebBridge ? webDraftConfig : launchConfig,
+        turns: [optTurn],
+        commands: [],
+        __optimisticCreate: true,
+      }
+      activeSessionKeyRef.current = tempKey
+      setActiveSessionKey(tempKey)
+      setActiveSession(pendingSession)
       setLaunchPrompt('')
-      if (initialPayload && (initialPayload.text || initialPayload.attachments?.length || initialPayload.references?.length)) {
-        await uawRpc('turns.send', {
-          sessionKey: created.sessionKey,
-          ...initialPayload,
-          model: isWebBridge ? webDraftConfig?.current?.model : launchModel || undefined,
-          effort: isWebBridge ? webDraftConfig?.current?.effort : launchEffort || undefined,
-          mode: isWebBridge ? undefined : launchMode || undefined,
+      setLaunchAttachments([])
+    }
+
+    let created = null
+    try {
+      created = await uawRpc('sessions.create', {
+        providerId: pid,
+        targetId: tid,
+        cwd,
+        model,
+        effort,
+        mode,
+        sandbox,
+        rememberAsInitial: !isWebBridge,
+      })
+
+      const sendingOptTurn = optTurn ? { ...optTurn, __optimisticStage: 'sending' } : null
+      const nextSession = sendingOptTurn ? appendOptimisticTurn(created, sendingOptTurn) : created
+
+      if (tempKey) {
+        setDrafts((prev) => {
+          if (!(tempKey in prev)) return prev
+          const next = { ...prev }
+          if (!(created.sessionKey in next) && next[tempKey]) next[created.sessionKey] = next[tempKey]
+          delete next[tempKey]
+          return next
+        })
+        setAttachmentsBySession((prev) => {
+          if (!(tempKey in prev)) return prev
+          const next = { ...prev }
+          if (!(created.sessionKey in next) && next[tempKey]?.length) next[created.sessionKey] = next[tempKey]
+          delete next[tempKey]
+          return next
+        })
+        setQuotesBySession((prev) => {
+          if (!(tempKey in prev)) return prev
+          const next = { ...prev }
+          if (!(created.sessionKey in next) && next[tempKey]?.length) next[created.sessionKey] = next[tempKey]
+          delete next[tempKey]
+          return next
         })
       }
+
+      if (!tempKey || activeSessionKeyRef.current === tempKey) {
+        activeSessionKeyRef.current = created.sessionKey
+        setActiveSessionKey(created.sessionKey)
+        setActiveSession(nextSession)
+        try { sessionStorage.setItem('uaw.activeSession', created.sessionKey) } catch {}
+      }
+      if (hasInitial) {
+        setSessions((prev) =>
+          prev.map((s) => (s.sessionKey === created.sessionKey ? { ...s, status: 'running' } : s)),
+        )
+        const res = await uawRpc('turns.send', {
+          sessionKey: created.sessionKey,
+          ...initialPayload,
+          model,
+          effort,
+          mode,
+        })
+        if (res?.command && !res?.turnId && optTurn) {
+          setActiveSession((prev) =>
+            prev && prev.sessionKey === created.sessionKey ? removeOptimisticTurn(prev, optTurn.id) : prev,
+          )
+        }
+      } else {
+        setLaunchPrompt('')
+        setLaunchAttachments([])
+      }
     } catch (err) {
-      setSessionError(err.message)
+      setSessionError(err?.message || '发送失败')
+      if (!created) {
+        if (tempKey && activeSessionKeyRef.current === tempKey) {
+          activeSessionKeyRef.current = ''
+          setActiveSessionKey('')
+          setActiveSession(null)
+          if (hasInitial) {
+            setLaunchPrompt((prev) => (prev ? prev : initialPayload.text || ''))
+            if (Array.isArray(initialPayload.attachments) && initialPayload.attachments.length > 0) {
+              setLaunchAttachments((prev) => (prev.length ? prev : initialPayload.attachments))
+            }
+          }
+        }
+      } else if (optTurn) {
+        setActiveSession((prev) =>
+          prev && prev.sessionKey === created.sessionKey ? removeOptimisticTurn(prev, optTurn.id) : prev,
+        )
+        setSessions((prev) =>
+          prev.map((s) => (s.sessionKey === created.sessionKey && s.status === 'running' ? { ...s, status: 'idle' } : s)),
+        )
+        if (hasInitial) {
+          setDrafts((prev) => (prev[created.sessionKey] ? prev : { ...prev, [created.sessionKey]: initialPayload.text || '' }))
+          if (Array.isArray(initialPayload.attachments) && initialPayload.attachments.length > 0) {
+            setAttachmentsBySession((prev) =>
+              prev[created.sessionKey]?.length ? prev : { ...prev, [created.sessionKey]: initialPayload.attachments },
+            )
+          }
+          if (Array.isArray(initialPayload.quotes) && initialPayload.quotes.length > 0) {
+            setQuotesBySession((prev) =>
+              prev[created.sessionKey]?.length ? prev : { ...prev, [created.sessionKey]: initialPayload.quotes },
+            )
+          }
+        }
+      }
     } finally {
       setCreating(false)
     }
   }
 
-  const handleSessionConfigChange = async (patch) => {
-    if (!activeSession) return
-    try {
-      const updated = await uawRpc('config.update', {
-        providerId: activeSession.providerId,
-        targetId: activeSession.targetId || 'local',
-        sessionKey: activeSession.sessionKey,
-        patch,
-      })
-      setActiveSession((prev) =>
-        prev
-          ? {
-              ...prev,
-              config: updated,
-              model: updated?.current?.model ?? prev.model,
-              effort: updated?.current?.effort ?? prev.effort,
-              mode: updated?.current?.mode ?? prev.mode,
-              sandbox: updated?.current?.sandbox ?? prev.sandbox,
-            }
-          : prev,
-      )
-    } catch (err) {
-      setSessionError(err.message)
+  const handleLaunchConfigChange = useCallback((patch) => {
+    if (!patch || typeof patch !== 'object') return
+    const targetProvider = launchProviderIdRef.current
+    const targetHost = launchTargetIdRef.current || 'local'
+    if (patch.model !== undefined) setLaunchModel(patch.model)
+    if (patch.effort !== undefined) setLaunchEffort(patch.effort)
+    if (patch.mode !== undefined) setLaunchMode(patch.mode)
+    if (patch.sandbox !== undefined) setLaunchSandbox(patch.sandbox)
+    if (patch.permissionProfile !== undefined && patch.mode === undefined) {
+      setLaunchMode(patch.permissionProfile)
     }
+    setLaunchConfig((prev) =>
+      prev
+        ? {
+            ...prev,
+            current: {
+              ...(prev.current || {}),
+              ...(patch.model !== undefined ? { model: patch.model } : {}),
+              ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
+              ...(patch.mode !== undefined ? { mode: patch.mode } : {}),
+              ...(patch.sandbox !== undefined ? { sandbox: patch.sandbox } : {}),
+            },
+          }
+        : prev,
+    )
+    if (!targetProvider || targetProvider === 'chatgpt-web') return
+    const seq = ++launchConfigSeqRef.current
+    launchConfigPendingRef.current += 1
+    launchConfigQueueRef.current = launchConfigQueueRef.current
+      .catch(() => {})
+      .then(async () => {
+        try {
+          const updated = await uawRpc('config.update', {
+            providerId: targetProvider,
+            targetId: targetHost,
+            patch,
+          })
+          if (
+            updated &&
+            launchConfigSeqRef.current === seq &&
+            launchProviderIdRef.current === targetProvider &&
+            (launchTargetIdRef.current || 'local') === targetHost
+          ) {
+            setLaunchConfig(updated)
+            setLaunchModel(updated?.current?.model ?? '')
+            setLaunchEffort(updated?.current?.effort ?? '')
+            setLaunchMode(updated?.current?.mode ?? '')
+            setLaunchSandbox(updated?.current?.sandbox ?? '')
+          }
+        } catch (err) {
+          if (launchConfigSeqRef.current === seq) {
+            setSessionError(err?.message || '更新初始会话模型配置失败')
+          }
+        } finally {
+          launchConfigPendingRef.current = Math.max(0, launchConfigPendingRef.current - 1)
+        }
+      })
+  }, [])
+
+  const handleSessionConfigChange = (patch) => {
+    if (!activeSession || !patch || typeof patch !== 'object') return
+    const targetKey = activeSession.sessionKey
+    const targetProvider = activeSession.providerId
+    const targetHost = activeSession.targetId || 'local'
+    const nextSeq = (sessionConfigSeqRef.current.get(targetKey) || 0) + 1
+    sessionConfigSeqRef.current.set(targetKey, nextSeq)
+    sessionConfigPendingRef.current.set(targetKey, (sessionConfigPendingRef.current.get(targetKey) || 0) + 1)
+
+    // Optimistic update so model/effort selection responds immediately without flicker
+    setActiveSession((prev) =>
+      prev && prev.sessionKey === targetKey
+        ? {
+            ...prev,
+            model: patch.model !== undefined ? patch.model : prev.model,
+            effort: patch.effort !== undefined ? patch.effort : prev.effort,
+            mode: patch.mode !== undefined ? patch.mode : prev.mode,
+            sandbox: patch.sandbox !== undefined ? patch.sandbox : prev.sandbox,
+            config: prev.config
+              ? {
+                  ...prev.config,
+                  current: {
+                    ...(prev.config.current || {}),
+                    ...(patch.model !== undefined ? { model: patch.model } : {}),
+                    ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
+                    ...(patch.mode !== undefined ? { mode: patch.mode } : {}),
+                    ...(patch.sandbox !== undefined ? { sandbox: patch.sandbox } : {}),
+                  },
+                }
+              : prev.config,
+          }
+        : prev,
+    )
+    if (patch.model !== undefined || patch.effort !== undefined) {
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.sessionKey === targetKey
+            ? {
+                ...s,
+                ...(patch.model !== undefined ? { model: patch.model } : {}),
+                ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
+              }
+            : s,
+        ),
+      )
+    }
+
+    const prevQueue = sessionConfigQueueRef.current.get(targetKey) || Promise.resolve()
+    const nextQueue = prevQueue
+      .catch(() => {})
+      .then(async () => {
+        try {
+          const updated = await uawRpc('config.update', {
+            providerId: targetProvider,
+            targetId: targetHost,
+            sessionKey: targetKey,
+            patch,
+          })
+          if (sessionConfigSeqRef.current.get(targetKey) !== nextSeq) return
+          if (activeSessionKeyRef.current === targetKey) {
+            setActiveSession((prev) =>
+              prev && prev.sessionKey === targetKey
+                ? {
+                    ...prev,
+                    config: updated,
+                    model: updated?.current?.model ?? prev.model,
+                    effort: updated?.current?.effort ?? prev.effort,
+                    mode: updated?.current?.mode ?? prev.mode,
+                    sandbox: updated?.current?.sandbox ?? prev.sandbox,
+                  }
+                : prev,
+            )
+          }
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.sessionKey === targetKey
+                ? {
+                    ...s,
+                    model: updated?.current?.model ?? s.model,
+                    effort: updated?.current?.effort ?? s.effort,
+                  }
+                : s,
+            ),
+          )
+        } catch (err) {
+          if (sessionConfigSeqRef.current.get(targetKey) === nextSeq) {
+            setSessionError(err.message)
+          }
+        } finally {
+          const left = Math.max(0, (sessionConfigPendingRef.current.get(targetKey) || 1) - 1)
+          if (left === 0) sessionConfigPendingRef.current.delete(targetKey)
+          else sessionConfigPendingRef.current.set(targetKey, left)
+        }
+      })
+    sessionConfigQueueRef.current.set(targetKey, nextQueue)
+    return nextQueue
   }
 
   const handlePinSession = useCallback(async (sessionKey, pinned) => {
@@ -1252,7 +1622,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     }
   }, [])
 
-  const handleEditResendTurn = useCallback(async ({ turnId = null, turnIndex = null, text = '', attachments = [] } = {}) => {
+  const handleEditResendTurn = useCallback(async ({ turnId = null, turnIndex = null, turnSource = null, text = '', attachments = [], quotes = [] } = {}) => {
     const current = activeSessionRef.current
     if (!current?.sessionKey) return null
     setSessionError('')
@@ -1261,23 +1631,42 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
         sessionKey: current.sessionKey,
         turnId,
         turnIndex,
+        turnSource,
         text,
         attachments,
+        quotes,
       })
       if (res?.session) {
+        const prevKey = res.previousSessionKey || current.sessionKey
+        const nextKey = res.session.sessionKey
         setActiveBotStudioId('')
         setAutomationsOpen(false)
-        if (res.session.sessionKey !== current.sessionKey) {
-          setActiveSessionKey(res.session.sessionKey)
-          setActiveSession(res.session)
-          try { sessionStorage.setItem('uaw.activeSession', res.session.sessionKey) } catch {}
-        } else if (res.mode !== 'resend_in_place') {
-          setActiveSession(res.session)
+        if (nextKey !== prevKey) {
+          const alreadySwitched = activeSessionKeyRef.current === nextKey
+          activeSessionKeyRef.current = nextKey
+          setActiveSessionKey(nextKey)
+          if (!alreadySwitched) {
+            setActiveSession(res.session)
+          }
+          try { sessionStorage.setItem('uaw.activeSession', nextKey) } catch {}
+          setSessions((prev) => {
+            const prevIdx = prev.findIndex((s) => s.sessionKey === prevKey)
+            const filtered = prev.filter((s) => s.sessionKey !== prevKey && s.sessionKey !== nextKey)
+            if (prevIdx >= 0) {
+              filtered.splice(Math.min(prevIdx, filtered.length), 0, res.session)
+              return filtered
+            }
+            return [res.session, ...filtered]
+          })
+        } else {
+          if (res.mode !== 'resend_in_place') {
+            setActiveSession(res.session)
+          }
+          setSessions((prev) => [
+            res.session,
+            ...prev.filter((s) => s.sessionKey !== nextKey),
+          ])
         }
-        setSessions((prev) => [
-          res.session,
-          ...prev.filter((s) => s.sessionKey !== res.session.sessionKey),
-        ])
       }
       return res
     } catch (err) {
@@ -1298,6 +1687,22 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
       }
     }, 40)
   }, [])
+
+  const handleQuoteSelection = useCallback(
+    (sel) => {
+      const key = activeSessionKeyRef.current
+      const text = String(sel?.text || '').trim()
+      if (!key || !text) return
+      setQuotesBySession((prev) => {
+        const list = Array.isArray(prev[key]) ? prev[key] : []
+        const nextList = appendUniqueQuote(list, sel)
+        if (nextList === list) return prev
+        return { ...prev, [key]: nextList }
+      })
+      focusComposerInput()
+    },
+    [focusComposerInput],
+  )
 
   const handleApplyConsultPrompt = useCallback(
     (text) => {
@@ -1322,10 +1727,33 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     const clean = String(text || '').trim()
     setConsultModalOpen(false)
     if (!clean) return
-    if (activeSessionKeyRef.current && !isActiveReadOnly) {
+    if (activeSessionKeyRef.current && !activeSessionKeyRef.current.startsWith('__creating__:') && !isActiveReadOnly) {
       const key = activeSessionKeyRef.current
+      const runningNow =
+        activeSessionRef.current?.status === 'running' ||
+        activeSessionRef.current?.status === 'waiting_approval'
       setDrafts((prev) => ({ ...prev, [key]: '' }))
-      await uawRpc('turns.send', { sessionKey: key, text: clean })
+      if (runningNow) {
+        await uawRpc('turns.enqueue', { sessionKey: key, text: clean })
+      } else {
+        const optTurn = createOptimisticTurn({ text: clean, stage: 'sending' })
+        setActiveSession((prev) =>
+          prev && prev.sessionKey === key ? appendOptimisticTurn(prev, optTurn) : prev,
+        )
+        setSessions((prev) => prev.map((s) => (s.sessionKey === key ? { ...s, status: 'running' } : s)))
+        try {
+          await uawRpc('turns.send', { sessionKey: key, text: clean })
+        } catch (err) {
+          setActiveSession((prev) =>
+            prev && prev.sessionKey === key ? removeOptimisticTurn(prev, optTurn.id) : prev,
+          )
+          setSessions((prev) =>
+            prev.map((s) => (s.sessionKey === key && s.status === 'running' ? { ...s, status: 'idle' } : s)),
+          )
+          setSessionError(err?.message || '发送失败')
+          setDrafts((prev) => (prev[key] ? prev : { ...prev, [key]: clean }))
+        }
+      }
     } else {
       if (isActiveReadOnly) {
         setActiveSessionKey('')
@@ -1428,250 +1856,371 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
     recentCwds,
   ])
 
+  const handleSessionAttachmentsChange = useCallback((updater) => {
+    const key = activeSessionKeyRef.current
+    if (!key) return
+    setAttachmentsBySession((prev) => {
+      const cur = Array.isArray(prev[key]) ? prev[key] : []
+      const next = typeof updater === 'function' ? updater(cur) : updater
+      return { ...prev, [key]: Array.isArray(next) ? next : [] }
+    })
+  }, [])
+
+  const heroComposerDisabled =
+    creating ||
+    (launchTargetId !== 'local'
+      ? !providerSupportsTargetObj(rawActiveProviderMeta, heroTarget) ||
+        targetRuntimes?.[launchTargetId]?.[launchProviderId]?.status?.state === 'unavailable'
+      : activeProviderMeta?.status?.state === 'unavailable')
+  const sessionComposerDisabled = !activeSession || activeSession.__optimistic || sessionLoading
+  const hasComposerVisible = !bootLoading && !bootError && !automationsOpen && !activeBotStudioId
+  const isAnyLocalModalOpen = Boolean(
+    consultModalOpen ||
+      handoffSource ||
+      createWorktreeRepo ||
+      deleteWorktreeTarget ||
+      subtopicModalState ||
+      createBotOpen ||
+      deleteTarget ||
+      quickOpenState.open,
+  )
+  const activeComposerIsChatGptWeb = activeSessionKey
+    ? activeSession?.providerId === 'chatgpt-web'
+    : isHeroChatGptWeb
+  const activeComposerDisabled = activeSessionKey ? sessionComposerDisabled : heroComposerDisabled
+  const canAcceptWorkspaceFileDrop = Boolean(
+    _isActive &&
+      hasComposerVisible &&
+      !isAnyLocalModalOpen &&
+      !activeComposerDisabled &&
+      !activeComposerIsChatGptWeb,
+  )
+  const workspaceUnsupportedDropReason =
+    _isActive &&
+    hasComposerVisible &&
+    !isAnyLocalModalOpen &&
+    !activeComposerDisabled &&
+    activeComposerIsChatGptWeb
+      ? '请切换至 DSH / Codex / Antigravity，或在 ChatGPT 网页中直接上传'
+      : ''
+
+  const { isDragActive: isWorkspaceFileDrag, dropZoneProps: workspaceDropProps } = useFileDropZone({
+    enabled: canAcceptWorkspaceFileDrop,
+    preventNavigation: Boolean(_isActive),
+    stopPropagation: false,
+    unsupportedReason: workspaceUnsupportedDropReason,
+    onDropFiles: (dropRes) => {
+      const targetComposer = activeSessionKeyRef.current
+        ? sessionComposerRef.current
+        : heroComposerRef.current
+      void targetComposer?.addFiles?.(dropRes)
+    },
+  })
+
+  // In-page keyword search (`⌘F` / `Ctrl+F`) via shared `useUawFind` hook
+  const hasBlockingModalOpen = useCallback(() => {
+    if (isAnyLocalModalOpen) return true
+    if (typeof document === 'undefined') return false
+    return Boolean(
+      document.querySelector(
+        '.uaw-modal-backdrop, .siling-settings-backdrop, .uaw-img-lightbox, dialog[open], [role="dialog"][aria-modal="true"]',
+      ),
+    )
+  }, [isAnyLocalModalOpen])
+
+  const {
+    findOpen,
+    findCaseSensitive,
+    activeFindQuery,
+    openFindBar,
+    closeFindBar,
+    stepFindMatch,
+    findBarProps,
+  } = useUawFind({
+    containerRef: stageRef,
+    active: _isActive,
+    scopeKey: `${activeSessionKey}|${automationsOpen ? '1' : '0'}|${activeBotStudioId}`,
+    contentDeps: [activeSession, sessionLoading, detailMode, bootLoading],
+    isBlocked: hasBlockingModalOpen,
+    enableShortcut: false,
+  })
+
+  const handleOpenGlobalSearch = useCallback(
+    (prefill = '') => {
+      let seed = typeof prefill === 'string' ? prefill.trim() : ''
+      if (!seed && typeof window !== 'undefined') {
+        const sel = window.getSelection?.()
+        const rawSel = sel && !sel.isCollapsed ? String(sel.toString() || '').trim() : ''
+        if (rawSel && rawSel.length <= 120 && !/[\r\n]/.test(rawSel)) {
+          seed = rawSel
+        }
+      }
+      setInspectorOpen(true)
+      handleInspectorTabChange('files')
+      lastActiveRegionRef.current = 'inspector'
+      setGlobalSearchTrigger((prev) => ({ nonce: prev.nonce + 1, initialQuery: seed }))
+    },
+    [handleInspectorTabChange],
+  )
+
+  const handleOpenQuickOpen = useCallback((initialQuery = '') => {
+    setQuickOpenState({ open: true, initialQuery: typeof initialQuery === 'string' ? initialQuery : '' })
+  }, [])
+
+  const handleTriggerInspectorFind = useCallback(() => {
+    let seed = ''
+    if (typeof window !== 'undefined') {
+      const sel = window.getSelection?.()
+      const rawSel = sel && !sel.isCollapsed ? String(sel.toString() || '').trim() : ''
+      if (rawSel && rawSel.length <= 120 && !/[\r\n]/.test(rawSel)) {
+        const anchorNode = sel.anchorNode
+        const anchorEl = anchorNode?.nodeType === 1 ? anchorNode : anchorNode?.parentElement
+        if (anchorEl?.closest?.('[data-uaw-inspector]') && !anchorEl.closest('input, textarea')) {
+          seed = rawSel
+        }
+      }
+    }
+    setInspectorFindTrigger((prev) => ({ nonce: prev.nonce + 1, initialQuery: seed }))
+  }, [])
+
+  useEffect(() => {
+    if (!_isActive) return undefined
+    const onKeyDown = (e) => {
+      if (e.defaultPrevented) return
+      const keyLower = String(e.key || '').toLowerCase()
+      const targetEl = e.target?.nodeType === 1 ? e.target : e.target?.parentElement
+      const inInspector =
+        Boolean(inspectorOpen) &&
+        (Boolean(inspectorFocusMode) ||
+          Boolean(targetEl?.closest?.('[data-uaw-inspector]')) ||
+          lastActiveRegionRef.current === 'inspector')
+
+      // 1. Global Workspace Search (`⇧⌘F` / `Ctrl+Shift+F`)
+      const isGlobalSearchShortcut = (e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && keyLower === 'f'
+      if (isGlobalSearchShortcut) {
+        if (hasBlockingModalOpen()) return
+        e.preventDefault()
+        handleOpenGlobalSearch('')
+        return
+      }
+
+      // 2. Quick Open File Palette (`⌘P` / `Ctrl+P`)
+      const isQuickOpenShortcut = (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && keyLower === 'p'
+      if (isQuickOpenShortcut) {
+        if (hasBlockingModalOpen()) return
+        if (e.ctrlKey && !e.metaKey && targetEl?.closest?.('.xterm')) return
+        e.preventDefault()
+        handleOpenQuickOpen('')
+        return
+      }
+
+      // 3. Go to Line (`⌃G` when reading code in Files tab)
+      const isGoToLineShortcut = e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && keyLower === 'g'
+      if (isGoToLineShortcut && inspectorOpen && inspectorTab === 'files' && filePreview && !targetEl?.closest?.('.xterm')) {
+        if (hasBlockingModalOpen()) return
+        e.preventDefault()
+        handleOpenQuickOpen(':')
+        return
+      }
+
+      // 4. Toggle Full-Canvas Code Focus Mode (`⇧⌘\` / `Ctrl+Shift+\`)
+      const isFocusToggleShortcut =
+        (e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && (e.code === 'Backslash' || e.key === '\\' || e.key === '|')
+      if (isFocusToggleShortcut) {
+        if (hasBlockingModalOpen()) return
+        e.preventDefault()
+        setInspectorOpen(true)
+        setInspectorFocusMode((v) => !v)
+        return
+      }
+
+      // 5. Inspector Open-Tab Navigation (`⌥[` prev, `⌥]` next, `⌥W` close active tab)
+      if (inInspector && e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+        const isEditable = Boolean(targetEl?.closest?.('input, textarea, [contenteditable="true"], .xterm'))
+        if (!isEditable && (inspectorTab === 'files' || inspectorTab === 'git')) {
+          if (e.code === 'BracketLeft') {
+            e.preventDefault()
+            setInspectorTabCommand((prev) => ({ nonce: prev.nonce + 1, action: 'prevTab' }))
+            return
+          }
+          if (e.code === 'BracketRight') {
+            e.preventDefault()
+            setInspectorTabCommand((prev) => ({ nonce: prev.nonce + 1, action: 'nextTab' }))
+            return
+          }
+          if (e.code === 'KeyW') {
+            e.preventDefault()
+            setInspectorTabCommand((prev) => ({ nonce: prev.nonce + 1, action: 'closeTab' }))
+            return
+          }
+        }
+      }
+
+      // 6. Context-Aware In-Tab Find (`⌘F` / `Ctrl+F`):
+      //    Inside Inspector (`files` / `git`) or Focus Mode -> searches active code/diff tab;
+      //    Otherwise -> searches conversation timeline stage.
+      const isFindShortcut = (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && keyLower === 'f'
+      if (isFindShortcut) {
+        if (hasBlockingModalOpen()) return
+        if (e.ctrlKey && !e.metaKey && targetEl?.closest?.('.xterm')) return
+        e.preventDefault()
+        if (inInspector && (inspectorTab === 'files' || inspectorTab === 'git')) {
+          handleTriggerInspectorFind()
+        } else {
+          openFindBar()
+        }
+        return
+      }
+
+      if (!findOpen) return
+
+      const isStepShortcut =
+        ((e.metaKey || e.ctrlKey) && !e.altKey && keyLower === 'g') ||
+        (!e.metaKey && !e.ctrlKey && !e.altKey && e.key === 'F3')
+      if (isStepShortcut) {
+        if (hasBlockingModalOpen()) return
+        e.preventDefault()
+        stepFindMatch(e.shiftKey ? -1 : 1)
+        return
+      }
+
+      if (e.key === 'Escape' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (hasBlockingModalOpen()) return
+        const activeEl = document.activeElement
+        if (
+          activeEl &&
+          !activeEl.closest?.('[data-uaw-find-bar]') &&
+          activeEl.closest?.('.uaw-msg-user.is-editing, .uaw-sq-panel, .uaw-menu-pop')
+        ) {
+          return
+        }
+        e.preventDefault()
+        closeFindBar()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [
+    _isActive,
+    findOpen,
+    inspectorOpen,
+    inspectorFocusMode,
+    inspectorTab,
+    filePreview,
+    hasBlockingModalOpen,
+    openFindBar,
+    closeFindBar,
+    stepFindMatch,
+    handleOpenGlobalSearch,
+    handleOpenQuickOpen,
+    handleTriggerInspectorFind,
+  ])
+
   return (
     <div
-      className={'uaw-root' + (resizingSidebar || resizingInspector ? ' is-resizing' : '')}
+      ref={rootRef}
+      className={
+        'uaw-root' +
+        (sidebarOpen ? ' is-sidebar-open' : '') +
+        (resizingSidebar || resizingInspector ? ' is-resizing' : '') +
+        (isWorkspaceFileDrag ? ' is-file-dragging' : '') +
+        (inspectorOpen ? ' is-inspector-open' : '') +
+        (inspectorOpen && inspectorFocusMode ? ' is-inspector-focus' : '')
+      }
       data-uaw-workspace
+      onPointerDownCapture={(e) => {
+        const el = e.target?.nodeType === 1 ? e.target : e.target?.parentElement
+        if (el?.closest?.('[data-uaw-inspector]')) {
+          lastActiveRegionRef.current = 'inspector'
+        } else if (el?.closest?.('.uaw-stage')) {
+          lastActiveRegionRef.current = 'stage'
+        }
+      }}
+      onFocusCapture={(e) => {
+        const el = e.target?.nodeType === 1 ? e.target : e.target?.parentElement
+        if (el?.closest?.('[data-uaw-inspector]')) {
+          lastActiveRegionRef.current = 'inspector'
+        } else if (el?.closest?.('.uaw-stage')) {
+          lastActiveRegionRef.current = 'stage'
+        }
+      }}
+      {...workspaceDropProps}
     >
-      {/* Fixed Full-Width 44px Top Bar — Matches Library's `.rd-catalog-bar.lw-top` Pixel-for-Pixel! */}
-      <header className="uaw-topbar">
-        <div className="uaw-topbar-left">
-          <WorkspaceSwitcher
-            active="agents"
-            onOrdinary={onOrdinary}
-            onLibrary={onLibrary}
-            onAgents={() => {}}
-            onMail={onMail}
-            onPersonal={onPersonal}
-            compact
-          />
-          <span className="uaw-topbar-sep" aria-hidden="true" />
-          <button
-            type="button"
-            className={'uaw-ghost-icon' + (sidebarOpen ? ' is-active' : '')}
-            title={sidebarOpen ? '收起左侧工作区栏' : '展开左侧工作区栏'}
-            aria-label={sidebarOpen ? '收起左侧工作区栏' : '展开左侧工作区栏'}
-            onClick={() => setSidebarOpen((v) => !v)}
-          >
-            <PanelLeftIcon size={16} />
-          </button>
-        </div>
+      {/* 44px Top Bar — spans full width when closed, squeezed left into primary column when right sidebar opens (Gemini pattern) */}
+      <UawTopbar
+        onOrdinary={onOrdinary}
+        onLibrary={onLibrary}
+        onMail={onMail}
+        onPersonal={onPersonal}
+        sidebarOpen={sidebarOpen}
+        onToggleSidebar={() => {
+          setSidebarOpen((v) => {
+            const next = !v
+            if (next && typeof window !== 'undefined' && window.innerWidth <= 768) {
+              setInspectorOpen(false)
+            }
+            return next
+          })
+        }}
+        automationsOpen={automationsOpen}
+        activeBotStudioId={activeBotStudioId}
+        bots={bots}
+        onOpenBotStudio={setActiveBotStudioId}
+        activeSession={activeSession}
+        onOpenSession={(key) => void openSession(key)}
+        sseStatus={sseStatus}
+        onReconnectStream={() => streamRef.current?.reconnect()}
+        findOpen={findOpen}
+        onToggleFind={() => {
+          if (inspectorOpen && inspectorFocusMode) {
+            if (inspectorTab === 'files' || inspectorTab === 'git') {
+              handleTriggerInspectorFind('')
+            } else {
+              handleOpenGlobalSearch('')
+            }
+            return
+          }
+          if (findOpen) closeFindBar()
+          else openFindBar()
+        }}
+        runnableProvidersCount={runnableProviders.length}
+        onOpenConsult={() => setConsultModalOpen(true)}
+        inspectorOpen={inspectorOpen}
+        inspectorFocusMode={inspectorFocusMode}
+        onRestoreChat={() => setInspectorFocusMode(false)}
+        onToggleInspector={(event) => {
+          const fromKeyboard = Boolean(event && event.detail === 0)
+          setInspectorOpen((v) => {
+            const next = !v
+            if (!next) setInspectorFocusMode(false)
+            else if (typeof window !== 'undefined' && window.innerWidth <= 768) {
+              setSidebarOpen(false)
+            }
+            return next
+          })
+          if (fromKeyboard) {
+            requestAnimationFrame(() => {
+              rootRef.current?.querySelector?.('[data-uaw-inspector-toggle]')?.focus?.()
+            })
+          }
+        }}
+      />
 
-        <div className="uaw-topbar-center">
-          {automationsOpen ? (
-            <div className="uaw-chat-heading">
-              <CalendarClockIcon size={16} className="uaw-chat-heading-ic" />
-              <span className="uaw-topbar-title">自动化</span>
-              <span className="uaw-branch-pill">跨 Agent 定时任务</span>
-            </div>
-          ) : activeBotStudioId ? (
-            (() => {
-              const studioBot = bots.find((b) => b.id === activeBotStudioId)
-              return studioBot ? (
-                <div className="uaw-chat-heading">
-                  <BotAvatar icon={studioBot.icon} accent={studioBot.accent} size={18} paused={studioBot.paused} />
-                  <span className="uaw-topbar-title">{studioBot.name}</span>
-                  <span className="uaw-branch-pill">常驻 Bot 工作室</span>
-                </div>
-              ) : null
-            })()
-          ) : activeSession ? (
-            <div className="uaw-chat-heading">
-              {activeSession.botId && (() => {
-                const ownerBot = bots.find((b) => b.id === activeSession.botId)
-                return ownerBot ? (
-                  <button
-                    type="button"
-                    className="uaw-ctx-crumb-btn"
-                    title={`返回 Bot「${ownerBot.name}」工作室`}
-                    onClick={() => setActiveBotStudioId(ownerBot.id)}
-                  >
-                    <BotAvatar icon={ownerBot.icon} accent={ownerBot.accent} size={15} paused={ownerBot.paused} />
-                    <span>{ownerBot.name}</span>
-                  </button>
-                ) : null
-              })()}
-              {activeSession.parentSessionKey && (
-                <button
-                  type="button"
-                  className="uaw-ctx-crumb-btn"
-                  title={activeSession.topicKind === 'branch' ? '返回原会话' : '返回父话题'}
-                  onClick={() => void openSession(activeSession.parentSessionKey)}
-                >
-                  <ArrowLeftIcon size={11} />
-                  <span>{activeSession.topicKind === 'branch' ? '原会话' : '父话题'}</span>
-                </button>
-              )}
-              <RuntimeMark providerId={activeSession.providerId} size={15} className="uaw-chat-heading-ic" />
-              <span className="uaw-topbar-title" title={activeSession.title}>
-                {activeSession.title}
-              </span>
-              {activeSession.workspaceOrigin && (() => {
-                const ob = formatWorkspaceOriginBadge(activeSession.workspaceOrigin)
-                return ob ? (
-                  <span className={`uaw-origin-badge is-${ob.tone}`} title={`来自工作区：${ob.label}`}>
-                    {ob.label}
-                  </span>
-                ) : null
-              })()}
-              {gitInfo?.branch && (
-                <button
-                  type="button"
-                  className={
-                    'uaw-branch-pill is-clickable' +
-                    (activeSession.worktreePath && activeSession.worktreePath !== activeSession.cwd ? ' is-bound-wt' : '')
-                  }
-                  title={
-                    activeSession.worktreePath && activeSession.worktreePath !== activeSession.cwd
-                      ? `已关联工作树 ${gitInfo.branch} (${activeSession.worktreePath}) — 点击打开 Git 与 Worktree 面板`
-                      : `Git 分支 ${gitInfo.branch} — 点击打开 Git 与 Worktree 面板`
-                  }
-                  onClick={() => {
-                    setInspectorTab('git')
-                    setInspectorOpen(true)
-                  }}
-                >
-                  <GitBranchIcon size={11} />
-                  <span>{gitInfo.branch}</span>
-                </button>
-              )}
-            </div>
-          ) : null}
-        </div>
+      {(sidebarOpen || inspectorOpen) && (
+        <div
+          className="uaw-mobile-backdrop"
+          aria-hidden="true"
+          onClick={() => {
+            setSidebarOpen(false)
+            setInspectorOpen(false)
+          }}
+        />
+      )}
 
-        <div className="uaw-topbar-right">
-          {sseStatus !== 'connected' && (
-            <button
-              type="button"
-              className="uaw-sse-pill"
-              onClick={() => streamRef.current?.reconnect()}
-              title="点击重新建立实时事件流连接"
-            >
-              <span className="uaw-dot is-auth_required" />
-              <span>{sseStatus === 'reconnecting' ? '重连中' : '连接中'}</span>
-            </button>
-          )}
-
-          {parallelActiveSessions.length > 0 && (
-            <label className="uaw-parallel-pill" title="跳转到正在运行的会话">
-              <span className="uaw-spin-xs" aria-hidden="true" />
-              <span>{parallelActiveSessions.length} 运行中</span>
-              <select
-                aria-label="跳转到运行中会话"
-                value=""
-                onChange={(e) => {
-                  if (e.target.value) void openSession(e.target.value)
-                }}
-              >
-                <option value="">跳转…</option>
-                {parallelActiveSessions.map((s) => (
-                  <option key={s.sessionKey} value={s.sessionKey}>
-                    [{s.providerId}] {s.title}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
-
-          {/* Timeline Tool-Step Verbosity Control (Compact / Standard / Detailed / Verbose) */}
-          <DshMenuSelect
-            icon={<ListChecksIcon size={14} className="uaw-ghost-select-ic" />}
-            ariaLabel="工具与步骤展示详细程度"
-            dataKey="detail-mode"
-            heading="工作细节展示"
-            title="设置思考过程与连续工具调用的折叠详略"
-            placement="bottom"
-            align="end"
-            compact={false}
-            value={detailMode}
-            options={DETAIL_MODES}
-            onChange={updateDetailMode}
-          />
-
-          {runnableProviders.length > 0 && (
-            <button
-              type="button"
-              className="uaw-ghost-icon"
-              data-uaw-topbar-consult
-              title="跨 Agent 优化 Prompt / 咨询（支持引用 ChatGPT 网页讨论）"
-              aria-label="跨 Agent 优化 Prompt / 咨询"
-              onClick={() => setConsultModalOpen(true)}
-            >
-              <WandIcon size={15} />
-            </button>
-          )}
-
-          {activeSession && !activeBotStudioId && !automationsOpen && activeProviderMeta?.capabilities?.sessionFork && (
-            <button
-              type="button"
-              className="uaw-ghost-icon"
-              title="在当前 Agent 中原生 Fork 此会话"
-              aria-label="Fork 会话"
-              onClick={async () => {
-                try {
-                  setSessionError('')
-                  const forked = await uawRpc('sessions.fork', { sessionKey: activeSession.sessionKey })
-                  setActiveSessionKey(forked.sessionKey)
-                  setActiveSession(forked)
-                  setSessions((prev) => [forked, ...prev.filter((s) => s.sessionKey !== forked.sessionKey)])
-                  try { sessionStorage.setItem('uaw.activeSession', forked.sessionKey) } catch {}
-                } catch (err) {
-                  setSessionError(err.message)
-                }
-              }}
-            >
-              <ForkIcon size={15} />
-            </button>
-          )}
-
-          {activeSession && !activeBotStudioId && !automationsOpen && (
-            <button
-              type="button"
-              className="uaw-ghost-btn"
-              data-uaw-new-subtopic-btn=""
-              title="从当前会话开启子话题或派发独立 Worktree 子任务"
-              onClick={() =>
-                setSubtopicModalState({
-                  parentSession: activeSession,
-                  bot: activeSession.botId ? bots.find((b) => b.id === activeSession.botId) || null : null,
-                })
-              }
-            >
-              <CornerDownRightIcon size={13} />
-              <span>子话题</span>
-            </button>
-          )}
-
-          {activeSession && !activeBotStudioId && !automationsOpen && (
-            <button
-              type="button"
-              className="uaw-ghost-btn"
-              title="保持原会话不变，将上下文交接到另一个 Agent 运行时"
-              onClick={() => openHandoffFor(activeSession, '')}
-            >
-              <SwapIcon size={14} />
-              <span>迁移 Agent</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            className={'uaw-ghost-icon' + (inspectorOpen ? ' is-active' : '')}
-            data-uaw-inspector-toggle
-            title={inspectorOpen ? '收起右侧检视器' : '打开右侧检视器（Git · 文件 · 终端 · 产出）'}
-            aria-label="切换右侧检视器"
-            aria-pressed={inspectorOpen}
-            onClick={() => setInspectorOpen((v) => !v)}
-          >
-            <PanelRightIcon size={16} />
-          </button>
-
-          <WorkspaceToolbarActions workspace="agents" className="uaw-ghost-icon" />
-        </div>
-      </header>
-
-      {/* Main Horizontal Workspace Body: Resizable Sidebar + Stage + Optional Inspector */}
-      <div className="uaw-body">
+      {/* Primary Workspace Body: Resizable Left Sidebar + Center Conversation Stage */}
+      <div
+        className={'uaw-body' + (inspectorOpen && inspectorFocusMode ? ' is-inspector-focus' : '')}
+      >
         {sidebarOpen && (
           <>
             <UawSidebar
@@ -1697,12 +2246,17 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               selectedNewProviderId={launchProviderId}
               sseStatus={sseStatus}
               refreshing={refreshing}
-              onSelectSession={(key) => void openSession(key)}
+              onSelectSession={(key) => {
+                closeDrawerOnMobile()
+                void openSession(key)
+              }}
               onOpenAutomations={() => {
+                closeDrawerOnMobile()
                 setActiveBotStudioId('')
                 setAutomationsOpen(true)
               }}
               onStartNew={(pid) => {
+                closeDrawerOnMobile()
                 setActiveBotStudioId('')
                 setAutomationsOpen(false)
                 if (pid) {
@@ -1720,6 +2274,7 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                 try { sessionStorage.removeItem('uaw.activeSession') } catch {}
               }}
               onStartNewInProject={(cwd, targetId = 'local') => {
+                closeDrawerOnMobile()
                 setActiveBotStudioId('')
                 setAutomationsOpen(false)
                 const nextTargetId = targetId || 'local'
@@ -1749,29 +2304,46 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               onArchiveSession={handleArchiveSession}
               onDeleteChat={setDeleteTarget}
               onForkSession={async (key) => {
-                setActiveBotStudioId('')
-                setAutomationsOpen(false)
-                const forked = await uawRpc('sessions.fork', { sessionKey: key })
-                setActiveSessionKey(forked.sessionKey)
-                setActiveSession(forked)
+                try {
+                  closeDrawerOnMobile()
+                  setActiveBotStudioId('')
+                  setAutomationsOpen(false)
+                  setSessionError('')
+                  const forked = await uawRpc('sessions.fork', { sessionKey: key })
+                  setActiveSessionKey(forked.sessionKey)
+                  setActiveSession(forked)
+                  setSessions((prev) => [forked, ...prev.filter((s) => s.sessionKey !== forked.sessionKey)])
+                  try { sessionStorage.setItem('uaw.activeSession', forked.sessionKey) } catch {}
+                } catch (err) {
+                  setSessionError(err?.message || 'Fork 会话失败')
+                }
               }}
-              onCreateSubtopic={(parentSession, bot = null) =>
+              onCreateSubtopic={(parentSession, bot = null) => {
+                closeDrawerOnMobile()
                 setSubtopicModalState({
                   parentSession: parentSession || null,
                   bot: bot || (parentSession?.botId ? bots.find((b) => b.id === parentSession.botId) || null : null),
                 })
-              }
-              onCreateWorktree={(repoCwd) => setCreateWorktreeRepo(repoCwd || currentCwd || launchCwd)}
-              onDeleteWorktree={(wt) => setDeleteWorktreeTarget(wt)}
+              }}
+              onCreateWorktree={(repoCwd) => {
+                closeDrawerOnMobile()
+                setCreateWorktreeRepo(repoCwd || currentCwd || launchCwd)
+              }}
+              onDeleteWorktree={(wt) => {
+                closeDrawerOnMobile()
+                setDeleteWorktreeTarget(wt)
+              }}
               onUpdateWorktreeMeta={async (wtPath, patch) => {
                 await uawRpc('git.worktrees.updateMeta', { worktreePath: wtPath, ...patch })
               }}
               onBindSessionWorktree={handleBindSessionWorktree}
               onOpenBotStudio={(botId) => {
+                closeDrawerOnMobile()
                 setAutomationsOpen(false)
                 setActiveBotStudioId(botId)
               }}
               onOpenBotHome={async (botId) => {
+                closeDrawerOnMobile()
                 const res = await uawRpc('bots.openHome', { botId })
                 if (res?.session?.sessionKey) {
                   setActiveBotStudioId('')
@@ -1781,18 +2353,29 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                   try { sessionStorage.setItem('uaw.activeSession', res.session.sessionKey) } catch {}
                 }
               }}
-              onOpenCreateBot={() => setCreateBotOpen(true)}
-              onOpenHandoff={(s) => openHandoffFor(s, '')}
-              onHandoffSession={(s) => openHandoffFor(s, '')}
+              onOpenCreateBot={() => {
+                closeDrawerOnMobile()
+                setCreateBotOpen(true)
+              }}
+              onOpenHandoff={(s) => {
+                closeDrawerOnMobile()
+                openHandoffFor(s, '')
+              }}
               onAddWorkspace={handleAddWorkspace}
               onRemoveWorkspace={handleRemoveWorkspace}
               onRestoreWorkspace={handleRestoreWorkspace}
               onSyncTarget={handleSyncTarget}
               onTargetSaved={handleTargetSaved}
-              onOpenTargets={() => openSettings('ws-agents', 'targets')}
-              onOpenBridgeSettings={() => openSettings('bridge')}
-              onOpenInspector={() => openSettings('runtimes')}
-              onOpenSettings={(tab) => openSettings(typeof tab === 'string' && tab ? tab : 'runtimes')}
+              onOpenTargets={() => {
+                closeDrawerOnMobile()
+                openSettings('ws-agents', 'targets')
+              }}
+              onOpenBridgeSettings={() => {
+                closeDrawerOnMobile()
+                openSettings('bridge')
+              }}
+              onBeforeOpenSettings={closeDrawerOnMobile}
+              onOpenSettings={(tab) => openSettings(typeof tab === 'string' && tab ? tab : 'general')}
               onOpenWorkspace={(wsId) => {
                 if (wsId === 'library') onLibrary?.()
                 else if (wsId === 'personal') onPersonal?.()
@@ -1807,16 +2390,22 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               aria-label="拖拽调整侧边栏宽度"
               title="拖拽调整侧边栏宽度（双击恢复默认）"
               onPointerDown={startSidebarResize}
-              onDoubleClick={() => {
-                setSidebarWidth(DEFAULT_SIDEBAR_WIDTH)
-                try { localStorage.setItem(SIDEBAR_WIDTH_KEY, String(DEFAULT_SIDEBAR_WIDTH)) } catch {}
-              }}
+              onDoubleClick={resetSidebarWidth}
             />
           </>
         )}
 
         {/* Center Main Stage */}
-        <main className="uaw-stage">
+        <main
+          className={'uaw-stage' + (inspectorOpen && inspectorFocusMode ? ' is-hidden-for-code' : '')}
+          ref={stageRef}
+          aria-hidden={inspectorOpen && inspectorFocusMode ? true : undefined}
+        >
+          <UawFindBar {...findBarProps} />
+          <UawFileDropOverlay
+            active={isWorkspaceFileDrag}
+            unsupportedReason={workspaceUnsupportedDropReason}
+          />
           {bootLoading ? (
             <div className="uaw-center-state">
               <span className="uaw-spin-sm" />
@@ -1880,440 +2469,54 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
               onCloseStudio={() => setActiveBotStudioId('')}
             />
           ) : !activeSessionKey ? (
-            /* Exact DeepSeek Harness Centered Hero */
-            <div className="uaw-hero">
-              <div className="uaw-hero-inner">
-                <div className="uaw-hero-heading">
-                  {launchProviderId === 'dsh' ? (
-                    <SilingMark size={30} className="uaw-hero-mark is-siling" />
-                  ) : (
-                    <RuntimeMark providerId={launchProviderId} size={30} className="uaw-hero-mark" />
-                  )}
-                  <h1 className="uaw-hero-title">{activeProviderMeta?.name || 'Unified Agent'}</h1>
-                  <span className="uaw-hero-badge">{heroBadgeText}</span>
-                </div>
-
-                {/* First-Class Horizontal Coding Agent Switcher (replaces cluttered sidebar agent chips) */}
-                {orderedProviders.length > 0 && (
-                  <div
-                    className="uaw-hero-agent-bar"
-                    role="radiogroup"
-                    aria-label="选择 Coding Agent"
-                    data-uaw-hero-agent-switcher=""
-                  >
-                    {orderedProviders.map((p, idx) => {
-                      const selected = launchProviderId === p.id
-                      const isRemoteTarget = launchTargetId !== 'local'
-                      const supportedOnTarget = !isRemoteTarget || providerSupportsTargetObj(p, heroTarget)
-                      const remoteRt = isRemoteTarget ? targetRuntimes?.[launchTargetId]?.[p.id] : null
-                      const effectiveMeta = isRemoteTarget && remoteRt ? { ...p, ...remoteRt } : p
-                      const pct = primaryQuotaPct(effectiveMeta)
-                      const st = isRemoteTarget
-                        ? supportedOnTarget
-                          ? remoteRt?.status?.state || 'unknown'
-                          : 'local_only'
-                        : p.status?.state || 'unavailable'
-                      const isWeb = p.id === 'chatgpt-web'
-                      const webOnline = Boolean(p.status?.bridgeConnected)
-                      const shortName = String(p.name || p.id).replace(/\s+CLI$/i, '')
-                      const selectAgent = (pid) => {
-                        const clean = writeSharedRuntime(pid)
-                        setLaunchProviderId(clean)
-                        const chosen = providerMap.get(clean)
-                        if (launchTargetId !== 'local' && !providerSupportsTargetObj(chosen, heroTarget)) {
-                          setLaunchTargetId('local')
-                          const isLocalKnown =
-                            !launchCwd ||
-                            customWorkspaces.includes(launchCwd) ||
-                            recentCwds.includes(launchCwd) ||
-                            launchCwd === defaultCwd
-                          if (!isLocalKnown) {
-                            launchCwdClearedRef.current = !defaultCwd
-                            setLaunchCwd(defaultCwd || '')
-                          }
-                        }
-                        setHeroPicker('')
-                        uawRpc('preferences.update', { patch: { defaultProviderId: clean } }).catch(() => {})
-                      }
-                      const tooltip = isRemoteTarget
-                        ? !supportedOnTarget
-                          ? `${p.name} · 仅支持本机运行（点击将切回本机）`
-                          : `${p.name}（${heroTarget?.name || launchTargetId}）· ${
-                              st === 'ready' ? '远程已就绪' : st === 'unavailable' ? '远程未检测到 CLI' : '点击可连接远程探测'
-                            }${pct !== null ? ` · 剩余配额 ${pct}%` : ''}`
-                        : isWeb
-                          ? webOnline
-                            ? `${p.name} · Chrome 双向桥接在线`
-                            : `${p.name} · 等待 Chrome 伴随扩展连接`
-                          : `${p.name} · ${p.status?.account?.planType || (st === 'ready' ? '已就绪' : '未连接')}${pct !== null ? ` · 剩余配额 ${pct}%` : ''}`
-                      return (
-                        <button
-                          key={p.id}
-                          type="button"
-                          role="radio"
-                          aria-checked={selected}
-                          data-agent-option={p.id}
-                          data-runtime-id={p.id}
-                          tabIndex={selected ? 0 : -1}
-                          title={tooltip}
-                          className={
-                            'uaw-hero-agent-pill uaw-agent-option' +
-                            (selected ? ' is-active' : '') +
-                            (isWeb ? ' is-web-companion' : '') +
-                            ((st === 'unavailable' && !isWeb) || st === 'local_only' ? ' is-offline' : '')
-                          }
-                          onClick={() => selectAgent(p.id)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
-                              e.preventDefault()
-                              const next = orderedProviders[(idx + 1) % orderedProviders.length]
-                              if (next) {
-                                selectAgent(next.id)
-                                e.currentTarget.parentElement
-                                  ?.querySelector(`[data-agent-option="${next.id}"]`)
-                                  ?.focus()
-                              }
-                            } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
-                              e.preventDefault()
-                              const prev = orderedProviders[(idx - 1 + orderedProviders.length) % orderedProviders.length]
-                              if (prev) {
-                                selectAgent(prev.id)
-                                e.currentTarget.parentElement
-                                  ?.querySelector(`[data-agent-option="${prev.id}"]`)
-                                  ?.focus()
-                              }
-                            }
-                          }}
-                        >
-                          <RuntimeMark providerId={p.id} size={14} className="uaw-hero-agent-ic" />
-                          <span className="uaw-hero-agent-name">{shortName}</span>
-                          <span className="uaw-hero-agent-meta">
-                            {isRemoteTarget ? (
-                              !supportedOnTarget ? (
-                                <span>仅本机</span>
-                              ) : (
-                                <>
-                                  <span
-                                    className={
-                                      'uaw-dot is-' +
-                                      (st === 'ready' ? 'ready' : st === 'unavailable' ? 'unavailable' : 'degraded')
-                                    }
-                                    aria-hidden="true"
-                                  />
-                                  {pct !== null ? (
-                                    <span>{pct}%</span>
-                                  ) : st === 'unavailable' ? (
-                                    <span>离线</span>
-                                  ) : st === 'unknown' ? (
-                                    <span>远程</span>
-                                  ) : null}
-                                </>
-                              )
-                            ) : (
-                              <>
-                                <span
-                                  className={'uaw-dot is-' + (isWeb ? (webOnline ? 'ready' : 'degraded') : st)}
-                                  aria-hidden="true"
-                                />
-                                {isWeb ? (
-                                  <span>{webOnline ? '在线' : '未连'}</span>
-                                ) : pct !== null ? (
-                                  <span>{pct}%</span>
-                                ) : st !== 'ready' ? (
-                                  <span>离线</span>
-                                ) : null}
-                              </>
-                            )}
-                          </span>
-                        </button>
-                      )
-                    })}
-                  </div>
-                )}
-
-                {/* Borderless Ghost Control Row directly above Composer (Workspace / Bridge Context) */}
-                <div className="uaw-hero-controls" ref={heroPickerRef}>
-                  {/* Workspace Directory Picker OR Chrome Web Bridge Status Pill for ChatGPT Web */}
-                  {isHeroChatGptWeb ? (
-                    <>
-                      <span className="uaw-hero-web-pill" data-uaw-hero-web-context>
-                        <GlobeIcon size={13} />
-                        <span>Chrome 网页会话（无需本地目录）</span>
-                      </span>
-                      <button
-                        type="button"
-                        className={
-                          'uaw-hero-web-pill is-clickable ' +
-                          (heroChatGptOnline ? 'is-online' : 'is-offline')
-                        }
-                        data-uaw-hero-bridge-status={heroChatGptOnline ? 'online' : 'offline'}
-                        title="点击打开「协作与扩展」设置查看连接状态与配置"
-                        onClick={() => openSettings('bridge')}
-                      >
-                        <span className={'uaw-dot ' + (heroChatGptOnline ? 'is-ready' : 'is-degraded')} />
-                        <span>
-                          {heroChatGptOnline
-                            ? heroChatGptTabs > 0
-                              ? `扩展已在线 · ${heroChatGptTabs} 个标签页`
-                              : '扩展已在线 · 发送时自动打开'
-                            : '扩展未连接 · 点此配置'}
-                        </span>
-                      </button>
-                    </>
-                  ) : (
-                  <div className="uaw-picker-wrap uaw-hero-ws-group">
-                    <button
-                      type="button"
-                      className={
-                        'uaw-hero-trigger' +
-                        (heroPicker === 'workspace' ? ' is-open' : '') +
-                        (!launchCwd ? ' is-empty-ws' : '')
-                      }
-                      data-uaw-picker="workspace"
-                      title={launchCwd || '无工作区（通用对话）— 点击选择目录'}
-                      onClick={() => setHeroPicker((p) => (p === 'workspace' ? '' : 'workspace'))}
-                    >
-                      {launchTargetId !== 'local' ? (
-                        <ServerIcon size={14} />
-                      ) : launchCwd ? (
-                        <FolderIcon size={14} />
-                      ) : (
-                        <MessageSquareIcon size={14} />
-                      )}
-                      <span className="uaw-trigger-trunc">
-                        {launchCwd ? baseFolderName(launchCwd) : '无工作区'}
-                      </span>
-                      {launchTargetId !== 'local' && (
-                        <span className="uaw-project-host-pill">
-                          {heroTarget?.name || launchTargetId}
-                        </span>
-                      )}
-                      <ChevronDownIcon size={13} className="uaw-chev" />
-                    </button>
-
-                    {launchCwd && (
-                      <button
-                        type="button"
-                        className="uaw-hero-ws-clear"
-                        data-uaw-clear-workspace
-                        title="移除工作区，开启无工作区通用对话"
-                        aria-label="清除工作区目录"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          launchCwdClearedRef.current = true
-                          setLaunchCwd('')
-                          setHeroPicker('')
-                        }}
-                      >
-                        <CloseIcon size={12} />
-                      </button>
-                    )}
-
-                    {heroPicker === 'workspace' && (
-                      <div className="uaw-menu-pop uaw-picker-pop is-wide" role="dialog" aria-label="工作目录与执行主机">
-                        <div className="uaw-menu-group-label">工作目录</div>
-                        <button
-                          type="button"
-                          className={'uaw-menu-item uaw-ws-none-opt' + (!launchCwd ? ' is-selected' : '')}
-                          data-uaw-workspace-none
-                          onClick={() => {
-                            launchCwdClearedRef.current = true
-                            setLaunchCwd('')
-                            setHeroPicker('')
-                          }}
-                        >
-                          <MessageSquareIcon size={14} />
-                          <div className="uaw-menu-item-copy">
-                            <strong>无工作区（通用对话）</strong>
-                            <small>不绑定项目目录，适合日常问答与通用对话</small>
-                          </div>
-                          {!launchCwd && <CheckIcon size={14} className="uaw-menu-check" />}
-                        </button>
-
-                        <div className="uaw-picker-input-row">
-                          <input
-                            className="uaw-input"
-                            value={launchCwd}
-                            placeholder="/path/to/workspace（留空为无工作区）"
-                            onChange={(e) => {
-                              const next = e.target.value
-                              launchCwdClearedRef.current = !next.trim()
-                              setLaunchCwd(next)
-                            }}
-                            onCompositionStart={launchCwdIme.onCompositionStart}
-                            onCompositionUpdate={launchCwdIme.onCompositionUpdate}
-                            onCompositionEnd={launchCwdIme.onCompositionEnd}
-                            onBlur={launchCwdIme.reset}
-                            onKeyDown={(e) => {
-                              if (launchCwdIme.shouldIgnoreKeyDown(e)) return
-                              if (e.key === 'Enter') setHeroPicker('')
-                            }}
-                          />
-                        </div>
-
-                        {launchCwdChoices.length > 0 && (
-                          <div className="uaw-picker-scroll">
-                            {launchCwdChoices.slice(0, 8).map((c) => (
-                              <button
-                                key={c.path}
-                                type="button"
-                                className={'uaw-menu-item' + (launchCwd === c.path ? ' is-selected' : '')}
-                                onClick={() => {
-                                  launchCwdClearedRef.current = false
-                                  setLaunchCwd(c.path)
-                                  setHeroPicker('')
-                                }}
-                              >
-                                {c.isWorktree ? <GitBranchIcon size={14} /> : <FolderIcon size={14} />}
-                                <div className="uaw-menu-item-copy">
-                                  <strong>{c.label}</strong>
-                                  <small>{c.sub}</small>
-                                </div>
-                                {launchCwd === c.path && <CheckIcon size={14} className="uaw-menu-check" />}
-                              </button>
-                            ))}
-                          </div>
-                        )}
-
-                        <div className="uaw-menu-sep" />
-                        <div className="uaw-menu-group-label">执行主机</div>
-                        {targets.map((t) => (
-                          <button
-                            key={t.id}
-                            type="button"
-                            className={'uaw-menu-item' + (launchTargetId === t.id ? ' is-selected' : '')}
-                            onClick={() => {
-                              setLaunchTargetId(t.id)
-                              if (t.id !== 'local') {
-                                const currentP = providerMap.get(launchProviderId)
-                                if (!providerSupportsTargetObj(currentP, t)) {
-                                  const nextPid = pickBestRemoteProvider(orderedProviders, t, targetRuntimes)
-                                  if (nextPid) setLaunchProviderId(nextPid)
-                                }
-                                const firstRemoteWs = customRemoteWorkspaces.find((r) => r.targetId === t.id)?.path
-                                const nextCwd = t.remoteCwd || firstRemoteWs || ''
-                                launchCwdClearedRef.current = !nextCwd
-                                setLaunchCwd(nextCwd)
-                              } else {
-                                const isLocalKnown =
-                                  !launchCwd ||
-                                  customWorkspaces.includes(launchCwd) ||
-                                  recentCwds.includes(launchCwd) ||
-                                  launchCwd === defaultCwd
-                                if (!isLocalKnown) {
-                                  launchCwdClearedRef.current = !defaultCwd
-                                  setLaunchCwd(defaultCwd || '')
-                                }
-                              }
-                              setHeroPicker('')
-                            }}
-                          >
-                            <ServerIcon size={14} />
-                            <div className="uaw-menu-item-copy">
-                              <strong>{t.name}</strong>
-                              <small>{t.kind === 'local' ? '本机原生进程' : `${t.kind} · ${t.host || t.wsUrl || ''}`}</small>
-                            </div>
-                            {launchTargetId === t.id && <CheckIcon size={14} className="uaw-menu-check" />}
-                          </button>
-                        ))}
-                        <button
-                          type="button"
-                          className="uaw-menu-item uaw-menu-action"
-                          onClick={() => {
-                            setHeroPicker('')
-                            openSettings('ws-agents', 'targets')
-                          }}
-                        >
-                          <span>管理远程服务器 CLI…</span>
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                  )}
-                </div>
-
-                {sessionError && <div className="uaw-notice is-error uaw-hero-alert">{sessionError}</div>}
-
-                {/* Exact DSH Rounded-28px Elevated Composer Card */}
-                <UawComposer
-                  variant="hero"
-                  providerMeta={activeProviderMeta}
-                  session={{
-                    providerId: launchProviderId,
-                    cwd: isHeroChatGptWeb ? '' : launchCwd,
-                    targetId: isHeroChatGptWeb ? 'local' : launchTargetId,
-                    status: creating ? 'running' : 'idle',
-                    model: launchModel,
-                    effort: launchEffort,
-                    mode: launchMode,
-                    commands: [],
-                  }}
-                  config={isHeroChatGptWeb ? webDraftConfig : launchConfig}
-                  onWebConfigApplied={setWebDraftConfig}
-                  selectedModel={launchModel}
-                  selectedEffort={launchEffort}
-                  selectedMode={launchMode}
-                  selectedSandbox={launchSandbox}
-                  onSelectModel={setLaunchModel}
-                  onSelectEffort={setLaunchEffort}
-                  onSelectMode={(nextMode) => {
-                    setLaunchMode(nextMode)
-                    if (launchProviderId && launchProviderId !== 'chatgpt-web') {
-                      uawRpc('config.update', {
-                        providerId: launchProviderId,
-                        targetId: launchTargetId,
-                        patch: { mode: nextMode, permissionProfile: nextMode },
-                      })
-                        .then((updated) => {
-                          if (updated) {
-                            setLaunchConfig(updated)
-                            setLaunchMode(updated?.current?.mode || nextMode)
-                            setLaunchSandbox(updated?.current?.sandbox || '')
-                          }
-                        })
-                        .catch(() => {})
-                    }
-                  }}
-                  onSelectSandbox={setLaunchSandbox}
-                  onPermissionChange={({ sandbox, mode, permissionProfile } = {}) => {
-                    const nextProfile = permissionProfile || mode
-                    if (sandbox !== undefined) setLaunchSandbox(sandbox)
-                    if (nextProfile !== undefined) setLaunchMode(nextProfile)
-                    if (launchProviderId && launchProviderId !== 'chatgpt-web') {
-                      uawRpc('config.update', {
-                        providerId: launchProviderId,
-                        targetId: launchTargetId,
-                        patch: {
-                          ...(sandbox !== undefined ? { sandbox } : {}),
-                          ...(nextProfile !== undefined ? { mode: nextProfile, permissionProfile: nextProfile } : {}),
-                        },
-                      })
-                        .then((updated) => {
-                          if (updated) {
-                            setLaunchConfig(updated)
-                            setLaunchMode(updated?.current?.mode || nextProfile || '')
-                            setLaunchSandbox(updated?.current?.sandbox || '')
-                          }
-                        })
-                        .catch(() => {})
-                    }
-                  }}
-                  onOpenConsult={() => setConsultModalOpen(true)}
-                  onOpenBridgeSettings={() => openSettings('bridge')}
-                  consultAvailable={runnableProviders.length > 0}
-                  draftText={launchPrompt}
-                  onDraftChange={setLaunchPrompt}
-                  disabled={
-                    creating ||
-                    (launchTargetId !== 'local'
-                      ? !providerSupportsTargetObj(rawActiveProviderMeta, heroTarget) ||
-                        targetRuntimes?.[launchTargetId]?.[launchProviderId]?.status?.state === 'unavailable'
-                      : activeProviderMeta?.status?.state === 'unavailable')
-                  }
-                  onSend={(payload) => handleLaunchNewSession(payload)}
-                />
-              </div>
-            </div>
+            <UawHero
+              launchProviderId={launchProviderId}
+              setLaunchProviderId={setLaunchProviderId}
+              launchTargetId={launchTargetId}
+              setLaunchTargetId={setLaunchTargetId}
+              launchCwd={launchCwd}
+              setLaunchCwd={setLaunchCwd}
+              launchCwdClearedRef={launchCwdClearedRef}
+              activeProviderMeta={activeProviderMeta}
+              heroBadgeText={heroBadgeText}
+              orderedProviders={orderedProviders}
+              providerMap={providerMap}
+              heroTarget={heroTarget}
+              targetRuntimes={targetRuntimes}
+              targets={targets}
+              customWorkspaces={customWorkspaces}
+              customRemoteWorkspaces={customRemoteWorkspaces}
+              recentCwds={recentCwds}
+              defaultCwd={defaultCwd}
+              launchCwdChoices={launchCwdChoices}
+              providerSupportsTargetObj={providerSupportsTargetObj}
+              pickBestRemoteProvider={pickBestRemoteProvider}
+              isHeroChatGptWeb={isHeroChatGptWeb}
+              heroChatGptOnline={heroChatGptOnline}
+              heroChatGptTabs={heroChatGptTabs}
+              openSettings={openSettings}
+              sessionError={sessionError}
+              onClearSessionError={() => setSessionError('')}
+              heroComposerRef={heroComposerRef}
+              creating={creating}
+              launchModel={launchModel}
+              launchEffort={launchEffort}
+              launchMode={launchMode}
+              launchSandbox={launchSandbox}
+              launchConfig={launchConfig}
+              webDraftConfig={webDraftConfig}
+              setWebDraftConfig={setWebDraftConfig}
+              onLaunchConfigChange={handleLaunchConfigChange}
+              onOpenConsult={() => setConsultModalOpen(true)}
+              consultAvailable={runnableProviders.length > 0}
+              launchPrompt={launchPrompt}
+              setLaunchPrompt={setLaunchPrompt}
+              launchAttachments={launchAttachments}
+              setLaunchAttachments={setLaunchAttachments}
+              isWorkspaceFileDrag={isWorkspaceFileDrag}
+              heroComposerDisabled={heroComposerDisabled}
+              onLaunchNewSession={handleLaunchNewSession}
+            />
           ) : (
             /* Clean Single-Column Conversation Stage */
             <div className="uaw-session-stage">
@@ -2336,6 +2539,17 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                       </small>
                     </span>
                     <div className="uaw-wt-autobind-actions">
+                      <button
+                        type="button"
+                        className="uaw-wt-autobind-btn is-keep"
+                        data-uaw-wt-autobind-inspect=""
+                        onClick={() => {
+                          setInspectorOpen(true)
+                          handleInspectorTabChange('git')
+                        }}
+                      >
+                        查看改动
+                      </button>
                       <button
                         type="button"
                         className="uaw-wt-autobind-btn is-keep"
@@ -2365,39 +2579,50 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                 )}
 
               {sessionError && (
-                <div className="uaw-notice is-error uaw-stage-alert" role="alert">
-                  {sessionError}
+                <div className="uaw-notice is-error uaw-stage-alert uaw-alert-dismissible" role="alert">
+                  <span>{sessionError}</span>
+                  <button
+                    type="button"
+                    className="uaw-alert-close"
+                    aria-label="关闭错误提示"
+                    onClick={() => setSessionError('')}
+                  >
+                    <CloseIcon size={12} />
+                  </button>
                 </div>
               )}
 
-              {sessionLoading && !activeSession ? (
+              {sessionLoading && (!activeSession || activeSession.__optimistic) ? (
                 <div className="uaw-center-state">
                   <span className="uaw-spin-sm" />
                   <span>正在加载原生会话…</span>
                 </div>
               ) : (
-                <UawTimeline
-                  session={activeSession}
-                  providerMeta={activeProviderMeta}
-                  detailMode={detailMode}
-                  pendingRequests={sessionPendingRequests}
-                  onOpenFile={handleOpenFile}
-                  onJumpSession={(key) => void openSession(key)}
-                  onOpenHandoff={(s, preferredTarget) => openHandoffFor(s, preferredTarget || '')}
-                  onBranchTurn={handleBranchTurn}
-                  onEditResendTurn={handleEditResendTurn}
-                  onRespondApproval={async (requestId, decision) => {
-                    await uawRpc('approvals.respond', { requestId, decision })
-                  }}
-                  onRespondUserInput={async (requestId, answers) => {
-                    await uawRpc('userInput.respond', { requestId, answers })
-                  }}
-                />
+                <WorkspaceErrorBoundary title="对话时间线渲染出错" resetKey={activeSessionKey} compact>
+                  <UawTimeline
+                    session={activeSession}
+                    providerMeta={activeProviderMeta}
+                    detailMode={detailMode}
+                    pendingRequests={sessionPendingRequests}
+                    onOpenFile={handleOpenFile}
+                    onJumpSession={handleJumpSession}
+                    onOpenHandoff={handleTimelineOpenHandoff}
+                    onBranchTurn={handleBranchTurn}
+                    onEditResendTurn={handleEditResendTurn}
+                    onRespondApproval={handleRespondApproval}
+                    onRespondUserInput={handleRespondUserInput}
+                    onQuoteSelection={handleQuoteSelection}
+                    onOpenSideQuestion={handleOpenSideQuestion}
+                    findQuery={activeFindQuery}
+                    findCaseSensitive={findCaseSensitive}
+                  />
+                </WorkspaceErrorBoundary>
               )}
 
               <div className="uaw-stage-composer">
                 <div className="uaw-stage-composer-inner">
                   <UawComposer
+                    ref={sessionComposerRef}
                     variant="docked"
                     providerMeta={activeProviderMeta}
                     session={activeSession}
@@ -2424,22 +2649,178 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
                     onDraftChange={(val) =>
                       setDrafts((prev) => ({ ...prev, [activeSessionKey]: val }))
                     }
-                    disabled={!activeSession || sessionLoading}
+                    attachments={attachmentsBySession[activeSessionKey] || EMPTY_ATTACHMENTS}
+                    onAttachmentsChange={handleSessionAttachmentsChange}
+                    externalDragActive={isWorkspaceFileDrag}
+                    quotes={quotesBySession[activeSessionKey] || []}
+                    onRemoveQuote={(idOrIdx, idx) =>
+                      setQuotesBySession((prev) => {
+                        const list = Array.isArray(prev[activeSessionKey]) ? prev[activeSessionKey] : []
+                        return { ...prev, [activeSessionKey]: removeQuoteByIdOrIndex(list, idOrIdx, idx) }
+                      })
+                    }
+                    onClearQuotes={() =>
+                      setQuotesBySession((prev) => {
+                        if (!prev[activeSessionKey]?.length) return prev
+                        return { ...prev, [activeSessionKey]: [] }
+                      })
+                    }
+                    onRestoreQuotes={(restored) =>
+                      setQuotesBySession((prev) => ({
+                        ...prev,
+                        [activeSessionKey]: Array.isArray(restored) ? restored : [],
+                      }))
+                    }
+                    disabled={sessionComposerDisabled}
+                    submitDisabled={Boolean(activeSession?.__optimisticCreate)}
                     allowReplyWhileWaiting={
                       sessionPendingRequests.length > 0 &&
                       sessionPendingRequests.every((r) => r.nextTurnReply)
                     }
                     onSend={async (payload) => {
+                      const targetKey = activeSessionKey
+                      if (!targetKey || targetKey.startsWith('__creating__:')) return
+                      setSessionError('')
+                      const optTurn = createOptimisticTurn({ ...payload, stage: 'sending' })
+                      setActiveSession((prev) =>
+                        prev && prev.sessionKey === targetKey ? appendOptimisticTurn(prev, optTurn) : prev,
+                      )
+                      setSessions((prev) =>
+                        prev.map((s) => (s.sessionKey === targetKey ? { ...s, status: 'running' } : s)),
+                      )
+                      try {
+                        const res = await uawRpc('turns.send', {
+                          sessionKey: targetKey,
+                          ...payload,
+                        })
+                        if (res?.command && !res?.turnId) {
+                          setActiveSession((prev) =>
+                            prev && prev.sessionKey === targetKey ? removeOptimisticTurn(prev, optTurn.id) : prev,
+                          )
+                          setSessions((prev) =>
+                            prev.map((s) =>
+                              s.sessionKey === targetKey && s.status === 'running' ? { ...s, status: 'idle' } : s,
+                            ),
+                          )
+                        }
+                      } catch (err) {
+                        setActiveSession((prev) =>
+                          prev && prev.sessionKey === targetKey ? removeOptimisticTurn(prev, optTurn.id) : prev,
+                        )
+                        setSessions((prev) =>
+                          prev.map((s) =>
+                            s.sessionKey === targetKey && s.status === 'running' ? { ...s, status: 'idle' } : s,
+                          ),
+                        )
+                        setSessionError(err.message)
+                        if (err && typeof err === 'object') err.__errorDisplayed = true
+                        throw err
+                      }
+                    }}
+                    onEnqueue={async (payload) => {
                       setSessionError('')
                       try {
-                        await uawRpc('turns.send', {
+                        const res = await uawRpc('turns.enqueue', {
                           sessionKey: activeSessionKey,
                           ...payload,
                         })
+                        if (Array.isArray(res?.queue)) {
+                          setActiveSession((prev) =>
+                            prev && prev.sessionKey === activeSessionKey
+                              ? { ...prev, queuedMessages: res.queue, queuedCount: res.queue.length }
+                              : prev,
+                          )
+                        }
                       } catch (err) {
                         setSessionError(err.message)
+                        if (err && typeof err === 'object') err.__errorDisplayed = true
                         throw err
                       }
+                    }}
+                    onPreempt={async (payload) => {
+                      setSessionError('')
+                      try {
+                        const res = await uawRpc('turns.preempt', {
+                          sessionKey: activeSessionKey,
+                          ...payload,
+                        })
+                        if (Array.isArray(res?.queue)) {
+                          setActiveSession((prev) =>
+                            prev && prev.sessionKey === activeSessionKey
+                              ? { ...prev, queuedMessages: res.queue, queuedCount: res.queue.length }
+                              : prev,
+                          )
+                        }
+                      } catch (err) {
+                        setSessionError(err.message)
+                        if (err && typeof err === 'object') err.__errorDisplayed = true
+                        throw err
+                      }
+                    }}
+                    queuedMessages={activeSession?.queuedMessages || []}
+                    onRemoveQueued={async (itemId) => {
+                      const res = await uawRpc('turns.queue.remove', {
+                        sessionKey: activeSessionKey,
+                        itemId,
+                      })
+                      if (Array.isArray(res?.queue)) {
+                        setActiveSession((prev) =>
+                          prev && prev.sessionKey === activeSessionKey
+                            ? { ...prev, queuedMessages: res.queue, queuedCount: res.queue.length }
+                            : prev,
+                        )
+                      }
+                    }}
+                    onUpdateQueued={async (itemId, patch) => {
+                      const res = await uawRpc('turns.queue.update', {
+                        sessionKey: activeSessionKey,
+                        itemId,
+                        ...patch,
+                      })
+                      if (Array.isArray(res?.queue)) {
+                        setActiveSession((prev) =>
+                          prev && prev.sessionKey === activeSessionKey
+                            ? { ...prev, queuedMessages: res.queue, queuedCount: res.queue.length }
+                            : prev,
+                        )
+                      }
+                    }}
+                    onSendQueuedNow={async (itemId, opts = {}) => {
+                      setSessionError('')
+                      const res = await uawRpc('turns.queue.sendNow', {
+                        sessionKey: activeSessionKey,
+                        itemId,
+                        mode: opts.mode || 'auto',
+                      })
+                      if (Array.isArray(res?.queue)) {
+                        setActiveSession((prev) =>
+                          prev && prev.sessionKey === activeSessionKey
+                            ? { ...prev, queuedMessages: res.queue, queuedCount: res.queue.length }
+                            : prev,
+                        )
+                      }
+                    }}
+                    onMoveQueued={async (itemId, toIndex) => {
+                      const res = await uawRpc('turns.queue.reorder', {
+                        sessionKey: activeSessionKey,
+                        itemId,
+                        toIndex,
+                      })
+                      if (Array.isArray(res?.queue)) {
+                        setActiveSession((prev) =>
+                          prev && prev.sessionKey === activeSessionKey
+                            ? { ...prev, queuedMessages: res.queue, queuedCount: res.queue.length }
+                            : prev,
+                        )
+                      }
+                    }}
+                    onClearQueue={async () => {
+                      await uawRpc('turns.queue.clear', { sessionKey: activeSessionKey })
+                      setActiveSession((prev) =>
+                        prev && prev.sessionKey === activeSessionKey
+                          ? { ...prev, queuedMessages: [], queuedCount: 0 }
+                          : prev,
+                      )
                     }}
                     onSteer={async (payload) => {
                       await uawRpc('turns.steer', {
@@ -2491,70 +2872,145 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
             </div>
           )}
         </main>
-
-        {/* Collapsible & Resizable Coding-Agent Right Inspector Drawer (Git & Files) */}
-        {inspectorOpen && (
-          <>
-            <div
-              className={'uaw-resize-handle is-right' + (resizingInspector ? ' is-active' : '')}
-              data-uaw-inspector-resize
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="拖拽调整右侧检视器宽度"
-              title="拖拽调整右侧检视器宽度（双击恢复默认）"
-              onPointerDown={startInspectorResize}
-              onDoubleClick={() => {
-                setInspectorWidth(DEFAULT_INSPECTOR_WIDTH)
-                try { localStorage.setItem(INSPECTOR_WIDTH_KEY, String(DEFAULT_INSPECTOR_WIDTH)) } catch {}
-              }}
-            />
-            <UawInspector
-              width={inspectorWidth}
-              isExpandedWidth={inspectorWidth >= EXPANDED_INSPECTOR_WIDTH - 20}
-              onToggleExpandWidth={handleToggleInspectorExpand}
-              tab={inspectorTab}
-              onTabChange={handleInspectorTabChange}
-              session={activeSession}
-              sessions={sessions}
-              parallelActiveSessions={parallelActiveSessions}
-              pendingRequests={pendingRequests}
-              items={items}
-              cwd={currentCwd}
-              targetId={currentTargetId}
-              gitInfo={gitInfo}
-              gitLoading={gitLoading}
-              onRefreshGit={handleRefreshGit}
-              filePreview={filePreview}
-              filePreviewLoading={filePreviewLoading}
-              filePreviewError={filePreviewError}
-              onOpenFile={handleOpenFile}
-              onInsertToComposer={handleInsertToComposer}
-              onSelectSession={(key) => void openSession(key)}
-              onCreateSubtopic={(parentSession) =>
-                setSubtopicModalState({
-                  parentSession: parentSession || null,
-                  bot: parentSession?.botId ? bots.find((b) => b.id === parentSession.botId) || null : null,
-                })
-              }
-              onNewSessionInCwd={(cwd) => {
-                setActiveBotStudioId('')
-                setAutomationsOpen(false)
-                launchCwdClearedRef.current = !cwd
-                setLaunchCwd(cwd || '')
-                setActiveSessionKey('')
-                setActiveSession(null)
-                try { sessionStorage.removeItem('uaw.activeSession') } catch {}
-              }}
-              onCreateWorktree={(repoCwd) => setCreateWorktreeRepo(repoCwd || currentCwd || launchCwd)}
-              onDeleteWorktree={(wt) => setDeleteWorktreeTarget(wt)}
-              onUpdateWorktreeMeta={async (wtPath, patch) => {
-                await uawRpc('git.worktrees.updateMeta', { worktreePath: wtPath, ...patch })
-              }}
-              onClose={() => setInspectorOpen(false)}
-            />
-          </>
-        )}
       </div>
+
+      {/* Full-Height Right Inspector Column (extends to top:0, pushing topbar left like Gemini) */}
+      {inspectorOpen && (
+        <>
+          <div
+            className={
+              'uaw-resize-handle is-right' +
+              (resizingInspector ? ' is-active' : '') +
+              (inspectorFocusMode ? ' is-focus-edge' : '')
+            }
+            data-uaw-inspector-resize
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="拖拽调整右侧检视器宽度"
+            title={
+              inspectorFocusMode
+                ? '向右拖拽恢复对话区域（双击恢复默认宽度）'
+                : '向左拖拽加宽至左右分栏，拉至最左自动隐藏对话（双击恢复默认）'
+            }
+            onPointerDown={startInspectorResize}
+            onDoubleClick={resetInspectorWidth}
+          />
+          <div className="uaw-inspector-slot">
+            <WorkspaceErrorBoundary title="右侧检视器渲染出错" resetKey={[inspectorTab, activeSessionKey]} compact>
+              <UawInspector
+                width={inspectorFocusMode ? null : inspectorWidth}
+                isExpandedWidth={inspectorFocusMode || inspectorWidth >= INSPECTOR_WIDE_THRESHOLD}
+                isFocusMode={inspectorFocusMode}
+                onToggleExpandWidth={handleToggleInspectorExpand}
+                onToggleFocusMode={handleToggleInspectorFocus}
+                findTrigger={inspectorFindTrigger}
+                globalSearchTrigger={globalSearchTrigger}
+                tabCommand={inspectorTabCommand}
+                goToLineTrigger={goToLineTrigger}
+                onOpenGlobalSearch={handleOpenGlobalSearch}
+                onOpenQuickOpen={handleOpenQuickOpen}
+                onOpenTabsChange={setInspectorOpenTabs}
+                onActiveWorktreeChange={setInspectorActiveWt}
+                tab={inspectorTab}
+                openOptionalTabs={openOptionalTabs}
+                onAddInspectorTab={addInspectorTab}
+                onCloseInspectorTab={closeInspectorTab}
+                onTabChange={handleInspectorTabChange}
+                session={activeSession}
+                providerMeta={activeProviderMeta}
+                providers={orderedProviders}
+                sessions={sessions}
+                parallelActiveSessions={parallelActiveSessions}
+                pendingRequests={pendingRequests}
+                items={items}
+                cwd={currentCwd}
+                targetId={currentTargetId}
+                gitInfo={gitInfo}
+                gitLoading={gitLoading}
+                onRefreshGit={handleRefreshGit}
+                filePreview={filePreview}
+                filePreviewLoading={filePreviewLoading}
+                filePreviewError={filePreviewError}
+                onOpenFile={handleOpenFile}
+                onClearFilePreview={() => {
+                  setFilePreview(null)
+                  setFilePreviewError('')
+                }}
+                onInsertToComposer={handleInsertToComposer}
+                onQuoteToComposer={handleQuoteSelection}
+                sideQuestion={sideQuestion}
+                onClearSideQuestionQuote={handleClearSideQuestionQuote}
+                onCloseSideQuestion={handleCloseSideQuestion}
+                onPromoteSideQuestion={({ title, prompt } = {}) => {
+                  if (!activeSession) return
+                  setSubtopicModalState({
+                    parentSession: activeSession,
+                    bot: activeSession.botId ? bots.find((b) => b.id === activeSession.botId) || null : null,
+                    initialTitleDraft: title || '',
+                    initialPromptDraft: prompt || '',
+                    initialContextStrategy: 'handoff_summary',
+                  })
+                }}
+                onSelectSession={(key) => void openSession(key)}
+                onCreateSubtopic={(parentSession) =>
+                  setSubtopicModalState({
+                    parentSession: parentSession || null,
+                    bot: parentSession?.botId ? bots.find((b) => b.id === parentSession.botId) || null : null,
+                  })
+                }
+                onNewSessionInCwd={(cwd) => {
+                  setActiveBotStudioId('')
+                  setAutomationsOpen(false)
+                  setInspectorFocusMode(false)
+                  launchCwdClearedRef.current = !cwd
+                  setLaunchCwd(cwd || '')
+                  setActiveSessionKey('')
+                  setActiveSession(null)
+                  try { sessionStorage.removeItem('uaw.activeSession') } catch {}
+                }}
+                onCreateWorktree={(repoCwd) => setCreateWorktreeRepo(repoCwd || currentCwd || launchCwd)}
+                onDeleteWorktree={(wt) => setDeleteWorktreeTarget(wt)}
+                onUpdateWorktreeMeta={async (wtPath, patch) => {
+                  await uawRpc('git.worktrees.updateMeta', { worktreePath: wtPath, ...patch })
+                }}
+                onClose={(event) => {
+                  const fromKeyboard = Boolean(event && event.detail === 0)
+                  setInspectorFocusMode(false)
+                  setInspectorOpen(false)
+                  if (fromKeyboard) {
+                    requestAnimationFrame(() => {
+                      rootRef.current?.querySelector?.('[data-uaw-inspector-toggle]')?.focus?.()
+                    })
+                  }
+                }}
+              />
+            </WorkspaceErrorBoundary>
+          </div>
+        </>
+      )}
+
+      {/* Quick Open File (`⌘P`) & Go-to-Line (`⌃G`) Palette */}
+      <UawQuickOpenModal
+        open={quickOpenState.open}
+        initialQuery={quickOpenState.initialQuery}
+        cwd={inspectorActiveWt.cwd || currentCwd}
+        repoRoot={inspectorActiveWt.repoRoot || gitInfo?.repoRoot || currentCwd}
+        targetId={currentTargetId}
+        openTabs={inspectorOpenTabs}
+        activeFilePreview={filePreview}
+        onSelectFile={(payload) => {
+          lastActiveRegionRef.current = 'inspector'
+          void handleOpenFile(payload)
+        }}
+        onJumpLine={(lineNo) => {
+          setInspectorOpen(true)
+          handleInspectorTabChange('files')
+          lastActiveRegionRef.current = 'inspector'
+          setGoToLineTrigger((prev) => ({ nonce: prev.nonce + 1, line: lineNo }))
+        }}
+        onOpenGlobalSearch={(q) => handleOpenGlobalSearch(q)}
+        onClose={() => setQuickOpenState((prev) => ({ ...prev, open: false }))}
+      />
 
       {/* Dedicated Workspace Settings Modal (Runtimes, Quotas, Display, Sync, Capabilities, Diagnostics, Bridge) */}
       {deleteTarget && <dialog ref={deleteDialog} className="uaw-delete-dialog" aria-labelledby="uaw-delete-title"
@@ -2645,6 +3101,9 @@ export function UnifiedAgentWorkspace({ ctx: _ctx, isActive: _isActive = true, o
         providers={providers}
         items={items}
         defaultCwd={currentCwd || launchCwd}
+        initialTitleDraft={subtopicModalState?.initialTitleDraft || ''}
+        initialPromptDraft={subtopicModalState?.initialPromptDraft || ''}
+        initialContextStrategy={subtopicModalState?.initialContextStrategy || ''}
         onClose={() => setSubtopicModalState(null)}
         onCreated={(res) => {
           if (res?.session?.sessionKey) {

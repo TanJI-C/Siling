@@ -6,6 +6,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { isLinkedGitWorktree, resolveCodeRoot } from '../../siling-paths.mjs'
+import { sanitizeHotKeyBindings } from '../shared/hotkey-bindings.mjs'
 
 const execFileAsync = promisify(execFile)
 
@@ -45,6 +46,7 @@ export const DEFAULT_CLIPPER_CONFIG = Object.freeze({
   clipboardAutoPaste: true,
   screenshotHotkeysEnabled: true,
   screenshotAutoDetectElements: true,
+  hotkeyBindings: Object.freeze({}),
 })
 
 const ALLOWED_ACTIONS = new Set([
@@ -385,6 +387,9 @@ export function sanitizeClipperPatch(raw = {}) {
   if (typeof src.screenshotAutoDetectElements === 'boolean') {
     out.screenshotAutoDetectElements = src.screenshotAutoDetectElements
   }
+  if (src.hotkeyBindings && typeof src.hotkeyBindings === 'object' && !Array.isArray(src.hotkeyBindings)) {
+    out.hotkeyBindings = sanitizeHotKeyBindings(src.hotkeyBindings)
+  }
   return out
 }
 
@@ -545,6 +550,7 @@ export class DesktopAssistantController {
         typeof raw.petRestAggressiveAction === 'string'
           ? normalizePetRestAggressiveAction(raw.petRestAggressiveAction)
           : 'auto',
+      hotkeyBindings: sanitizeHotKeyBindings(raw.hotkeyBindings),
     }
   }
 
@@ -795,6 +801,18 @@ export class DesktopAssistantController {
         bridge.supportsLiveControl && typeof live?.clipboardAutoPaste === 'boolean'
           ? live.clipboardAutoPaste
           : saved.clipboardAutoPaste,
+      screenshotHotkeysEnabled:
+        bridge.supportsLiveControl && typeof live?.screenshotHotkeysEnabled === 'boolean'
+          ? live.screenshotHotkeysEnabled
+          : saved.screenshotHotkeysEnabled,
+      screenshotAutoDetectElements:
+        bridge.supportsLiveControl && typeof live?.screenshotAutoDetectElements === 'boolean'
+          ? live.screenshotAutoDetectElements
+          : saved.screenshotAutoDetectElements,
+      hotkeyBindings:
+        bridge.supportsLiveControl && live?.hotkeyBindings && typeof live.hotkeyBindings === 'object'
+          ? sanitizeHotKeyBindings(live.hotkeyBindings)
+          : sanitizeHotKeyBindings(saved.hotkeyBindings),
     }
 
     const availablePets =
@@ -859,6 +877,8 @@ export class DesktopAssistantController {
       workspaceWindowVisible: Boolean(live?.workspaceWindowVisible),
       accessibilityTrusted:
         typeof live?.accessibilityTrusted === 'boolean' ? live.accessibilityTrusted : null,
+      hotkeyStatuses:
+        live?.hotkeyStatuses && typeof live.hotkeyStatuses === 'object' ? live.hotkeyStatuses : {},
       hotkeyStatus: typeof live?.hotkeyStatus === 'string' ? live.hotkeyStatus : '',
       recordingState: live?.recordingState || bridge.legacyStatus?.state || 'idle',
       agentState: typeof live?.agentState === 'string' ? live.agentState : 'idle',

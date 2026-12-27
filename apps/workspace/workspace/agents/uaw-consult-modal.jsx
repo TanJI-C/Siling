@@ -8,7 +8,7 @@
  */
 
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { isImeComposingEvent } from '../shell/ime-guard.mjs'
+import { isImeComposingEvent } from '../shared/ime-guard.mjs'
 import { uawRpc } from './uaw-api.mjs'
 import { ModelEffortPicker, WebModelEffortPicker } from './uaw-model-effort.jsx'
 import {

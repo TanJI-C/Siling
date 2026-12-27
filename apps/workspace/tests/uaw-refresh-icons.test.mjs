@@ -100,14 +100,14 @@ test('refresh buttons across Bot Studio, Git, Inspector, and Desktop Assistant w
   const botStudio = fs.readFileSync(path.join(WS_DIR, 'agents/uaw-bot-studio.jsx'), 'utf8')
   const gitGraph = fs.readFileSync(path.join(WS_DIR, 'agents/uaw-git-graph.jsx'), 'utf8')
   const inspector = fs.readFileSync(path.join(WS_DIR, 'agents/uaw-inspector.jsx'), 'utf8')
-  const settingsPanels = fs.readFileSync(path.join(WS_DIR, 'shell/unified-settings-panels.jsx'), 'utf8')
+  const settingsPanels = fs.readFileSync(path.join(WS_DIR, 'shell/settings-desktop-panel.jsx'), 'utf8')
 
   assert.match(
     botStudio,
     /className=\{'uaw-ghost-icon'\s*\+\s*\(loadingTree\s*\?\s*' is-spinning'\s*:\s*''\)\}/,
     'Bot Studio refresh button should toggle is-spinning on the ghost button',
   )
-  assert.match(gitGraph, /className=\{'uaw-ghost-icon is-sm'\s*\+\s*\(gitLoading\s*\?\s*' is-spinning'\s*:\s*''\)\}[\s\S]*disabled=\{gitLoading\}/)
+  assert.match(gitGraph, /className=\{'uaw-ghost-icon is-sm'\s*\+\s*\((?:activeGitLoading|gitLoading)\s*\?\s*' is-spinning'\s*:\s*''\)\}[\s\S]*disabled=\{(?:activeGitLoading|gitLoading)\}/)
   assert.match(
     inspector,
     /className=\{'uaw-ghost-icon is-sm'\s*\+\s*\(loadingDirs\[cwd\]\s*\?\s*' is-spinning'\s*:\s*''\)\}/,

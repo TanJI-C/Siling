@@ -22,19 +22,10 @@ import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { library } from './library-root.mjs'
+import { resolveDshDir } from './helpers/siling-browser-harness.mjs'
 
 const pluginDir = fileURLToPath(new URL('..', import.meta.url))
 const worktreeRoot = fileURLToPath(new URL('../../..', import.meta.url))
-function resolveDshDir() {
-  if (process.env.SILING_DSH_CHECKOUT) return process.env.SILING_DSH_CHECKOUT
-  const direct = join(library, 'code', 'deepseek-harness')
-  if (existsSync(join(direct, 'apps/web/package.json'))) return direct
-  const common = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
-    cwd: worktreeRoot,
-    encoding: 'utf8',
-  }).trim()
-  return join(dirname(common), 'code', 'deepseek-harness')
-}
 const dshDir = resolveDshDir()
 const { chromium } = createRequire(join(dshDir, 'apps/web/package.json'))('playwright')
 
@@ -254,12 +245,16 @@ try {
   console.log('Loaded real Codex thread turns:', await page.locator('.uaw-turn').count())
   if (shotsDir) await page.screenshot({ path: join(shotsDir, '02-codex-session.png') })
 
-  // 3. Open Right Inspector via top-right panel toggle, verify 4 auxiliary tabs (Git · 文件 · 终端 · 产出), Git Graph, Worktrees, File Tree, Terminal, and Artifacts
+  // 3. Open Right Inspector via top-right panel toggle, verify default 2 pinned tabs (Git · 文件) + `+` add-page menu,
+  //    always-visible expand/focus header controls, Git Graph, Worktrees, File Tree, Terminal, Artifacts, and Side Question
   await page.locator('[data-uaw-inspector-toggle]').click()
   await page.locator('[data-uaw-inspector]').waitFor({ timeout: 5_000 })
+  assert.equal(await page.locator('[data-uaw-insp-expand]').isVisible(), true, 'Expand control should be directly visible without opening ⋯')
+  assert.equal(await page.locator('[data-uaw-insp-focus]').isVisible(), true, 'Focus control should be directly visible without opening ⋯')
   const inspTabs = await page.locator('.uaw-insp-tab').allInnerTexts()
-  console.log('Right Inspector tabs:', inspTabs.map((t) => t.replace(/\s+/g, ' ').trim()))
-  assert.equal(inspTabs.length, 4, 'Right Inspector should have 4 auxiliary tabs (Git + 文件 + 终端 + 产出)')
+  console.log('Right Inspector default tabs:', inspTabs.map((t) => t.replace(/\s+/g, ' ').trim()))
+  assert.equal(inspTabs.length, 2, 'Right Inspector should default to 2 pinned tabs (Git + 文件)')
+  await page.locator('[data-uaw-insp-add-tab]').waitFor({ timeout: 5_000 })
   await page.locator('[data-uaw-insp-tab="git"]').click()
   await page.locator('[data-uaw-git-subtab="graph"]').click()
   await page.locator('.uaw-gg-row').first().waitFor({ timeout: 10_000 })
@@ -271,10 +266,18 @@ try {
   assert.ok(wtCount >= 1, 'Expected Git worktrees in Library repo')
   await page.locator('[data-uaw-insp-tab="files"]').click()
   await page.locator('[data-uaw-files-pane]').waitFor({ timeout: 5_000 })
-  await page.locator('[data-uaw-insp-tab="terminal"]').click()
+  await page.locator('[data-uaw-insp-add-tab]').click()
+  await page.locator('[data-uaw-insp-add-item="terminal"]').click()
   await page.locator('[data-uaw-terminal-panel]').waitFor({ timeout: 5_000 })
-  await page.locator('[data-uaw-insp-tab="artifacts"]').click()
+  await page.locator('[data-uaw-insp-add-tab]').click()
+  await page.locator('[data-uaw-insp-add-item="artifacts"]').click()
   await page.locator('[data-uaw-artifacts-panel]').waitFor({ timeout: 5_000 })
+  await page.locator('[data-uaw-insp-add-tab]').click()
+  await page.locator('[data-uaw-insp-add-item="side-question"]').click()
+  await page.locator('[data-uaw-side-question-panel]').waitFor({ timeout: 5_000 })
+  assert.equal(await page.locator('.uaw-insp-tab').count(), 5, 'All 5 inspector tabs should be visible after adding optional pages')
+  await page.locator('[data-uaw-insp-tab-close="side-question"]').click()
+  assert.equal(await page.locator('.uaw-insp-tab').count(), 4, 'Closing side-question tab should reduce visible tabs to 4')
   await page.locator('[data-uaw-inspector-toggle]').click()
 
   // 4. Launch a brand-new REAL Antigravity session from the centered DSH Hero (1-click Hero Coding Agent switcher)
@@ -317,8 +320,9 @@ try {
   // 6. Test Unified Settings Modal (General / Desktop / Runtimes / Capabilities / Bridge / Diagnostics + Workspace tab)
   await page.locator('[data-workspace-settings-trigger="agents"]').click()
   await page.locator('[data-uaw-settings-modal]').waitFor({ timeout: 5_000 })
-  assert.equal(await page.locator('[data-uaw-settings-tab]').count(), 7, 'Settings modal should have 6 global tabs + 1 workspace tab')
+  assert.equal(await page.locator('[data-uaw-settings-tab]').count(), 13, 'Settings modal should have 9 global tabs + 4 workspace tabs')
   await page.locator('[data-uaw-settings-tab="desktop"]').click()
+  await page.locator('[data-uaw-settings-tab="shortcuts"]').click()
   await page.locator('[data-uaw-settings-tab="bridge"]').click()
   await page.locator('[data-uaw-settings-tab="diag"]').click()
   await page.locator('[data-uaw-settings-tab="ws-agents"]').click()
@@ -326,8 +330,9 @@ try {
   await page.locator('[data-uaw-settings-modal]').waitFor({ state: 'hidden', timeout: 5_000 })
   console.log('Unified Settings Modal (including Desktop, Bridge & Workspace tabs) verified cleanly!')
 
-  // 7. Test Cross-Agent Handoff Modal (Antigravity -> Codex, review-before-send)
-  await page.locator('button', { hasText: '迁移 Agent' }).click()
+  // 7. Test Cross-Agent Handoff Modal via left sidebar right-click menu (Antigravity -> Codex, review-before-send)
+  await page.locator('.uaw-session-row.is-active').first().click({ button: 'right' })
+  await page.locator('.uaw-ctx-menu [role="menuitem"]', { hasText: '迁移到其他 Agent' }).click()
   await page.locator('.uaw-modal', { hasText: '跨 Agent 迁移会话' }).waitFor({ timeout: 5_000 })
   if (shotsDir) await page.screenshot({ path: join(shotsDir, '04-handoff-modal.png') })
   await page.locator('.uaw-modal button[type="submit"]').click()
@@ -337,11 +342,13 @@ try {
   console.log('Cross-agent handoff created Codex session with pre-filled context & lineage banner!')
   if (shotsDir) await page.screenshot({ path: join(shotsDir, '05-codex-handoff-result.png') })
 
-  // 8. Test Remote Targets modal open/close
-  await page.locator('.uaw-footer-btn').click()
-  await page.locator('.uaw-modal', { hasText: '远程服务器 CLI 连接管理' }).waitFor({ timeout: 5_000 })
+  // 8. Test Remote Targets panel inside Unified Settings (opened from sidebar bottom-left Settings button)
+  await page.locator('.uaw-side-footer [data-workspace-settings-trigger="agents"]').click()
+  await page.locator('[data-uaw-settings-modal]').waitFor({ timeout: 5_000 })
+  await page.locator('[data-uaw-settings-tab="ws-agents"]').click()
+  await page.locator('[data-uaw-settings-modal]', { hasText: '远程服务器' }).waitFor({ timeout: 5_000 })
   if (shotsDir) await page.screenshot({ path: join(shotsDir, '06-remote-targets-modal.png') })
-  await page.locator('.uaw-modal .uaw-ghost-icon').click()
+  await page.keyboard.press('Escape')
 
   assert.equal(pageErrors.length, 0, `Unexpected browser page errors: ${pageErrors.join('; ')}`)
   console.log('ALL UAW REAL-RUNTIME E2E BROWSER CHECKS PASSED!')

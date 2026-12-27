@@ -9,46 +9,70 @@ export const LIBRARY_ACTION_SPECS = Object.freeze([
     name: 'clip.context',
     module: 'clip',
     mutating: false,
-    description: '读取当前收集篮的所有剪藏片段、来源、批注与待审提案',
+    description: '读取收集篮片段、来源与待审提案',
     params: '{ basketId? }',
   },
   {
     name: 'clip.search_notes',
     module: 'clip',
     mutating: false,
-    description: '在普通笔记/具身日志/研究笔记库中检索已有笔记以避免重复建篇',
-    params: '{ target?: "notes"|"journal"|"research-notes"|"all", query? }',
+    description: '检索普通笔记/日志/研究笔记以避免重复',
+    params: '{ target?, query? }',
   },
   {
     name: 'clip.read_note',
     module: 'clip',
     mutating: false,
-    description: '分页读取目标笔记正文',
-    params: '{ target: "notes"|"journal"|"research-notes", id, offset? }',
+    description: '分页读取目标笔记',
+    params: '{ target, id, offset? }',
   },
   {
     name: 'clip.propose',
     module: 'clip',
     mutating: true,
     humanGated: true,
-    description: '提交新建或追加/更新已有笔记的草稿至剪藏工作区审阅面板（Diff 确认后落盘）',
-    params: '{ mode?: "create"|"append"|"update", target?: "notes"|"journal"|"research-notes", group?: "专题笔记"|"每日日志"|"外部资料", targetId?, title?, body, noteType?, topics?, tags?, summary?, reason?, basketId? }',
+    description: '提交新建/追加/更新草稿供界面 Diff 审阅',
+    params: '{ mode?, target?, group?, targetId?, title?, body, noteType?, topics?, tags?, summary?, reason?, basketId? }',
   },
   {
     name: 'clip.save_note',
     module: 'clip',
     mutating: true,
     humanGated: false,
-    description: '直接创建并放入一篇新笔记到目标笔记空间并在收集篮记录已保存链接（仅新建，不覆盖已有文档）',
-    params: '{ target?: "notes"|"journal"|"research-notes", group?: "专题笔记"|"每日日志"|"外部资料", title, body, noteType?, topics?, tags?, summary?, archiveBasket?, basketId? }',
+    description: '直接新建并保存新笔记（不覆盖旧文）',
+    params: '{ target?, group?, title, body, noteType?, topics?, tags?, summary?, archiveBasket?, basketId? }',
   },
   {
     name: 'clip.manage_basket',
     module: 'clip',
     mutating: true,
     humanGated: false,
-    description: '修改收集篮偏好落点/分类/标题或为单条片段添加批注',
-    params: '{ basketId?, target?, group?, title?, itemId?, note? }',
+    description: '更新篮元数据/归档状态或片段批注',
+    params: '{ basketId?, target?, group?, title?, description?, keywords?, status?, itemId?, note? }',
+  },
+  {
+    name: 'clip.auto_bucket',
+    module: 'clip',
+    mutating: true,
+    humanGated: false,
+    description: '自动分桶（默认 dryRun 预览，false 执行）',
+    params: '{ basketId?, itemIds?, dryRun?, mode?, source?, model? }',
+  },
+  {
+    name: 'clip.move_items',
+    module: 'clip',
+    mutating: true,
+    humanGated: false,
+    description: '移片段至指定篮或新建桶',
+    params: '{ fromBasketId?, toBasketId?, itemId?, itemIds?, createNew?, newTitle?, activateTarget? }',
+  },
+  {
+    name: 'clip.merge_baskets',
+    module: 'clip',
+    mutating: true,
+    humanGated: false,
+    description: '合并源篮片段与附件到目标篮',
+    params: '{ sourceBasketId?, targetBasketId, deleteSource? }',
   },
 
   // ── Notes (普通笔记) ──
@@ -188,8 +212,8 @@ export const LIBRARY_ACTION_SPECS = Object.freeze([
     name: 'paper.source',
     module: 'paper',
     mutating: false,
-    description: '按页/节或关键词读取论文 PDF/Markdown 原文（含 [pX-bY] 定位块）',
-    params: '{ paper, section?, query?, offset?, format?: "pdf"|"markdown", target? }',
+    description: '按页码(section)、关键词(query)或单页字符偏移(offset)读取原文（含 [pX-bY]）；整篇优先读 parsedPath',
+    params: '{ paper, section?: "1-indexed 页码", query?: "关键词", offset?: "页内字符偏移(非页码)", format?: "pdf"|"markdown", target? }',
   },
   {
     name: 'paper.note',
@@ -292,6 +316,14 @@ export const LIBRARY_ACTION_SPECS = Object.freeze([
     mutating: false,
     description: '列出所有深度调研报告',
     params: '{}',
+  },
+  {
+    name: 'survey.create',
+    module: 'survey',
+    mutating: true,
+    humanGated: false,
+    description: '新建深度调研主题/报告壳（返回 surveyId，随后可调用 survey.skill 与 survey.publish 发布正文和论文清单）',
+    params: '{ topic, title?, focus?, scope?: "hybrid"|"local", cutoffDate?, body?, papers?: [{ title, url?, arxivId?, section?, role?, whyMatters? }] }',
   },
   {
     name: 'survey.context',
@@ -473,27 +505,35 @@ export const LIBRARY_ACTION_SPECS = Object.freeze([
 
 function specsForModule(moduleName = '') {
   const mod = String(moduleName || '').trim().toLowerCase()
-  if (!mod || mod === 'general' || mod === 'catalog' || mod === 'search') {
-    // Catalog / general sessions get cross-module + note creation actions
+  if (mod === 'general') return []
+  if (!mod || mod === 'catalog' || mod === 'search') {
     return LIBRARY_ACTION_SPECS.filter(
       (s) =>
         s.module === '*' ||
         s.name === 'notes.search' ||
         s.name === 'notes.create' ||
         s.name === 'journal.search' ||
-        s.name === 'journal.create' ||
-        s.name === 'paper.context' ||
-        s.name === 'paper.source' ||
-        s.name === 'paper.note',
+        s.name === 'journal.create',
     )
   }
   if (mod === 'add') {
-    return LIBRARY_ACTION_SPECS.filter((s) => s.name.startsWith('queue.') || s.name === 'catalog')
+    return LIBRARY_ACTION_SPECS.filter((s) => s.name === 'queue.list' || s.name === 'queue.add' || s.name === 'queue.mark' || s.name === 'catalog')
   }
   if (mod === 'organize') {
     return LIBRARY_ACTION_SPECS.filter((s) => s.name.startsWith('queue.') || s.name === 'catalog' || s.name === 'paper_preview')
   }
-  return LIBRARY_ACTION_SPECS.filter((s) => s.module === mod || s.module === '*')
+  const modSpecs = LIBRARY_ACTION_SPECS.filter((s) => s.module === mod)
+  return modSpecs.length > 0 ? modSpecs : LIBRARY_ACTION_SPECS.filter((s) => s.module === '*')
+}
+
+function prunePaperSummary(summaryObj) {
+  const out = {}
+  for (const [k, v] of Object.entries(summaryObj || {})) {
+    if (v === '' || v === null || v === undefined || v === false) continue
+    if (Array.isArray(v) && v.length === 0) continue
+    out[k] = v
+  }
+  return out
 }
 
 export function createLibraryWorkspaceAdapter({
@@ -510,11 +550,14 @@ export function createLibraryWorkspaceAdapter({
 }) {
   async function getContext({ module = '', entityId = '', entityTitle = '', sessionId = '', extra = {} } = {}) {
     const mod = String(module || '').trim().toLowerCase()
+    // Free-chat tab inside Library explicitly opts out of workspace context & tool injection
+    if (mod === 'general') return null
     const availableActions = specsForModule(mod)
+    const compact = Boolean(extra?.promptCompact)
 
     if (mod === 'clip') {
       const clipMod = await ensureClip()
-      const ctxData = await clipMod.getBridgeContext({ entityId, sessionId })
+      const ctxData = await clipMod.getBridgeContext({ entityId, sessionId, extra })
       return { ...ctxData, availableActions }
     }
     if (mod === 'journal') {
@@ -529,7 +572,7 @@ export function createLibraryWorkspaceAdapter({
     }
     if (mod === 'meeting') {
       const meetingMod = await ensureMeeting()
-      const ctxData = await meetingMod.getBridgeContext({ entityId, sessionId })
+      const ctxData = await meetingMod.getBridgeContext({ entityId, sessionId, extra })
       return { ...ctxData, availableActions }
     }
     if (mod === 'news') {
@@ -539,51 +582,113 @@ export function createLibraryWorkspaceAdapter({
     }
     if (mod === 'survey') {
       const surveyMod = await ensureSurvey()
-      const ctxData = await surveyMod.getBridgeContext({ entityId, sessionId })
+      const ctxData = await surveyMod.getBridgeContext({ entityId, sessionId, extra })
       return { ...ctxData, availableActions }
     }
     if (mod === 'paper') {
       const [prompts, work] = await Promise.all([ensurePrompts(), ensureResearch()])
       const paperId = entityId || paperIdFromSession(sessionId) || ''
-      const guide = prompts.getTextSyncFallback?.('paper.session') || ''
-      let summaryObj = { root: papers.root, paperId, title: entityTitle || '' }
+      const baseGuide = prompts.getTextSyncFallback?.('paper.session') || ''
+      const guide = extra?.noLocalFiles
+        ? baseGuide.replace(
+            '优先读 parsedPath 全文；图表/公式存疑看原 PDF 页图。无本地权限或查 `[pX-bY]` 用',
+            '读取原文用',
+          )
+        : baseGuide
+      const bridgeSessionId = paperId ? `siling-paper-${paperId}` : sessionId || ''
+      let summaryObj = prunePaperSummary({ paperId, title: entityTitle || '' })
+      let compactLines = null
       if (paperId) {
         try {
           const ctxSnapshot = await work.apply({ op: 'context', paper: paperId }, true)
-          summaryObj = {
-            paperId,
-            ...ctxSnapshot,
-            ...(extra?.view ? { activeView: extra.view } : {}),
-            ...(extra?.page ? { pdfPage: extra.page } : {}),
-            ...(extra?.selection ? { activeSelection: extra.selection } : {}),
+          const card = ctxSnapshot?.card || {}
+          const src = ctxSnapshot?.src || {}
+          const st = ctxSnapshot?.state || {}
+          const cur = ctxSnapshot?.current || {}
+          if (compact) {
+            const title = card.title || entityTitle || cur.title || ''
+            const extId = card.paperId || ''
+            const view = extra?.view || cur.view || ''
+            const pageNum = extra?.page || cur.page || 0
+            const totalPages = src.numPages || 0
+            const metaParts = [
+              card.status ? `状态: ${card.status}` : '',
+              view ? `视图: ${view}` : '',
+              pageNum ? `当前页: 第 ${pageNum} 页${totalPages ? ` (${totalPages} 页)` : ''}` : totalPages ? `共 ${totalPages} 页` : '',
+              st.draft ? `待审稿: ${st.draft.kind || 'note'}` : '',
+              Array.isArray(st.insights) && st.insights.length ? `洞察: ${st.insights.length}` : '',
+              Array.isArray(st.related) && st.related.length ? `相关: ${st.related.length}` : '',
+            ].filter(Boolean)
+            compactLines = [
+              [`paperId: ${paperId}`, extId, title].filter(Boolean).join(' | '),
+              metaParts.join(' | '),
+              src.parsedPath ? `parsedPath: ${src.parsedPath}` : '',
+              src.pdfAbsPath ? `pdfAbsPath: ${src.pdfAbsPath}` : '',
+              (extra?.selection || cur.selection) ? `当前选区: ${String(extra?.selection || cur.selection).trim().slice(0, 600)}` : '',
+            ].filter(Boolean)
+            if (!extra?.hasTopLevelExcerpts && Array.isArray(cur.excerpts) && cur.excerpts.length) {
+              for (const ex of cur.excerpts.slice(0, 6)) {
+                const txt = String(ex?.text || '').trim().slice(0, 400)
+                if (txt) compactLines.push(`引用${ex.page ? `[p.${ex.page}]` : ''}: ${txt}`)
+              }
+            }
+          } else {
+            summaryObj = {
+              paperId,
+              ...ctxSnapshot,
+              ...(extra?.view ? { activeView: extra.view } : {}),
+              ...(extra?.page ? { pdfPage: extra.page } : {}),
+              ...(extra?.selection ? { activeSelection: extra.selection } : {}),
+            }
           }
         } catch {}
+      }
+      if (compact) {
+        return {
+          promptGuide: guide,
+          summaryText: compactLines?.length ? compactLines.join('\n') : [`paperId: ${paperId}`, entityTitle].filter(Boolean).join(' | '),
+          availableActions,
+          bridgeSessionId,
+          skipEntityHeader: true,
+          compactActions: true,
+          compactActionLines: [
+            '- 只读: paper.source(section=页码|query|offset=字符偏移)、paper.note、paper.context',
+            '- 写入: paper.propose_note/edit_draft [审阅]、paper.insight、paper.related、paper.matrix、paper.save_to_notes（其余见 uaw_workspace_list）',
+          ],
+        }
       }
       return {
         promptGuide: guide,
         summaryText: JSON.stringify(summaryObj),
         availableActions,
-        bridgeSessionId: paperId ? `siling-paper-${paperId}` : sessionId || '',
+        bridgeSessionId,
       }
     }
     if (mod === 'add' || mod === 'organize') {
       const [prompts, queueMod] = await Promise.all([ensurePrompts(), ensureQueue()])
       const guide = prompts.getTextSyncFallback?.(`queue.${mod}`) || ''
       const items = await queueMod.queueCommand(papers.root, { op: 'list' }).catch(() => [])
+      const unread = items.filter((r) => !r.done)
+      const listSample = compact ? (unread.length ? unread : items).slice(0, 8) : items.slice(0, 15)
       return {
         promptGuide: guide,
-        summaryText: JSON.stringify({
-          root: papers.root,
-          module: mod,
-          queueCount: items.length,
-          unreadCount: items.filter((r) => !r.done).length,
-          recentItems: items.slice(0, 15).map((r) => ({ id: r.id, title: r.title, done: r.done, date: r.date })),
-        }),
+        summaryText: JSON.stringify(
+          prunePaperSummary({
+            ...(compact ? {} : { root: papers.root }),
+            module: mod,
+            queueCount: items.length,
+            unreadCount: unread.length,
+            recentItems: listSample.map((r) =>
+              prunePaperSummary({ id: r.id, title: r.title, done: r.done, date: r.date }),
+            ),
+          }),
+        ),
         availableActions,
       }
     }
 
-    const summaryLines = [`Library 根目录：${papers.root}`]
+    const summaryLines = []
+    if (!compact) summaryLines.push(`Library 根目录：${papers.root}`)
     if (mod) summaryLines.push(`当前模块：${mod}`)
     if (entityTitle || entityId) summaryLines.push(`当前对象：${entityTitle || entityId}`)
     return {

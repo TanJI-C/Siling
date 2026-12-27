@@ -17,12 +17,22 @@ import {
 } from '../workspace/library/pdf-match.mjs'
 import {
   deriveDownloadUrl,
+  exportPdfBlocksMarkdown,
+  findDuplicatePdfBySha256,
   getPdfBboxIndex,
   resolvePdfjsAsset,
   savePdfBytesForPaper,
   scanLocalPdfs,
 } from '../workspace/library/pdf-binding.mjs'
 import { createPdfRenderScheduler } from '../workspace/library/pdf-scheduler.mjs'
+import {
+  BASE_PDF_SCALE,
+  captureScrollAnchor,
+  computeEffectiveZoomScale,
+  computeRestoredScrollPosition,
+  computeSteppedZoomScale,
+  computeWheelZoomScale,
+} from '../workspace/library/pdf-zoom.mjs'
 
 function makeSamplePdf(outputPath) {
   execFileSync('python3', [
@@ -164,14 +174,43 @@ test('PDF auto-binding, manual bind/upload, PyMuPDF bbox index, excerpts context
   assert.equal(detail.src.pdf, true)
   assert.equal(detail.src.pdfSource, 'auto')
   assert.equal(detail.src.pdfPath, 'papers/systems/01_MapReduce_2504.99999v2.pdf')
-  assert.ok(detail.chatPrompts.read.includes('siling_research(op: "skill", kind: "deep")'))
+  assert.ok(detail.chatPrompts.read.includes('PAPER_READING_GUIDE.md'))
   assert.ok(!detail.chatPrompts.read.includes('pdf.local/cite'))
 
-  // 2. Agent source read returns [p1-bY] indexed text for exact citation grounding
+  // 1b. exportPdfBlocksMarkdown creates reusable single file & agent context exposes parsedPath/pdfAbsPath
+  const agentCtx = await work.apply({ op: 'context', paper: pid }, true)
+  assert.equal(agentCtx.src.pdfAbsPath, autoPdf)
+  assert.equal(agentCtx.src.parsedKind, 'pdf-blocks')
+  assert.match(agentCtx.src.parsedPath, /pdf-bbox-cache\/[a-f0-9]{32}\.blocks\.md$/)
+  const blocksMd = await readFile(agentCtx.src.parsedPath, 'utf8')
+  assert.match(blocksMd, /## Page 1/)
+  assert.match(blocksMd, /\[p1-b1\]/)
+  assert.match(blocksMd, /## Page 2/)
+  assert.match(blocksMd, /Fault tolerance/)
+  // Repeat call reuses exact same file path
+  const reused = await exportPdfBlocksMarkdown(root, autoPdf, { title: 'MapReduce' })
+  assert.equal(reused.path, agentCtx.src.parsedPath)
+  assert.equal(reused.numPages, 2)
+
+  // 1c. SHA-256 PDF dedup detects identical existing file
+  const dupHit = await findDuplicatePdfBySha256(root, await readFile(autoPdf))
+  assert.ok(dupHit && dupHit.deduped === true)
+  assert.match(dupHit.relPath, /\.pdf$/)
+  assert.equal(await findDuplicatePdfBySha256(root, Buffer.from('%PDF-1.4\nunique-bytes')), null)
+
+  // 2. Agent source read returns [p1-bY] indexed text + absPath, and guards ambiguous offset
   const srcPage = await work.apply({ op: 'source', paper: pid, section: 1 }, true)
   assert.equal(srcPage.indexed, true)
   assert.equal(srcPage.total, 2)
+  assert.equal(srcPage.absPath, autoPdf)
   assert.match(srcPage.items[0].text, /\[p1-b1\]/)
+  await assert.rejects(
+    work.apply({ op: 'source', paper: pid, offset: 2 }, true),
+    /offset 是单页内的字符偏移/,
+  )
+  // Explicit section or large char offset remains allowed
+  assert.equal((await work.apply({ op: 'source', paper: pid, section: 2, offset: 0 }, true)).items[0].at, 2)
+  assert.ok(Array.isArray((await work.apply({ op: 'source', paper: pid, offset: 14000 }, true)).items))
 
   // 3. pdfIndex endpoint returns page blocks + normalized bboxes
   const pdfIdxRes = await post('pdfIndex')
@@ -357,4 +396,168 @@ test('PDF render scheduler enforces priority, preemption, same-key upgrades, can
   assert.equal(sched.stats().retainedCount, 3)
 
   sched.dispose()
+})
+
+test('PDF zoom scale helpers step from real fit-width scale and preserve exact scroll anchor', () => {
+  const baseWidth = 612 * BASE_PDF_SCALE // 816
+
+  // Wide fit-width pane (effective ~1.31x): '+' must zoom IN to 1.5, '-' must zoom OUT to 1.15
+  const wideEff = computeEffectiveZoomScale({
+    zoomMode: 'fit-width',
+    zoomScale: 1,
+    containerWidth: 1100,
+    baseWidth,
+  })
+  assert.ok(Math.abs(wideEff - 1068 / 816) < 1e-6)
+  assert.equal(computeSteppedZoomScale(wideEff, 1), 1.5)
+  assert.equal(computeSteppedZoomScale(wideEff, -1), 1.15)
+  assert.equal(computeWheelZoomScale(wideEff, -100), 1.44)
+  assert.equal(computeWheelZoomScale(wideEff, 100), 1.18)
+  assert.equal(computeWheelZoomScale(wideEff, 0), wideEff)
+
+  // Narrow split pane (effective ~0.57x): '+' zooms to 0.6, '-' steps down to 0.5 (never jumps up to 0.9)
+  const narrowEff = computeEffectiveZoomScale({
+    zoomMode: 'fit-width',
+    zoomScale: 1,
+    containerWidth: 500,
+    baseWidth,
+  })
+  assert.ok(Math.abs(narrowEff - 468 / 816) < 1e-6)
+  assert.equal(computeSteppedZoomScale(narrowEff, 1), 0.6)
+  assert.equal(computeSteppedZoomScale(narrowEff, -1), 0.5)
+
+  // Build synthetic 10-page vertical stack geometry (height=800, gap=14, paddingTop=16)
+  const makeGeometry = (scale, scrollTop, scrollLeft = 0) => {
+    const pageW = 600 * scale
+    const pageH = 800 * scale
+    const gap = 14
+    const padTop = 16
+    const clientWidth = 700
+    const clientHeight = 600
+    const scrollWidth = Math.max(clientWidth, pageW + 28)
+    const scrollHeight = padTop + 10 * pageH + 9 * gap + 48
+    const scrollRect = { left: 100, top: 50, width: clientWidth, height: clientHeight }
+    const pageNodes = new Map()
+    for (let p = 1; p <= 10; p++) {
+      const topInContent = padTop + (p - 1) * (pageH + gap)
+      const leftInContent = (scrollWidth - pageW) / 2
+      const rect = {
+        left: scrollRect.left + leftInContent - scrollLeft,
+        top: scrollRect.top + topInContent - scrollTop,
+        width: pageW,
+        height: pageH,
+        bottom: scrollRect.top + topInContent - scrollTop + pageH,
+      }
+      pageNodes.set(p, { getBoundingClientRect: () => rect })
+    }
+    const scrollEl = {
+      scrollTop,
+      scrollLeft,
+      clientLeft: 0,
+      clientTop: 0,
+      clientWidth,
+      clientHeight,
+      scrollWidth,
+      scrollHeight,
+      getBoundingClientRect: () => scrollRect,
+    }
+    return { scrollEl, scrollRect, pageNodes }
+  }
+
+  // 1. Button zoom on page 6 (middle of viewport) from 1.0x -> 1.75x keeps exact same point centered
+  const before = makeGeometry(1, 16 + 5 * 814 + 120)
+  const anchor = captureScrollAnchor({
+    scrollEl: before.scrollEl,
+    pageNodes: before.pageNodes,
+    numPages: 10,
+  })
+  assert.equal(anchor.pageNumber, 6)
+  const after = makeGeometry(1.75, before.scrollEl.scrollTop, before.scrollEl.scrollLeft)
+  const restored = computeRestoredScrollPosition({
+    anchor,
+    scrollRect: after.scrollRect,
+    clientWidth: after.scrollEl.clientWidth,
+    clientHeight: after.scrollEl.clientHeight,
+    scrollWidth: after.scrollEl.scrollWidth,
+    scrollHeight: after.scrollEl.scrollHeight,
+    scrollLeft: after.scrollEl.scrollLeft,
+    scrollTop: after.scrollEl.scrollTop,
+    pageRect: after.pageNodes.get(anchor.pageNumber).getBoundingClientRect(),
+  })
+  const verified = makeGeometry(1.75, restored.scrollTop, restored.scrollLeft)
+  const page6After = verified.pageNodes.get(6).getBoundingClientRect()
+  const yAfter = page6After.top - verified.scrollRect.top + anchor.yFrac * page6After.height
+  assert.ok(Math.abs(yAfter - anchor.originY) < 0.01)
+
+  // 2. Zooming back out from 1.75x -> 0.6x keeps exact same point on page 6 centered
+  const afterOut = makeGeometry(0.6, restored.scrollTop, restored.scrollLeft)
+  const restoredOut = computeRestoredScrollPosition({
+    anchor,
+    scrollRect: afterOut.scrollRect,
+    clientWidth: afterOut.scrollEl.clientWidth,
+    clientHeight: afterOut.scrollEl.clientHeight,
+    scrollWidth: afterOut.scrollEl.scrollWidth,
+    scrollHeight: afterOut.scrollEl.scrollHeight,
+    scrollLeft: afterOut.scrollEl.scrollLeft,
+    scrollTop: afterOut.scrollEl.scrollTop,
+    pageRect: afterOut.pageNodes.get(anchor.pageNumber).getBoundingClientRect(),
+  })
+  const verifiedOut = makeGeometry(0.6, restoredOut.scrollTop, restoredOut.scrollLeft)
+  const page6Out = verifiedOut.pageNodes.get(6).getBoundingClientRect()
+  const yOut = page6Out.top - verifiedOut.scrollRect.top + anchor.yFrac * page6Out.height
+  assert.ok(Math.abs(yOut - anchor.originY) < 0.01)
+
+  // 3. Pointer-anchored Ctrl+Wheel zoom pins the exact cursor position (x, y) on page 4
+  const wheelBefore = makeGeometry(1.0, 16 + 3 * 814 + 50, 0)
+  const ptrX = wheelBefore.scrollRect.left + 480
+  const ptrY = wheelBefore.scrollRect.top + 220
+  const ptrAnchor = captureScrollAnchor({
+    scrollEl: wheelBefore.scrollEl,
+    pageNodes: wheelBefore.pageNodes,
+    numPages: 10,
+    pointerClientX: ptrX,
+    pointerClientY: ptrY,
+  })
+  assert.equal(ptrAnchor.pageNumber, 4)
+  const wheelAfter = makeGeometry(1.6, wheelBefore.scrollEl.scrollTop, wheelBefore.scrollEl.scrollLeft)
+  const wheelRestored = computeRestoredScrollPosition({
+    anchor: ptrAnchor,
+    scrollRect: wheelAfter.scrollRect,
+    clientWidth: wheelAfter.scrollEl.clientWidth,
+    clientHeight: wheelAfter.scrollEl.clientHeight,
+    scrollWidth: wheelAfter.scrollEl.scrollWidth,
+    scrollHeight: wheelAfter.scrollEl.scrollHeight,
+    scrollLeft: wheelAfter.scrollEl.scrollLeft,
+    scrollTop: wheelAfter.scrollEl.scrollTop,
+    pageRect: wheelAfter.pageNodes.get(4).getBoundingClientRect(),
+  })
+  const wheelVerified = makeGeometry(1.6, wheelRestored.scrollTop, wheelRestored.scrollLeft)
+  const page4After = wheelVerified.pageNodes.get(4).getBoundingClientRect()
+  const xPin = page4After.left - wheelVerified.scrollRect.left + ptrAnchor.xFrac * page4After.width
+  const yPin = page4After.top - wheelVerified.scrollRect.top + ptrAnchor.yFrac * page4After.height
+  assert.ok(Math.abs(xPin - ptrAnchor.originX) < 0.01)
+  assert.ok(Math.abs(yPin - ptrAnchor.originY) < 0.01)
+
+  // 4. At scrollTop === 0 with button zoom, page 1 top stays pinned at scrollTop === 0
+  const topBefore = makeGeometry(1, 0, 0)
+  const topAnchor = captureScrollAnchor({
+    scrollEl: topBefore.scrollEl,
+    pageNodes: topBefore.pageNodes,
+    numPages: 10,
+  })
+  assert.equal(topAnchor.pageNumber, 1)
+  assert.equal(topAnchor.yFrac, 0)
+  const topAfter = makeGeometry(2, 0, 0)
+  const topRestored = computeRestoredScrollPosition({
+    anchor: topAnchor,
+    scrollRect: topAfter.scrollRect,
+    clientWidth: topAfter.scrollEl.clientWidth,
+    clientHeight: topAfter.scrollEl.clientHeight,
+    scrollWidth: topAfter.scrollEl.scrollWidth,
+    scrollHeight: topAfter.scrollEl.scrollHeight,
+    scrollLeft: topAfter.scrollEl.scrollLeft,
+    scrollTop: topAfter.scrollEl.scrollTop,
+    pageRect: topAfter.pageNodes.get(1).getBoundingClientRect(),
+  })
+  assert.equal(topRestored.scrollTop, 0)
 })

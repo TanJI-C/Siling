@@ -6,7 +6,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { activateRelease, readRelease, writeRelease } from '../workspace-release.mjs'
+import { activateRelease, findRunningHostRecords, readRelease, writeRelease, writeRunningHost } from '../workspace-release.mjs'
 import { registerWorkspaceUpdate } from '../workspace/shell/workspace-update-host.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -177,8 +177,12 @@ test('workspace-update host endpoint triggers single restart on host fingerprint
 })
 
 test('all workspace navbars mount WorkspaceToolbarActions/WorkspaceUpdateButton and client.js bundles update UI', () => {
+  const agentsTopbar = fs.readFileSync(path.join(WS_DIR, 'agents/uaw-topbar.jsx'), 'utf8')
+  assert.match(agentsTopbar, /<WorkspaceUpdateButton\b/, 'agents/uaw-topbar.jsx should render WorkspaceUpdateButton in its topbar')
+  const agentsSidebar = fs.readFileSync(path.join(WS_DIR, 'agents/uaw-sidebar.jsx'), 'utf8')
+  assert.match(agentsSidebar, /<WorkspaceSettingsButton\b/, 'agents/uaw-sidebar.jsx should render WorkspaceSettingsButton in its bottom-left footer')
+
   for (const rel of [
-    'agents/uaw-workspace.jsx',
     'library/research-desk.jsx',
     'personal/personal-view.jsx',
     'mail/mail-workspace.jsx',
@@ -197,4 +201,61 @@ test('all workspace navbars mount WorkspaceToolbarActions/WorkspaceUpdateButton 
   )
   assert.ok(clientJs.includes('api/siling.workspace-update'), 'built client.js should poll api/siling.workspace-update')
   assert.ok(clientJs.includes('siling-update-button'), 'built client.js should bundle siling-update-button styles and component')
+})
+
+test('running host fingerprint survives plain npm run build overwriting client.js', async (t) => {
+  const dir = await makeTempDir(t)
+  const runtimeRoot = path.join(dir, 'data/runtime')
+  const dshHome = path.join(runtimeRoot, 'dsh-siling/harness')
+  const otherWorktreeHome = path.join(runtimeRoot, 'dsh-worktree-3082/harness')
+  const live = path.join(dir, 'client.js')
+  const staged = path.join(dir, 'update.js')
+  const hostA = 'a'.repeat(64)
+  const hostB = 'b'.repeat(64)
+  const repoA = path.join(dir, 'repo-main')
+  const repoB = path.join(dir, 'repo-wt')
+
+  // Server boots at hostA and records running-host.json inside DSH_HOME
+  const v1 = await writeRelease(staged, 'console.log("v1")', hostA, { announce: false })
+  activateRelease(staged, live, v1)
+
+  let route = null
+  const ctx = {
+    connection: { fetch: { register: (r) => { route = r } } },
+    clientModules: { rebuilt: () => 'rev-1' },
+  }
+  registerWorkspaceUpdate(ctx, {
+    live,
+    staged,
+    dshHome,
+    hostHash: hostA,
+    codeRoot: repoA,
+    restart: () => {
+      const child = new EventEmitter()
+      return child
+    },
+  })
+
+  // Write a stale/other-checkout record that must be ignored
+  assert.equal(writeRunningHost(otherWorktreeHome, { host: hostB, codeRoot: repoB, pid: process.pid }), true)
+  const records = findRunningHostRecords({ runtimeRoot, codeRoot: repoA })
+  assert.equal(records.length, 1)
+  assert.equal(records[0].host, hostA)
+
+  // Simulate dead PID being ignored
+  assert.equal(findRunningHostRecords({ runtimeRoot, codeRoot: repoA, checkPidAlive: () => false }).length, 0)
+
+  // Simulate a plain `npm run build` overwriting live client.js with hostB BEFORE update:notify runs
+  const v2 = await writeRelease(staged, 'console.log("v2-host")', hostB, { announce: false })
+  activateRelease(staged, live, v2)
+  assert.equal(readRelease(live)?.host, hostB)
+
+  // Now update:notify announces v2 (matching client.js on disk, NOT the running process hostA!)
+  await writeRelease(staged, 'console.log("v2-host")', hostB, { announce: true })
+
+  // Running host still accurately reports requiresRestart=true
+  const res = await route.fetch(new Request('http://localhost/api/siling.workspace-update'))
+  assert.deepEqual(await res.json(), { version: v2, requiresRestart: true, restarting: false, error: '' })
+  // And findRunningHostRecords still reports hostA so CLI update:notify flags server changes too
+  assert.equal(findRunningHostRecords({ runtimeRoot, codeRoot: repoA })[0].host, hostA)
 })

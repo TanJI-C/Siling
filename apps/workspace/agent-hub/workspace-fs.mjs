@@ -5,17 +5,19 @@
 
 import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { access, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { access, mkdir, open, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import { enrichedEnv, shellQuote } from './jsonrpc.mjs'
+import { buildSshControlArgs, enrichedEnv, shellQuote } from './jsonrpc.mjs'
 
 const execFileAsync = promisify(execFile)
 
 const MAX_PREVIEW_BYTES = 256 * 1024
 const MAX_DIFF_BYTES = 180 * 1024
 const MAX_UPLOAD_BYTES = 15 * 1024 * 1024
+export const MAX_REMOTE_ASSET_BYTES = 25 * 1024 * 1024
+const BINARY_PROBE_BYTES = 4096
 const IGNORED_DIRS = new Set([
   '.git',
   'node_modules',
@@ -49,6 +51,9 @@ const EXT_LANG = {
   '.md': 'markdown',
   '.css': 'css',
   '.html': 'html',
+  '.htm': 'html',
+  '.svg': 'html',
+  '.xml': 'html',
   '.sql': 'sql',
   '.c': 'c',
   '.cpp': 'cpp',
@@ -71,12 +76,33 @@ async function runRemoteShell(target, script, timeoutMs = 10_000, maxBuffer = 2 
     '-T',
     '-o', 'BatchMode=yes',
     '-o', 'ConnectTimeout=8',
+    ...buildSshControlArgs(),
   ]
   if (target.port) sshArgs.push('-p', String(target.port))
   if (target.identityFile) sshArgs.push('-i', String(target.identityFile))
   const dest = target.user ? `${target.user}@${target.host}` : target.host
   sshArgs.push(dest, script)
   return runCmd('ssh', sshArgs, { timeoutMs, maxBuffer })
+}
+
+async function runRemoteShellBuffer(target, script, timeoutMs = 20_000, maxBuffer = MAX_REMOTE_ASSET_BYTES + 1024 * 1024) {
+  const sshArgs = [
+    '-T',
+    '-o', 'BatchMode=yes',
+    '-o', 'ConnectTimeout=8',
+    ...buildSshControlArgs(),
+  ]
+  if (target.port) sshArgs.push('-p', String(target.port))
+  if (target.identityFile) sshArgs.push('-i', String(target.identityFile))
+  const dest = target.user ? `${target.user}@${target.host}` : target.host
+  sshArgs.push(dest, script)
+  const { stdout, stderr } = await execFileAsync('ssh', sshArgs, {
+    env: enrichedEnv(),
+    encoding: 'buffer',
+    timeout: timeoutMs,
+    maxBuffer,
+  })
+  return { stdout, stderr }
 }
 
 const GIT_LOG_FORMAT = '%H%x1f%h%x1f%P%x1f%D%x1f%an%x1f%aI%x1f%ar%x1f%s%x1e'
@@ -280,7 +306,7 @@ export async function inspectGitWorkspace(cwd, target = null, { commitLimit = 45
         () => ({ stdout: '' }),
       ),
     ])
-    return parseGitBundle(
+    const bundle = parseGitBundle(
       cwd,
       [
         top.stdout,
@@ -292,9 +318,104 @@ export async function inspectGitWorkspace(cwd, target = null, { commitLimit = 45
         branchesRes.stdout,
       ].join('\n---UAW_SEP---\n'),
     )
+    if (bundle.isGitRepo && Array.isArray(bundle.worktrees) && bundle.worktrees.length > 0) {
+      bundle.worktrees = await enrichLocalWorktreeSummaries(bundle.worktrees, {
+        repoRoot: bundle.repoRoot,
+        ahead: bundle.ahead,
+        behind: bundle.behind,
+        stagedCount: bundle.stagedFiles.length,
+        unstagedCount: bundle.unstagedFiles.length,
+        untrackedCount: bundle.untrackedFiles.length,
+        dirtyCount: bundle.dirtyCount,
+      })
+    }
+    return bundle
   } catch {
     return emptyGitWorkspace(cwd)
   }
+}
+
+function parsePorcelainSummary(raw = '') {
+  const lines = String(raw || '').split(/\r?\n/).filter((l) => l.length > 0)
+  const header = lines[0] || ''
+  let ahead = 0
+  let behind = 0
+  if (header.startsWith('## ')) {
+    const bracketMatch = /\[([^\]]+)\]/.exec(header)
+    if (bracketMatch) {
+      const aheadMatch = /ahead\s+(\d+)/.exec(bracketMatch[1])
+      const behindMatch = /behind\s+(\d+)/.exec(bracketMatch[1])
+      if (aheadMatch) ahead = Number.parseInt(aheadMatch[1], 10) || 0
+      if (behindMatch) behind = Number.parseInt(behindMatch[1], 10) || 0
+    }
+  }
+  let dirtyCount = 0
+  let stagedCount = 0
+  let unstagedCount = 0
+  let untrackedCount = 0
+  for (const line of lines.slice(1)) {
+    if (line.length < 4) continue
+    const x = line[0]
+    const y = line[1]
+    dirtyCount++
+    if (x === '?' && y === '?') {
+      untrackedCount++
+      continue
+    }
+    if (x !== ' ' && x !== '?') stagedCount++
+    if (y !== ' ' && y !== '?') unstagedCount++
+  }
+  return { ahead, behind, dirtyCount, stagedCount, unstagedCount, untrackedCount }
+}
+
+async function readLocalBranchBase(branch, cwd) {
+  if (!branch || !cwd) return ''
+  try {
+    const { stdout } = await runCmd('git', ['config', '--get', `branch.${branch}.base`], { cwd, timeoutMs: 2000 })
+    return stdout.trim()
+  } catch {
+    return ''
+  }
+}
+
+async function enrichLocalWorktreeSummaries(worktrees = [], currentSummary = {}) {
+  const maxProbe = 12
+  return Promise.all(
+    worktrees.map(async (wt, idx) => {
+      const base = {
+        ...wt,
+        isPrimary: Boolean(wt.isPrimary) || idx === 0,
+      }
+      if (wt.bare || !wt.path) return base
+      const baseBranch = !base.isPrimary && wt.branch ? await readLocalBranchBase(wt.branch, wt.path) : ''
+      if (baseBranch) base.baseBranch = baseBranch
+      if (wt.isCurrent) {
+        return {
+          ...base,
+          ahead: currentSummary.ahead || 0,
+          behind: currentSummary.behind || 0,
+          dirtyCount: currentSummary.dirtyCount || 0,
+          stagedCount: currentSummary.stagedCount || 0,
+          unstagedCount: currentSummary.unstagedCount || 0,
+          untrackedCount: currentSummary.untrackedCount || 0,
+        }
+      }
+      if (idx >= maxProbe) return base
+      try {
+        const { stdout } = await runCmd(
+          'git',
+          ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '--branch', '--untracked-files=all'],
+          { cwd: wt.path, timeoutMs: 3000, maxBuffer: 1024 * 1024 },
+        )
+        return {
+          ...base,
+          ...parsePorcelainSummary(stdout),
+        }
+      } catch {
+        return base
+      }
+    }),
+  )
 }
 
 function parseGitBundle(cwd, raw) {
@@ -418,13 +539,13 @@ function parseGitBundle(cwd, raw) {
     ahead,
     behind,
     dirtyCount: dirtyFiles.length,
-    dirtyFiles: dirtyFiles.slice(0, 60),
-    stagedFiles: stagedFiles.slice(0, 120),
-    unstagedFiles: unstagedFiles.slice(0, 120),
-    untrackedFiles: untrackedFiles.slice(0, 120),
+    dirtyFiles: dirtyFiles.slice(0, 120),
+    stagedFiles: stagedFiles.slice(0, 300),
+    unstagedFiles: unstagedFiles.slice(0, 300),
+    untrackedFiles: untrackedFiles.slice(0, 300),
     commits: parseCommitsOutput(logPart),
     branches: parseBranchesOutput(branchesPart),
-    worktrees,
+    worktrees: worktrees.map((w, idx) => ({ ...w, isPrimary: idx === 0 })),
   }
 }
 
@@ -550,6 +671,332 @@ export async function getGitFileDiff({ cwd, filePath, staged = false, target = n
     additions: 0,
     deletions: 0,
     truncated: false,
+  }
+}
+
+const COMPARE_MAX_FILES = 500
+
+function validateCompareRef(rawRef = '') {
+  const ref = String(rawRef || '').trim()
+  if (!ref || ref.length > 200) throw new Error('无效的分支或提交引用')
+  if (ref.startsWith('-') || /[\s\0~^:?*\[\\]/.test(ref) || ref.includes('..') || ref.includes('@{')) {
+    throw new Error(`无效的 Git 引用: ${ref}`)
+  }
+  return ref
+}
+
+async function runGitWithEnv(args, { cwd, env, timeoutMs = 12_000, maxBuffer = 6 * 1024 * 1024 } = {}) {
+  const { stdout, stderr } = await execFileAsync('git', args, {
+    cwd,
+    env: { ...enrichedEnv(), ...(env || {}) },
+    timeout: timeoutMs,
+    maxBuffer,
+  })
+  return { stdout, stderr }
+}
+
+/**
+ * Snapshot a local worktree's full state (staged + unstaged + untracked honoring .gitignore)
+ * into a temporary Git tree object without modifying `.git/index` or working tree files.
+ */
+async function buildTempWorkingTreeHash(wtPath) {
+  const tmpIdx = join(tmpdir(), `siling-git-idx-${process.pid}-${randomUUID()}`)
+  const env = { GIT_INDEX_FILE: tmpIdx }
+  const gitBase = ['-c', 'core.quotepath=false']
+  try {
+    try {
+      await runGitWithEnv([...gitBase, 'read-tree', 'HEAD'], { cwd: wtPath, env })
+    } catch {
+      await runGitWithEnv([...gitBase, 'read-tree', '--empty'], { cwd: wtPath, env })
+    }
+    await runGitWithEnv([...gitBase, 'add', '-A', '--', '.'], { cwd: wtPath, env, timeoutMs: 15_000 })
+    const { stdout } = await runGitWithEnv([...gitBase, 'write-tree'], { cwd: wtPath, env })
+    const sha = stdout.trim()
+    if (!GIT_HASH_RE.test(sha)) throw new Error('无法生成工作树快照')
+    return sha
+  } finally {
+    await rm(tmpIdx, { force: true }).catch(() => {})
+  }
+}
+
+function parseNullDelimitedNameStatus(raw = '') {
+  const parts = String(raw || '').split('\0')
+  const entries = []
+  let i = 0
+  while (i < parts.length) {
+    const code = parts[i++]
+    if (!code) continue
+    const letter = code[0]
+    if (letter === 'R' || letter === 'C') {
+      const oldPath = parts[i++] || ''
+      const newPath = parts[i++] || ''
+      if (newPath) entries.push({ status: letter, oldPath, path: newPath })
+    } else {
+      const filePath = parts[i++] || ''
+      if (filePath) entries.push({ status: letter, oldPath: '', path: filePath })
+    }
+  }
+  return entries
+}
+
+function parseNullDelimitedNumstat(raw = '') {
+  const parts = String(raw || '').split('\0')
+  const stats = new Map()
+  let i = 0
+  while (i < parts.length) {
+    const tok = parts[i++]
+    if (!tok) continue
+    const tab1 = tok.indexOf('\t')
+    const tab2 = tab1 >= 0 ? tok.indexOf('\t', tab1 + 1) : -1
+    if (tab1 < 0 || tab2 < 0) continue
+    const addStr = tok.slice(0, tab1)
+    const delStr = tok.slice(tab1 + 1, tab2)
+    const rest = tok.slice(tab2 + 1)
+    const additions = addStr === '-' ? 0 : Number.parseInt(addStr, 10) || 0
+    const deletions = delStr === '-' ? 0 : Number.parseInt(delStr, 10) || 0
+    let filePath = rest
+    // With `-z` and `--find-renames`, empty rest precedes `oldPath\0newPath\0`.
+    if (!rest) {
+      i += 1 // skip oldPath
+      filePath = parts[i++] || ''
+    }
+    if (filePath) stats.set(filePath, { additions, deletions, binary: addStr === '-' && delStr === '-' })
+  }
+  return stats
+}
+
+/**
+ * Compare two branches or two local worktrees without mutating working trees or real index.
+ * Supports `mode: 'merge-base' | 'two-dot'` and optional `includeUncommitted` snapshot diffing.
+ */
+export async function compareGitRefs({
+  cwd = '',
+  baseRef = '',
+  targetRef = '',
+  baseWorktreePath = '',
+  targetWorktreePath = '',
+  mode = 'merge-base',
+  includeUncommitted = false,
+  target = null,
+} = {}) {
+  if (!cwd) throw new Error('缺少工作区路径 (cwd)')
+  const isRemote = Boolean(target && target.kind === 'ssh')
+  const useUncommitted = Boolean(includeUncommitted)
+  if (useUncommitted && isRemote) {
+    throw new Error('暂不支持远程含未提交工作区对比，请关闭「含未提交」以对比分支')
+  }
+  const effectiveMode = mode === 'two-dot' ? 'two-dot' : 'merge-base'
+  const gitBase = ['-c', 'core.quotepath=false']
+
+  let leftRef = ''
+  let rightRef = ''
+  let mergeBase = ''
+  let baseLabel = ''
+  let targetLabel = ''
+
+  if (useUncommitted && !isRemote) {
+    const cleanBaseWt = baseWorktreePath ? resolve(baseWorktreePath) : ''
+    const cleanTargetWt = targetWorktreePath ? resolve(targetWorktreePath) : ''
+    if (!cleanBaseWt && !cleanTargetWt) {
+      throw new Error('含未提交对比至少需要选择一个本地 Worktree')
+    }
+    const resolveSide = async (wtPath, refName) => {
+      if (wtPath) {
+        const treeSha = await buildTempWorkingTreeHash(wtPath)
+        const label = refName || basename(wtPath)
+        return { sha: treeSha, label: `${label} (含未提交)` }
+      }
+      const ref = validateCompareRef(refName)
+      const { stdout } = await runCmd('git', [...gitBase, 'rev-parse', '--verify', '--end-of-options', `${ref}^{tree}`], { cwd })
+      const sha = stdout.trim()
+      if (!GIT_HASH_RE.test(sha)) throw new Error(`无法解析分支树: ${ref}`)
+      return { sha, label: ref }
+    }
+    const [leftRes, rightRes] = await Promise.all([
+      resolveSide(cleanBaseWt, baseRef),
+      resolveSide(cleanTargetWt, targetRef),
+    ])
+    leftRef = leftRes.sha
+    rightRef = rightRes.sha
+    baseLabel = leftRes.label
+    targetLabel = rightRes.label
+  } else {
+    const safeBase = validateCompareRef(baseRef)
+    const safeTarget = validateCompareRef(targetRef)
+    baseLabel = safeBase
+    targetLabel = safeTarget
+    if (isRemote) {
+      const cmd = [
+        `cd ${shellQuote(cwd)}`,
+        `BASE=$(git -c core.quotepath=false rev-parse --verify --end-of-options ${shellQuote(`${safeBase}^{commit}`)})`,
+        `TARGET=$(git -c core.quotepath=false rev-parse --verify --end-of-options ${shellQuote(`${safeTarget}^{commit}`)})`,
+        effectiveMode === 'merge-base'
+          ? 'MB=$(git merge-base "$BASE" "$TARGET" 2>/dev/null || echo "$BASE")'
+          : 'MB="$BASE"',
+        'echo "$MB"',
+        'echo "$TARGET"',
+      ].join(' && ')
+      const { stdout } = await runRemoteShell(target, cmd, 12_000)
+      const lines = stdout.trim().split(/\r?\n/)
+      leftRef = (lines[0] || '').trim()
+      rightRef = (lines[1] || '').trim()
+      if (effectiveMode === 'merge-base') mergeBase = leftRef
+    } else {
+      const [baseRes, targetRes] = await Promise.all([
+        runCmd('git', [...gitBase, 'rev-parse', '--verify', '--end-of-options', `${safeBase}^{commit}`], { cwd }),
+        runCmd('git', [...gitBase, 'rev-parse', '--verify', '--end-of-options', `${safeTarget}^{commit}`], { cwd }),
+      ])
+      const baseSha = baseRes.stdout.trim()
+      const targetSha = targetRes.stdout.trim()
+      if (effectiveMode === 'merge-base') {
+        try {
+          const mb = await runCmd('git', [...gitBase, 'merge-base', baseSha, targetSha], { cwd })
+          mergeBase = mb.stdout.trim()
+          leftRef = mergeBase || baseSha
+        } catch {
+          leftRef = baseSha
+        }
+      } else {
+        leftRef = baseSha
+      }
+      rightRef = targetSha
+    }
+  }
+
+  if (!GIT_HASH_RE.test(leftRef) || !GIT_HASH_RE.test(rightRef)) {
+    throw new Error('无法解析比较对象的 Git SHA')
+  }
+
+  if (leftRef === rightRef) {
+    return {
+      ok: true,
+      mode: effectiveMode,
+      includeUncommitted: useUncommitted,
+      leftRef,
+      rightRef,
+      mergeBase,
+      baseLabel,
+      targetLabel,
+      files: [],
+      totalFiles: 0,
+      truncated: false,
+      additions: 0,
+      deletions: 0,
+    }
+  }
+
+  let statusRaw = ''
+  let numstatRaw = ''
+  if (isRemote) {
+    const sep = '---UAW_CMP_SEP---'
+    const cmd = [
+      `cd ${shellQuote(cwd)}`,
+      `git -c core.quotepath=false diff --no-color --find-renames --name-status -z ${leftRef} ${rightRef}`,
+      `printf ${shellQuote(sep)}`,
+      `git -c core.quotepath=false diff --no-color --find-renames --numstat -z ${leftRef} ${rightRef}`,
+    ].join(' && ')
+    const { stdout } = await runRemoteShell(target, cmd, 15_000, 6 * 1024 * 1024)
+    const parts = stdout.split(sep)
+    statusRaw = parts[0] || ''
+    numstatRaw = parts[1] || ''
+  } else {
+    const [stRes, nsRes] = await Promise.all([
+      runCmd('git', [...gitBase, 'diff', '--no-color', '--find-renames', '--name-status', '-z', leftRef, rightRef], {
+        cwd,
+        timeoutMs: 12_000,
+        maxBuffer: 6 * 1024 * 1024,
+      }),
+      runCmd('git', [...gitBase, 'diff', '--no-color', '--find-renames', '--numstat', '-z', leftRef, rightRef], {
+        cwd,
+        timeoutMs: 12_000,
+        maxBuffer: 6 * 1024 * 1024,
+      }),
+    ])
+    statusRaw = stRes.stdout
+    numstatRaw = nsRes.stdout
+  }
+
+  const parsed = parseNullDelimitedNameStatus(statusRaw)
+  const statMap = parseNullDelimitedNumstat(numstatRaw)
+  let additions = 0
+  let deletions = 0
+  const allFiles = parsed.map((entry) => {
+    const st = statMap.get(entry.path) || { additions: 0, deletions: 0, binary: false }
+    additions += st.additions
+    deletions += st.deletions
+    return {
+      path: entry.path,
+      ...(entry.oldPath ? { oldPath: entry.oldPath } : {}),
+      status: entry.status,
+      additions: st.additions,
+      deletions: st.deletions,
+      binary: st.binary,
+    }
+  })
+
+  return {
+    ok: true,
+    mode: effectiveMode,
+    includeUncommitted: useUncommitted,
+    leftRef,
+    rightRef,
+    mergeBase,
+    baseLabel,
+    targetLabel,
+    files: allFiles.slice(0, COMPARE_MAX_FILES),
+    totalFiles: allFiles.length,
+    truncated: allFiles.length > COMPARE_MAX_FILES,
+    additions,
+    deletions,
+  }
+}
+
+/**
+ * Get unified diff for one file between two validated Git commit/tree SHAs.
+ */
+export async function getGitCompareFileDiff({ cwd = '', leftRef = '', rightRef = '', filePath = '', oldPath = '', target = null } = {}) {
+  if (!cwd) throw new Error('缺少工作区路径 (cwd)')
+  const cleanLeft = String(leftRef || '').trim()
+  const cleanRight = String(rightRef || '').trim()
+  if (!GIT_HASH_RE.test(cleanLeft) || !GIT_HASH_RE.test(cleanRight)) {
+    throw new Error('无效的比较 SHA')
+  }
+  if (!filePath || typeof filePath !== 'string' || filePath.includes('\0')) {
+    throw new Error('无效的文件路径')
+  }
+  const paths = oldPath && typeof oldPath === 'string' && !oldPath.includes('\0') && oldPath !== filePath
+    ? [oldPath, filePath]
+    : [filePath]
+
+  let diffOut = ''
+  if (target && target.kind === 'ssh') {
+    const quoted = paths.map((p) => shellQuote(p)).join(' ')
+    const { stdout } = await runRemoteShell(
+      target,
+      `cd ${shellQuote(cwd)} && git -c core.quotepath=false diff --no-color --find-renames ${cleanLeft} ${cleanRight} -- ${quoted}`,
+      12_000,
+      4 * 1024 * 1024,
+    )
+    diffOut = stdout
+  } else {
+    const { stdout } = await runCmd(
+      'git',
+      ['-c', 'core.quotepath=false', 'diff', '--no-color', '--find-renames', cleanLeft, cleanRight, '--', ...paths],
+      { cwd, timeoutMs: 12_000, maxBuffer: 6 * 1024 * 1024 },
+    )
+    diffOut = stdout
+  }
+
+  const cut = truncateUtf8(diffOut, MAX_DIFF_BYTES)
+  const counts = countUnifiedDiffLines(cut.text)
+  return {
+    path: filePath,
+    leftRef: cleanLeft,
+    rightRef: cleanRight,
+    diff: cut.text,
+    additions: counts.additions,
+    deletions: counts.deletions,
+    truncated: cut.truncated,
   }
 }
 
@@ -961,31 +1408,239 @@ function rankFiles(files, q, limit, cwd) {
   return scored.slice(0, limit).map(({ path, absolutePath, name }) => ({ path, absolutePath, name }))
 }
 
+function normalizeLocalFilePath(rawInput = '') {
+  let cleaned = String(rawInput || '').trim()
+  if (!cleaned) return ''
+  if (/^file:\/\//i.test(cleaned)) {
+    cleaned = cleaned.replace(/^file:\/\/(?:localhost)?/i, '').split('#')[0]
+    try {
+      cleaned = decodeURIComponent(cleaned)
+    } catch {
+      // Keep undecoded path if percent-encoding is malformed
+    }
+  }
+  if (cleaned === '~') return homedir()
+  if (cleaned.startsWith('~/')) return join(homedir(), cleaned.slice(2))
+  return cleaned
+}
+
+const PREVIEW_IMAGE_EXTS = new Set([
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.avif', '.ico', '.svg',
+  '.heic', '.heif', '.tif', '.tiff',
+])
+const PREVIEW_PDF_EXTS = new Set(['.pdf'])
+const PREVIEW_AUDIO_EXTS = new Set(['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.oga', '.opus', '.flac'])
+const PREVIEW_VIDEO_EXTS = new Set(['.mp4', '.m4v', '.mov', '.webm', '.ogv'])
+const PREVIEW_KNOWN_BINARY_EXTS = new Set([
+  '.zip', '.tar', '.gz', '.tgz', '.bz2', '.xz', '.7z', '.rar',
+  '.docx', '.xlsx', '.pptx', '.doc', '.xls', '.ppt',
+  '.wasm', '.so', '.dylib', '.dll', '.exe', '.dmg', '.pkg', '.mpkg',
+  '.pt', '.pth', '.ckpt', '.safetensors', '.onnx', '.bin', '.npy', '.npz',
+  '.parquet', '.sqlite', '.sqlite3', '.db', '.pyc',
+  '.ttf', '.otf', '.woff', '.woff2',
+])
+const SAFE_DEFAULT_OPEN_EXTS = new Set([
+  ...PREVIEW_IMAGE_EXTS,
+  ...PREVIEW_PDF_EXTS,
+  ...PREVIEW_AUDIO_EXTS,
+  ...PREVIEW_VIDEO_EXTS,
+  '.docx', '.xlsx', '.pptx', '.doc', '.xls', '.ppt', '.rtf', '.csv', '.tsv',
+  '.zip', '.tar', '.gz', '.tgz', '.bz2', '.xz', '.7z', '.rar',
+])
+
 /**
- * Safely read a file preview (supports absolute or cwd-relative path, line highlight).
+ * Classify a file path into a preview renderer kind (`image | pdf | audio | video | binary`),
+ * or return `null` when content probing is required to distinguish text from binary.
+ */
+export function classifyPreviewKind(filePath = '') {
+  const ext = extname(String(filePath || '').split(/[?#]/)[0]).toLowerCase()
+  if (PREVIEW_IMAGE_EXTS.has(ext)) return 'image'
+  if (PREVIEW_PDF_EXTS.has(ext)) return 'pdf'
+  if (PREVIEW_AUDIO_EXTS.has(ext)) return 'audio'
+  if (PREVIEW_VIDEO_EXTS.has(ext)) return 'video'
+  if (PREVIEW_KNOWN_BINARY_EXTS.has(ext)) return 'binary'
+  return null
+}
+
+/**
+ * Parse a single HTTP `Range: bytes=start-end` header against `total` byte length.
+ */
+export function parseByteRange(header, total) {
+  if (!header || total <= 0) return null
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(String(header).trim())
+  if (!m || (!m[1] && !m[2])) return 'invalid'
+  let start
+  let end
+  if (!m[1]) {
+    const suffix = Number(m[2])
+    if (!Number.isFinite(suffix) || suffix <= 0) return 'invalid'
+    start = Math.max(0, total - suffix)
+    end = total - 1
+  } else {
+    start = Number(m[1])
+    end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1
+  }
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= total || start > end) {
+    return 'invalid'
+  }
+  return { start, end }
+}
+
+/**
+ * Fetch a remote SSH file as a bounded Buffer (refusing files larger than `maxBytes`).
+ */
+export async function readRemoteFileBuffer(target, resolvedPath, maxBytes = MAX_REMOTE_ASSET_BYTES) {
+  if (!target || target.kind !== 'ssh') {
+    throw new Error('仅支持读取 SSH 远程文件')
+  }
+  if (!resolvedPath || typeof resolvedPath !== 'string' || resolvedPath.includes('\0')) {
+    throw new Error('无效的远程文件路径')
+  }
+  const { stdout: sizeRaw } = await runRemoteShell(
+    target,
+    `test -f ${shellQuote(resolvedPath)} && wc -c < ${shellQuote(resolvedPath)}`,
+    8000,
+  )
+  const size = Number.parseInt(String(sizeRaw || '').trim(), 10)
+  if (!Number.isFinite(size) || size < 0) {
+    throw new Error('无法获取远程文件大小')
+  }
+  if (size > maxBytes) {
+    throw new Error(`远程文件超过预览上限 (${Math.round(maxBytes / 1024 / 1024)} MB)`)
+  }
+  const { stdout: buffer } = await runRemoteShellBuffer(
+    target,
+    `cat -- ${shellQuote(resolvedPath)}`,
+    25_000,
+    Math.max(2 * 1024 * 1024, size + 65_536),
+  )
+  return buffer
+}
+
+async function readBoundedLocalPreview(resolvedPath, totalSize) {
+  const toRead = Math.min(totalSize, MAX_PREVIEW_BYTES)
+  const handle = await open(resolvedPath, 'r')
+  try {
+    const probeLen = Math.min(toRead, BINARY_PROBE_BYTES)
+    if (probeLen === 0) {
+      return { binary: false, buffer: Buffer.alloc(0), truncated: totalSize > MAX_PREVIEW_BYTES }
+    }
+    const probeBuf = Buffer.allocUnsafe(probeLen)
+    const { bytesRead: probeRead } = await handle.read(probeBuf, 0, probeLen, 0)
+    const probeSlice = probeBuf.subarray(0, probeRead)
+    if (probeSlice.includes(0)) {
+      return { binary: true, buffer: Buffer.alloc(0), truncated: false }
+    }
+    if (toRead <= probeRead) {
+      return { binary: false, buffer: probeSlice, truncated: totalSize > MAX_PREVIEW_BYTES }
+    }
+    const fullBuf = Buffer.allocUnsafe(toRead)
+    probeSlice.copy(fullBuf, 0)
+    let offset = probeRead
+    while (offset < toRead) {
+      const { bytesRead } = await handle.read(fullBuf, offset, toRead - offset, offset)
+      if (bytesRead <= 0) break
+      offset += bytesRead
+    }
+    return {
+      binary: false,
+      buffer: fullBuf.subarray(0, offset),
+      truncated: totalSize > MAX_PREVIEW_BYTES,
+    }
+  } finally {
+    await handle.close()
+  }
+}
+
+/**
+ * Safely read a file preview (supports absolute or cwd-relative path, line highlight,
+ * images/SVG, PDF, audio/video, and structured binary metadata).
  */
 export async function readFilePreview({ filePath, cwd = '', line = null, endLine = null, target = null }) {
   if (!filePath || typeof filePath !== 'string') {
     throw new Error('缺少文件路径')
   }
-  const cleaned = filePath.replace(/^file:\/\//, '')
+  const isRemoteSsh = Boolean(target && target.kind === 'ssh')
+  const cleaned = isRemoteSsh ? filePath.replace(/^file:\/\//, '') : normalizeLocalFilePath(filePath)
   const resolvedPath = isAbsolute(cleaned) ? cleaned : cwd ? resolve(cwd, cleaned) : resolve(cleaned)
+  const ext = extname(resolvedPath).toLowerCase()
+  const knownKind = classifyPreviewKind(resolvedPath)
+  const isSvg = ext === '.svg'
+  const mimeType = inferMimeTypeFromExt(resolvedPath).split(';')[0].trim().toLowerCase()
+  const relativePath = cwd && resolvedPath.startsWith(cwd + '/') ? resolvedPath.slice(cwd.length + 1) : resolvedPath
+  const name = basename(resolvedPath)
 
-  if (target && target.kind === 'ssh') {
-    const { stdout } = await runRemoteShell(
-      target,
-      `head -c ${MAX_PREVIEW_BYTES} ${shellQuote(resolvedPath)}`,
-      8000,
-    )
-    const lines = stdout.split(/\r?\n/)
+  if (isRemoteSsh) {
+    const queryRemoteSize = async () => {
+      const { stdout } = await runRemoteShell(
+        target,
+        `test -f ${shellQuote(resolvedPath)} && wc -c < ${shellQuote(resolvedPath)}`,
+        8000,
+      )
+      const parsed = Number.parseInt(String(stdout || '').trim(), 10)
+      return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0
+    }
+    if (knownKind && !isSvg) {
+      const size = await queryRemoteSize()
+      return {
+        path: resolvedPath,
+        relativePath,
+        name,
+        language: knownKind,
+        previewKind: knownKind,
+        mimeType,
+        binary: true,
+        size,
+        content: '',
+        lineCount: 0,
+        truncated: false,
+        highlightLine: null,
+        highlightEndLine: null,
+      }
+    }
+    const [size, { stdout: rawBuf }] = await Promise.all([
+      queryRemoteSize().catch(() => 0),
+      runRemoteShellBuffer(
+        target,
+        `head -c ${MAX_PREVIEW_BYTES} -- ${shellQuote(resolvedPath)}`,
+        10_000,
+        MAX_PREVIEW_BYTES + 65_536,
+      ),
+    ])
+    const sample = rawBuf.subarray(0, Math.min(BINARY_PROBE_BYTES, rawBuf.length))
+    if (sample.includes(0)) {
+      return {
+        path: resolvedPath,
+        relativePath,
+        name,
+        language: isSvg ? 'image' : 'binary',
+        previewKind: isSvg ? 'image' : 'binary',
+        ...(isSvg ? { isSvg: true } : {}),
+        mimeType,
+        binary: true,
+        size: size || rawBuf.length,
+        content: '',
+        lineCount: 0,
+        truncated: false,
+        highlightLine: null,
+        highlightEndLine: null,
+      }
+    }
+    const content = rawBuf.toString('utf8')
+    const lines = content.split(/\r?\n/)
     return {
       path: resolvedPath,
-      relativePath: cwd && resolvedPath.startsWith(cwd + '/') ? resolvedPath.slice(cwd.length + 1) : resolvedPath,
-      name: basename(resolvedPath),
-      language: EXT_LANG[extname(resolvedPath).toLowerCase()] || 'text',
-      content: stdout,
+      relativePath,
+      name,
+      language: EXT_LANG[ext] || 'text',
+      previewKind: isSvg ? 'image' : 'text',
+      ...(isSvg ? { isSvg: true } : {}),
+      mimeType,
+      binary: false,
+      size: size || rawBuf.length,
+      content,
       lineCount: lines.length,
-      truncated: Buffer.byteLength(stdout, 'utf8') >= MAX_PREVIEW_BYTES,
+      truncated: (size || rawBuf.length) > MAX_PREVIEW_BYTES || rawBuf.length >= MAX_PREVIEW_BYTES,
       highlightLine: line ? Number(line) : null,
       highlightEndLine: endLine ? Number(endLine) : null,
     }
@@ -993,17 +1648,15 @@ export async function readFilePreview({ filePath, cwd = '', line = null, endLine
 
   const info = await stat(resolvedPath)
   if (!info.isFile()) throw new Error('目标不是普通文件')
-  const rawBuf = await readFile(resolvedPath)
-  const truncated = rawBuf.length > MAX_PREVIEW_BYTES
-  const slice = truncated ? rawBuf.subarray(0, MAX_PREVIEW_BYTES) : rawBuf
-  // Detect binary
-  const sample = slice.subarray(0, Math.min(4096, slice.length))
-  if (sample.includes(0)) {
+
+  if (knownKind && !isSvg) {
     return {
       path: resolvedPath,
-      relativePath: cwd && resolvedPath.startsWith(cwd + '/') ? resolvedPath.slice(cwd.length + 1) : resolvedPath,
-      name: basename(resolvedPath),
-      language: 'binary',
+      relativePath,
+      name,
+      language: knownKind,
+      previewKind: knownKind,
+      mimeType,
       binary: true,
       size: info.size,
       content: '',
@@ -1013,17 +1666,42 @@ export async function readFilePreview({ filePath, cwd = '', line = null, endLine
       highlightEndLine: null,
     }
   }
-  const content = slice.toString('utf8')
+
+  const probed = await readBoundedLocalPreview(resolvedPath, info.size)
+  if (probed.binary) {
+    return {
+      path: resolvedPath,
+      relativePath,
+      name,
+      language: isSvg ? 'image' : 'binary',
+      previewKind: isSvg ? 'image' : 'binary',
+      ...(isSvg ? { isSvg: true } : {}),
+      mimeType,
+      binary: true,
+      size: info.size,
+      content: '',
+      lineCount: 0,
+      truncated: false,
+      highlightLine: null,
+      highlightEndLine: null,
+    }
+  }
+
+  const content = probed.buffer.toString('utf8')
   const lines = content.split(/\r?\n/)
   return {
     path: resolvedPath,
-    relativePath: cwd && resolvedPath.startsWith(cwd + '/') ? resolvedPath.slice(cwd.length + 1) : resolvedPath,
-    name: basename(resolvedPath),
-    language: EXT_LANG[extname(resolvedPath).toLowerCase()] || 'text',
+    relativePath,
+    name,
+    language: EXT_LANG[ext] || 'text',
+    previewKind: isSvg ? 'image' : 'text',
+    ...(isSvg ? { isSvg: true } : {}),
+    mimeType,
+    binary: false,
     size: info.size,
     content,
     lineCount: lines.length,
-    truncated,
+    truncated: probed.truncated,
     highlightLine: line ? Number(line) : null,
     highlightEndLine: endLine ? Number(endLine) : null,
   }
@@ -1038,10 +1716,61 @@ const ASSET_EXT_MIME = Object.freeze({
   '.svg': 'image/svg+xml',
   '.bmp': 'image/bmp',
   '.avif': 'image/avif',
+  '.ico': 'image/x-icon',
+  '.tif': 'image/tiff',
+  '.tiff': 'image/tiff',
+  '.heic': 'image/heic',
+  '.heif': 'image/heif',
   '.pdf': 'application/pdf',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.ogg': 'audio/ogg',
+  '.oga': 'audio/ogg',
+  '.opus': 'audio/opus',
+  '.flac': 'audio/flac',
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.ogv': 'video/ogg',
   '.txt': 'text/plain; charset=utf-8',
+  '.log': 'text/plain; charset=utf-8',
   '.md': 'text/markdown; charset=utf-8',
+  '.markdown': 'text/markdown; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.yaml': 'application/yaml; charset=utf-8',
+  '.yml': 'application/yaml; charset=utf-8',
+  '.toml': 'application/toml; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.cjs': 'text/javascript; charset=utf-8',
+  '.jsx': 'text/javascript; charset=utf-8',
+  '.ts': 'text/typescript; charset=utf-8',
+  '.tsx': 'text/typescript; charset=utf-8',
+  '.py': 'text/x-python; charset=utf-8',
+  '.sh': 'text/x-shellscript; charset=utf-8',
+  '.sql': 'application/sql; charset=utf-8',
+  '.zip': 'application/zip',
+  '.tar': 'application/x-tar',
+  '.gz': 'application/gzip',
+  '.tgz': 'application/gzip',
+  '.bz2': 'application/x-bzip2',
+  '.xz': 'application/x-xz',
+  '.7z': 'application/x-7z-compressed',
+  '.rar': 'application/vnd.rar',
+  '.doc': 'application/msword',
+  '.xls': 'application/vnd.ms-excel',
+  '.ppt': 'application/vnd.ms-powerpoint',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 })
 
 const MIME_DEFAULT_EXT = Object.freeze({
@@ -1081,7 +1810,9 @@ export async function saveUploadedAttachment(uploadRoot, { name, mimeType, dataB
   if (typeof dataBase64 !== 'string' || !dataBase64) {
     throw new Error('附件数据为空')
   }
-  const cleanB64 = dataBase64.replace(/^data:[^;]+;base64,/, '')
+  const cleanB64 = dataBase64.startsWith('data:')
+    ? (dataBase64.includes(',') ? dataBase64.slice(dataBase64.indexOf(',') + 1) : '')
+    : dataBase64
   const buffer = Buffer.from(cleanB64, 'base64')
   if (buffer.length > MAX_UPLOAD_BYTES) {
     throw new Error(`附件超过最大限制 (${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024)} MB)`)
@@ -1172,6 +1903,9 @@ export async function probeRemoteTarget(target) {
       'echo "UNAME=$(uname -sm)"',
       `echo "CODEX=$(command -v ${checkCodex} 2>/dev/null || true)"`,
       `echo "AGY=$(command -v ${checkAgy} 2>/dev/null || true)"`,
+      '([ -d "$HOME/.gemini/antigravity/conversations" ] || [ -d "$HOME/.gemini/antigravity/brain" ]) && echo "AGY_SHARED_EXISTS=1" || echo "AGY_SHARED_EXISTS=0"',
+      '[ -s "$HOME/.gemini/antigravity/antigravity-oauth-token" ] && echo "AGY_SHARED_AUTH=1" || echo "AGY_SHARED_AUTH=0"',
+      '[ -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ] && echo "AGY_CLI_AUTH=1" || echo "AGY_CLI_AUTH=0"',
       target.remoteCwd ? `test -d ${shellQuote(target.remoteCwd)} && echo "CWD_OK=1" || echo "CWD_OK=0"` : 'echo "CWD_OK=1"',
     ].join('; ')
     try {
@@ -1181,6 +1915,10 @@ export async function probeRemoteTarget(target) {
         const idx = line.indexOf('=')
         if (idx > 0) map[line.slice(0, idx)] = line.slice(idx + 1).trim()
       }
+      const isDarwin = /^Darwin\b/i.test(map.UNAME || '')
+      const agySharedDirExists = map.AGY_SHARED_EXISTS === '1'
+      const agySharedAuth = isDarwin || map.AGY_SHARED_AUTH === '1'
+      const agyCliAuth = isDarwin || map.AGY_CLI_AUTH === '1'
       return {
         reachable: true,
         kind: 'ssh',
@@ -1189,6 +1927,10 @@ export async function probeRemoteTarget(target) {
         platform: map.UNAME || '',
         codexPath: map.CODEX || '',
         agyPath: map.AGY || '',
+        agySharedDirExists,
+        agySharedAuth,
+        agyCliAuth,
+        agyRecommendedAppDataDir: agySharedDirExists ? 'antigravity' : 'antigravity-cli',
         cwdExists: map.CWD_OK === '1',
       }
     } catch (err) {
@@ -1559,25 +2301,165 @@ export async function listWorkspaceEntries(dirPath = '', { showHidden = false, t
   }
 }
 
+function escapeRegexLiteralForGrep(str = '') {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function normalizeRegexForPosixEre(pattern = '') {
+  // Translate common JS/PCRE shorthand classes (`\s`, `\d`, `\w`) for BSD/POSIX `git grep -E`
+  let out = ''
+  let inBracket = false
+  const s = String(pattern || '')
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
+    if (ch === '\\' && i + 1 < s.length) {
+      const next = s[i + 1]
+      if (next === 's') {
+        out += inBracket ? '[:space:]' : '[[:space:]]'
+        i++
+        continue
+      }
+      if (next === 'd') {
+        out += inBracket ? '[:digit:]' : '[[:digit:]]'
+        i++
+        continue
+      }
+      if (next === 'w') {
+        out += inBracket ? '[:alnum:]_' : '[[:alnum:]_]'
+        i++
+        continue
+      }
+      if (!inBracket && next === 'S') {
+        out += '[^[:space:]]'
+        i++
+        continue
+      }
+      if (!inBracket && next === 'D') {
+        out += '[^[:digit:]]'
+        i++
+        continue
+      }
+      if (!inBracket && next === 'W') {
+        out += '[^[:alnum:]_]'
+        i++
+        continue
+      }
+      out += ch + next
+      i++
+      continue
+    }
+    if (ch === '[' && !inBracket) inBracket = true
+    else if (ch === ']' && inBracket) inBracket = false
+    out += ch
+  }
+  return out
+}
+
+function buildGrepMatcher(query = '', { caseSensitive = false, wholeWord = false, regex = false } = {}) {
+  let source = regex ? String(query) : escapeRegexLiteralForGrep(String(query))
+  if (wholeWord) source = `\\b(?:${source})\\b`
+  const flags = caseSensitive ? 'g' : 'gi'
+  try {
+    return new RegExp(source, flags)
+  } catch (err) {
+    throw new Error(`正则表达式无效: ${err?.message || query}`)
+  }
+}
+
+function findMatchRangesInSnippet(text = '', rx = null) {
+  if (!rx || !text) return []
+  rx.lastIndex = 0
+  const ranges = []
+  let m
+  while ((m = rx.exec(text)) !== null) {
+    if (m[0].length === 0) {
+      rx.lastIndex = m.index + 1
+      if (rx.lastIndex > text.length) break
+      continue
+    }
+    ranges.push({ start: m.index, end: m.index + m[0].length })
+    if (ranges.length >= 24) break
+  }
+  return ranges
+}
+
+function compileGlobListForGrep(raw = '') {
+  return String(raw || '')
+    .split(/[,;\n]/)
+    .map((s) => s.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, ''))
+    .filter(Boolean)
+    .map((p) => {
+      const hasSlash = p.includes('/')
+      const hasWildcard = /[*?]/.test(p)
+      if (!hasWildcard) {
+        const trimmed = p.replace(/\/+$/, '')
+        const esc = escapeRegexLiteralForGrep(trimmed)
+        return hasSlash
+          ? new RegExp(`^(?:.*/)?${esc}(?:/.*)?$`, 'i')
+          : new RegExp(`(?:^|/)${esc}(?:/|$)`, 'i')
+      }
+      const pat = !hasSlash && !p.startsWith('**/') ? `**/${p}` : p
+      let out = ''
+      for (let i = 0; i < pat.length; i++) {
+        const ch = pat[i]
+        if (ch === '*') {
+          if (pat[i + 1] === '*') {
+            if (pat[i + 2] === '/') {
+              out += '(?:.*/)?'
+              i += 2
+            } else {
+              out += '.*'
+              i += 1
+            }
+          } else {
+            out += '[^/]*'
+          }
+        } else if (ch === '?') {
+          out += '[^/]'
+        } else {
+          out += escapeRegexLiteralForGrep(ch)
+        }
+      }
+      return new RegExp(`^${out}$`, 'i')
+    })
+}
+
 /**
- * Search text content across workspace files (literal fixed-string grep).
- * Uses fast `git grep` inside Git repos and falls back to bounded JS scan otherwise.
+ * Search text content across workspace files (supports literal, regex, whole-word,
+ * case sensitivity, and comma-separated include/exclude file globs).
+ * Uses fast `git grep --untracked` inside Git repos and falls back to bounded JS scan otherwise.
  */
 export async function grepWorkspaceFiles({
   cwd = '',
   query = '',
   caseSensitive = false,
-  limit = 120,
+  wholeWord = false,
+  regex = false,
+  include = '',
+  exclude = '',
+  limit = 400,
   target = null,
 } = {}) {
   const q = String(query || '').trim()
-  const maxMatches = Math.max(1, Math.min(300, Number(limit) || 120))
-  if (!cwd || q.length < 2) {
-    return { query: q, matches: [], truncated: false }
+  const maxMatches = Math.max(1, Math.min(1000, Number(limit) || 400))
+  const minLen = regex ? 1 : 2
+  if (!cwd || q.length < minLen) {
+    return { query: q, matches: [], totalMatches: 0, fileCount: 0, truncated: false }
+  }
+
+  const matcher = buildGrepMatcher(q, { caseSensitive, wholeWord, regex })
+  const includeRxs = compileGlobListForGrep(include)
+  const excludeRxs = compileGlobListForGrep(exclude)
+  const pathAllowed = (relPath = '') => {
+    const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '')
+    if (includeRxs.length > 0 && !includeRxs.some((rx) => rx.test(norm))) return false
+    if (excludeRxs.length > 0 && excludeRxs.some((rx) => rx.test(norm))) return false
+    return true
   }
 
   const parseGrepLines = (raw = '', baseDir = cwd) => {
     const matches = []
+    const fileSet = new Set()
     let truncated = false
     for (const line of String(raw || '').split(/\r?\n/)) {
       if (!line) continue
@@ -1586,56 +2468,71 @@ export async function grepWorkspaceFiles({
       const secondColon = line.indexOf(':', firstColon + 1)
       if (secondColon <= firstColon + 1) continue
       const relPath = line.slice(0, firstColon)
+      if (!pathAllowed(relPath)) continue
       const lineNo = Number.parseInt(line.slice(firstColon + 1, secondColon), 10)
       if (!Number.isFinite(lineNo)) continue
-      const text = line.slice(secondColon + 1).slice(0, 260)
+      const rawText = line.slice(secondColon + 1)
+      const text = rawText.slice(0, 320)
       if (matches.length >= maxMatches) {
         truncated = true
         break
       }
+      fileSet.add(relPath)
       matches.push({
         path: relPath,
         absolutePath: isAbsolute(relPath) ? relPath : join(baseDir, relPath),
         line: lineNo,
         text,
+        ranges: findMatchRangesInSnippet(text, matcher),
       })
     }
-    return { query: q, matches, truncated }
+    return { query: q, matches, totalMatches: matches.length, fileCount: fileSet.size, truncated }
   }
 
+  const gitQuery = regex ? normalizeRegexForPosixEre(q) : q
+
   if (target && target.kind === 'ssh') {
-    const iFlag = caseSensitive ? '' : '-i'
-    const cmd = `cd ${shellQuote(cwd)} && (git -c core.quotepath=false grep -n -I -F ${iFlag} --max-count=8 -e ${shellQuote(q)} 2>/dev/null || grep -rnIF ${iFlag} --exclude-dir=.git --exclude-dir=node_modules -m 8 -e ${shellQuote(q)} . 2>/dev/null | sed 's|^\\./||') | head -n ${maxMatches + 1}`
+    const flags = [
+      '-n',
+      '-I',
+      regex ? '-E' : '-F',
+      ...(caseSensitive ? [] : ['-i']),
+      ...(wholeWord ? ['-w'] : []),
+    ].join(' ')
+    const rawLimit = includeRxs.length > 0 || excludeRxs.length > 0 ? maxMatches * 8 : maxMatches + 1
+    const cmd = `cd ${shellQuote(cwd)} && (git -c core.quotepath=false grep ${flags} --untracked --max-count=50 -e ${shellQuote(gitQuery)} 2>/dev/null || grep -rn ${regex ? '-E' : '-F'} ${caseSensitive ? '' : '-i'} ${wholeWord ? '-w' : ''} -I --exclude-dir=.git --exclude-dir=node_modules -m 50 -e ${shellQuote(gitQuery)} . 2>/dev/null | sed 's|^\\./||') | head -n ${rawLimit}`
     try {
-      const { stdout } = await runRemoteShell(target, cmd, 10_000)
+      const { stdout } = await runRemoteShell(target, cmd, 12_000, 6 * 1024 * 1024)
       return parseGrepLines(stdout, cwd)
     } catch {
-      return { query: q, matches: [], truncated: false }
+      return { query: q, matches: [], totalMatches: 0, fileCount: 0, truncated: false }
     }
   }
 
-  // Fast path: `git grep`
+  // Fast path: `git grep` (includes untracked non-ignored files)
   try {
-    const args = ['-c', 'core.quotepath=false', 'grep', '-n', '-I', '-F', '--max-count=8']
+    const args = ['-c', 'core.quotepath=false', 'grep', '-n', '-I', '--untracked', '--max-count=50']
+    args.push(regex ? '-E' : '-F')
     if (!caseSensitive) args.push('-i')
-    args.push('-e', q)
-    const { stdout } = await runCmd('git', args, { cwd, timeoutMs: 6000, maxBuffer: 4 * 1024 * 1024 })
+    if (wholeWord) args.push('-w')
+    args.push('-e', gitQuery)
+    const { stdout } = await runCmd('git', args, { cwd, timeoutMs: 8000, maxBuffer: 8 * 1024 * 1024 })
     return parseGrepLines(stdout, cwd)
   } catch (err) {
     // Exit code 1 from git grep means zero matches inside a valid git repo
     if (err?.code === 1 && !/not a git repository/i.test(String(err?.stderr || ''))) {
-      return { query: q, matches: [], truncated: false }
+      return { query: q, matches: [], totalMatches: 0, fileCount: 0, truncated: false }
     }
   }
 
   // Fallback bounded scan for non-Git workspaces
-  const needle = caseSensitive ? q : q.toLowerCase()
   const matches = []
+  const fileSet = new Set()
   let truncated = false
   let filesScanned = 0
 
   async function scanDir(dir, depth) {
-    if (depth > 5 || truncated || filesScanned >= 500) return
+    if (depth > 6 || truncated || filesScanned >= 800) return
     let entries
     try {
       entries = await readdir(dir, { withFileTypes: true })
@@ -1643,13 +2540,15 @@ export async function grepWorkspaceFiles({
       return
     }
     for (const entry of entries) {
-      if (truncated || filesScanned >= 500) break
+      if (truncated || filesScanned >= 800) break
       if (entry.name.startsWith('.') && entry.name !== '.env.example') continue
       const fullPath = join(dir, entry.name)
       if (entry.isDirectory()) {
         if (IGNORED_DIRS.has(entry.name)) continue
         await scanDir(fullPath, depth + 1)
       } else if (entry.isFile()) {
+        const relPath = relative(cwd, fullPath).replace(/\\/g, '/')
+        if (!pathAllowed(relPath)) continue
         filesScanned++
         try {
           const st = await stat(fullPath)
@@ -1657,23 +2556,25 @@ export async function grepWorkspaceFiles({
           const buf = await readFile(fullPath)
           if (buf.subarray(0, Math.min(2048, buf.length)).includes(0)) continue
           const lines = buf.toString('utf8').split(/\r?\n/)
-          const relPath = relative(cwd, fullPath).replace(/\\/g, '/')
           let perFile = 0
           for (let i = 0; i < lines.length; i++) {
-            const hay = caseSensitive ? lines[i] : lines[i].toLowerCase()
-            if (hay.includes(needle)) {
+            const text = lines[i].slice(0, 320)
+            const ranges = findMatchRangesInSnippet(text, matcher)
+            if (ranges.length > 0) {
               if (matches.length >= maxMatches) {
                 truncated = true
                 break
               }
+              fileSet.add(relPath)
               matches.push({
                 path: relPath,
                 absolutePath: fullPath,
                 line: i + 1,
-                text: lines[i].slice(0, 260),
+                text,
+                ranges,
               })
               perFile++
-              if (perFile >= 8) break
+              if (perFile >= 50) break
             }
           }
         } catch {
@@ -1684,17 +2585,28 @@ export async function grepWorkspaceFiles({
   }
 
   await scanDir(resolve(cwd), 0)
-  return { query: q, matches, truncated }
+  return { query: q, matches, totalMatches: matches.length, fileCount: fileSet.size, truncated }
 }
 
 /**
  * Reveal a local file or folder in Finder (macOS) / file manager.
  */
 export async function revealInFileManager({ filePath = '', cwd = '' } = {}) {
-  const cleaned = String(filePath || '').replace(/^file:\/\//, '').trim()
+  const cleaned = normalizeLocalFilePath(filePath)
   if (!cleaned) throw new Error('缺少文件路径')
-  const resolvedPath = isAbsolute(cleaned) ? resolve(cleaned) : cwd ? resolve(cwd, cleaned) : resolve(cleaned)
-  await stat(resolvedPath)
+  const baseDir = normalizeLocalFilePath(cwd)
+  const resolvedPath = isAbsolute(cleaned) ? resolve(cleaned) : baseDir ? resolve(baseDir, cleaned) : resolve(cleaned)
+  try {
+    await stat(resolvedPath)
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      throw new Error(`文件或目录不存在：${resolvedPath}`)
+    }
+    if (err?.code === 'EACCES' || err?.code === 'EPERM') {
+      throw new Error(`无权限访问路径：${resolvedPath}`)
+    }
+    throw err
+  }
 
   if (process.platform === 'darwin') {
     await runCmd('open', ['-R', resolvedPath], { timeoutMs: 5000 })
@@ -1705,6 +2617,107 @@ export async function revealInFileManager({ filePath = '', cwd = '' } = {}) {
     return { ok: true, path: resolvedPath }
   }
   throw new Error(`当前平台暂不支持在文件管理器中定位: ${process.platform}`)
+}
+
+// Allowlisted macOS Git GUI clients (preferred in `auto` mode) followed by editors.
+const EXTERNAL_WORKTREE_APPS = Object.freeze([
+  { id: 'fork', name: 'Fork', appName: 'Fork', kind: 'git' },
+  { id: 'tower', name: 'Tower', appName: 'Tower', kind: 'git' },
+  { id: 'sourcetree', name: 'Sourcetree', appName: 'Sourcetree', kind: 'git' },
+  { id: 'gitkraken', name: 'GitKraken', appName: 'GitKraken', kind: 'git' },
+  { id: 'github-desktop', name: 'GitHub Desktop', appName: 'GitHub Desktop', kind: 'git' },
+  { id: 'sublime-merge', name: 'Sublime Merge', appName: 'Sublime Merge', kind: 'git' },
+  { id: 'vscode', name: 'Visual Studio Code', appName: 'Visual Studio Code', kind: 'editor' },
+  { id: 'cursor', name: 'Cursor', appName: 'Cursor', kind: 'editor' },
+])
+
+async function isMacAppInstalled(appName) {
+  const candidates = [
+    `/Applications/${appName}.app`,
+    join(homedir(), 'Applications', `${appName}.app`),
+  ]
+  for (const candidate of candidates) {
+    try {
+      await access(candidate)
+      return true
+    } catch {
+      // try next path
+    }
+  }
+  return false
+}
+
+/**
+ * Open a local worktree or directory in Finder, an installed Git GUI client, or a code editor.
+ * App names are strictly allowlisted so user/RPC input is never passed arbitrarily to `open -a`.
+ */
+export async function openInExternalApp({ filePath = '', cwd = '', app = 'auto' } = {}) {
+  const cleaned = String(filePath || cwd || '').replace(/^file:\/\//, '').trim()
+  if (!cleaned) throw new Error('缺少工作区路径')
+  const resolvedPath = isAbsolute(cleaned) ? resolve(cleaned) : cwd ? resolve(cwd, cleaned) : resolve(cleaned)
+  const st = await stat(resolvedPath)
+  const targetDir = st.isDirectory() ? resolvedPath : dirname(resolvedPath)
+  const requested = String(app || 'auto').trim().toLowerCase()
+
+  if (process.platform === 'linux') {
+    if (requested === 'default') {
+      const ext = extname(resolvedPath).toLowerCase()
+      if (!st.isFile() || !SAFE_DEFAULT_OPEN_EXTS.has(ext)) {
+        throw new Error(`出于安全考虑，不支持直接用系统默认应用打开此文件类型: ${ext || basename(resolvedPath)}`)
+      }
+      await runCmd('xdg-open', [resolvedPath], { timeoutMs: 5000 })
+      return { ok: true, path: resolvedPath, appId: 'default', appName: '系统默认应用', kind: 'default' }
+    }
+    if (requested !== 'auto' && requested !== 'finder') {
+      throw new Error(`当前平台暂不支持打开指定应用: ${requested}`)
+    }
+    await runCmd('xdg-open', [targetDir], { timeoutMs: 5000 })
+    return { ok: true, path: targetDir, appId: 'file-manager', appName: '文件管理器', kind: 'finder' }
+  }
+  if (process.platform !== 'darwin') {
+    throw new Error(`当前平台暂不支持打开外部工具: ${process.platform}`)
+  }
+
+  if (requested === 'default') {
+    const ext = extname(resolvedPath).toLowerCase()
+    if (!st.isFile() || !SAFE_DEFAULT_OPEN_EXTS.has(ext)) {
+      throw new Error(`出于安全考虑，不支持直接用系统默认应用打开此文件类型: ${ext || basename(resolvedPath)}`)
+    }
+    await runCmd('open', [resolvedPath], { timeoutMs: 5000 })
+    return { ok: true, path: resolvedPath, appId: 'default', appName: '系统默认应用', kind: 'default' }
+  }
+
+  if (requested === 'finder') {
+    if (st.isDirectory()) {
+      await runCmd('open', [resolvedPath], { timeoutMs: 5000 })
+    } else {
+      await runCmd('open', ['-R', resolvedPath], { timeoutMs: 5000 })
+    }
+    return { ok: true, path: resolvedPath, appId: 'finder', appName: 'Finder', kind: 'finder' }
+  }
+
+  let chosen = null
+  if (requested === 'auto') {
+    for (const spec of EXTERNAL_WORKTREE_APPS) {
+      if (await isMacAppInstalled(spec.appName)) {
+        chosen = spec
+        break
+      }
+    }
+    if (!chosen) {
+      await runCmd('open', [targetDir], { timeoutMs: 5000 })
+      return { ok: true, path: targetDir, appId: 'finder', appName: 'Finder', kind: 'finder' }
+    }
+  } else {
+    chosen = EXTERNAL_WORKTREE_APPS.find((s) => s.id === requested)
+    if (!chosen) throw new Error(`不支持的外部工具: ${requested}`)
+    if (!(await isMacAppInstalled(chosen.appName))) {
+      throw new Error(`未检测到已安装的 ${chosen.name}`)
+    }
+  }
+
+  await runCmd('open', ['-a', chosen.appName, targetDir], { timeoutMs: 5000 })
+  return { ok: true, path: targetDir, appId: chosen.id, appName: chosen.name, kind: chosen.kind }
 }
 
 /**

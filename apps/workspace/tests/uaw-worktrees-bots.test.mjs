@@ -15,6 +15,7 @@ import {
   extractWorktreeSignalsFromItem,
   listRepoWorktrees,
   parseGitWorktreeAddPaths,
+  parseShellWorktreePaths,
   parseWorktreeIncludeFile,
   preflightRemoveWorktree,
   removeGitWorktree,
@@ -31,6 +32,13 @@ import {
   buildSessionSubtopicForest,
   groupProjectSessionsByWorktree,
 } from '../workspace/agents/uaw-project-tree.mjs'
+import {
+  extractCommandWorktreeDirs,
+  normalizeWorktreePath,
+  shortenWorktreePathLabel,
+  summarizeSessionWorktrees,
+} from '../workspace/agents/uaw-inspector-helpers.mjs'
+import { compareGitRefs, getGitCompareFileDiff, openInExternalApp } from '../agent-hub/workspace-fs.mjs'
 
 function makeMockProvider(id = 'mock-agent') {
   const sessions = new Map()
@@ -302,11 +310,22 @@ test('Persistent Bots, Preamble Injection, Sub-topics, Items, Auto-Journal, Safe
     assert.equal(subRes.session.botId, bot.id)
     assert.equal(mockB.promptsSent.length, 1)
 
+    // 3b. Spawning another subtopic from a derived subtopic stays flat under the root home session (max 2 levels)
+    const nestedSubRes = await hub.createSubtopic({
+      parentSessionKey: subRes.session.sessionKey,
+      botId: bot.id,
+      title: '深入检查重连退避',
+      mode: 'clean',
+      providerId: 'antigravity',
+    })
+    assert.equal(nestedSubRes.session.parentSessionKey, homeSession.sessionKey)
+
     const chatTree = await hub.getBotChatTree({ botId: bot.id })
     assert.equal(chatTree.chats.length, 1)
     assert.equal(chatTree.chats[0].isHome, true)
-    assert.equal(chatTree.chats[0].workers.length, 1)
-    assert.equal(chatTree.chats[0].workers[0].title, '排查 SSE 断连')
+    assert.equal(chatTree.chats[0].workers.length, 2)
+    assert.ok(chatTree.chats[0].workers.some((w) => w.title === '排查 SSE 断连'))
+    assert.ok(chatTree.chats[0].workers.some((w) => w.title === '深入检查重连退避'))
 
     // 4. Items lifecycle: Needs You -> Answer -> Done -> Auto-Journal!
     const { item } = await hub.createItem({
@@ -421,6 +440,26 @@ test('uaw-project-tree subtopic forest & worktree sub-grouping work cleanly', ()
   assert.equal(forest[0].totalDescendants, 2)
   assert.equal(forest[0].runningChildren, 1)
   assert.equal(forest[0].waitingChildren, 1)
+  // Transitive descendants (root -> sub1 -> sub2) are flattened to max 2 levels
+  assert.deepEqual(
+    forest[0].children.map((c) => c.session.sessionKey),
+    ['codex:local:sub1', 'antigravity:local:sub2'],
+  )
+  assert.equal(forest[0].children[0].children.length, 0)
+  assert.equal(forest[0].children[1].children.length, 0)
+
+  // Cycle safety: pure parent cycles never drop sessions and still stay within 2 levels
+  const cyclicForest = buildSessionSubtopicForest([
+    { sessionKey: 'codex:local:cycA', parentSessionKey: 'codex:local:cycB', status: 'idle', title: 'A' },
+    { sessionKey: 'codex:local:cycB', parentSessionKey: 'codex:local:cycA', status: 'idle', title: 'B' },
+  ])
+  assert.equal(cyclicForest.length, 1)
+  assert.equal(cyclicForest[0].session.sessionKey, 'codex:local:cycA')
+  assert.deepEqual(
+    cyclicForest[0].children.map((c) => c.session.sessionKey),
+    ['codex:local:cycB'],
+  )
+  assert.equal(cyclicForest[0].children[0].children.length, 0)
 })
 
 test('Dynamic in-session Worktree auto-binding (Option A): live detect, undo dismiss, historical load & removal fallback', async () => {
@@ -717,4 +756,250 @@ test('Standalone multi-agent Automations: Cron validation, next-run, persistence
   } finally {
     await rm(temp, { recursive: true, force: true })
   }
+})
+
+test('summarizeSessionWorktrees groups edits by longest-prefix worktree and sorts most recent first', () => {
+  const repoRoot = '/Users/demo/repo'
+  const wtA = '/Users/demo/repo/.worktrees/feat-a'
+  const wtB = '/Users/demo/repo/.worktrees/feat-b'
+  const worktrees = [
+    { path: repoRoot, branch: 'main', isPrimary: true, dirtyCount: 12 },
+    { path: wtA, branch: 'feat-a', isPrimary: false, dirtyCount: 2 },
+    { path: wtB, branch: 'feat-b', isPrimary: false, dirtyCount: 1 },
+  ]
+  const session = {
+    cwd: repoRoot,
+    worktreePath: wtA,
+    turns: [
+      {
+        items: [
+          {
+            type: 'file_change',
+            changes: [
+              { path: `${repoRoot}/README.md`, kind: 'modify', additions: 2, deletions: 0 },
+              { path: `${wtA}/src/app.js`, kind: 'modify', additions: 5, deletions: 1 },
+              { path: '/Users/demo/other/outside.txt', kind: 'add', additions: 1, deletions: 0 },
+            ],
+          },
+        ],
+      },
+      {
+        items: [
+          {
+            type: 'file_change',
+            changes: [
+              { path: `${wtB}/src/lib.js`, kind: 'modify', additions: 10, deletions: 2 },
+              { path: './.worktrees/feat-b/src/helper.js', kind: 'add', additions: 4, deletions: 0 },
+              { path: `${wtB}/src/lib.js`, kind: 'modify', additions: 12, deletions: 3 },
+            ],
+          },
+        ],
+      },
+    ],
+  }
+
+  const summary = summarizeSessionWorktrees(session, worktrees, repoRoot, repoRoot)
+  assert.equal(summary.totalFiles, 5)
+  assert.equal(summary.touchedCount, 3)
+
+  // Longest-prefix match assigns wtA & wtB edits to their own worktrees, NOT main repo
+  assert.equal(summary.byPath.get(wtA)?.count, 1)
+  assert.equal(summary.byPath.get(wtA)?.files[0].relPath, 'src/app.js')
+  assert.equal(summary.byPath.get(wtB)?.count, 2)
+  assert.equal(summary.byPath.get(wtB)?.files[0].relPath, 'src/lib.js')
+  assert.equal(summary.byPath.get(wtB)?.files[0].additions, 12)
+  assert.equal(summary.byPath.get(repoRoot)?.count, 1)
+  assert.equal(summary.byPath.get(repoRoot)?.files[0].relPath, 'README.md')
+
+  // Ordering: wtB edited on turn 1 (newest), then wtA/main edited on turn 0 (bound wtA before main)
+  assert.deepEqual(
+    summary.list.map((w) => w.branch),
+    ['feat-b', 'feat-a', 'main'],
+  )
+  assert.equal(shortenWorktreePathLabel(`${wtA}/`, repoRoot), '.worktrees/feat-a')
+  assert.equal(shortenWorktreePathLabel(repoRoot, repoRoot), 'repo')
+  assert.equal(normalizeWorktreePath(`file://${wtA}/`), wtA)
+
+  // macOS /private/var <-> /var symlink alias normalization
+  const macGitWt = '/private/var/folders/demo/repo/.worktrees/feat-mac'
+  const macSummary = summarizeSessionWorktrees(
+    {
+      cwd: '/var/folders/demo/repo',
+      turns: [
+        {
+          items: [
+            { type: 'file_change', changes: [{ path: '/var/folders/demo/repo/.worktrees/feat-mac/a.py', kind: 'modify' }] },
+          ],
+        },
+      ],
+    },
+    [
+      { path: '/private/var/folders/demo/repo', branch: 'main', isPrimary: true },
+      { path: macGitWt, branch: 'feat-mac', isPrimary: false },
+    ],
+    '/private/var/folders/demo/repo',
+    '/var/folders/demo/repo',
+  )
+  assert.equal(macSummary.byPath.get(macGitWt)?.count, 1)
+  assert.equal(macSummary.byPath.get(macGitWt)?.files[0].relPath, 'a.py')
+})
+
+test('openInExternalApp enforces allowlist and rejects missing paths or remote targets', async () => {
+  const temp = await mkdtemp(join(tmpdir(), 'uaw-ext-app-'))
+  try {
+    await assert.rejects(
+      () => openInExternalApp({ filePath: temp, app: 'not-allowlisted' }),
+      /不支持的外部工具/,
+    )
+    await assert.rejects(
+      () => openInExternalApp({ filePath: join(temp, 'missing-dir'), app: 'auto' }),
+    )
+    const hub = new AgentHub({ stateDir: join(temp, 'state'), defaultCwd: temp })
+    await assert.rejects(
+      () => hub.openExternal({ filePath: temp, targetId: 'ssh-target' }),
+      /仅支持在本地打开外部/,
+    )
+    await hub.dispose()
+  } finally {
+    await rm(temp, { recursive: true, force: true })
+  }
+})
+
+test('compareGitRefs and getGitCompareFileDiff compare branches and uncommitted worktrees safely', async () => {
+  const temp = await mkdtemp(join(tmpdir(), 'uaw-git-cmp-'))
+  const repo = join(temp, 'repo')
+  const wtFeat = join(repo, '.worktrees', 'feat')
+  const git = (args, cwd = repo) =>
+    execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+  try {
+    await mkdir(repo, { recursive: true })
+    git(['init', '-b', 'main'])
+    git(['config', 'user.email', 'test@example.com'])
+    git(['config', 'user.name', 'Tester'])
+    await writeFile(join(repo, '.gitignore'), '.worktrees/\n')
+    await writeFile(join(repo, 'base.txt'), 'line1\nline2\n')
+    git(['add', '.'])
+    git(['commit', '-m', 'init'])
+
+    git(['worktree', 'add', '-b', 'feat', wtFeat, 'main'])
+    // Commit diverging change on main
+    await writeFile(join(repo, 'main-only.txt'), 'main advance\n')
+    git(['add', 'main-only.txt'])
+    git(['commit', '-m', 'main advance'])
+
+    // Commit change on feat
+    await writeFile(join(wtFeat, 'base.txt'), 'line1\nline2-feat\n')
+    git(['add', 'base.txt'], wtFeat)
+    git(['commit', '-m', 'feat edit'], wtFeat)
+
+    // Add uncommitted + untracked changes on feat worktree
+    await writeFile(join(wtFeat, 'dirty-feat.txt'), 'uncommitted feat file\n')
+
+    // PR-style merge-base diff excludes main-only.txt
+    const mbRes = await compareGitRefs({
+      cwd: repo,
+      baseRef: 'main',
+      targetRef: 'feat',
+      mode: 'merge-base',
+    })
+    assert.deepEqual(mbRes.files.map((f) => f.path), ['base.txt'])
+
+    // Two-dot diff includes main-only.txt
+    const twoDotRes = await compareGitRefs({
+      cwd: repo,
+      baseRef: 'main',
+      targetRef: 'feat',
+      mode: 'two-dot',
+    })
+    assert.deepEqual(twoDotRes.files.map((f) => f.path).sort(), ['base.txt', 'main-only.txt'])
+
+    // Uncommitted worktree snapshot diff sees dirty-feat.txt without modifying git status
+    const wtBefore = git(['status', '--porcelain'], wtFeat)
+    const snapRes = await compareGitRefs({
+      cwd: repo,
+      baseRef: 'main',
+      targetRef: 'feat',
+      baseWorktreePath: repo,
+      targetWorktreePath: wtFeat,
+      includeUncommitted: true,
+    })
+    const wtAfter = git(['status', '--porcelain'], wtFeat)
+    assert.equal(wtBefore, wtAfter)
+    assert.ok(snapRes.files.some((f) => f.path === 'dirty-feat.txt' && f.status === 'A'))
+
+    const fileDiff = await getGitCompareFileDiff({
+      cwd: repo,
+      leftRef: snapRes.leftRef,
+      rightRef: snapRes.rightRef,
+      filePath: 'dirty-feat.txt',
+    })
+    assert.match(fileDiff.diff, /\+uncommitted feat file/)
+
+    // Reject ref and SHA injection
+    await assert.rejects(() => compareGitRefs({ cwd: repo, baseRef: '--exec=id', targetRef: 'feat' }))
+    await assert.rejects(() => getGitCompareFileDiff({ cwd: repo, leftRef: 'HEAD', rightRef: 'feat', filePath: 'base.txt' }))
+  } finally {
+    await rm(temp, { recursive: true, force: true })
+  }
+})
+
+test('layered worktree signal detection captures cd, git -C, command cwd, and read browsing', () => {
+  const repo = '/Users/demo/repo'
+  const wtCmd = '/Users/demo/repo/.worktrees/wt-cmd'
+  const wtRead = '/Users/demo/repo/.worktrees/wt-read'
+  const wtWrite = '/Users/demo/repo/.worktrees/wt-write'
+
+  const parsedShell = parseShellWorktreePaths(`cd .worktrees/wt-cmd && git -C ${wtRead} status`, repo)
+  assert.ok(parsedShell.commandPaths.includes(wtCmd))
+  assert.ok(parsedShell.commandPaths.includes(wtRead))
+  assert.deepEqual(extractCommandWorktreeDirs(`cd .worktrees/wt-cmd && git -C ${wtRead} status`, repo), [wtCmd, wtRead])
+
+  const readSig = extractWorktreeSignalsFromItem(
+    { type: 'tool_call', name: 'read_file', arguments: { Path: `${wtRead}/src/a.js` } },
+    repo,
+  )
+  assert.deepEqual(readSig.editedPaths, [])
+  assert.deepEqual(readSig.readPaths, [`${wtRead}/src/a.js`])
+
+  const cmdSig = extractWorktreeSignalsFromItem(
+    { type: 'command_execution', command: 'pytest -q', cwd: wtCmd, exitCode: 0 },
+    repo,
+  )
+  assert.deepEqual(cmdSig.commandPaths, [wtCmd])
+  assert.deepEqual(cmdSig.editedPaths, [])
+
+  const summary = summarizeSessionWorktrees(
+    {
+      cwd: repo,
+      turns: [
+        {
+          items: [
+            { type: 'tool_call', name: 'read_file', arguments: { Path: `${wtRead}/a.js` } },
+            { type: 'tool_call', name: 'read_file', arguments: { Path: `${wtRead}/b.js` } },
+            { type: 'command_execution', command: 'npm test', cwd: wtCmd, exitCode: 0 },
+            { type: 'file_change', changes: [{ path: `${wtWrite}/c.js`, kind: 'modify' }] },
+          ],
+        },
+      ],
+    },
+    [
+      { path: repo, branch: 'main', isPrimary: true },
+      { path: wtRead, branch: 'wt-read', isPrimary: false },
+      { path: wtCmd, branch: 'wt-cmd', isPrimary: false },
+      { path: wtWrite, branch: 'wt-write', isPrimary: false },
+    ],
+    repo,
+    repo,
+  )
+  assert.deepEqual(
+    summary.list.map((w) => [w.branch, w.confidence, w.signalLabel]),
+    [
+      ['wt-write', 'write', '本会话 1'],
+      ['wt-cmd', 'command', '命令 1'],
+      ['wt-read', 'read', '浏览 2'],
+      ['main', 'none', ''],
+    ],
+  )
+  assert.equal(summary.touchedCount, 1)
+  assert.equal(summary.activeCount, 3)
 })

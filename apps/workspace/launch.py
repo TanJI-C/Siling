@@ -27,6 +27,28 @@ def _has_exact_dir_entry(parent: Path, name: str) -> bool:
         return False
 
 
+def _read_remote_relay_trusted_hosts(runtime: Path) -> list[str]:
+    """Read configured frp relay / custom domain hosts so DSH trusts public browser Host headers."""
+    cfg_path = runtime / "remote-relay" / "config.json"
+    if not cfg_path.is_file():
+        return []
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    hosts: list[str] = []
+    for key in ("serverAddr", "customDomain"):
+        raw = str(data.get(key) or "").strip()
+        raw = re.sub(r"^https?://", "", raw, flags=re.IGNORECASE)
+        raw = re.sub(r"/.*$", "", raw)
+        raw = re.sub(r":\d+$", "", raw).strip()
+        if raw and re.fullmatch(r"[a-zA-Z0-9._:\-\[\]]{1,253}", raw) and raw not in hosts:
+            hosts.append(raw)
+    return hosts
+
+
 def _git_main_checkout(checkout: Path) -> Path:
     try:
         common = subprocess.check_output(
@@ -122,6 +144,12 @@ def healthy(url):
 
 
 def start(argv, cwd, env, log):
+    # Preserve the previous run's stderr/stdout before truncating so crash diagnostics survive restarts.
+    try:
+        if log.is_file() and log.stat().st_size > 0:
+            os.replace(log, log.with_name(f"{log.name}.prev"))
+    except OSError:
+        pass
     with os.fdopen(os.open(log, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), "wb") as stream:
         return subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                 stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
@@ -356,6 +384,16 @@ def main():
             subprocess.run(["npm","ci","--no-audit","--no-fund"],cwd=PLUGIN,env=env,check=True)
         if not args.apply_update:
             subprocess.run(["npm","run","build"],cwd=PLUGIN,env=env,check=True)
+        # Capture the exact host fingerprint being launched so update:notify can detect
+        # server edits even if a later plain `npm run build` overwrites dist/client.js.
+        try:
+            with (PLUGIN / "workspace/dist/client.js").open("r", encoding="ascii", errors="ignore") as f:
+                header = f.readline(256)
+            m = re.match(r"^// siling-release ([0-9a-f]{64}) ([0-9a-f]{64}) (?:built|announced)\n$", header)
+            if m:
+                env["SILING_WORKSPACE_HOST_HASH"] = m.group(2)
+        except OSError:
+            pass
         restart_args = [sys.executable, str(PLUGIN / "launch.py"), "--library", str(library),
                         "--dsh", str(args.dsh), "--port", str(args.port), "--no-open"]
         if args.no_memory_opt:
@@ -393,6 +431,9 @@ def main():
         patch_rows.append({"insert":plugins})
         overlay.write_text(json.dumps(patch_rows,ensure_ascii=False))
         env["DSH_HOME"] = str(runtime/"harness")
+        trusted_host_args = []
+        for trusted_host in _read_remote_relay_trusted_hosts(runtime):
+            trusted_host_args.extend(["--trusted-host", trusted_host])
         if use_direct:
             cache_builder = PLUGIN / "build-runtime-cache.mjs"
             runtime_loader = PLUGIN / "runtime-loader.mjs"
@@ -404,13 +445,18 @@ def main():
                     check=False,
                 )
             env.setdefault("UV_THREADPOOL_SIZE", "2")
+            try:
+                max_old_space_mb = int(env.get("SILING_NODE_MAX_OLD_SPACE_MB", "512") or "512")
+            except ValueError:
+                max_old_space_mb = 512
+            max_old_space_mb = max(256, min(4096, max_old_space_mb))
             dsh_argv = [
                 node_bin,
                 "--expose-gc",
                 "--optimize-for-size",
-                "--max-semi-space-size=1",
+                "--max-semi-space-size=4",
                 "--max-opt=1",
-                "--max-old-space-size=192",
+                f"--max-old-space-size={max_old_space_mb}",
             ]
             if runtime_loader.is_file():
                 dsh_argv.extend(["--import", str(runtime_loader)])
@@ -421,10 +467,11 @@ def main():
                 "--no-open",
                 "--host", "127.0.0.1",
                 "--port", str(args.port),
+                *trusted_host_args,
             ])
             server = start(dsh_argv, args.dsh, env, log)
         else:
-            server = start(["pnpm","dsh","--patch",str(overlay),"--profile","web","--no-open","--host","127.0.0.1","--port",str(args.port)],
+            server = start(["pnpm","dsh","--patch",str(overlay),"--profile","web","--no-open","--host","127.0.0.1","--port",str(args.port),*trusted_host_args],
                            args.dsh, env, log)
         (runtime/f"web-{args.port}.pid").write_text(str(server.pid))
         url = wait_for(lambda: entry(log,args.port),server,"DSH",log)

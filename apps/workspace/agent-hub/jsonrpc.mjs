@@ -36,6 +36,20 @@ export function shellQuote(arg) {
 }
 
 /**
+ * Shared OpenSSH multiplexing args so repeated remote commands (git.inspect,
+ * remote transcript fast reads, probes, and stdio tunnels) reuse a warm socket
+ * instead of paying a fresh ~1s TCP+SSH handshake every time.
+ */
+export function buildSshControlArgs() {
+  if (process.platform === 'win32') return []
+  return [
+    '-o', 'ControlMaster=auto',
+    '-o', 'ControlPersist=600',
+    '-o', 'ControlPath=/tmp/siling-cm-%C',
+  ]
+}
+
+/**
  * Spawn a local binary or an OpenSSH stdio tunnel carrying a JSON-RPC server.
  * Returns `{ child, stdin, stdout, stderr, transportInfo, kill }`.
  */
@@ -51,6 +65,7 @@ export function spawnStdioProcess({ target, command, args = [], cwd, env = {}, r
       '-o', 'ConnectTimeout=10',
       '-o', 'ServerAliveInterval=15',
       '-o', 'ServerAliveCountMax=3',
+      ...buildSshControlArgs(),
     ]
     if (target.port) sshArgs.push('-p', String(target.port))
     if (target.identityFile) sshArgs.push('-i', String(target.identityFile))

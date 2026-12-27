@@ -12,6 +12,14 @@ import React, { useCallback, useMemo, useRef } from 'react'
 import MarkdownIt from 'markdown-it'
 import katex from 'katex'
 import { parseFileLocation } from './uaw-api.mjs'
+import { extractFileTriggerPayload, formatFileHref, formatLineSuffix } from './uaw-file-link-helpers.mjs'
+import { isSafePreviewImageSrc } from './uaw-image-preview.mjs'
+import {
+  isFenceClosed,
+  isMermaidLanguage,
+  renderMermaidPlaceholderHtml,
+  useMermaidDiagrams,
+} from '../shared/mermaid-host.mjs'
 
 const KEYWORDS =
   /\b(async|await|break|case|catch|class|const|continue|def|default|delete|do|elif|else|enum|export|extends|false|finally|fn|for|from|func|function|if|impl|import|in|interface|let|match|mod|mut|new|nil|None|null|package|pass|private|pub|public|raise|readonly|return|self|static|struct|super|switch|this|throw|trait|true|True|False|try|type|typeof|undefined|use|var|void|while|with|yield)\b/g
@@ -66,8 +74,15 @@ function buildRenderer() {
     typographer: false,
   })
   // Allow `file://` and relative file paths to reach our sanitized `link_open` rule
-  // so agent-emitted `[file.js](file:///abs/path#L10)` links become clickable preview chips.
-  md.validateLink = (url) => /^(https?:|mailto:|file:|#|\/|\.)/i.test(String(url || '').trim())
+  // so agent-emitted `[file.js](file:///abs/path#L10)` or `[doc.md](docs/doc.md)` links become clickable preview chips.
+  md.validateLink = (url) => {
+    const trimmed = String(url || '').trim()
+    return (
+      /^(https?:|mailto:|file:|#|\/|\.)/i.test(trimmed) ||
+      isSafePreviewImageSrc(trimmed) ||
+      Boolean(parseFileLocation(trimmed))
+    )
+  }
 
   const esc = md.utils.escapeHtml
 
@@ -119,7 +134,11 @@ function buildRenderer() {
     if (loc) {
       const lineAttr = loc.line ? ` data-uaw-line="${loc.line}"` : ''
       const endAttr = loc.endLine ? ` data-uaw-end-line="${loc.endLine}"` : ''
-      return `<a class="uaw-file-link" href="#file" data-uaw-file="${esc(loc.filePath)}"${lineAttr}${endAttr} title="点击在右侧预览文件">`
+      const safeFileHref = formatFileHref(loc)
+      const hrefOrRole = safeFileHref ? `href="${esc(safeFileHref)}"` : 'role="link" tabindex="0"'
+      const lineSuffix = formatLineSuffix(loc.line, loc.endLine)
+      const tip = `点击预览：${loc.filePath}${lineSuffix}（右键复制路径 / 在 Finder 中打开）`
+      return `<a class="uaw-file-link" ${hrefOrRole} data-uaw-file="${esc(loc.filePath)}"${lineAttr}${endAttr} title="${esc(tip)}">`
     }
     return `<span class="uaw-plain-link">`
   }
@@ -138,17 +157,22 @@ function buildRenderer() {
     if (loc && (content.includes('/') || loc.line)) {
       const lineAttr = loc.line ? ` data-uaw-line="${loc.line}"` : ''
       const endAttr = loc.endLine ? ` data-uaw-end-line="${loc.endLine}"` : ''
-      return `<button type="button" class="uaw-code-loc" data-uaw-file="${esc(loc.filePath)}"${lineAttr}${endAttr} title="打开文件预览: ${esc(content)}">${esc(content)}</button>`
+      const tip = `打开文件预览：${content}（右键复制路径 / 在 Finder 中打开）`
+      return `<button type="button" class="uaw-code-loc" data-uaw-file="${esc(loc.filePath)}"${lineAttr}${endAttr} title="${esc(tip)}">${esc(content)}</button>`
     }
     return `<code class="uaw-inline-code">${esc(content)}</code>`
   }
 
-  // Fenced code blocks with language badge + Copy button
-  md.renderer.rules.fence = (tokens, i) => {
+  // Fenced code blocks with language badge + Copy button (Mermaid routed to lazy SVG renderer)
+  md.renderer.rules.fence = (tokens, i, _options, env) => {
     const token = tokens[i]
     const info = (token.info || '').trim()
     const lang = info.split(/\s+/)[0] || ''
     const raw = token.content || ''
+    if (isMermaidLanguage(lang)) {
+      const pending = Boolean(env?.streaming && !isFenceClosed(env?.rawSource, tokens, i))
+      return renderMermaidPlaceholderHtml(raw, { escapeHtml: esc, lang, pending })
+    }
     const encoded = encodeURIComponent(raw)
     const highlighted = highlightCode(raw, lang)
     return (
@@ -162,12 +186,22 @@ function buildRenderer() {
     )
   }
 
+  // Wrap GFM tables in a horizontal scroll container so wide tables stay readable
+  const defaultTableOpen =
+    md.renderer.rules.table_open || ((tokens, i, options, env, self) => self.renderToken(tokens, i, options))
+  const defaultTableClose =
+    md.renderer.rules.table_close || ((tokens, i, options, env, self) => self.renderToken(tokens, i, options))
+  md.renderer.rules.table_open = (tokens, i, options, env, self) =>
+    `<div class="uaw-table-wrap">${defaultTableOpen(tokens, i, options, env, self)}`
+  md.renderer.rules.table_close = (tokens, i, options, env, self) =>
+    `${defaultTableClose(tokens, i, options, env, self).trimEnd()}</div>\n`
+
   // Safe image rendering
   md.renderer.rules.image = (tokens, i) => {
     const t = tokens[i]
     const src = t.attrGet('src') || ''
     const alt = esc(t.content || 'image')
-    if (/^(https?:\/\/|api\/uaw\.asset|data:image\/)/i.test(src)) {
+    if (isSafePreviewImageSrc(src)) {
       return `<img class="uaw-md-img" loading="lazy" referrerpolicy="no-referrer" alt="${alt}" src="${esc(src)}" />`
     }
     return `<span class="uaw-img-fallback">[图片: ${alt}]</span>`
@@ -177,10 +211,37 @@ function buildRenderer() {
 }
 
 const uawMd = buildRenderer()
+const MAX_MD_HTML_CACHE = 64
+const _mdHtmlCache = new Map()
 
-export function UawMarkdown({ text = '', onOpenFile, streaming = false }) {
+function renderMarkdownCached(raw, streaming = false) {
+  const str = String(raw || '')
+  if (!str) return ''
+  if (streaming || str.length > 24_000) return uawMd.render(str, { streaming, rawSource: str })
+  const hit = _mdHtmlCache.get(str)
+  if (hit !== undefined) {
+    _mdHtmlCache.delete(str)
+    _mdHtmlCache.set(str, hit)
+    return hit
+  }
+  const html = uawMd.render(str, { streaming: false })
+  _mdHtmlCache.set(str, html)
+  while (_mdHtmlCache.size > MAX_MD_HTML_CACHE) {
+    const oldest = _mdHtmlCache.keys().next().value
+    if (oldest === undefined) break
+    _mdHtmlCache.delete(oldest)
+  }
+  return html
+}
+
+export function renderUawMarkdownHtml(raw, streaming = false) {
+  return renderMarkdownCached(raw, streaming)
+}
+
+export const UawMarkdown = React.memo(function UawMarkdown({ text = '', onOpenFile, streaming = false }) {
   const hostRef = useRef(null)
-  const html = useMemo(() => uawMd.render(String(text || '')), [text])
+  const html = useMemo(() => renderMarkdownCached(text, streaming), [text, streaming])
+  useMermaidDiagrams(hostRef, html, { streaming })
 
   const handleClick = useCallback(
     (event) => {
@@ -198,17 +259,29 @@ export function UawMarkdown({ text = '', onOpenFile, streaming = false }) {
       }
 
       const fileTrigger = event.target.closest?.('[data-uaw-file]')
-      if (fileTrigger && onOpenFile) {
-        event.preventDefault()
-        const filePath = fileTrigger.getAttribute('data-uaw-file')
-        const lineStr = fileTrigger.getAttribute('data-uaw-line')
-        const endStr = fileTrigger.getAttribute('data-uaw-end-line')
-        onOpenFile({
-          filePath,
-          line: lineStr ? Number(lineStr) : null,
-          endLine: endStr ? Number(endStr) : null,
-        })
+      if (fileTrigger) {
+        if (fileTrigger.tagName === 'A') event.preventDefault()
+        if (onOpenFile) {
+          const payload = extractFileTriggerPayload(fileTrigger)
+          if (payload) {
+            event.preventDefault()
+            onOpenFile(payload)
+          }
+        }
       }
+    },
+    [onOpenFile],
+  )
+
+  const handleKeyDown = useCallback(
+    (event) => {
+      if (event.key !== 'Enter') return
+      const fileTrigger = event.target.closest?.('a[data-uaw-file]:not([href])')
+      if (!fileTrigger || !onOpenFile) return
+      const payload = extractFileTriggerPayload(fileTrigger)
+      if (!payload) return
+      event.preventDefault()
+      onOpenFile(payload)
     },
     [onOpenFile],
   )
@@ -218,7 +291,8 @@ export function UawMarkdown({ text = '', onOpenFile, streaming = false }) {
       ref={hostRef}
       className={'uaw-md' + (streaming ? ' is-streaming' : '')}
       onClick={handleClick}
+      onKeyDown={handleKeyDown}
       dangerouslySetInnerHTML={{ __html: html }}
     />
   )
-}
+})

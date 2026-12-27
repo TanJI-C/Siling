@@ -8,7 +8,7 @@
  */
 
 import React, { useMemo, useRef, useState } from 'react'
-import { createImeCompositionTracker } from '../workspace/shell/ime-guard.mjs'
+import { createImeCompositionTracker } from '../workspace/shared/ime-guard.mjs'
 import {
   ArchiveIcon,
   CloseIcon,

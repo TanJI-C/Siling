@@ -1,13 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AgentConversation, PrimaryConversation } from '../shell/agent-workspace.jsx'
-import { Markdown } from '../shell/markdown.jsx'
+import { Markdown } from '../shared/markdown.jsx'
 import { PromptPin } from './prompt-inspector.jsx'
+import { LibraryStripTabs } from './library-tabs.jsx'
 import { subscribeWorkspaceUpdates } from '../agents/uaw-api.mjs'
 import { SearchField } from '../shell/workbench.jsx'
 
 const pendingSessions = new Map()
 
-async function retainSession(ctx, sid, root, checkExists, source = 'librarySurvey') {
+async function retainPaperSession(ctx, sid, root, checkExists, source = 'librarySurveyPaper') {
   if (!pendingSessions.has(sid)) {
     pendingSessions.set(
       sid,
@@ -109,6 +110,7 @@ function formatDate(iso) {
 function CreateSurveyPanel({
   onCreate,
   onCancel,
+  onOpenAssistant,
   canCancel,
   busy,
 }) {
@@ -211,13 +213,24 @@ function CreateSurveyPanel({
           />
         </details>
 
+        <p className="sv-chat-hint" role="note">
+          <span>
+            调研围绕右侧统一 <strong>「调研对话」</strong> 窗口进行，运行时（DSH / Codex / Antigravity）、模型、推理强度与权限均在对话窗口底部设置。也可以直接在右侧对话输入研究方向启动调研。
+          </span>
+          {onOpenAssistant && (
+            <button type="button" onClick={onOpenAssistant}>
+              打开调研对话
+            </button>
+          )}
+        </p>
+
         <div className="sv-create-actions">
           <button
             type="submit"
             className="lw-primary"
             disabled={busy || (!topic.trim() && !title.trim())}
           >
-            {busy ? '正在准备…' : importBody.trim() ? '保存并抽取关联论文' : '创建并开始深度调研'}
+            {busy ? '正在准备…' : importBody.trim() ? '保存并抽取关联论文' : '创建并在对话中开始调研'}
           </button>
           {!importBody.trim() && (
             <button
@@ -264,10 +277,15 @@ export function SurveyView({
   openNotes,
   refreshCatalog,
   comparePapers,
+  primaryVisible = false,
+  sendPrompt,
+  prefillComposer,
+  interruptChat,
   openAssistant,
   onSurveyChange,
 }) {
   const storageKey = 'siling.survey.active'
+  const draftChatKey = 'siling.survey.draftChat'
   const [items, setItems] = useState(null)
   const [activeId, setActiveId] = useState(() => initialSurveyId || sessionStorage.getItem(storageKey) || '')
   const [creating, setCreating] = useState(false)
@@ -275,6 +293,18 @@ export function SurveyView({
   const [tab, setTab] = useState('调研报告')
   const [listQuery, setListQuery] = useState('')
   const [indexOpen, setIndexOpen] = useState(false)
+  const [draftChatId, setDraftChatId] = useState(() => {
+    try {
+      const saved = sessionStorage.getItem(draftChatKey)
+      if (saved && /^library-survey-new-[a-f0-9-]{36}$/.test(saved)) return saved
+      const next = 'library-survey-new-' + crypto.randomUUID()
+      sessionStorage.setItem(draftChatKey, next)
+      return next
+    } catch {
+      return 'library-survey-new-' + crypto.randomUUID()
+    }
+  })
+  const [pinnedChatBySurvey, setPinnedChatBySurvey] = useState({})
 
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -289,15 +319,19 @@ export function SurveyView({
   const [supplementText, setSupplementText] = useState('')
   const [selection, setSelection] = useState('')
 
-  // Session & Survey run controls
-  const [hold, setHold] = useState(null)
-  const [sessionAttempt, setSessionAttempt] = useState(0)
-  const [models, setModels] = useState({ groups: [] })
-  const [model, setModel] = useState('')
-  const [pendingRun, setPendingRun] = useState(null) // { runId, kind }
+  // Unified chat-driven survey run controls
+  const [chatRunning, setChatRunning] = useState(false)
+  const [pendingDispatch, setPendingDispatch] = useState(null) // { surveyId, kind, focus, force }
+  const [pendingRun, setPendingRun] = useState(null) // { surveyId, runId, kind }
   const [canceling, setCanceling] = useState(false)
   const pendingRunRef = useRef(null)
-  const cancelRequestedRef = useRef(false)
+  const chatRunningRef = useRef(false)
+  const prevChatRunningRef = useRef(false)
+  const chatSawRunningForRunRef = useRef('')
+  const dispatchInFlightRef = useRef(false)
+  const showCreatorRef = useRef(false)
+  const draftChatIdRef = useRef(draftChatId)
+  draftChatIdRef.current = draftChatId
 
   // Paper linkage states
   const [paperFilter, setPaperFilter] = useState('all')
@@ -311,7 +345,17 @@ export function SurveyView({
   const detailStampRef = useRef('')
   const detailSeqRef = useRef(0)
   const aliveRef = useRef(true)
-  const autoRunIdRef = useRef('')
+
+  const rotateDraftChatId = useCallback(() => {
+    const next = 'library-survey-new-' + crypto.randomUUID()
+    try {
+      sessionStorage.setItem(draftChatKey, next)
+    } catch {
+      // ignore storage error
+    }
+    setDraftChatId(next)
+    return next
+  }, [])
 
   const call = useCallback((op, payload = {}, signal) => surveyApi(binding, op, payload, signal), [binding])
 
@@ -371,51 +415,35 @@ export function SurveyView({
     const timer = setInterval(() => {
       if (!document.hidden) pullNow()
     }, 2200)
-    const unsubWs = subscribeWorkspaceUpdates({ workspace: 'library', module: 'survey' }, pullNow)
     return () => {
       clearInterval(timer)
-      unsubWs()
     }
   }, [activeId, creating, pullDetail])
 
-  // Retain per-survey DSH session
+  // Real-time sync for survey creation (from unified chat) & updates across tabs
   useEffect(() => {
-    setHold(null)
-    if (!activeId || !folder || creating) return
-    let alive = true
-    let ref
-    const sid = 'siling-survey-' + activeId
-    retainSession(ctx, sid, folder, () => call('sessionExists', { id: activeId }), 'librarySurvey')
-      .then((r) => {
-        ref = r
-        if (alive) setHold(r)
-        else r.release()
-      })
-      .catch((e) => {
-        if (alive) setError(e.message)
-      })
-    return () => {
-      alive = false
-      ref?.release()
-    }
-  }, [ctx, activeId, folder, creating, call, sessionAttempt])
-
-  // Load model directory for current survey session
-  useEffect(() => {
-    if (!hold || !activeId) {
-      setModels({ groups: [] })
-      return
-    }
-    let alive = true
-    ctx.modelDirectories
-      .directoryFor('siling-survey-' + activeId)
-      .load()
-      .then((dir) => alive && setModels(dir))
-      .catch(() => {})
-    return () => {
-      alive = false
-    }
-  }, [ctx, hold, activeId])
+    return subscribeWorkspaceUpdates({ workspace: 'library', module: 'survey' }, (ev) => {
+      if (!aliveRef.current) return
+      const action = ev?.action || ''
+      const entityId = ev?.entityId || ''
+      if (action === 'survey.create' && entityId && showCreatorRef.current) {
+        // Keep the live draft chat session mounted while revealing the newly created report on the left
+        const liveDraftId = draftChatIdRef.current
+        setPinnedChatBySurvey((prev) => ({ ...prev, [entityId]: liveDraftId }))
+        setCreating(false)
+        setActiveId(entityId)
+        setTab('调研报告')
+        void loadList()
+        return
+      }
+      if (['survey.create', 'survey.publish', 'survey.updateMeta', 'survey.begin', 'survey.cancel', 'survey.fail', 'survey.turnEnd'].includes(action)) {
+        void loadList()
+      }
+      if (!creating && activeId && (!entityId || entityId === activeId)) {
+        pullDetail(true).catch(() => {})
+      }
+    })
+  }, [activeId, creating, loadList, pullDetail])
 
   // Sync view & selection context to Host for 调研对话
   useEffect(() => {
@@ -426,107 +454,164 @@ export function SurveyView({
   const task = detail?.survey?.task
   const running = task?.status === 'running'
   const busyRun = !!pendingRun || running
-  const noModel = !!hold && models?.status === 'ready' && !models.groups?.some((g) => g.models.length)
 
-  const startSurveyRun = useCallback(
-    async (kind = 'report', extraFocus = '') => {
-      if (!activeId || !hold || pendingRunRef.current || running) return
-      if (noModel) {
-        setError('请先在 DSH 设置的模型页配置可用提供商，再发起深度调研。')
-        return
-      }
-      cancelRequestedRef.current = false
-      const current = { kind, runId: '' }
-      pendingRunRef.current = current
-      setPendingRun(current)
+  const handleChatRunningChange = useCallback((isRunning) => {
+    const next = Boolean(isRunning)
+    chatRunningRef.current = next
+    setChatRunning(next)
+  }, [])
+
+  // Track when chat enters running state for the active chat-dispatched survey run,
+  // and settle non-DSH runs (Codex/Antigravity) cleanly if the turn ends without publishing.
+  useEffect(() => {
+    const wasRunning = prevChatRunningRef.current
+    prevChatRunningRef.current = chatRunning
+    if (chatRunning && running && task?.via === 'chat' && task?.id) {
+      chatSawRunningForRunRef.current = task.id
+      return
+    }
+    if (
+      wasRunning &&
+      !chatRunning &&
+      running &&
+      task?.via === 'chat' &&
+      task?.id &&
+      chatSawRunningForRunRef.current === task.id &&
+      activeId
+    ) {
+      const targetId = activeId
+      const targetRunId = task.id
+      chatSawRunningForRunRef.current = ''
+      const timer = setTimeout(async () => {
+        if (!aliveRef.current || chatRunningRef.current) return
+        try {
+          const fresh = await call('detail', { id: targetId, stamp: '' })
+          if (!aliveRef.current) return
+          if (fresh?.survey?.task?.status === 'running' && fresh.survey.task.id === targetRunId) {
+            await call('fail', {
+              id: targetId,
+              run: targetRunId,
+              error: '本轮对话已结束但尚未发布报告，请在右侧「调研对话」查看详情、调整模型或继续让 Agent 发布。',
+            }).catch(() => {})
+            await pullDetail(true).catch(() => {})
+            await loadList()
+          } else {
+            detailStampRef.current = fresh.stamp
+            setDetail(fresh)
+            await loadList()
+          }
+        } catch {
+          // ignore transient refresh error
+        }
+      }, 300)
+      return () => clearTimeout(timer)
+    }
+  }, [chatRunning, running, task?.via, task?.id, activeId, call, pullDetail, loadList])
+
+  const requestSurveyRun = useCallback(
+    (targetSurveyId, kind = 'report', extraFocus = '', { force = false } = {}) => {
+      if (!targetSurveyId || pendingRunRef.current || dispatchInFlightRef.current) return
       setError('')
       setNotice('')
-      let runId = ''
+      openAssistant?.()
+      setPendingDispatch({
+        surveyId: targetSurveyId,
+        kind,
+        focus: extraFocus || '',
+        force,
+      })
+    },
+    [openAssistant],
+  )
+
+  const startSurveyRun = useCallback(
+    (kind = 'report', extraFocus = '', opts = {}) => {
+      if (!activeId) return
+      requestSurveyRun(activeId, kind, extraFocus, opts)
+    },
+    [activeId, requestSurveyRun],
+  )
+
+  // Flush queued survey run once the target survey's unified AgentConversation is active & visible
+  useEffect(() => {
+    if (!pendingDispatch || creating || activeId !== pendingDispatch.surveyId || !primaryVisible) return
+    if (detail?.survey?.id !== pendingDispatch.surveyId) return
+    if (dispatchInFlightRef.current) return
+
+    const req = pendingDispatch
+    setPendingDispatch(null)
+    dispatchInFlightRef.current = true
+    const current = { surveyId: req.surveyId, kind: req.kind, runId: '' }
+    pendingRunRef.current = current
+    setPendingRun(current)
+    let runId = ''
+
+    const sendWithRetry = async (promptText) => {
+      for (let attempt = 0; attempt < 8; attempt++) {
+        if (!aliveRef.current) return false
+        const res = sendPrompt?.(promptText)
+        if (res !== undefined) {
+          await res
+          return true
+        }
+        await new Promise((resolve) => setTimeout(resolve, 40))
+      }
+      throw Error('调研对话窗口尚未就绪，请打开右侧「调研对话」后重试。')
+    }
+
+    ;(async () => {
       try {
         const res = await call('begin', {
-          id: activeId,
-          kind,
-          focus: extraFocus || undefined,
-          model: model ? JSON.parse(model) : null,
+          id: req.surveyId,
+          kind: req.kind,
+          focus: req.focus || undefined,
+          via: 'chat',
+          force: req.force || undefined,
         })
-        setModel('')
         runId = res.run
         current.runId = runId
         setPendingRun({ ...current })
-        if (cancelRequestedRef.current) {
-          await call('cancel', { id: activeId, run: runId }).catch(() => {})
-          await pullDetail(true).catch(() => {})
-          return
-        }
-        const promptResult = await hold.binding.session.prompt(
-          [{ type: 'text', text: res.prompt }],
-          'queue',
-          undefined,
-          runId,
-        )
-        if (promptResult?.ok === false) {
-          throw Error(promptResult.error?.message || 'DSH 未接收调研任务，请在研究助手中选择模型')
-        }
-        if (cancelRequestedRef.current) {
-          await hold.binding.session.cancel().catch(() => {})
-          await call('cancel', { id: activeId, run: runId }).catch(() => {})
-        }
+        await sendWithRetry(res.prompt)
         setSupplementOpen(false)
         setSupplementText('')
-        await pullDetail(true)
+        await pullDetail(true).catch(() => {})
         await loadList()
       } catch (e) {
-        if (!cancelRequestedRef.current) {
-          if (runId) await call('fail', { id: activeId, run: runId, error: e.message }).catch(() => {})
-          setError(e.message)
-          openAssistant?.()
-          await pullDetail(true).catch(() => {})
+        if (runId) {
+          await call('fail', { id: req.surveyId, run: runId, error: e?.message || '发送失败' }).catch(() => {})
         }
+        if (!e?.__errorDisplayed && aliveRef.current) {
+          setError(e?.message || '发起深度调研失败')
+        }
+        await pullDetail(true).catch(() => {})
+        await loadList()
       } finally {
+        dispatchInFlightRef.current = false
         if (pendingRunRef.current === current) {
           pendingRunRef.current = null
-          setPendingRun(null)
-        }
-        if (cancelRequestedRef.current) {
-          cancelRequestedRef.current = false
-          setCanceling(false)
+          if (aliveRef.current) setPendingRun(null)
         }
       }
-    },
-    [activeId, hold, running, noModel, call, model, pullDetail, loadList, openAssistant],
-  )
-
-  // Auto-trigger newly created survey once its session is retained
-  useEffect(() => {
-    if (autoRunIdRef.current && autoRunIdRef.current === activeId && hold && detail?.survey?.id === activeId && !busyRun) {
-      autoRunIdRef.current = ''
-      void startSurveyRun('report')
-    }
-  }, [activeId, hold, detail?.survey?.id, busyRun, startSurveyRun])
+    })()
+  }, [pendingDispatch, creating, activeId, primaryVisible, detail?.survey?.id, call, sendPrompt, pullDetail, loadList])
 
   async function cancelSurveyRun() {
     if (canceling || !activeId) return
-    cancelRequestedRef.current = true
     setCanceling(true)
     setError('')
-    const targetRun = pendingRunRef.current?.runId || (running ? task.id : '')
-    if (!targetRun) {
-      setCanceling(false)
-      cancelRequestedRef.current = false
-      return
-    }
+    const targetRun = pendingRunRef.current?.runId || (running ? task?.id : '')
     try {
-      await hold?.binding?.session?.cancel?.().catch(() => {})
-      await call('cancel', { id: activeId, run: targetRun })
+      await Promise.resolve(interruptChat?.()).catch(() => {})
+      if (targetRun) {
+        await call('cancel', { id: activeId, run: targetRun }).catch(() => {})
+      }
+      chatSawRunningForRunRef.current = ''
       await pullDetail(true)
       await loadList()
     } catch (e) {
       setError(e.message)
     } finally {
-      if (!pendingRunRef.current) {
-        cancelRequestedRef.current = false
-        setCanceling(false)
-      }
+      setCanceling(false)
     }
   }
 
@@ -544,13 +629,13 @@ export function SurveyView({
       setCreating(false)
       setTab(payload.body && created.papers.length > 0 ? '关联论文' : '调研报告')
       if (autoRun) {
-        autoRunIdRef.current = created.survey.id
-        setNotice('已创建调研主题，正在启动 Agent 深度调研…')
+        setNotice('已创建调研主题，正在发送到右侧「调研对话」执行…')
+        requestSurveyRun(created.survey.id, 'report', payload.focus || '')
       } else {
         setNotice(
           payload.body
             ? `已导入报告并抽取 ${created.papers.length} 篇关联论文。`
-            : '已创建空白调研报告，点击「开始深度调研」即可生成。',
+            : '已创建空白调研报告，点击「在对话中开始调研」即可启动。',
         )
       }
     } catch (e) {
@@ -674,7 +759,7 @@ export function SurveyView({
           ? `已按链接入库（${ensured.downloadWarning}），正在启动${label}…`
           : `正在启动「${label}」生成…`,
       })
-      tempHold = await retainSession(
+      tempHold = await retainPaperSession(
         ctx,
         sid,
         folder,
@@ -905,6 +990,11 @@ export function SurveyView({
   }, [detail?.papers])
 
   const showCreator = creating || (items !== null && items.length === 0)
+  showCreatorRef.current = showCreator
+  const effectiveChatSessionId =
+    showCreator || !activeId
+      ? draftChatId
+      : pinnedChatBySurvey[activeId] || 'siling-survey-' + activeId
 
   return (
     <>
@@ -949,11 +1039,13 @@ export function SurveyView({
                 type="button"
                 className="lw-primary sv-new-btn"
                 onClick={() => {
-                  autoRunIdRef.current = ''
+                  rotateDraftChatId()
+                  setPendingDispatch(null)
                   setCreating(true)
                   setIndexOpen(false)
                   setError('')
                   setNotice('')
+                  openAssistant?.()
                 }}
               >
                 ＋ 新建深度调研
@@ -979,7 +1071,7 @@ export function SurveyView({
                     className="sv-list-item"
                     aria-current={!showCreator && item.id === activeId ? 'page' : undefined}
                     onClick={() => {
-                      autoRunIdRef.current = ''
+                      setPendingDispatch(null)
                       setCreating(false)
                       setActiveId(item.id)
                       setIndexOpen(false)
@@ -1015,6 +1107,7 @@ export function SurveyView({
                 busy={busyCreate}
                 canCancel={(items?.length || 0) > 0}
                 onCancel={() => setCreating(false)}
+                onOpenAssistant={primaryVisible ? undefined : () => openAssistant?.()}
                 onCreate={handleCreate}
               />
             ) : !detail ? (
@@ -1058,10 +1151,11 @@ export function SurveyView({
                       <button
                         type="button"
                         className="lw-primary"
-                        disabled={!hold || noModel}
-                        onClick={() => void startSurveyRun('report')}
+                        disabled={chatRunning}
+                        title={chatRunning ? '右侧调研对话正在运行，可先等待或停止' : '发送到右侧统一「调研对话」执行（模型与运行时在对话窗设置）'}
+                        onClick={() => startSurveyRun('report')}
                       >
-                        {detail.body.trim() ? '重新调研' : '开始深度调研'}
+                        {detail.body.trim() ? '在对话中重新调研' : '在对话中开始调研'}
                       </button>
                     )}
                     <PromptPin id="survey.report" label="深度调研 Prompt" />
@@ -1069,7 +1163,7 @@ export function SurveyView({
                     {detail.body.trim() && !busyRun && (
                       <button
                         type="button"
-                        disabled={!hold || noModel}
+                        disabled={chatRunning}
                         aria-pressed={supplementOpen}
                         onClick={() => setSupplementOpen((v) => !v)}
                       >
@@ -1077,28 +1171,8 @@ export function SurveyView({
                       </button>
                     )}
 
-                    {models?.groups?.some((g) => g.models.length) && (
-                      <select
-                        aria-label="单次调研模型"
-                        value={model}
-                        disabled={busyRun}
-                        onChange={(e) => setModel(e.target.value)}
-                      >
-                        <option value="">使用会话模型</option>
-                        {models.groups.map((g) => (
-                          <optgroup key={g.id} label={g.name}>
-                            {g.models.map((m) => (
-                              <option key={m.id} value={JSON.stringify({ provider: g.id, model: m.id })}>
-                                {m.name} · 仅此次
-                              </option>
-                            ))}
-                          </optgroup>
-                        ))}
-                      </select>
-                    )}
-
                     <button type="button" disabled={!folder} onClick={() => openAssistant?.()}>
-                      讨论报告
+                      {primaryVisible ? '聚焦调研对话' : '打开调研对话'}
                     </button>
 
                     <button
@@ -1164,18 +1238,12 @@ export function SurveyView({
                     </button>
                   </div>
 
-                  {noModel && (
-                    <p className="rd-model-notice" role="status">
-                      要运行 AI 深度调研，请先在 DSH 模型设置中配置可用提供商。
-                    </p>
-                  )}
-
                   {supplementOpen && (
                     <form
                       className="sv-supplement-bar"
                       onSubmit={(e) => {
                         e.preventDefault()
-                        if (supplementText.trim()) void startSurveyRun('supplement', supplementText.trim())
+                        if (supplementText.trim()) startSurveyRun('supplement', supplementText.trim())
                       }}
                     >
                       <input
@@ -1184,55 +1252,57 @@ export function SurveyView({
                         value={supplementText}
                         onChange={(e) => setSupplementText(e.target.value)}
                       />
-                      <button type="submit" className="lw-primary" disabled={!supplementText.trim() || busyRun}>
-                        执行补充调研
+                      <button type="submit" className="lw-primary" disabled={!supplementText.trim() || busyRun || chatRunning}>
+                        发送到对话补充调研
                       </button>
                     </form>
                   )}
 
                   {task && task.status !== 'done' && (
-                    <p className="rd-task" role="status" data-running={busyRun}>
-                      {task.kind === 'supplement' ? '补充调研' : '深度调研'} ·{' '}
-                      {busyRun ? 'Agent 检索与成稿中…' : task.status === 'canceled' ? '已取消' : '执行失败'}{' '}
-                      {!busyRun && task.error}{' '}
-                      {busyRun ? (
-                        <>
-                          <button type="button" onClick={() => openAssistant?.()}>
-                            在调研对话查看实时过程
-                          </button>{' '}
-                          <button type="button" className="lw-stop-btn" disabled={canceling} onClick={cancelSurveyRun}>
-                            {canceling ? '停止中…' : '取消调研'}
-                          </button>
-                        </>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={!hold || noModel}
-                          onClick={() => void startSurveyRun(task.kind || 'report', task.focus || '')}
-                        >
-                          重试调研
-                        </button>
-                      )}
-                    </p>
+                    <div className="rd-task" role="status" data-running={busyRun}>
+                      <span>
+                        {task.kind === 'supplement' ? '补充调研' : '深度调研'} ·{' '}
+                        {busyRun ? '已在「调研对话」运行中…' : task.status === 'canceled' ? '已取消' : '执行失败'}{' '}
+                        {!busyRun && task.error}
+                      </span>
+                      <div className="sv-task-actions">
+                        {busyRun ? (
+                          <>
+                            <button type="button" onClick={() => openAssistant?.()}>
+                              查看实时对话
+                            </button>
+                            <button type="button" className="lw-stop-btn" disabled={canceling} onClick={cancelSurveyRun}>
+                              {canceling ? '停止中…' : '取消调研'}
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button type="button" onClick={() => openAssistant?.()}>
+                              在对话中调整模型
+                            </button>
+                            <button
+                              type="button"
+                              disabled={chatRunning}
+                              onClick={() => startSurveyRun(task.kind || 'report', task.focus || '', { force: true })}
+                            >
+                              重试调研
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
                   )}
                 </header>
 
-                <nav className="rd-tabs" aria-label="调研视图">
-                  <button
-                    type="button"
-                    aria-current={tab === '调研报告' ? 'page' : undefined}
-                    onClick={() => setTab('调研报告')}
-                  >
-                    调研报告
-                  </button>
-                  <button
-                    type="button"
-                    aria-current={tab === '关联论文' ? 'page' : undefined}
-                    onClick={() => setTab('关联论文')}
-                  >
-                    关联论文 <small>{detail.stats.totalPapers}</small>
-                  </button>
-                </nav>
+                <LibraryStripTabs
+                  label="调研视图"
+                  items={[
+                    { id: '调研报告', label: '调研报告' },
+                    { id: '关联论文', label: '关联论文', count: detail.stats.totalPapers },
+                  ]}
+                  activeId={tab}
+                  onSelect={setTab}
+                />
 
                 {tab === '调研报告' && (
                   <div
@@ -1269,7 +1339,7 @@ export function SurveyView({
                         </button>
                         <button
                           type="button"
-                          disabled={!hold || noModel || busyRun}
+                          disabled={chatRunning || busyRun}
                           onClick={() => {
                             setSupplementOpen(true)
                             setSupplementText(`请深入展开并补充文献证据：${selection.slice(0, 200)}`)
@@ -1314,8 +1384,7 @@ export function SurveyView({
                     ) : (
                       <div className="sv-empty-report">
                         <p>
-                          这份调研报告还没有正文。点击上方「开始深度调研」让 Agent 自动检索馆藏与外部文献生成完整的
-                          Research Landscape &amp; Open Problems Report，或点「编辑正文」手动粘贴内容。
+                          这份调研报告还没有正文。点击上方「在对话中开始调研」，或直接在右侧「调研对话」窗口选好运行时与模型后发起调研，报告与关联论文将自动同步到这里；也可点「编辑正文」手动粘贴内容。
                         </p>
                       </div>
                     )}
@@ -1608,79 +1677,106 @@ export function SurveyView({
 
       <PrimaryConversation>
         <div className="lw-chat-body">
-          {showCreator || !activeId ? (
-            <p className="acw-loading">先在左侧选择或创建一份调研主题，即可开启该调研专属的持续对话。</p>
-          ) : (
-            <AgentConversation
-              key={'siling-survey-' + activeId}
-              session={{ id: 'siling-survey-' + activeId, root: folder || '' }}
-              workspaceOrigin={{
-                workspace: 'library',
-                module: 'survey',
-                label: 'Library · 调研',
-                entityId: activeId,
-                entityTitle: detail?.survey?.title || '',
-              }}
-              workspaceContext={{
-                workspace: 'library',
-                module: 'survey',
-                entityId: activeId,
-                entityTitle: detail?.survey?.title || '',
-                extra: { view: tab, selection },
-              }}
-              quickActions={[
-                {
-                  id: 'survey-revise',
-                  label: '修订并更新报告',
-                  mode: 'prefill',
-                  prompt: '先通读当前调研报告，按我的要求修订后用 publish 同步更新报告正文与论文清单。',
-                },
-                {
-                  id: 'survey-add-papers',
-                  label: '补充关联论文',
-                  mode: 'prefill',
-                  prompt: '检索与本调研方向相关的最新论文或馆藏论文，并用 addPapers 追加到关联论文清单。',
-                },
-                {
-                  id: 'survey-export-journal',
-                  label: '导出至专题笔记',
-                  mode: 'send',
-                  prompt: '请将当前深度调研报告导出到「具身学习日志」的专题笔记目录。',
-                },
-                {
-                  id: 'survey-open-problems',
-                  label: '梳理开放问题',
-                  mode: 'prefill',
-                  prompt: '基于当前调研报告提炼最值得切入的 3 个开放研究问题与验证路径。',
-                },
-              ]}
-              contextStrip={
-                <>
-                  <div className="acw-ctx-row">
-                    <span className="acw-ctx-tag">深度调研</span>
-                    <span
-                      className="acw-ctx-text is-strong"
-                      title={detail?.survey?.title || '新建或选择一份调研报告即可对话'}
-                    >
-                      {detail?.survey?.title || '新建或选择一份调研报告'}
-                    </span>
-                    <div className="acw-ctx-tools">
-                      <PromptPin id="survey.chat" label="调研对话 Prompt" />
-                    </div>
+          <AgentConversation
+            key={effectiveChatSessionId}
+            session={{ id: effectiveChatSessionId, root: folder || '' }}
+            onRunningChange={handleChatRunningChange}
+            workspaceOrigin={{
+              workspace: 'library',
+              module: 'survey',
+              label: 'Library · 调研',
+              entityId: showCreator ? '' : activeId || '',
+              entityTitle: showCreator ? '新建深度调研' : detail?.survey?.title || '',
+            }}
+            workspaceContext={{
+              workspace: 'library',
+              module: 'survey',
+              entityId: showCreator ? '' : activeId || '',
+              entityTitle: showCreator ? '新建深度调研' : detail?.survey?.title || '',
+              extra: { view: showCreator ? '新建' : tab, selection: showCreator ? '' : selection },
+            }}
+            placeholder={
+              showCreator || !activeId
+                ? '输入研究方向即可新建并启动调研…'
+                : '追问、补充论文、修订报告或切模型重试…'
+            }
+            quickActions={
+              showCreator || !activeId
+                ? [
+                    {
+                      id: 'survey-new-direct',
+                      label: '直接发起深度调研',
+                      mode: 'prefill',
+                      prompt: '请帮我围绕以下方向创建并开展一份完整的深度调研报告（Research Landscape & Open Problems Report）：\n',
+                    },
+                    {
+                      id: 'survey-list-existing',
+                      label: '查看已有调研',
+                      mode: 'send',
+                      prompt: '列出我已有的深度调研报告，帮我概括进展与覆盖缺口。',
+                    },
+                    {
+                      id: 'survey-search-local',
+                      label: '检索本地馆藏',
+                      mode: 'prefill',
+                      prompt: '先检索我本地论文库中与以下方向相关的论文：\n',
+                    },
+                  ]
+                : [
+                    {
+                      id: 'survey-revise',
+                      label: '修订并更新报告',
+                      mode: 'prefill',
+                      prompt: '先通读当前调研报告，按我的要求修订后用 publish 同步更新报告正文与论文清单。',
+                    },
+                    {
+                      id: 'survey-add-papers',
+                      label: '补充关联论文',
+                      mode: 'prefill',
+                      prompt: '检索与本调研方向相关的最新论文或馆藏论文，并用 addPapers 追加到关联论文清单。',
+                    },
+                    {
+                      id: 'survey-open-problems',
+                      label: '梳理开放问题',
+                      mode: 'prefill',
+                      prompt: '基于当前调研报告提炼最值得切入的 3 个开放研究问题与验证路径。',
+                    },
+                    {
+                      id: 'survey-export-journal',
+                      label: '导出至专题笔记',
+                      mode: 'send',
+                      prompt: '请将当前深度调研报告导出到「具身学习日志」的专题笔记目录。',
+                    },
+                  ]
+            }
+            contextStrip={
+              <>
+                <div className="acw-ctx-row">
+                  <span className="acw-ctx-tag">深度调研</span>
+                  <span
+                    className="acw-ctx-text is-strong"
+                    title={showCreator || !activeId ? '新建深度调研 · 直接在对话中发起' : detail?.survey?.title || '深度调研报告'}
+                  >
+                    {showCreator || !activeId
+                      ? '新建调研（可直接在对话发起）'
+                      : detail?.survey?.title || '深度调研报告'}
+                  </span>
+                  <div className="acw-ctx-tools">
+                    <PromptPin id={showCreator || !activeId ? 'survey.report' : 'survey.chat'} label={showCreator || !activeId ? '深度调研 Prompt' : '调研对话 Prompt'} />
                   </div>
-                  {selection && (
-                    <div className="acw-ctx-subline" title={selection}>
-                      <span className="acw-ctx-tag">选区</span>
-                      <span>
-                        {selection.slice(0, 80)}
-                        {selection.length > 80 ? '…' : ''}
-                      </span>
-                    </div>
-                  )}
-                </>
-              }
-            />
-          )}
+                </div>
+                {!showCreator && selection && (
+                  <div className="acw-ctx-subline" title={selection}>
+                    <span className="acw-ctx-tag">选区</span>
+                    <span>
+                      {selection.slice(0, 80)}
+                      {selection.length > 80 ? '…' : ''}
+                    </span>
+                  </div>
+                )}
+              </>
+            }
+          />
         </div>
       </PrimaryConversation>
     </>

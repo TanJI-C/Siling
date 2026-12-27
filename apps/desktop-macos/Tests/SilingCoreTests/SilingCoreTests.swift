@@ -2496,5 +2496,146 @@ runTest("PetCenterStageChoreographer and PetStateController run full detach -> d
     check(f3.extraActionId == "edge-cling-right" && f3.dockedEdge == .right, "clearing center stage must restore underlying edge-dock state")
 }
 
+runTest("ClipperConfig scratchpad URL and Library deep-link fragments") {
+    let cfg = ClipperConfig(workspaceCheckout: "/tmp/siling", libraryRoot: "/tmp/siling/Data", port: 3081)
+    check(cfg.scratchpadViewURL.absoluteString == "http://127.0.0.1:3081/?view=scratchpad", "scratchpadViewURL mismatch")
+    check(ClipperConfig.scratchpadSectionFragment == "#section=scratchpad", "scratchpadSectionFragment mismatch")
+    check(ClipperConfig.scratchpadWorkspaceFragment() == "#workspace=library&section=scratchpad", "default scratchpad fragment mismatch")
+    check(ClipperConfig.scratchpadWorkspaceFragment(pageId: "sp-abc123") == "#workspace=library&section=scratchpad&page=sp-abc123", "page scratchpad fragment mismatch")
+    check(ClipperConfig.libraryNoteFragment(target: "notes", docId: "专题笔记/测试.md").hasPrefix("#workspace=library&section=notes&doc="), "notes deep link mismatch")
+    check(ClipperConfig.libraryNoteFragment(target: "journal", docId: "") == "#workspace=library&section=journal", "journal deep link mismatch")
+}
+
+runTest("QuickCalculatorEngine evaluates arithmetic, precedence, symbols, percentages, functions, and bases accurately") {
+    // Basic arithmetic & precedence
+    let r1 = QuickCalculatorEngine.evaluate("1 + 2 * 3")
+    check(r1?.rawValue == "7" && r1?.formattedValue == "7", "expected 1 + 2 * 3 = 7, got \(String(describing: r1))")
+
+    let r2 = QuickCalculatorEngine.evaluate("(1 + 2) * 3")
+    check(r2?.rawValue == "9", "expected (1 + 2) * 3 = 9")
+
+    let r3 = QuickCalculatorEngine.evaluate("5 / 2")
+    check(r3?.rawValue == "2.5", "expected floating division 5/2 = 2.5, got \(String(describing: r3))")
+
+    // Floating-point noise cleanup
+    let fp1 = QuickCalculatorEngine.evaluate("0.1 + 0.2")
+    check(fp1?.rawValue == "0.3" && fp1?.formattedValue == "0.3", "0.1 + 0.2 should clean IEEE noise to 0.3, got \(String(describing: fp1?.rawValue))")
+
+    let fp2 = QuickCalculatorEngine.evaluate("0.1 + 0.2 + 0.7")
+    check(fp2?.rawValue == "1", "0.1 + 0.2 + 0.7 should snap to exact 1, got \(String(describing: fp2?.rawValue))")
+
+    // Thousands formatting & thousands-separated input
+    let big = QuickCalculatorEngine.evaluate("1,234 * 1,000")
+    check(big?.rawValue == "1234000" && big?.formattedValue == "1,234,000", "thousands grouping mismatch: \(String(describing: big))")
+    check(big?.equationText == "1,234 × 1,000 = 1234000", "equation formatting mismatch: \(String(describing: big?.equationText))")
+
+    // Full-width / Chinese symbols & leading/trailing equals
+    let fw = QuickCalculatorEngine.evaluate("（128 × 64）÷ 2 ＝")
+    check(fw?.rawValue == "4096" && fw?.formattedValue == "4,096", "full-width expression failed: \(String(describing: fw))")
+
+    let eqLead = QuickCalculatorEngine.evaluate("=42")
+    check(eqLead?.rawValue == "42", "leading = should evaluate constant number")
+
+    // Exponentiation (right-associative) & unary minus precedence
+    check(QuickCalculatorEngine.evaluate("2^3^2")?.rawValue == "512", "2^3^2 must be 512")
+    check(QuickCalculatorEngine.evaluate("2**10")?.rawValue == "1024", "2**10 must be 1024")
+    check(QuickCalculatorEngine.evaluate("-2^2")?.rawValue == "-4", "-2^2 must be -4")
+    check(QuickCalculatorEngine.evaluate("(-2)^2")?.rawValue == "4", "(-2)^2 must be 4")
+    check(QuickCalculatorEngine.evaluate("2^-3")?.rawValue == "0.125", "2^-3 must be 0.125")
+
+    // Percentages & modulo disambiguation
+    check(QuickCalculatorEngine.evaluate("50%")?.rawValue == "0.5", "50% must be 0.5")
+    check(QuickCalculatorEngine.evaluate("100 + 20%")?.rawValue == "120", "100 + 20% must be 120")
+    check(QuickCalculatorEngine.evaluate("200 - 15%")?.rawValue == "170", "200 - 15% must be 170")
+    check(QuickCalculatorEngine.evaluate("50% + 25%")?.rawValue == "0.75", "50% + 25% must be 0.75")
+    check(QuickCalculatorEngine.evaluate("200 * 15%")?.rawValue == "30", "200 * 15% must be 30")
+    check(QuickCalculatorEngine.evaluate("10 % 3")?.rawValue == "1", "10 % 3 must be modulo 1")
+    check(QuickCalculatorEngine.evaluate("10 mod 3")?.rawValue == "1", "10 mod 3 must be 1")
+
+    // Implicit multiplication, factorial, sqrt symbol, auto-closed parens
+    check(QuickCalculatorEngine.evaluate("2(3 + 4)")?.rawValue == "14", "2(3+4) must be 14")
+    check(QuickCalculatorEngine.evaluate("(1+2)(3+4)")?.rawValue == "21", "(1+2)(3+4) must be 21")
+    check(QuickCalculatorEngine.evaluate("5!")?.rawValue == "120", "5! must be 120")
+    check(QuickCalculatorEngine.evaluate("0!")?.rawValue == "1", "0! must be 1")
+    check(QuickCalculatorEngine.evaluate("√16 + √9")?.rawValue == "7", "√16 + √9 must be 7")
+    let autoClose = QuickCalculatorEngine.evaluate("sqrt(144")
+    check(autoClose?.rawValue == "12" && autoClose?.expression == "sqrt(144)", "auto-closed sqrt(144 failed: \(String(describing: autoClose))")
+
+    // Trig, degrees, logs, multi-arg functions (comma must not collapse into thousands)
+    check(QuickCalculatorEngine.evaluate("sin(30°)")?.rawValue == "0.5", "sin(30°) must be 0.5")
+    check(QuickCalculatorEngine.evaluate("sin(30deg)")?.rawValue == "0.5", "sin(30deg) must be 0.5")
+    check(QuickCalculatorEngine.evaluate("cos(90°)")?.rawValue == "0", "cos(90°) must snap to 0")
+    check(QuickCalculatorEngine.evaluate("tan(90°)") == nil, "tan(90°) must be undefined")
+    check(QuickCalculatorEngine.evaluate("log10(1000)")?.rawValue == "3", "log10(1000) must be 3")
+    check(QuickCalculatorEngine.evaluate("log2(1024)")?.rawValue == "10", "log2(1024) must be 10")
+    check(QuickCalculatorEngine.evaluate("max(1,234)")?.rawValue == "234", "max(1,234) must parse as two args inside function")
+    check(QuickCalculatorEngine.evaluate("avg(10, 20, 30)")?.rawValue == "20", "avg(10, 20, 30) must be 20")
+    check(QuickCalculatorEngine.evaluate("round(3.14159, 2)")?.rawValue == "3.14", "round(3.14159, 2) must be 3.14")
+
+    // Base literals (hex / binary / octal)
+    let hexRes = QuickCalculatorEngine.evaluate("0xFF")
+    check(hexRes?.rawValue == "255" && (hexRes?.subtitleHint.contains("0xFF") ?? false), "0xFF failed: \(String(describing: hexRes))")
+    check(QuickCalculatorEngine.evaluate("0b1010 + 0x10")?.rawValue == "26", "0b1010 + 0x10 must be 26")
+    check(QuickCalculatorEngine.evaluate("0o755")?.rawValue == "493", "0o755 must be 493")
+
+    // False-positive guards (must return nil so app/file/clipboard search isn't hijacked)
+    check(QuickCalculatorEngine.evaluate("") == nil, "empty must be nil")
+    check(QuickCalculatorEngine.evaluate("2026") == nil, "bare number must be nil")
+    check(QuickCalculatorEngine.evaluate("-42") == nil, "bare negative number must be nil")
+    check(QuickCalculatorEngine.evaluate("2026-12-15") == nil, "ISO date must be nil")
+    check(QuickCalculatorEngine.evaluate("=2026-12-15")?.rawValue == "1999", "explicit = overrides ISO date guard")
+    check(QuickCalculatorEngine.evaluate("e") == nil, "bare letter 'e' (e.g. EasyConnect) must be nil")
+    check(QuickCalculatorEngine.evaluate("pi") == nil, "bare 'pi' without operator or = must be nil")
+    check(QuickCalculatorEngine.evaluate("=pi")?.rawValue.hasPrefix("3.14159") == true, "=pi must evaluate")
+    check(QuickCalculatorEngine.evaluate("12 +") == nil, "incomplete expression must be nil")
+    check(QuickCalculatorEngine.evaluate("1 / 0") == nil, "division by zero must be nil")
+    check(QuickCalculatorEngine.evaluate("sqrt(-4)") == nil, "sqrt of negative must be nil")
+    check(QuickCalculatorEngine.evaluate("1.2.3") == nil, "version string must be nil")
+    check(QuickCalculatorEngine.evaluate("2 3") == nil, "space-separated numbers must not implicitly multiply")
+    check(QuickCalculatorEngine.evaluate("EasyConnect") == nil, "app name must be nil")
+    check(QuickCalculatorEngine.evaluate("1Password") == nil, "alphanumeric app name must be nil")
+}
+
+runTest("HotKeyBinding validates, formats, sanitizes, and persists custom/unbound shortcuts in ClipperConfig") {
+    let custom = HotKeyBinding.parse(from: ["key": "K", "modifiers": ["command", "shift", "option"]])
+    check(custom == HotKeyBinding(key: "k", modifiers: ["option", "shift", "command"]), "expected normalized canonical modifiers")
+    check(custom?.displayString == "⌥⇧⌘K", "expected macOS display string")
+    check(custom?.canonicalCombo == "option+shift+command+k", "expected canonical combo")
+
+    // Bare function keys allowed, bare printable keys rejected, reserved Cmd-only combos rejected
+    check(HotKeyBinding.parse(from: ["key": "f8", "modifiers": [String]()])?.displayString == "F8", "bare F8 allowed")
+    check(HotKeyBinding.parse(from: ["key": "x", "modifiers": [String]()]) == nil, "bare X must be rejected")
+    check(HotKeyBinding.parse(from: ["key": "q", "modifiers": ["command"]]) == nil, "reserved Cmd+Q must be rejected")
+    check(HotKeyBinding.parse(from: ["key": "c", "modifiers": ["command"]]) == nil, "reserved Cmd+C must be rejected")
+    check(HotKeyBinding.parse(from: ["key": "x", "modifiers": ["command"]]) == nil, "reserved Cmd+X must be rejected")
+    check(HotKeyBinding.parse(from: ["disabled": true])?.disabled == true, "disabled binding allowed")
+    check(HotKeyBinding.parse(from: NSNull())?.disabled == true, "null parses to unbound")
+
+    let sanitized = HotKeyBinding.sanitizeMap([
+        "summonWorkbench": ["disabled": true],
+        "clipSelection": ["key": "j", "modifiers": ["control", "option"]],
+        "unknownAction": ["key": "k", "modifiers": ["option"]],
+        "toggleLauncher": ["key": "q", "modifiers": ["command"]],
+    ])
+    check(sanitized.count == 2, "expected only valid known overrides")
+    check(sanitized["summonWorkbench"]?.disabled == true, "expected summonWorkbench unbound")
+    check(sanitized["clipSelection"]?.displayString == "⌃⌥J", "expected custom clipSelection")
+
+    let tmpDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("hotkey-cfg-test-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let cfgFile = tmpDir.appendingPathComponent("siling.json")
+
+    let cfg = ClipperConfig(workspaceCheckout: tmpDir.path, libraryRoot: tmpDir.path, hotkeyBindings: sanitized)
+    try cfg.save(to: cfgFile)
+    let loaded = ClipperConfig.loadSavedConfig(from: cfgFile)
+    check(loaded?.resolvedHotKeyBinding(for: .summonWorkbench).disabled == true, "unbound override must round-trip")
+    check(loaded?.resolvedHotKeyBinding(for: .clipSelection).displayString == "⌃⌥J", "custom binding must round-trip")
+    check(loaded?.resolvedHotKeyBinding(for: .toggleLauncher).displayString == "⌥Space", "missing override falls back to default")
+    check(loaded?.hotKeyHint(for: .summonWorkbench) == "", "unbound hint must be empty")
+    check(loaded?.hotKeyHint(for: .clipSelection) == "⌃⌥J", "custom hint must reflect binding")
+}
+
 print("Swift SilingCore tests: \(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)

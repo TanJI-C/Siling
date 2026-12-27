@@ -341,6 +341,7 @@ export function registerJournal(ctx, papers, belongs, scope, options = {}) {
 
   async function getBridgeContext({ entityId = '', sessionId = '', extra = {} } = {}) {
     const guide = prompts ? prompts.getTextSyncFallback(chatPromptId) : getDefaultPromptText(chatPromptId)
+    const compact = Boolean(extra?.promptCompact)
     const chatId =
       (extra?.chatSessionId && sessionRe.test(extra.chatSessionId) ? extra.chatSessionId : '') ||
       (sessionId && sessions.has(sessionId) ? sessionId : '') ||
@@ -349,30 +350,49 @@ export function registerJournal(ctx, papers, belongs, scope, options = {}) {
     const catalog = await journal.catalog()
     const docId = entityId || s?.id || lastViewSession.id || ''
     const doc = docId ? journal.detail(catalog, docId) : null
-    const recentDocs = journal
-      .list(catalog)
-      .slice(0, 15)
-      .map((r) => ({ id: r.id, group: r.group, title: r.title }))
+    const bodyCap = compact ? 1200 : 4000
+    const recentDocs =
+      compact && doc
+        ? []
+        : journal
+            .list(catalog)
+            .slice(0, compact ? 8 : 15)
+            .map((r) => ({ id: r.id, group: r.group, title: r.title }))
+    const selection = extra?.selection ?? s?.selection ?? ''
+    const excerpts = extra?.hasTopLevelExcerpts
+      ? []
+      : Array.isArray(extra?.excerpts)
+        ? extra.excerpts
+        : s?.excerpts || []
     const payload = {
       space: label,
       module: moduleKey,
-      chatSessionId: chatId || '',
-      activeDoc: doc
+      ...(chatId && !compact ? { chatSessionId: chatId } : {}),
+      ...(doc
         ? {
-            id: doc.id,
-            group: doc.group,
-            title: doc.title,
-            exists: doc.exists,
-            metadata: doc.metadata,
-            headings: doc.headings?.slice(0, 20) || [],
-            bodyLength: doc.body.length,
-            bodyPreview: doc.body.slice(0, 4000),
+            activeDoc: {
+              id: doc.id,
+              group: doc.group,
+              title: doc.title,
+              ...(doc.exists === false ? { exists: false } : {}),
+              ...(!compact && doc.metadata ? { metadata: doc.metadata } : {}),
+              ...(Array.isArray(doc.headings) && doc.headings.length
+                ? { headings: doc.headings.slice(0, compact ? 12 : 20) }
+                : {}),
+              bodyLength: doc.body.length,
+              bodyPreview: doc.body.slice(0, bodyCap),
+              ...(doc.body.length > bodyCap
+                ? { bodyTruncated: true, fullReadHint: `调用 ${moduleKey}.read 读取全文` }
+                : {}),
+            },
           }
-        : null,
-      selection: extra?.selection ?? s?.selection ?? '',
-      excerpts: Array.isArray(extra?.excerpts) ? extra.excerpts : s?.excerpts || [],
-      pendingProposal: s?.proposal ? { id: s.proposal.id, mode: s.proposal.mode || 'append', key: s.proposal.key } : null,
-      recentDocs,
+        : { activeDoc: null }),
+      ...(selection ? { selection } : {}),
+      ...(excerpts.length ? { excerpts } : {}),
+      ...(s?.proposal
+        ? { pendingProposal: { id: s.proposal.id, mode: s.proposal.mode || 'append', key: s.proposal.key } }
+        : {}),
+      ...(recentDocs.length ? { recentDocs } : {}),
     }
     return {
       promptGuide: `当前文档类别：${label}；当前工作区模块：${moduleKey}。\n${guide}`,

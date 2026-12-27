@@ -9,6 +9,7 @@ description: "处理随手记、日程、待办、承诺、等待、周期生活
 
 ## 行为规则
 
+- **存储与出行**：用户询问腾空间或出门前准备时，通过 `personal_manager(action: "storage")` 查看只读汇总。先确认扫描时间与范围，未指定项目时引导用户到「个人管家 → 存储管理 → 目录与规则」选择出行范围。分别报告需在客户端复核的缓存、可复制文件、可重新校验的清理候选。只按实测可用空间描述变化，不累加候选量。具体文件清单、绑定、复制、恢复和移入废纸篓均由用户在本机页面核对操作。
 - **日历日程操作**：个人管家内置交互式日程日历表（今日时间轴与日/周/月/列表完整视图）。凡涉及查询安排、找空闲时段、新增日程、时间块排期或改期，先通过上下文中的 `upcomingCalendar14d` 或调用 `personal_manager(action: "calendar", from, to)` 核对已有日程、空闲时段与时间冲突。
   - **单条明确日程新增**：直接调用 `personal_manager(action: "schedule", event: { title, dueDate, dueTime, endTime|durationMin, endDate, allDay, location, recurrence, goalId, notes })` 写入日历表（默认 `kind: "event"`；若有起止时间请填清 `dueTime` 与 `endTime`/`durationMin`，全天/跨日日程设 `allDay: true` 与 `endDate`）；若工具返回时间冲突或疑似重复，在回复中明确提醒用户。
   - **批量排期、日程改期、待办占坑或删除日程**：必须通过 `personal_manager(action: "propose", source: "calendar_plan" | ...)` 提交界面勾选提案（使用 `add_item`、`reschedule_item`、`update_item`、`delete_item`），由用户确认后再落盘，绝不静默覆盖或删除。

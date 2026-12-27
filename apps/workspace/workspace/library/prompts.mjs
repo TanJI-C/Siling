@@ -151,7 +151,7 @@ export const PROMPT_DEFINITIONS = [
         contextName: 'siling:paper',
         mode: 'auto',
         codeRef: 'apps/workspace/workspace/library/research.mjs → begin / siling:paper',
-        note: '发起动作后自动写入 planned.instruction，经 siling:paper 注入当前论文会话上下文',
+        note: '发起动作后自动写入 planned.instruction，经 siling:paper 注入当前论文会话上下文（按动作最小化提示；note 附 3 条必填校验项）',
       },
     ],
     linkedSkills: [
@@ -181,7 +181,7 @@ export const PROMPT_DEFINITIONS = [
     summary: '点击「生成研究笔记」或「更新研究笔记」时注入，产出符合 Layer 0/1/2 规范的完整 Markdown 精读草稿。',
     editable: true,
     defaultPrompt:
-      '生成或更新当前论文的完整研究笔记。通过 siling_research(op: "skill", kind: "note") 获取规范；读取原文、相关讨论（分页至结束）、旧笔记、洞察及相关工作，按规范提交完整 Markdown 草稿，而非仅提交修改片段。',
+      '生成或更新当前论文的完整研究笔记。通过 siling_research(op: "skill", kind: "note") 获取规范与模板；优先读 parsedPath 全文文件，仅在存在旧笔记、讨论或洞察时补读对应记录。须含 YAML Frontmatter、`## 1. First Impression` 八项与 `## 2. Key Insights` 等正文章节，一次写齐完整 Markdown 草稿，而非仅提交修改片段。',
     injections: [
       {
         feature: '论文详情页 →「生成研究笔记 / 更新研究笔记」按钮 / begin(note)',
@@ -255,7 +255,7 @@ export const PROMPT_DEFINITIONS = [
     summary: '点击「深度解读」（结构化发布）或右侧 Chat「论文导读」快捷按钮（对话内直接回复）时共用注入，遵循 5 段式科研导读框架。',
     editable: true,
     defaultPrompt:
-      '从科研人员视角深入理解当前论文。通过 siling_research(op: "skill", kind: "deep") 获取 docs/PAPER_READING_GUIDE.md，按其导读框架展开；若用户针对选区或特定问题追问，则聚焦该问题。',
+      '从科研人员视角解读当前论文，遵循 docs/PAPER_READING_GUIDE.md 的五段框架（直觉 → 动机 → 方法机制 → 实验与归因 → 实质增量与局限）。用户只要快速介绍或问局部问题时，按问题缩放篇幅，优先讲清核心结论与证据，不强行铺满五段长报告。',
     injections: [
       {
         feature: '论文详情页 →「深度解读」按钮 / begin(deep)',
@@ -263,7 +263,7 @@ export const PROMPT_DEFINITIONS = [
         contextName: 'siling:paper',
         mode: 'auto',
         codeRef: 'apps/workspace/workspace/library/research.mjs → begin / siling:paper',
-        note: '结果发布到论文详情的原文分析区，并通过 siling_research(op: "skill", kind: "deep") 返回 paper-reading Skill 与 docs/PAPER_READING_GUIDE.md',
+        note: '结果发布到论文详情的原文分析区，直接引用 docs/PAPER_READING_GUIDE.md 五段框架，篇幅随问题缩放',
       },
       {
         feature: '论文详情页 → 右侧 Chat 窗口快捷条「论文导读」按钮',
@@ -447,7 +447,7 @@ export const PROMPT_DEFINITIONS = [
     summary: '打开任意论文的浮动研究助手时持续注入的基础系统上下文说明（唯一维护 PDF 可点击引用协议）。',
     editable: true,
     defaultPrompt:
-      '使用 siling_research 读取当前论文、选区、笔记、洞察及讨论。page.selection 为临时选区，page.excerpts 为用户追加的带来源片段，均仅作讨论上下文。当用户要求把讨论结论整理成论文笔记、提取洞察或更新比较矩阵时，直接通过 propose_note / edit_draft / insight / matrix / begin+publish 同步到论文工作区界面，不要只停留在对话里。已有本地 PDF 时，关键原文引用使用 `[第 X 页](https://pdf.local/cite?p=X&b=Y)`；Y 取自 source 返回的 `[pX-bY]`，支持 `b=Y1,Y2` 或 `&q=原文短句`，块号未知时仅用 `?p=X`。',
+      '优先读 parsedPath 全文；图表/公式存疑看原 PDF 页图。无本地权限或查 `[pX-bY]` 用 siling_research(op: "source")。选区/引用仅作上下文。引用带 `[第 X 页](https://pdf.local/cite?p=X)`，高亮块补 `&q=短句` 或查 query。写动作仅在用户要求落盘/同步时调（草稿须审阅）。',
     injections: [
       {
         feature: '论文详情页 → 浮动「研究助手」论文对话（siling-paper-*）',
@@ -455,14 +455,14 @@ export const PROMPT_DEFINITIONS = [
         contextName: 'siling:paper',
         mode: 'auto',
         codeRef: 'apps/workspace/workspace/library/research.mjs → ctx.systemPrompt.context(siling:paper)',
-        note: '每轮论文会话自动注入，位于动态 JSON 状态（当前页、选区、手动引用、正在执行的 action）之后',
+        note: '每轮论文会话自动注入，优先复用 parsedPath 单文件，默认 `?p=X` 按需补 `&q=`/`&b=`',
       },
     ],
     linkedSkills: [
       { name: 'research-library', role: '论文对话证据边界、检索与工具使用约定', autoInjected: false },
       { name: 'paper-reading', role: '深度导读、精读笔记与跨论文比较规范路由', autoInjected: false },
     ],
-    runtimeContext: '前缀自动注入「当前独立论文工作台 <id> {page, action}。」JSON 快照（含 PDF 页码、划词选区与手动引用列表）。',
+    runtimeContext: '前缀自动注入当前论文 ID、页面视图、选区/引用、`parsedPath`/`pdfAbsPath` 与进行中的 action。',
     visual: {
       screen: 'paper',
       screenLabel: '论文详情页',
@@ -797,18 +797,18 @@ export const PROMPT_DEFINITIONS = [
     id: 'survey.report',
     name: '深度调研 · Research Landscape Report',
     category: '深度调研',
-    summary: '在「深度调研」页点击「开始深度调研 / 重新调研 / 补充调研」时注入，按 docs/RESEARCH_SURVEY_GUIDE.md 产出领域全景报告与论文清单。',
+    summary: '在「深度调研」页点击「在对话中开始调研 / 重新调研 / 补充调研」时注入，按 docs/RESEARCH_SURVEY_GUIDE.md 产出领域全景报告与论文清单。',
     editable: true,
     defaultPrompt:
       '围绕指定研究方向开展系统调研，生成面向科研决策的 Research Landscape & Open Problems Report。先通过 siling_survey(op: "skill") 获取并遵循 docs/RESEARCH_SURVEY_GUIDE.md 和元信息规范；按任务范围、焦点与截止日期检索、比较并提交完整报告及结构化论文清单。',
     injections: [
       {
-        feature: '深度调研页 →「开始深度调研 / 重新调研 / 补充调研」按钮 / siling_survey(begin)',
-        channel: 'systemPrompt.context + begin 任务指令',
+        feature: '深度调研页 → 统一「调研对话」发起调研 /「在对话中开始调研 / 重新调研 / 补充调研」',
+        channel: 'siling:survey + 跨 Runtime 工作区上下文',
         contextName: 'siling:survey',
         mode: 'auto',
-        codeRef: 'apps/workspace/workspace/library/survey.mjs → begin / siling:survey',
-        note: '发起调研后自动注入当前调研会话（siling-survey-*），并由 siling_survey(op: "skill") 返回完整七段调研指南与元信息规范',
+        codeRef: 'apps/workspace/workspace/library/survey.mjs → begin / siling:survey / getBridgeContext',
+        note: '发起调研后自动注入统一调研会话（支持 DSH / Codex / Antigravity），并由 skill 返回完整七段调研指南与元信息规范',
       },
     ],
     linkedSkills: [
@@ -819,14 +819,14 @@ export const PROMPT_DEFINITIONS = [
     visual: {
       screen: 'survey',
       screenLabel: '深度调研',
-      triggerLabel: '开始深度调研 / 重新调研',
-      triggerLocation: '深度调研页 → 新建调研表单「开始深度调研」或报告工具栏「重新调研 / 补充调研」',
+      triggerLabel: '在对话中开始调研 / 重新调研',
+      triggerLocation: '深度调研页 → 统一「调研对话」直接发送，或左侧表单/工具栏发送到「调研对话」',
       assembly: [
         { kind: 'prompt', label: '本条 Prompt 指令', detail: '发起 Research Landscape & Open Problems Report 并调用 skill 获取完整规范' },
         { kind: 'context', label: '调研主题与馆藏范围', detail: '主题、重点关注问题、范围设定、时间截止点与当前报告状态' },
         { kind: 'skill', label: '调研规范与统一元信息', detail: 'siling_survey(op: "skill") → RESEARCH_SURVEY_GUIDE.md + NOTE_METADATA_SPEC.md' },
       ],
-      channelHuman: '点击后在当前调研专属会话中驱动 Agent 检索馆藏与外部文献，并调用 siling_survey(publish) 提交报告与论文清单',
+      channelHuman: '通过统一「调研对话」窗口（可自由切换 DSH / Codex / Antigravity 与模型/推理强度）驱动 Agent 检索并调用 publish 提交报告与论文清单',
       outputTarget: '写入「调研报告」正文与「关联论文」联动清单（支持一键下载入库、一键生成笔记与多篇对比）',
       navigateTo: { section: 'survey' },
     },
@@ -856,15 +856,15 @@ export const PROMPT_DEFINITIONS = [
     visual: {
       screen: 'survey',
       screenLabel: '深度调研',
-      triggerLabel: '浮动「调研对话」窗口',
-      triggerLocation: '深度调研页 → 工具栏「讨论报告」或右侧浮动研究助手「调研对话」标签',
+      triggerLabel: '停靠「调研对话」窗口',
+      triggerLocation: '深度调研页默认停靠右侧「调研对话」窗口（可随时切换 DSH / Codex / Antigravity、模型与推理强度）',
       assembly: [
         { kind: 'context', label: '当前调研上下文', detail: '调研 ID、标题、主题范围、当前视图 Tab 与报告划词选区' },
         { kind: 'prompt', label: '本条 Prompt 指令', detail: '调研追问、局部修订、补充论文与规范路由规则' },
         { kind: 'skill', label: '关联规范', detail: 'research-library（docs/RESEARCH_SURVEY_GUIDE.md）' },
       ],
-      channelHuman: '每次在「调研对话」提问或追问选区时自动注入系统上下文',
-      outputTarget: '回复在调研对话中，并可通过 publish / addPapers 实时刷新主区报告与关联论文列表',
+      channelHuman: '每次在「调研对话」发起调研、提问或追问选区时自动注入系统上下文',
+      outputTarget: '回复在调研对话中，并可通过 create / publish / addPapers 实时刷新主区报告与关联论文列表',
       navigateTo: { section: 'survey', assistantTab: 'main' },
     },
   },

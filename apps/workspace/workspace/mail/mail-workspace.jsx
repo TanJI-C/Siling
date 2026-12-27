@@ -1544,39 +1544,27 @@ export function MailWorkspace({
         onBeforeSend={async (activeSession) => {
           await syncMailChatContext(activeSession?.nativeSessionId || '')
         }}
-        onNewSession={async ({ tabId, providerId }) => {
+        onNewSession={({ tabId, providerId }) => {
           if (providerId === 'dsh') {
             if (tabId === 'thread' && activeThread?.threadId) {
               const clean = activeThread.threadId.replace(/[^a-z0-9]/gi, '').slice(0, 16) || 't'
               const nextId = `siling-mail-thread-${clean}-${crypto.randomUUID()}`
-              setThreadSessions((prev) => ({ ...prev, [activeThread.threadId]: nextId }))
-              const created = await uawRpc('sessions.create', {
-                providerId: 'dsh',
-                targetId: 'local',
-                sessionId: nextId,
-                cwd: bootstrap?.libraryRoot || '',
-                workspaceOrigin: {
-                  workspace: 'mail',
-                  module: 'mail-thread',
-                  label: '邮件 · 线程',
-                  entityId: activeThread.threadId,
-                  entityTitle: activeThread.subject || '',
-                },
-              })
-              return { sessionKey: created.sessionKey }
+              return { handled: true, draft: true, nativeSessionId: nextId }
             }
             const nextGlobal = `siling-mail-global-${crypto.randomUUID()}`
-            setGlobalSessionId(nextGlobal)
-            const created = await uawRpc('sessions.create', {
-              providerId: 'dsh',
-              targetId: 'local',
-              sessionId: nextGlobal,
-              cwd: bootstrap?.libraryRoot || '',
-              workspaceOrigin: { workspace: 'mail', module: 'mail-global', label: '邮件' },
-            })
-            return { sessionKey: created.sessionKey }
+            return { handled: true, draft: true, nativeSessionId: nextGlobal }
           }
           return null
+        }}
+        onSessionResolved={(created, tabId) => {
+          if (!created?.nativeSessionId) return
+          const prov = created.providerId || created.sessionKey?.split(':')[0] || ''
+          if (prov !== 'dsh') return
+          if (tabId === 'thread' && activeThread?.threadId) {
+            setThreadSessions((prev) => ({ ...prev, [activeThread.threadId]: created.nativeSessionId }))
+          } else {
+            setGlobalSessionId(created.nativeSessionId)
+          }
         }}
         onOpenInAgentBase={(sessionKey) => onOpenInAgentBase?.(sessionKey)}
         onOpenSettings={() =>

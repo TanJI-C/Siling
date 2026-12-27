@@ -225,6 +225,7 @@ retrieval_questions:
 
 - **技术栈与构建**：React JSX（`react` / `react-dom` 由 DeepSeek Harness 宿主提供为 external）+ 语义化 CSS，通过 `cd apps/workspace && npm run build`（`build.mjs` / `esbuild`）打包到 `workspace/dist/client.js`（完成代码需求后按 `skills/workspace-update/SKILL.md` 执行 `npm run update:notify` 写入 `workspace/dist/update.js`）。**严禁侵入修改 `vendor/deepseek-harness/` 子模块**（见 [UNIFIED_AGENT_WORKSPACE_DESIGN.md](UNIFIED_AGENT_WORKSPACE_DESIGN.md) 与 [AGENT_BASE_WORKSPACE_SPEC.md](AGENT_BASE_WORKSPACE_SPEC.md)）。
 - **必须优先复用的仓库已有组件（禁止另起炉灶）**：
+  - **统一聊天会话引擎与页内查找 Hook（单一真源）**：`workspace/agents/uaw-chat-session-core.mjs`（纯状态/SSE 归约与请求构造）、`workspace/agents/use-uaw-chat-session.mjs`（统一会话生命周期、发送/排队/插队、划词引用、编辑重发、分支 Fork、配置竞态保护与审批处理）、`workspace/agents/use-uaw-find.mjs`（统一 `⌘F` 页内查找）。主窗、浮窗与「随心聊」均须共享此套引擎，禁止再手写分叉的会话收发与 SSE 副本。
   - **跨工作区 Agent Chat 浮窗**：`apps/workspace/agent-chat-window/`（`AgentChatWindowPlugin`、`WindowFrame`、`ChatSessionView`、`QuickActionsBar`、`WorkspaceSessionDrawer`）——所有扩展工作区必须接入该插件，严禁自建浮窗/停靠/Composer/Picker（见 `docs/AGENT_BASE_WORKSPACE_SPEC.md` §4.1）。
   - **基础交互原语**：`workspace/agents/uaw-menu-select.jsx`（下拉菜单/选择器）、`uaw-context-menu.jsx`（右键菜单）、`uaw-model-effort.jsx`（模型/推理强度/权限选择器）、`uaw-composer.jsx` & `uaw-timeline.jsx`（对话输入与时间线）、`uaw-icons.jsx`（统一图标）、`uaw-markdown.jsx` / `workspace/shell/markdown.jsx`（Markdown + KaTeX 渲染）、`workspace/shell/ime-guard.mjs`（IME 组合态保护）。
   - **专业视图组件**：`workspace/notes/journal-editor.jsx`（基于 `@milkdown/crepe` + `@codemirror/*`）、`workspace/library/pdf-reader.jsx`（基于 `pdfjs-dist`）、`workspace/mail/mail-reader.jsx`（基于 `DOMPurify` + `<iframe sandbox>`）、`workspace/personal/personal-calendar.jsx`（基于 `fullcalendar`）。
@@ -274,7 +275,10 @@ retrieval_questions:
   npm run build
   npm test
   ```
-  按改动范围运行对应 Playwright 真实浏览器测试（复用 `vendor/deepseek-harness/apps/web` 中的 Playwright Chromium）：
+  按改动范围运行对应 Playwright 真实浏览器测试（复用 `tests/helpers/siling-browser-harness.mjs` 统一底座与 `assertUxHealth()` 布局/溢出/运行时错检查）：
+  - **三端聊天体验一致性与 UX 巡检（首选，覆盖主窗 + 浮窗 + 随心聊）**：`npm run test:parity`（支持 `-- --shots <dir>`）
+  - **浮窗高并发与几何压力测试**：`npm run test:floating`
+  - **统一浏览器套件入口**：`npm run test:browser -- --list` / `npm run test:browser -- parity floating` / `npm run test:browser -- --all`
   - Agent 工作台：`node tests/uaw-browser.mjs`（支持 `--shots <dir>` 保存验收截图）
   - 邮件工作台：`node tests/mail-browser.mjs`
   - Library / 日志 / 个人管家 / 资讯 / 待读 / PDF：`node tests/browser-smoke.mjs --research | --journal | --personal | --news | --queue | --pdf`
@@ -315,3 +319,23 @@ retrieval_questions:
 4. **审查与修复**：独立审查发现并修复的问题、未验证项、阻塞及剩余风险。
 
 交付状态严守事实：全部适用门禁通过且无已知阻断问题时报告 `Complete`；代码已写但必要验收缺失报告 `Implemented, verification incomplete`；必要能力本身缺失报告 `Incomplete` 或 `Blocked` 并说明原因。
+
+---
+
+## 六、Coding Agent 聊天与工作台基础体验底线契约（UX Baseline Contract）
+
+凡涉及 Agent 对话、输入区、工具流、侧边栏、检视器、浮窗或随心聊的改动，以下 10 条属于**不需用户逐次提醒的默认底线**。新增任何能力前，必须先逐项自查是否触及并满足；交付前必须用真实浏览器验证。
+
+| # | 基础体验底线 | 强制要求与常见雷区 |
+| --- | --- | --- |
+| 1 | **多端单事实源（Surface Parity）** | 主工作台、浮窗（`agent-chat-window/chat-session-view.jsx`）、随心聊（`workspace/shell/quick-chat-view.jsx`）共享 `useUawChatSession` / `uaw-chat-session-core` / `useUawFind` 与 `UawComposer` / `UawTimeline`。**严禁只改主窗而遗漏浮窗或随心聊**，亦严禁在单端重写平行 SSE/队列状态机。 |
+| 2 | **乐观更新与竞态安全** | 发送、切模型/权限、切会话立即给出 UI 反馈；迟到的旧 `loadSession` 快照或 SSE 事件不得冲掉刚发的用户消息、运行中 turn 或正在提交的配置。 |
+| 3 | **流式粘性滚动（Smart Sticky Scroll）** | 处于底部时平滑跟随新输出；一旦用户主动上滚阅读历史，**绝不强拉回底部**，并保留清晰的“回到底部”入口。 |
+| 4 | **焦点、键盘与 IME 输入法** | 发送后立即清空输入框并维持焦点；弹窗/浮层打开聚焦首控件、`Esc` 逐层关闭并归还焦点；所有 `Enter` 提交均经 `workspace/shared/ime-guard.mjs` 防中文选词回车误发；支持 `⌘F` 页内查找（聚焦/上下跳/`Esc` 关闭）与 `⌘L` 选区引用。 |
+| 5 | **草稿、附件与引用跨会话保留** | 切换会话/标签页不得丢失未发送文字、附件与引用，且按会话隔离、使用有界缓存（防内存泄漏）。 |
+| 6 | **忙碌态、队列与审批无缝衔接** | 运行中允许继续输入排队、插队（preempt）、取消与编辑；快捷动作在忙碌时自动入队且**不丢选区/图片上下文**；审批与提问阻塞态醒目且不误触发自动排空。 |
+| 7 | **单条可关闭错误提示与可恢复** | 失败时同一交互区域**最多显示 1 条 `[role="alert"]`**（外层与 Composer 协同去重，严禁出现双红框）；提示须说明原因且可手动关闭或重试，绝不静默吞错、绝不锁死输入框。 |
+| 8 | **多视口零溢出零截断** | 桌面宽屏（1440px）、窄检视器（400px）、浮窗/随心聊窄屏（460px）均须通过 `assertUxHealth()`：0 控制台报错、0 横向溢出、0 顶栏/运行时胶囊截断、输入区与查找条始终完整在视口内。 |
+| 9 | **首屏轻量与状态完整** | 重型依赖（富文本编辑器、PDF、日历、终端）一律走 `workspace/shared/lazy-chunk.mjs` 按需懒加载，随心聊首屏 0 重型 chunk；空态、加载态、取消态、只读态完整清晰，无白屏闪烁。 |
+| 10 | **可查源码的开源标杆纪律** | Cursor / Codex App / Antigravity 等闭源产品仅作体验参考，**不得声称参考了其源码**；完整功能开发前应实际阅读可查源码的开源标杆（本仓 `vendor/deepseek-harness/`、VS Code、Cline / OpenCode、Radix UI / Floating UI / WAI-ARIA APG）并先列出状态边界表，再写代码。 |
+

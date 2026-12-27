@@ -160,7 +160,7 @@ export function UnifiedSettingsHost({
     saving: false,
     error: '',
     savedMsg: '',
-    library: { clipConfig: null, meetingConfig: null },
+    library: { clipConfig: null, clipModelSources: null, clipModelsLoading: false, meetingConfig: null },
     personal: { settings: null },
     mail: { accounts: [], presets: [], credentialBackend: 'keychain' },
   })
@@ -282,8 +282,9 @@ export function UnifiedSettingsHost({
       setWsState((prev) => ({ ...prev, loading: true, error: '' }))
       try {
         if (wsKind === 'library') {
-          const [clipRes, meetingRes] = await Promise.all([
+          const [clipRes, clipModelsRes, meetingRes] = await Promise.all([
             postJson('api/siling.clip', { session: guest, op: 'view' }).catch(() => null),
+            postJson('api/siling.clip', { session: guest, op: 'listModels' }).catch(() => null),
             postJson('api/siling.meeting', { session: guest, op: 'view' }).catch(() => null),
           ])
           if (wsSeqRef.current !== seq) return
@@ -292,6 +293,8 @@ export function UnifiedSettingsHost({
             loading: false,
             library: {
               clipConfig: clipRes?.config || prev.library.clipConfig,
+              clipModelSources: clipModelsRes?.sources || prev.library.clipModelSources,
+              clipModelsLoading: false,
               meetingConfig: meetingRes?.config || prev.library.meetingConfig,
             },
           }))
@@ -399,14 +402,15 @@ export function UnifiedSettingsHost({
       })
     }
 
-    // Intercept DSH's native `Mod+Alt+,` settings shortcut so it opens unified Siling Settings instead of a second modal
+    // Intercept `Mod+,` (Unified Siling Settings) and `Mod+Alt+,` (DSH native tab) globally
     const handleShortcutCapture = (e) => {
       if (e.repeat) return
       const isComma = e.code === 'Comma' || e.key === ','
       if (!isComma) return
       const mac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)
       const primary = mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey
-      if (primary && e.altKey && !e.shiftKey) {
+      if (!primary || e.shiftKey) return
+      if (e.altKey) {
         e.preventDefault()
         e.stopImmediatePropagation()
         if (openRef.current) {
@@ -419,6 +423,18 @@ export function UnifiedSettingsHost({
             },
           })
         }
+        return
+      }
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      if (openRef.current) {
+        setOpen(false)
+      } else {
+        handleOpen({
+          detail: {
+            tab: 'general',
+          },
+        })
       }
     }
 
@@ -591,6 +607,39 @@ export function UnifiedSettingsHost({
   }, [])
 
   // Workspace-specific save handlers
+  const handleLoadClipModels = useCallback(async () => {
+    setWsState((prev) => ({
+      ...prev,
+      library: { ...prev.library, clipModelsLoading: true },
+    }))
+    try {
+      const res = await postJson('api/siling.clip', { session: guest, op: 'listModels' })
+      setWsState((prev) => ({
+        ...prev,
+        library: {
+          ...prev.library,
+          clipModelSources: res?.sources || prev.library.clipModelSources,
+          clipModelsLoading: false,
+        },
+      }))
+    } catch {
+      setWsState((prev) => ({
+        ...prev,
+        library: { ...prev.library, clipModelsLoading: false },
+      }))
+    }
+  }, [guest])
+
+  const handleTestClipAutoBucket = useCallback(
+    async (autoBucketDraft) =>
+      postJson('api/siling.clip', {
+        session: guest,
+        op: 'testAutoBucketSource',
+        autoBucket: autoBucketDraft,
+      }),
+    [guest],
+  )
+
   const handleSaveClipConfig = useCallback(
     async (patch) => {
       wsSeqRef.current += 1
@@ -853,6 +902,8 @@ export function UnifiedSettingsHost({
         workspaceSettingsState={wsState}
         onRefreshWorkspaceSettings={refreshWorkspaceSettings}
         onSaveClipConfig={handleSaveClipConfig}
+        onLoadClipModels={handleLoadClipModels}
+        onTestClipAutoBucket={handleTestClipAutoBucket}
         onSaveMeetingConfig={handleSaveMeetingConfig}
         onSavePersonalSettings={handleSavePersonalSettings}
         onSyncAllMail={handleSyncAllMail}

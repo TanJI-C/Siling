@@ -113,6 +113,7 @@ export const AgentChatWindow = forwardRef(function AgentChatWindow(
   )
   const [historySelectionByTab, setHistorySelectionByTab] = useState({})
   const [overrideSessionByTab, setOverrideSessionByTab] = useState({})
+  const [draftNativeIdByTab, setDraftNativeIdByTab] = useState({})
   const chatRef = useRef(null)
   const drawerOpen = layout.drawerOpen
 
@@ -159,11 +160,12 @@ export const AgentChatWindow = forwardRef(function AgentChatWindow(
   }, [])
 
   const tabKey = activeTab?.id || 'main'
-  const historySelection = historySelectionByTab[tabKey] || null
+  const effectiveOrigin = activeTab?.workspaceOrigin || workspaceOrigin || { workspace: workspaceId }
+  const tabScopeKey = effectiveOrigin?.entityId ? `${tabKey}:${effectiveOrigin.entityId}` : tabKey
+  const historySelection = historySelectionByTab[tabScopeKey] || null
   const activeProviderId =
     historySelection?.providerId || sharedRuntime || activeTab?.defaultProviderId || config.defaultProviderId || 'dsh'
 
-  const effectiveOrigin = activeTab?.workspaceOrigin || workspaceOrigin || { workspace: workspaceId }
   const effectiveQuickActions = activeTab?.quickActions || config.quickActions
   const effectiveContextStrip = activeTab?.contextStrip !== null && activeTab?.contextStrip !== undefined
     ? activeTab.contextStrip
@@ -171,15 +173,19 @@ export const AgentChatWindow = forwardRef(function AgentChatWindow(
   const effectiveExcerpts = activeTab?.excerpts || config.excerpts
   const effectivePlaceholder = activeTab?.placeholder || config.placeholder
 
-  // Determine sessionKey for the active tab:
+  // Determine sessionKey for the active tab (scoped per entityId so switching mail threads
+  // or documents never leaks another entity's Antigravity/Codex session):
   // 1) Explicit history session clicked from the left sub-window
   // 2) Newly-created or resolved session matching the active runtime
   // 3) Tab's explicit sessionKey (only if matching activeProviderId)
   // 4) Tab's nativeSessionId under `dsh:local:<id>` (only when activeProviderId === 'dsh')
   const effectiveSessionKey = useMemo(() => {
     if (historySelection?.sessionKey) return historySelection.sessionKey
-    const ov = overrideSessionByTab[tabKey]
-    if (ov && ov.startsWith(`${activeProviderId}:`)) return ov
+    if (Object.prototype.hasOwnProperty.call(overrideSessionByTab, tabScopeKey)) {
+      const ov = overrideSessionByTab[tabScopeKey]
+      if (!ov) return ''
+      if (ov.startsWith(`${activeProviderId}:`)) return ov
+    }
     if (activeTab?.sessionKey && activeTab.sessionKey.startsWith(`${activeProviderId}:`)) {
       return activeTab.sessionKey
     }
@@ -187,7 +193,7 @@ export const AgentChatWindow = forwardRef(function AgentChatWindow(
       return `dsh:local:${activeTab.nativeSessionId}`
     }
     return ''
-  }, [historySelection, overrideSessionByTab, tabKey, activeTab?.sessionKey, activeTab?.nativeSessionId, activeProviderId])
+  }, [historySelection, overrideSessionByTab, tabScopeKey, activeTab?.sessionKey, activeTab?.nativeSessionId, activeProviderId])
 
   const selectTab = useCallback(
     (nextId) => {
@@ -204,45 +210,104 @@ export const AgentChatWindow = forwardRef(function AgentChatWindow(
       setHistorySelectionByTab({})
       setOverrideSessionByTab((prev) => {
         const next = { ...prev }
-        delete next[tabKey]
+        delete next[tabScopeKey]
+        return next
+      })
+      setDraftNativeIdByTab((prev) => {
+        if (!(tabScopeKey in prev)) return prev
+        const next = { ...prev }
+        delete next[tabScopeKey]
         return next
       })
       uawRpc('preferences.update', { patch: { defaultProviderId: clean } }).catch(() => {})
     },
-    [tabKey],
+    [tabScopeKey],
   )
 
-  const handleNewSession = useCallback(async () => {
+  const handleNewSession = useCallback(() => {
     const targetProvider = sharedRuntime || activeProviderId || 'dsh'
+    const hasActiveSession = Boolean(
+      effectiveSessionKey ||
+        chatRef.current?.getSessionKey?.() ||
+        historySelection?.sessionKey,
+    )
+    if (!hasActiveSession) {
+      chatRef.current?.clearError?.()
+      requestAnimationFrame(() => chatRef.current?.focusComposer?.())
+      return null
+    }
+    chatRef.current?.resetSession?.()
     setHistorySelectionByTab((prev) => {
-      if (!(tabKey in prev)) return prev
+      if (!(tabScopeKey in prev)) return prev
       const next = { ...prev }
-      delete next[tabKey]
+      delete next[tabScopeKey]
       return next
     })
+    setOverrideSessionByTab((prev) => ({ ...prev, [tabScopeKey]: '' }))
     if (onNewSession) {
-      const custom = await onNewSession({ tabId: tabKey, providerId: targetProvider })
+      const custom = onNewSession({ tabId: tabKey, providerId: targetProvider })
+      if (custom && typeof custom.then === 'function') {
+        void custom.then((resolved) => {
+          if (resolved?.sessionKey) {
+            setDraftNativeIdByTab((prev) => {
+              if (!(tabScopeKey in prev)) return prev
+              const next = { ...prev }
+              delete next[tabScopeKey]
+              return next
+            })
+            setOverrideSessionByTab((prev) => ({ ...prev, [tabScopeKey]: resolved.sessionKey }))
+          } else if (resolved?.nativeSessionId) {
+            setDraftNativeIdByTab((prev) => ({ ...prev, [tabScopeKey]: resolved.nativeSessionId }))
+          }
+        })
+        requestAnimationFrame(() => chatRef.current?.focusComposer?.())
+        return null
+      }
       if (custom?.sessionKey) {
-        setOverrideSessionByTab((prev) => ({ ...prev, [tabKey]: custom.sessionKey }))
+        setDraftNativeIdByTab((prev) => {
+          if (!(tabScopeKey in prev)) return prev
+          const next = { ...prev }
+          delete next[tabScopeKey]
+          return next
+        })
+        setOverrideSessionByTab((prev) => ({ ...prev, [tabScopeKey]: custom.sessionKey }))
+        requestAnimationFrame(() => chatRef.current?.focusComposer?.())
         return custom
       }
-      if (custom?.handled) return custom
+      if (custom?.nativeSessionId) {
+        setDraftNativeIdByTab((prev) => ({ ...prev, [tabScopeKey]: custom.nativeSessionId }))
+        requestAnimationFrame(() => chatRef.current?.focusComposer?.())
+        return custom
+      }
+      if (custom?.handled) {
+        requestAnimationFrame(() => chatRef.current?.focusComposer?.())
+        return custom
+      }
     }
     const nextNativeId =
       targetProvider === 'dsh'
         ? `library-${effectiveOrigin.module || workspaceId}-${crypto.randomUUID()}`
-        : undefined
-    const created = await uawRpc('sessions.create', {
-      providerId: targetProvider,
-      targetId: 'local',
-      sessionId: nextNativeId,
-      cwd,
-      workspaceOrigin: effectiveOrigin,
+        : ''
+    setDraftNativeIdByTab((prev) => {
+      if (!nextNativeId && !(tabScopeKey in prev)) return prev
+      const next = { ...prev }
+      if (nextNativeId) next[tabScopeKey] = nextNativeId
+      else delete next[tabScopeKey]
+      return next
     })
-    setOverrideSessionByTab((prev) => ({ ...prev, [tabKey]: created.sessionKey }))
-    onSessionResolved?.(created, tabKey)
-    return created
-  }, [onNewSession, tabKey, sharedRuntime, activeProviderId, effectiveOrigin, workspaceId, cwd, onSessionResolved])
+    requestAnimationFrame(() => chatRef.current?.focusComposer?.())
+    return null
+  }, [
+    onNewSession,
+    tabKey,
+    tabScopeKey,
+    sharedRuntime,
+    activeProviderId,
+    effectiveSessionKey,
+    historySelection?.sessionKey,
+    effectiveOrigin,
+    workspaceId,
+  ])
 
   const handleSelectHistory = useCallback(
     (sessionRow) => {
@@ -250,7 +315,7 @@ export const AgentChatWindow = forwardRef(function AgentChatWindow(
       const resolvedProvider = sessionRow.providerId || sessionRow.sessionKey.split(':')[0] || activeProviderId
       setHistorySelectionByTab((prev) => ({
         ...prev,
-        [tabKey]: {
+        [tabScopeKey]: {
           sessionKey: sessionRow.sessionKey,
           providerId: resolvedProvider,
           cwd: sessionRow.cwd || cwd,
@@ -258,10 +323,10 @@ export const AgentChatWindow = forwardRef(function AgentChatWindow(
           workspaceOrigin: sessionRow.workspaceOrigin || null,
         },
       }))
-      setOverrideSessionByTab((prev) => ({ ...prev, [tabKey]: sessionRow.sessionKey }))
+      setOverrideSessionByTab((prev) => ({ ...prev, [tabScopeKey]: sessionRow.sessionKey }))
       onSelectHistorySession?.(sessionRow, tabKey)
     },
-    [tabKey, activeProviderId, cwd, onSelectHistorySession],
+    [tabKey, tabScopeKey, activeProviderId, cwd, onSelectHistorySession],
   )
 
   const handlePin = useCallback(async (key, pinned) => {
@@ -286,27 +351,28 @@ export const AgentChatWindow = forwardRef(function AgentChatWindow(
       selectTab,
       sendPrompt: async (text, opts = {}) => {
         layout.show()
-        if (opts.tabId) selectTab(opts.tabId)
-        // Wait a microtask if tab switched
-        await new Promise((r) => setTimeout(r, 0))
+        if (opts.tabId) {
+          selectTab(opts.tabId)
+          await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)))
+        }
         return chatRef.current?.sendPrompt(text, opts)
       },
       prefillComposer: (text, opts = {}) => {
         layout.show()
         if (opts.tabId) selectTab(opts.tabId)
-        setTimeout(() => chatRef.current?.prefillComposer(text), 0)
+        requestAnimationFrame(() => chatRef.current?.prefillComposer(text))
       },
       focusComposer: () => {
         layout.show()
-        setTimeout(() => chatRef.current?.focusComposer(), 0)
+        requestAnimationFrame(() => chatRef.current?.focusComposer())
       },
       createNewSession: handleNewSession,
-      setSessionKey: (key, targetTab = tabKey) => {
+      setSessionKey: (key, targetTab = tabScopeKey) => {
         setOverrideSessionByTab((prev) => ({ ...prev, [targetTab]: key }))
       },
       getLayout: () => layout,
     }),
-    [layout, selectTab, handleNewSession, tabKey],
+    [layout, selectTab, handleNewSession, tabScopeKey],
   )
 
   const tabBar =
@@ -378,7 +444,7 @@ export const AgentChatWindow = forwardRef(function AgentChatWindow(
         workspaceId={workspaceId}
         cwd={historySelection?.cwd || cwd}
         sessionKey={effectiveSessionKey}
-        nativeSessionId={activeTab?.nativeSessionId || ''}
+        nativeSessionId={draftNativeIdByTab[tabScopeKey] || activeTab?.nativeSessionId || ''}
         providerId={activeProviderId}
         isExistingSession={Boolean(historySelection?.sessionKey)}
         sessionTitle={historySelection?.title || ''}
@@ -393,9 +459,42 @@ export const AgentChatWindow = forwardRef(function AgentChatWindow(
         placeholder={effectivePlaceholder}
         providers={providers}
         pendingRequests={pendingRequests}
-        onSessionResolved={(created) => {
-          setOverrideSessionByTab((prev) => ({ ...prev, [tabKey]: created.sessionKey }))
+        onSessionResolved={(created, meta) => {
+          if (created?.sessionKey) {
+            setDraftNativeIdByTab((prev) => {
+              if (!(tabScopeKey in prev)) return prev
+              const next = { ...prev }
+              delete next[tabScopeKey]
+              return next
+            })
+            setOverrideSessionByTab((prev) => ({ ...prev, [tabScopeKey]: created.sessionKey }))
+            setHistorySelectionByTab((prev) => {
+              if (!(tabScopeKey in prev) && meta?.reason !== 'branch' && meta?.reason !== 'edit_resend') {
+                return prev
+              }
+              return {
+                ...prev,
+                [tabScopeKey]: {
+                  sessionKey: created.sessionKey,
+                  providerId: created.providerId || activeProviderId,
+                  cwd: created.cwd || cwd,
+                  title: created.title || '',
+                  workspaceOrigin: created.workspaceOrigin || effectiveOrigin,
+                },
+              }
+            })
+          }
           onSessionResolved?.(created, tabKey)
+        }}
+        onJumpSession={(key) => {
+          if (!key) return
+          const match = sessions.find((s) => s.sessionKey === key)
+          if (match) {
+            handleSelectHistory(match)
+            return
+          }
+          const resolvedProvider = key.split(':')[0] || activeProviderId
+          handleSelectHistory({ sessionKey: key, providerId: resolvedProvider, cwd })
         }}
         onProviderChange={handleProviderChange}
         onBeforeSend={onBeforeSend}

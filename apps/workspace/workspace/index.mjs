@@ -1,5 +1,12 @@
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { StorageHost } from './personal/storage-host.mjs'
+import { registerPwaAssets } from './shell/pwa-host.mjs'
 import { registerWorkspaceUpdate } from './shell/workspace-update-host.mjs'
+
+const chunksDir = fileURLToPath(new URL('./dist/chunks', import.meta.url))
+const SAFE_CHUNK_NAME_RE = /^chunk-[a-z0-9-]+\.[0-9a-f]{12}\.js$/
 
 export const name = 'siling-workspace'
 export const inject = [
@@ -18,6 +25,33 @@ const string = { type: 'string' }
 export function apply(ctx) {
   const papers = ctx.libraryPapers
   const viewsDir = join(process.env.DSH_HOME || join(papers.root, 'data/runtime/dsh-siling'), 'library-views')
+  registerPwaAssets(ctx)
+  ctx.connection.fetch.register({
+    path: '/api/siling.chunk',
+    methods: ['GET'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      const name = new URL(request.url, 'http://127.0.0.1').searchParams.get('name') || ''
+      if (!SAFE_CHUNK_NAME_RE.test(name)) {
+        return new Response('Invalid chunk name', { status: 400 })
+      }
+      try {
+        const body = await readFile(join(chunksDir, name), 'utf8')
+        return new Response(body, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/javascript; charset=utf-8',
+            'Cache-Control': 'public, max-age=31536000, immutable',
+          },
+        })
+      } catch (err) {
+        if (err?.code === 'ENOENT') return new Response('Chunk not found', { status: 404 })
+        return new Response('Chunk load error', { status: 500 })
+      }
+    },
+  })
+  const storage = new StorageHost(papers.root)
+  storage.start(ctx)
   ctx.inject?.(['clientModules'], (webCtx) => registerWorkspaceUpdate(webCtx))
 
   const belongs = (session) => session && ctx.workingDirectory.get(session) === papers.root
@@ -120,6 +154,20 @@ export function apply(ctx) {
       })
     })
 
+  const ensureScratchpad = () =>
+    once('scratchpad', async () => {
+      const [journal, notes, { registerScratchpad }] = await Promise.all([
+        ensureEmbodied(),
+        ensureNotes(),
+        import('./notes/scratchpad.mjs'),
+      ])
+      const mod = registerScratchpad(proxyCtx, papers, belongs, scope, {
+        journals: { journal, notes },
+      })
+      await mod.store.ensureLoaded().catch(() => {})
+      return mod
+    })
+
   const ensureClip = () =>
     once('clip', async () => {
       const [prompts, journal, notes, { registerClip }] = await Promise.all([
@@ -161,7 +209,7 @@ export function apply(ctx) {
   const ensurePersonal = () =>
     once('personal', async () => {
       const [prompts, { registerPersonal }] = await Promise.all([ensurePrompts(), import('./personal/personal.mjs')])
-      return registerPersonal(proxyCtx, papers, belongs, scope, { prompts })
+      return registerPersonal(proxyCtx, papers, belongs, scope, { prompts, storage })
     })
 
   const ensureNews = () =>
@@ -324,6 +372,9 @@ export function apply(ctx) {
         'clip.propose',
         'clip.save_note',
         'clip.manage_basket',
+        'clip.auto_bucket',
+        'clip.move_items',
+        'clip.merge_baskets',
         'notes.search',
         'notes.read',
         'notes.propose',
@@ -413,7 +464,7 @@ export function apply(ctx) {
       throw new Error(`未知个人管家动作: ${String(params?.action)}`)
     }
     const disposePersonal = hubCtx.agentHub.registerWorkspaceAdapter('personal', {
-      actions: ['snapshot', 'search', 'capture', 'log_checkin', 'propose'],
+      actions: ['snapshot', 'search', 'storage', 'calendar', 'schedule', 'capture', 'log_checkin', 'propose'],
       getContext: lazyPersonalGetContext,
       executeAction: lazyPersonalExecute,
     })
@@ -455,6 +506,7 @@ export function apply(ctx) {
   registerLazyRoute('/api/siling.journal-asset', ['GET'], ensureEmbodied)
   registerLazyRoute('/api/siling.notes', ['POST'], ensureNotes)
   registerLazyRoute('/api/siling.notes-asset', ['GET'], ensureNotes)
+  registerLazyRoute('/api/siling.scratchpad', ['POST'], ensureScratchpad)
   registerLazyRoute('/api/siling.clip', ['POST'], ensureClip)
   registerLazyRoute('/api/siling.clipper', ['POST'], ensureClipperControl)
   registerLazyRoute('/api/siling.meeting', ['POST'], ensureMeeting)

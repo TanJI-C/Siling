@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { AgentConversation, PrimaryConversation } from '../shell/agent-workspace.jsx'
-import { Markdown } from '../shell/markdown.jsx'
+import { Markdown } from '../shared/markdown.jsx'
 import { SearchField } from '../shell/workbench.jsx'
 import { PromptPin } from './prompt-inspector.jsx'
+import { LibraryStripTabs } from './library-tabs.jsx'
 import { subscribeWorkspaceUpdates } from '../agents/uaw-api.mjs'
 
 const statusNames = { partial: '部分完成', completed: '已完成', succeeded: '已完成', failed: '失败', archived: '已归档', local: '本地文件' }
@@ -118,8 +119,12 @@ export function NewsView({ binding, chat, folder, ctx, SessionProvider, renderSl
   return <>
     <main className="lw-main nw-main" aria-label="每日资讯">
       <header className="lw-heading"><h1>每日资讯</h1><button onClick={refresh}>刷新</button></header>
-      <div className="rd-tabs" role="group" aria-label="资讯视图">{['日报','采集与任务'].map((t) =>
-        <button aria-current={tab === t ? 'page' : undefined} key={t} onClick={() => setTab(t)}>{t}</button>)}</div>
+      <LibraryStripTabs
+        label="资讯视图"
+        items={['日报', '采集与任务'].map((t) => ({ id: t, label: t }))}
+        activeId={tab}
+        onSelect={setTab}
+      />
       {error && <p role="alert" className="lw-error">{error} <button onClick={refresh}>重试</button></p>}
       {!catalog && !error && <p className="lw-loading" role="status">正在读取日报归档…</p>}
       {catalog && (tab === '采集与任务' ? <Collection task={catalog.task} health={catalog.health}/> : <>
@@ -130,8 +135,13 @@ export function NewsView({ binding, chat, folder, ctx, SessionProvider, renderSl
           <aside className="nw-index" aria-label="日报归档">
             <SearchField label="检索日报日期、标题或摘要" placeholder="日期、标题或摘要" value={query}
               onChange={setQuery} onReveal={() => setIndexOpen(true)} />
-            <div className="rd-tabs" role="group" aria-label="日报筛选">{['全部','未读','收藏'].map((f) =>
-              <button aria-current={filter === f ? 'true' : undefined} key={f} onClick={() => setFilter(f)}>{f}</button>)}</div>
+            <LibraryStripTabs
+              label="日报筛选"
+              size="sm"
+              items={['全部', '未读', '收藏'].map((f) => ({ id: f, label: f }))}
+              activeId={filter}
+              onSelect={setFilter}
+            />
             <div className="nw-dates">{visible.map((r) => <button key={r.date} aria-current={r.date === date ? 'page' : undefined}
               onClick={() => choose(r.date)}><strong>{r.date}</strong><small>{r.starred ? '★ ' : ''}{r.read ? '已读' : '未读'}</small>
               {r.lead && <span>{r.lead}</span>}</button>)}</div>

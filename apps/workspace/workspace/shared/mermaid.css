@@ -1,0 +1,550 @@
+/**
+ * Shared Mermaid diagram block, refined ELK/Dagre SVG card styling,
+ * and interactive pan/zoom lightbox styles. Used uniformly across `.lw-md` and `.uaw-md`.
+ */
+
+.siling-mermaid-block {
+  margin: 14px 0;
+  max-width: 100%;
+  min-width: 0;
+  border-radius: 14px;
+  overflow: hidden;
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(15, 23, 42, 0.1));
+  background: var(--dsw-alias-bg-base, #ffffff);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+}
+
+body[data-ds-dark-theme] .siling-mermaid-block,
+:root[data-theme='dark'] .siling-mermaid-block {
+  background: var(--dsw-alias-bg-base, #14161c);
+  border-color: var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.1));
+  box-shadow: none;
+}
+
+.siling-mermaid-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px 6px 14px;
+  background: var(--dsw-alias-markdown-code-block-banner, rgba(15, 23, 42, 0.025));
+  border-bottom: 0.5px solid var(--dsw-alias-border-l1, rgba(15, 23, 42, 0.06));
+  flex-wrap: wrap;
+}
+
+.siling-mermaid-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.siling-mermaid-lang {
+  font-family: var(--ds-font-family-code, ui-monospace, monospace);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-tertiary, #81858c);
+  white-space: nowrap;
+}
+
+.siling-mermaid-status {
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-secondary, #61666b);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.siling-mermaid-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.siling-mermaid-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px;
+  border-radius: 7px;
+  background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.06));
+  gap: 1px;
+}
+
+.siling-mermaid-btn {
+  padding: 2px 8px;
+  min-height: 22px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #61666b);
+  font-family: var(--dsw-font-family, inherit);
+  font-size: 11.5px;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.siling-mermaid-btn:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.08));
+  color: var(--dsw-alias-label-primary, #0f1115);
+}
+
+.siling-mermaid-btn.is-active,
+.siling-mermaid-btn[data-mermaid-fit-toggle][aria-pressed='true'] {
+  background: var(--dsw-alias-bg-layer-1, #ffffff);
+  color: var(--dsw-alias-label-primary, #0f1115);
+  box-shadow: 0 0.5px 2px rgba(0, 0, 0, 0.1);
+}
+
+body[data-ds-dark-theme] .siling-mermaid-btn.is-active,
+body[data-ds-dark-theme] .siling-mermaid-btn[data-mermaid-fit-toggle][aria-pressed='true'],
+:root[data-theme='dark'] .siling-mermaid-btn.is-active,
+:root[data-theme='dark'] .siling-mermaid-btn[data-mermaid-fit-toggle][aria-pressed='true'] {
+  background: var(--dsw-alias-bg-layer-2, rgba(255, 255, 255, 0.12));
+  color: var(--dsw-alias-label-primary, #f4f4f5);
+  box-shadow: none;
+}
+
+.siling-mermaid-btn[hidden] {
+  display: none !important;
+}
+
+.siling-mermaid-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.siling-mermaid-btn:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary, #4176e6);
+  outline-offset: 1px;
+}
+
+.siling-mermaid-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--dsw-alias-state-warn-primary, #b45309);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d97706) 10%, transparent);
+  border-bottom: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d97706) 24%, transparent);
+}
+
+body[data-ds-dark-theme] .siling-mermaid-error,
+:root[data-theme='dark'] .siling-mermaid-error {
+  color: #fbbf24;
+}
+
+.siling-mermaid-error[hidden],
+.siling-mermaid-stage[hidden],
+.siling-mermaid-source[hidden],
+.siling-mermaid-status[hidden],
+.siling-mermaid-retry[hidden] {
+  display: none !important;
+}
+
+.siling-mermaid-error-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.siling-mermaid-retry {
+  flex: none;
+  color: inherit;
+  border: 0.5px solid currentColor;
+  border-radius: 6px;
+}
+
+.siling-mermaid-stage {
+  max-width: 100%;
+  padding: 18px 16px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  -webkit-overflow-scrolling: touch;
+  background: transparent;
+}
+
+.siling-mermaid-stage.is-scaled-down {
+  cursor: zoom-in;
+}
+
+.siling-mermaid-stage.is-actual-scroll {
+  overflow: auto;
+  max-height: min(68vh, 620px);
+  overscroll-behavior: contain;
+}
+
+/* ============================================================================
+ * Refined Card & Subgraph Styling (Applied identically inline & in lightbox)
+ * Targets both ELK (`g.subgraph > g.cluster`) and Dagre (`g.clusters > g.cluster`).
+ * Preserves Mermaid's measured font-size / font-weight on labels so text never
+ * widens past its allocated `foreignObject` or clips against cluster borders.
+ * ============================================================================ */
+
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg {
+  display: block;
+  margin-inline: auto;
+  font-family: var(--dsw-font-family, -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif);
+}
+
+/* Soft rounded flowchart cards */
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.node rect.basic {
+  rx: 10px !important;
+  ry: 10px !important;
+  stroke-width: 1.2px !important;
+}
+
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.node:not([style]) rect.basic:not([style*='fill']) {
+  fill: #ffffff !important;
+  stroke: #cbd5e1 !important;
+  filter: drop-shadow(0 1.5px 4px rgba(15, 23, 42, 0.055));
+}
+
+body[data-ds-dark-theme] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.node:not([style]) rect.basic:not([style*='fill']),
+:root[data-theme='dark'] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.node:not([style]) rect.basic:not([style*='fill']) {
+  fill: #212630 !important;
+  stroke: rgba(148, 163, 184, 0.34) !important;
+  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.28));
+}
+
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.node polygon,
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.node path {
+  stroke-width: 1.2px !important;
+}
+
+/* Clean rounded subgraph containers (works for both ELK and Dagre DOM trees) */
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.cluster > rect {
+  rx: 12px !important;
+  ry: 12px !important;
+  stroke-width: 1px !important;
+}
+
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.cluster > rect:not([style*='fill']) {
+  fill: #f6f8fc !important;
+  stroke: #d4dce8 !important;
+}
+
+body[data-ds-dark-theme] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.cluster > rect:not([style*='fill']),
+:root[data-theme='dark'] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.cluster > rect:not([style*='fill']) {
+  fill: rgba(148, 163, 184, 0.055) !important;
+  stroke: rgba(148, 163, 184, 0.22) !important;
+}
+
+/* Subtle cool-hue accents for top-level swimlanes (no muddy amber in dark mode) */
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.clusters > g.cluster:nth-of-type(4n + 1) > rect:not([style*='fill']),
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.subgraph:nth-of-type(4n + 1) > g.cluster > rect:not([style*='fill']) {
+  fill: #f3f7fe !important;
+  stroke: #c7d9f7 !important;
+}
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.clusters > g.cluster:nth-of-type(4n + 2) > rect:not([style*='fill']),
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.subgraph:nth-of-type(4n + 2) > g.cluster > rect:not([style*='fill']) {
+  fill: #f6f4fe !important;
+  stroke: #d8cff7 !important;
+}
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.clusters > g.cluster:nth-of-type(4n + 3) > rect:not([style*='fill']),
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.subgraph:nth-of-type(4n + 3) > g.cluster > rect:not([style*='fill']) {
+  fill: #f1fbf6 !important;
+  stroke: #bfe9d5 !important;
+}
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.clusters > g.cluster:nth-of-type(4n + 4) > rect:not([style*='fill']),
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.subgraph:nth-of-type(4n + 4) > g.cluster > rect:not([style*='fill']) {
+  fill: #f4f6fa !important;
+  stroke: #cfd8e5 !important;
+}
+
+body[data-ds-dark-theme] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.clusters > g.cluster:nth-of-type(4n + 1) > rect:not([style*='fill']),
+body[data-ds-dark-theme] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.subgraph:nth-of-type(4n + 1) > g.cluster > rect:not([style*='fill']),
+:root[data-theme='dark'] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.clusters > g.cluster:nth-of-type(4n + 1) > rect:not([style*='fill']),
+:root[data-theme='dark'] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.subgraph:nth-of-type(4n + 1) > g.cluster > rect:not([style*='fill']) {
+  fill: rgba(96, 165, 250, 0.055) !important;
+  stroke: rgba(96, 165, 250, 0.24) !important;
+}
+body[data-ds-dark-theme] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.clusters > g.cluster:nth-of-type(4n + 2) > rect:not([style*='fill']),
+body[data-ds-dark-theme] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.subgraph:nth-of-type(4n + 2) > g.cluster > rect:not([style*='fill']),
+:root[data-theme='dark'] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.clusters > g.cluster:nth-of-type(4n + 2) > rect:not([style*='fill']),
+:root[data-theme='dark'] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.subgraph:nth-of-type(4n + 2) > g.cluster > rect:not([style*='fill']) {
+  fill: rgba(167, 139, 250, 0.055) !important;
+  stroke: rgba(167, 139, 250, 0.24) !important;
+}
+body[data-ds-dark-theme] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.clusters > g.cluster:nth-of-type(4n + 3) > rect:not([style*='fill']),
+body[data-ds-dark-theme] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.subgraph:nth-of-type(4n + 3) > g.cluster > rect:not([style*='fill']),
+:root[data-theme='dark'] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.clusters > g.cluster:nth-of-type(4n + 3) > rect:not([style*='fill']),
+:root[data-theme='dark'] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.subgraph:nth-of-type(4n + 3) > g.cluster > rect:not([style*='fill']) {
+  fill: rgba(52, 211, 153, 0.05) !important;
+  stroke: rgba(52, 211, 153, 0.23) !important;
+}
+body[data-ds-dark-theme] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.clusters > g.cluster:nth-of-type(4n + 4) > rect:not([style*='fill']),
+body[data-ds-dark-theme] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.subgraph:nth-of-type(4n + 4) > g.cluster > rect:not([style*='fill']),
+:root[data-theme='dark'] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.clusters > g.cluster:nth-of-type(4n + 4) > rect:not([style*='fill']),
+:root[data-theme='dark'] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.subgraph:nth-of-type(4n + 4) > g.cluster > rect:not([style*='fill']) {
+  fill: rgba(148, 163, 184, 0.055) !important;
+  stroke: rgba(148, 163, 184, 0.23) !important;
+}
+
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg .cluster-label foreignObject {
+  overflow: visible !important;
+}
+
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg .cluster-label .nodeLabel,
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg .cluster-label p {
+  margin: 0 !important;
+  color: #334155 !important;
+}
+
+body[data-ds-dark-theme] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg .cluster-label .nodeLabel,
+body[data-ds-dark-theme] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg .cluster-label p,
+:root[data-theme='dark'] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg .cluster-label .nodeLabel,
+:root[data-theme='dark'] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg .cluster-label p {
+  color: #d6deeb !important;
+}
+
+/* Crisp node typography matching Mermaid's layout measurement */
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.node .nodeLabel,
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.node .nodeLabel p {
+  margin: 0 !important;
+  color: #1f2328 !important;
+  line-height: 1.45 !important;
+}
+
+body[data-ds-dark-theme] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.node .nodeLabel,
+body[data-ds-dark-theme] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.node .nodeLabel p,
+:root[data-theme='dark'] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.node .nodeLabel,
+:root[data-theme='dark'] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.node .nodeLabel p {
+  color: #eef2f7 !important;
+}
+
+/* Clean slate connectors & arrowheads */
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg path.flowchart-link {
+  stroke: #64748b !important;
+  stroke-width: 1.45px !important;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+body[data-ds-dark-theme] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg path.flowchart-link,
+:root[data-theme='dark'] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg path.flowchart-link {
+  stroke: #7f8ea3 !important;
+  stroke-width: 1.45px !important;
+}
+
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg marker.flowchart-v2 path {
+  fill: #64748b !important;
+  stroke: #64748b !important;
+}
+
+body[data-ds-dark-theme] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg marker.flowchart-v2 path,
+:root[data-theme='dark'] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg marker.flowchart-v2 path {
+  fill: #7f8ea3 !important;
+  stroke: #7f8ea3 !important;
+}
+
+/* Opaque edge-label pills matching Mermaid's measured wrapping (no nowrap overflow) */
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.edgeLabel foreignObject {
+  overflow: visible !important;
+}
+
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.edgeLabel .labelBkg {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+}
+
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.edgeLabel rect {
+  fill: transparent !important;
+  stroke: none !important;
+}
+
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.edgeLabel span.edgeLabel:empty {
+  display: none !important;
+}
+
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.edgeLabel span.edgeLabel:not(:empty):not(:has(p)),
+:is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.edgeLabel span.edgeLabel > p:not(:empty) {
+  display: inline-block !important;
+  margin: 0 !important;
+  padding: 2px 8px !important;
+  border-radius: 999px !important;
+  background-color: #ffffff !important;
+  color: #334155 !important;
+  border: 1px solid #cbd5e1 !important;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.07) !important;
+  line-height: 1.3 !important;
+  text-align: center !important;
+}
+
+body[data-ds-dark-theme] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.edgeLabel span.edgeLabel:not(:empty):not(:has(p)),
+body[data-ds-dark-theme] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.edgeLabel span.edgeLabel > p:not(:empty),
+:root[data-theme='dark'] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.edgeLabel span.edgeLabel:not(:empty):not(:has(p)),
+:root[data-theme='dark'] :is(.siling-mermaid-stage, .siling-mermaid-lightbox-canvas) svg g.edgeLabel span.edgeLabel > p:not(:empty) {
+  background-color: #181d26 !important;
+  color: #dce4f0 !important;
+  border: 1px solid rgba(148, 163, 184, 0.3) !important;
+  box-shadow: 0 1.5px 5px rgba(0, 0, 0, 0.34) !important;
+}
+
+/* Override host `.lw-md pre` / `.uaw-md pre` spacing so source sits flush inside block */
+.lw-md .siling-mermaid-source,
+.uaw-md .siling-mermaid-source,
+.siling-mermaid-source {
+  margin: 0;
+  padding: 12px 14px;
+  border: 0;
+  border-radius: 0;
+  overflow-x: auto;
+  background: var(--dsw-alias-markdown-code-block, #f9fafb);
+  font-family: var(--ds-font-family-code, ui-monospace, monospace);
+  font-size: 12.5px;
+  line-height: 1.55;
+  overflow-wrap: normal;
+  tab-size: 2;
+}
+
+.siling-mermaid-source code {
+  overflow-wrap: normal;
+}
+
+/* Portaled Interactive Zoom/Pan Lightbox (`document.body`) */
+.siling-mermaid-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  flex-direction: column;
+  background: rgba(15, 17, 21, 0.72);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+.siling-mermaid-lightbox-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  background: var(--dsw-alias-bg-layer-1, #ffffff);
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  color: var(--dsw-alias-label-primary, #0f1115);
+  flex-wrap: wrap;
+}
+
+.siling-mermaid-lightbox-title-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.siling-mermaid-lightbox-title {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.siling-mermaid-lightbox-hint {
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-tertiary, #81858c);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 640px) {
+  .siling-mermaid-lightbox-hint {
+    display: none;
+  }
+}
+
+.siling-mermaid-lightbox-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.siling-mermaid-lightbox-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 8px;
+  border: 0.5px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--dsw-alias-label-primary, #0f1115);
+  font-family: var(--dsw-font-family, inherit);
+  font-size: 12.5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.siling-mermaid-lightbox-btn.is-val {
+  min-width: 52px;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-secondary, #61666b);
+}
+
+.siling-mermaid-lightbox-btn.is-active {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.08));
+  border-color: var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.12));
+}
+
+.siling-mermaid-lightbox-btn.is-close {
+  font-size: 14px;
+}
+
+.siling-mermaid-lightbox-btn:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.08));
+}
+
+.siling-mermaid-lightbox-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.siling-mermaid-lightbox-btn:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary, #4176e6);
+  outline-offset: 1px;
+}
+
+.siling-mermaid-lightbox-sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 4px;
+  background: var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.12));
+}
+
+.siling-mermaid-lightbox-stage {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 28px 32px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  background: var(--dsw-alias-bg-base, #ffffff);
+  cursor: grab;
+  touch-action: none;
+}
+
+.siling-mermaid-lightbox-stage.is-panning {
+  cursor: grabbing;
+  user-select: none;
+}
+
+.siling-mermaid-lightbox-canvas {
+  margin: auto;
+  flex: none;
+}

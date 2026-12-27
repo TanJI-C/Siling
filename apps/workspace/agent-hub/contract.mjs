@@ -125,16 +125,51 @@ export function validateProvider(provider) {
  * - image_output:      { id, type, path?, dataUrl?, prompt?, caption? }
  * - system_notice:     { id, type, level: 'info'|'warning'|'error', title?, text, meta? }
  */
+const ACTIVE_ITEM_STATUSES = new Set(['running', 'in_progress', 'pending'])
+
+export function isActiveItemStatus(status) {
+  if (typeof status !== 'string') return false
+  return ACTIVE_ITEM_STATUSES.has(status.trim().toLowerCase())
+}
+
+/**
+ * Settle any still-streaming or running items once their enclosing turn is no
+ * longer running (completed / interrupted / failed). Preserves explicit failure
+ * states and returns the original array/item references when nothing changed.
+ */
+export function settleTurnItems(items = [], turnStatus = 'completed') {
+  const list = Array.isArray(items) ? items : []
+  if (turnStatus === 'running' || list.length === 0) return list
+  const settledStatus = turnStatus === 'interrupted' ? 'interrupted' : 'completed'
+  let changed = false
+  const next = list.map((it) => {
+    if (!it || typeof it !== 'object') return it
+    const hasStreaming = Boolean(it.streaming)
+    const hasActiveStatus = isActiveItemStatus(it.status)
+    const hasOpt = Boolean(it.__optimisticItem)
+    if (!hasStreaming && !hasActiveStatus && !hasOpt) return it
+    changed = true
+    const copy = { ...it }
+    if (hasOpt) delete copy.__optimisticItem
+    if (hasStreaming) copy.streaming = false
+    if (hasActiveStatus) copy.status = settledStatus
+    return copy
+  })
+  return changed ? next : list
+}
+
 export function normalizeTurn(turn = {}) {
+  const status = turn.status || 'completed' // 'running' | 'completed' | 'interrupted' | 'failed'
+  const rawItems = Array.isArray(turn.items) ? turn.items : []
   return {
     id: String(turn.id || `turn-${Date.now()}`),
-    status: turn.status || 'completed', // 'running' | 'completed' | 'interrupted' | 'failed'
+    status,
     startedAt: turn.startedAt || null,
     completedAt: turn.completedAt || null,
     durationMs: typeof turn.durationMs === 'number' ? turn.durationMs : null,
     usage: turn.usage || null,
     error: turn.error || null,
-    items: Array.isArray(turn.items) ? turn.items : [],
+    items: status === 'running' ? rawItems : settleTurnItems(rawItems, status),
   }
 }
 
@@ -235,18 +270,89 @@ export function inferWorkspaceOrigin(nativeSessionId = '') {
   return null
 }
 
+export const BRANCH_CONTEXT_START = '<!-- uaw-branch-context:start -->'
+export const BRANCH_CONTEXT_END = '<!-- uaw-branch-context:end -->'
+export const BOT_CONTEXT_START = '<!-- uaw-bot-context:start -->'
+export const BOT_CONTEXT_END = '<!-- uaw-bot-context:end -->'
+
+const BRANCH_CONTEXT_RE = /^\s*<!-- uaw-branch-context:start -->[\s\S]*?<!-- uaw-branch-context:end -->\s*(?:---\s*)?/
+const BOT_CONTEXT_RE = /^\s*<!-- uaw-bot-context:start -->[\s\S]*?<!-- uaw-bot-context:end -->\s*(?:---\s*)?/
+const LEGACY_BOT_CONTEXT_RE = /^\s*\[UAW Persistent Bot Context\][\s\S]*?\n---\n+/
+const WORKSPACE_CONTEXT_RE = /^\s*<workspace_context\b[^>]*>[\s\S]*?<\/workspace_context>\s*/i
+const TRUNCATED_ENVELOPE_PREFIX_RE =
+  /^\s*(?:<workspace_context\b|<!-- uaw-(?:branch|bot)-context:start -->|\[UAW Persistent Bot Context\])/i
+
+export function stripBranchContextEnvelope(text = '') {
+  const s = String(text ?? '')
+  if (!s.includes(BRANCH_CONTEXT_START)) return s
+  return s.replace(BRANCH_CONTEXT_RE, '')
+}
+
+export function stripWorkspaceContextEnvelope(text = '') {
+  let s = String(text ?? '')
+  while (WORKSPACE_CONTEXT_RE.test(s)) {
+    const next = s.replace(WORKSPACE_CONTEXT_RE, '')
+    if (next === s) break
+    s = next
+  }
+  return s
+}
+
+export function stripBotContextEnvelope(text = '') {
+  let s = String(text ?? '')
+  if (s.includes(BOT_CONTEXT_START)) {
+    s = s.replace(BOT_CONTEXT_RE, '')
+  } else if (/^\s*\[UAW Persistent Bot Context\]/.test(s)) {
+    s = s.replace(LEGACY_BOT_CONTEXT_RE, '')
+  }
+  return s
+}
+
+/**
+ * Strip leading UAW-injected prompt envelopes (`<workspace_context>`,
+ * `<!-- uaw-bot-context -->`, `<!-- uaw-branch-context -->`, or legacy bot preamble)
+ * in arbitrary nesting order so chat bubbles, edit boxes, session titles/previews,
+ * and exports only surface the user's real message.
+ */
+export function stripInjectedPromptEnvelopes(text = '') {
+  let s = String(text ?? '')
+  for (let i = 0; i < 6; i++) {
+    const before = s
+    s = stripWorkspaceContextEnvelope(s)
+    s = stripBotContextEnvelope(s)
+    s = stripBranchContextEnvelope(s)
+    if (s === before) break
+  }
+  return s
+}
+
+/**
+ * Clean a session title or preview that may have been derived from an injected prompt
+ * envelope (including SQLite/RPC previews truncated mid-envelope).
+ */
+export function cleanSessionSnippet(text = '', maxLen = 240) {
+  const cleaned = stripInjectedPromptEnvelopes(String(text ?? '')).trim()
+  if (!cleaned || TRUNCATED_ENVELOPE_PREFIX_RE.test(cleaned)) return ''
+  return cleaned.slice(0, maxLen)
+}
+
 export function normalizeSessionSummary(providerId, targetId, raw = {}) {
   const nativeSessionId = String(raw.nativeSessionId || raw.id || '')
   if (!nativeSessionId) return null
   const workspaceOrigin =
     normalizeWorkspaceOrigin(raw.workspaceOrigin) || inferWorkspaceOrigin(nativeSessionId)
+  const cleanPreview = cleanSessionSnippet(raw.preview || '', 240)
+  const cleanTitle =
+    cleanSessionSnippet(raw.title || raw.name || '', 160) ||
+    (cleanPreview ? cleanPreview.split(/\r?\n/)[0].slice(0, 90) : '') ||
+    '新会话'
   return {
     sessionKey: makeSessionKey(providerId, targetId, nativeSessionId),
     providerId,
     targetId,
     nativeSessionId,
-    title: String(raw.title || raw.name || raw.preview || '新会话').trim().slice(0, 160),
-    preview: String(raw.preview || '').trim().slice(0, 240),
+    title: cleanTitle,
+    preview: cleanPreview,
     cwd: raw.cwd || '',
     createdAt: raw.createdAt || null,
     updatedAt: raw.updatedAt || raw.createdAt || null,

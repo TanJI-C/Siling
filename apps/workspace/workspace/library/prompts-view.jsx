@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { diffLines } from 'diff'
-import { Markdown } from '../shell/markdown.jsx'
+import { Markdown } from '../shared/markdown.jsx'
 import { SearchField } from '../shell/workbench.jsx'
+import { LibraryStripTabs } from './library-tabs.jsx'
 import { InjectionDetails, WorkspaceVisualMap } from './prompt-visuals.jsx'
 
 const VIEW_TABS = ['界面地图', 'Prompt 编辑', 'Skill 与规范']
@@ -327,23 +328,22 @@ export function PromptsView({ binding, focusRequest, onLocateSlot, onStartInspec
       </header>
 
       <div className="pm-toolbar">
-        <div className="rd-tabs" role="tablist" aria-label="Prompt 管理视图">
-          {VIEW_TABS.map((t) => (
-            <button
-              key={t}
-              type="button"
-              role="tab"
-              aria-selected={tab === t}
-              aria-current={tab === t ? 'page' : undefined}
-              onClick={() => setTab(t)}
-            >
-              {t}
-              {data && t === '界面地图' && <small>{data.screens?.length || 6} 屏</small>}
-              {data && t === 'Prompt 编辑' && <small>{data.stats.totalSlots}</small>}
-              {data && t === 'Skill 与规范' && <small>{data.stats.totalSkills}</small>}
-            </button>
-          ))}
-        </div>
+        <LibraryStripTabs
+          label="Prompt 管理视图"
+          items={VIEW_TABS.map((t) => ({
+            id: t,
+            label: t,
+            count: !data
+              ? undefined
+              : t === '界面地图'
+                ? `${data.screens?.length || 6} 屏`
+                : t === 'Prompt 编辑'
+                  ? data.stats.totalSlots
+                  : data.stats.totalSkills,
+          }))}
+          activeId={tab}
+          onSelect={setTab}
+        />
         <div className="pm-search-wrap">
           <SearchField
             label="筛选 Prompt 或 Skill"

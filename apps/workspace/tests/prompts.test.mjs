@@ -42,7 +42,7 @@ async function createPromptFixture(t) {
   )
   await writeFile(
     join(root, 'docs/PAPER_NOTE_GUIDE.md'),
-    '# 论文精读与跨论文比较笔记规范\n\n## Layer 1 — First Impression\n',
+    '# 论文精读与跨论文比较笔记规范\n\n## Layer 1 — First Impression\n仅输出八项。\n\n## Layer 2 — Full Research Note\n完整笔记规范。\n',
   )
   await writeFile(
     join(root, 'docs/PAPER_NOTE_TEMPLATE.md'),
@@ -316,6 +316,8 @@ test('Prompt overrides inject live into research, shared journal/notes, queue, s
   assert.equal(detail.chatPrompts.read, 'LIVE_DEEP_PROMPT')
   const begun = await work.apply({ paper: pid, op: 'begin', kind: 'impression' })
   assert.match(begun.instruction, /^LIVE_IMPRESSION_PROMPT/)
+  assert.doesNotMatch(begun.instruction, /\bsiling_research\b/)
+  assert.match(begun.instruction, /无需拉取 discussion\/note\/preview/)
 
   const noteSkill = await work.skill('note')
   assert.equal(noteSkill.name, 'paper-reading')
@@ -324,6 +326,7 @@ test('Prompt overrides inject live into research, shared journal/notes, queue, s
   assert.match(noteSkill.readingPrompt, /First Impression：快速建立直觉/)
   assert.match(noteSkill.template, /type: paper/)
   assert.match(noteSkill.spec, /统一 Markdown 笔记格式与元信息规范/)
+  assert.equal(noteSkill.requiredChecks.length, 3)
 
   const deepSkill = await work.skill('deep')
   assert.equal(deepSkill.name, 'paper-reading')
@@ -338,7 +341,9 @@ test('Prompt overrides inject live into research, shared journal/notes, queue, s
 
   const impSkill = await work.skill('impression')
   assert.equal(impSkill.name, 'paper-reading')
+  assert.equal(impSkill.body, '')
   assert.match(impSkill.prompt, /Layer 1 — First Impression/)
+  assert.ok(!impSkill.prompt.includes('Layer 2'))
   assert.match(impSkill.template, /First Impression/)
   assert.ok(!impSkill.template.includes('Key Insights'))
   assert.equal(impSkill.spec, '')

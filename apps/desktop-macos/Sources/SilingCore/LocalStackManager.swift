@@ -292,7 +292,15 @@ public enum LocalStackManager {
         }
 
         let logURL = launcherLogURL
-        try? FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let fm = FileManager.default
+        try? fm.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if let attrs = try? fm.attributesOfItem(atPath: logURL.path),
+           let size = attrs[.size] as? NSNumber,
+           size.int64Value > 0 {
+            let prevURL = logURL.deletingLastPathComponent().appendingPathComponent("backend-launcher.log.prev")
+            try? fm.removeItem(at: prevURL)
+            try? fm.moveItem(at: logURL, to: prevURL)
+        }
         let header = "=== Siling Backend Launcher (\(ISO8601DateFormatter().string(from: Date()))) ===\n"
             + "python: \(py)\n"
             + "args: \(args.joined(separator: " "))\n\n"

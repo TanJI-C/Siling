@@ -684,20 +684,32 @@ The Codex-first workflow is documented in `CODEX_WORKFLOW.md`.
 The DSH owner Web profile serves `POST /api/siling.research` for paper-scoped
 catalog, reading, PDF binding/indexing, comparison and review operations. Paper
 `detail` includes `latestRevision` when the selected note has a managed
-revision, `src` (`pdf`, `pdfPath`, `pdfSource`, `markdown`, `url`,
-`downloadUrl`), and live resolved `chatPrompts` (`read`, `explain`, `verify`).
-`PaperCatalog` resolves local PDFs in priority order: manual `pdfBinding` stored
-in `data/user/research-workspace/<id>.json`, archive/queue/note paths,
-`data/processed/documents/`, and automatic arXiv ID / title matching across
-`papers/**` without moving corpus files. `op: "pdfCandidates"`, `op: "pdfBind"`,
-`op: "pdfDownload"`, and `POST /api/siling.paper-pdf-upload` manage manual PDF
-binding, upload (saved under `data/user/paper-pdfs/`), and arXiv/PDF downloads.
+revision, `src` (`pdf`, `pdfPath`, `pdfAbsPath`, `pdfSource`, `markdown`,
+`parsedPath`, `parsedKind`, optional `numPages`, `url`, `downloadUrl`), and live
+resolved `chatPrompts` (`read`, `explain`, `verify`). `detail` only peeks for
+an already-exported parsed file without spawning PyMuPDF; agent `op: "context"`
+materializes `data/tmp/pdf-bbox-cache/<cacheKey>.blocks.md` (with `[pX-bY]`
+markers) on demand when MinerU `paper.md` is absent and reuses the existing bbox
+cache JSON. `PaperCatalog` resolves local PDFs in priority order: manual
+`pdfBinding` stored in `data/user/research-workspace/<id>.json`,
+archive/queue/note paths, `data/processed/documents/`, and automatic arXiv ID /
+title matching across `papers/**` without moving corpus files.
+`op: "pdfCandidates"`, `op: "pdfBind"`, `op: "pdfDownload"` (with SHA-256
+deduplication against existing local PDFs under `papers/inbox`,
+`data/user/paper-pdfs`, and `papers`), and `POST /api/siling.paper-pdf-upload`
+manage manual PDF binding, upload (saved under `data/user/paper-pdfs/`), and
+arXiv/PDF downloads.
 `op: "pdfIndex"` returns cached PyMuPDF (`fitz`) page blocks and normalized
-bounding boxes (`[x0, y0, x1, y1]`); PDF `source` reads return `[pX-bY]`
-block-indexed page text when PyMuPDF is available (falling back to `pdftotext`)
-so Agent Chat citations (`[第 X 页](https://pdf.local/cite?p=X&b=Y&q=...)`)
-intercept locally in the workspace to scroll and highlight exact bounding boxes
-and TextLayer spans. `op: "context"` also accepts PDF `page`, `selectionPage`,
+bounding boxes (`[x0, y0, x1, y1]`); PDF `source` reads return `absPath` and
+`[pX-bY]` block-indexed page text when PyMuPDF is available (falling back to
+`pdftotext`) and reject ambiguous `0 < offset < 200` requests that omit both
+`section` and `query` (`offset` is a single-page character offset, not a page
+number) so Agent Chat citations (`[第 X 页](https://pdf.local/cite?p=X)` with
+optional `&q=`/`&b=Y`) intercept locally in the workspace to scroll and
+highlight exact bounding boxes and TextLayer spans. External
+`POST /companion/workspaces/context` (`uaw_workspace_context`) adapts DSH tool
+names via `formatExternalWorkspaceContext`, parses JSON `summaryText` into
+`summary` (no double escaping), and omits redundant `availableActions`. `op: "context"` also accepts PDF `page`, `selectionPage`,
 `selectionBlock`, monotonic `contextVersion`, and up to 24 pinned `excerpts`
 (4,000 chars each, 16,000 total). Registered local PDF/image assets are served
 by `GET`/`HEAD /api/siling.paper-asset` (with `Content-Length`, `ETag`/`304`,
@@ -838,19 +850,32 @@ previews of discovered Skill files and registered spec documents.
 (`paper-reading` for `deep`/`note`/`comparisonNote`/`impression`/`insight`/`delta`,
 and `research-library` for `verify`) and progressively loads only the
 task-relevant authoritative `docs/` guides and templates (`PAPER_READING_GUIDE.md`
-for `deep`/`verify`, `PAPER_NOTE_GUIDE.md` + Layer 1 template excerpt for
-`impression`, `PAPER_NOTE_GUIDE.md` for `insight`/`delta`, and full guide +
-template + `NOTE_METADATA_SPEC.md` for `note`/`comparisonNote`, returning
-`SYNTHESIS_NOTE_TEMPLATE` for `comparisonNote`).
+for `deep`/`verify`, Layer 1-only excerpt of `PAPER_NOTE_GUIDE.md` + Layer 1
+template excerpt with empty `body` for `impression`, `PAPER_NOTE_GUIDE.md` for
+`insight`/`delta`, and full guide + template + `NOTE_METADATA_SPEC.md` plus
+`requiredChecks` for `note`, returning `SYNTHESIS_NOTE_TEMPLATE` for
+`comparisonNote`). `op: "begin"` appends per-`kind` minimal input hints without
+hardcoding DSH tool names.
 
 `POST /api/siling.survey` serves the Research Landscape & Open Problems Survey
 workspace (`apps/workspace/workspace/library/survey.mjs`, `survey_paper.py`, and
-`survey-view.jsx`). Survey reports persist under `data/user/surveys/<id>/`
-(`meta.json` + `report.md`, soft-deleted into `data/user/surveys/.trash/`) with
-per-survey persistent DSH sessions (`siling-survey-<id>`), context
-`siling:survey` (combining `survey.chat` and active `survey.report` run
-instructions), and Agent tool `siling_survey` (`context`, `skill`, `catalog`,
-`readPaper`, `listSurveys`, `readSurvey`, `publish`, `addPapers`). Survey
+`survey-view.jsx`), centered on the unified **`调研对话`** chat window
+(`AgentConversation` / `AgentHub`, docked open by default). Survey reports
+persist under `data/user/surveys/<id>/` (`meta.json` + `report.md`, soft-deleted
+into `data/user/surveys/.trash/`) with per-survey persistent DSH sessions
+(`siling-survey-<id>`) and external runtime session scoping (`codex`,
+`antigravity`). Runtime, model, reasoning effort, permissions, streaming,
+interrupt, and retry are managed solely inside the unified chat window (the
+standalone toolbar `<select>` model override and direct DSH-bypass run path
+have been removed). `op: "begin"` accepts `via: "chat"` (plus `force` on
+explicit retry) and stores the active `survey.report` run instruction for both
+DSH context `siling:survey` (which also covers `library-survey-new-*` draft
+sessions) and AgentHub's `getBridgeContext` so external runtimes receive the
+exact active run contract. Agent tool `siling_survey` and `library-bridge.mjs`
+`survey.*` actions support `create` (allowing direct chat-initiated surveys),
+`context`, `skill`, `catalog`, `readPaper`/`read_paper`,
+`listSurveys`/`list`, `readSurvey`/`read`, `publish`, `addPapers`/`add_papers`,
+`updateMeta`/`update_meta`, and `exportNote`/`export_note`. Survey
 `detail` merges structured Agent citations and Markdown-extracted paper links
 (arXiv, alphaXiv, Hugging Face Papers, OpenReview, ACL Anthology, DOI, and
 direct PDFs) and enriches them live against `PaperCatalog`. Linkage endpoints
@@ -875,7 +900,7 @@ authenticated via `X-Recorder-Token` written to `data/runtime/meetings/recorder-
   `screenshotHotkeysEnabled`, `screenshotAutoDetectElements`, `pinnedImagesCount`,
   `screenRecordingTrusted`, `petRestReminderRemainingSeconds`, `petRestBreakActive`,
   `petRestBreakRemainingSeconds`, `recordingState`,
-  `agentState`, `accessibilityTrusted`, `apiRunning`, `apiPort`, `dshRunning`, `dshPort`,
+  `agentState`, `accessibilityTrusted`, `hotkeyBindings`, `hotkeyStatuses`, `apiRunning`, `apiPort`, `dshRunning`, `dshPort`,
   `loginItemTarget`, `launcherLogPath`, and active config.
 - Live config patch (`POST /assistant/config`) accepts sanitized toggles for dock/pet
   (including `petRestReminderEnabled`, `petRestReminderIntervalMinutes` clamped `1..240`
@@ -885,7 +910,11 @@ authenticated via `X-Recorder-Token` written to `data/runtime/meetings/recorder-
   default `"auto"` or any pet action ID),
   workspace port (`port` in `3081|3082`), lifecycle, clip hotkeys (`hotkeysEnabled`),
   visual screenshot/pin settings (`screenshotHotkeysEnabled`,
-  `screenshotAutoDetectElements`), and native Quick Launcher / Clipboard History settings
+  `screenshotAutoDetectElements`), customizable global shortcut overrides (`hotkeyBindings`,
+  a full-map replacement keyed by `HotKeyActionID` where missing keys use defaults,
+  `{ disabled: true }` or `null` explicitly unbinds a shortcut, and bare non-function keys
+  or reserved `⌘`-only combos are rejected; `⌘X × 2` double-tap has been removed), and
+  native Quick Launcher / Clipboard History settings
   (`launcherEnabled`, `launcherAnchorMode` in `auto|center|dock`,
   `clipboardHistoryEnabled`, `clipboardHistoryMaxItems` clamped `20..1000`,
   `clipboardHistoryRetentionDays` clamped `1..365`, `clipboardAutoPaste`).
@@ -912,6 +941,11 @@ authenticated via `X-Recorder-Token` written to `data/runtime/meetings/recorder-
   basket and persisting it as the new `activeBasketId` / last-used bucket for subsequent
   `⌥C` / `⌥V` clips when the user takes no action on the toast); `op: "selectBasket"` also
   emits `clip.selectBasket` workspace update notifications.
+- Quick Clip automated bucketing, model/source config & bucket tools (`/api/siling.clip`, `clip-bucketing.mjs`, `clip-bucket-tools.jsx`):
+  - Config (`config.autoBucket`, persisted `0o600` in `data/runtime/clips/config.json`; `openai.apiKey` is redacted from all API snapshots/responses and only cleared via `openai.clearApiKey: true`): `enabled`, `autoOnIngest`, `mode` (`"rules-first" | "llm" | "rules-only"`), `source` (`"dsh" | "openai-compat" | "agent-hub"`), `dshModel`, `hubProviderId`, `hubModel`, `openai` (`baseUrl`, `model`, `apiKey`), `allowCreateBucket`, `maxActiveBuckets` (`2..28`), `minConfidence` (`0.2..0.98`), `timeoutMs` (`4000..60000`), and ordered `rules[]` (`apps`, `domains`, `exts`, `keywords`, `matchMode`, `targetBasketId` / `newBasketTitle`).
+  - Auto-on-ingest: when enabled and no explicit `basketId` (or `skipAutoBucket: true`) is provided on `add` / `addFiles` / `uploadFiles`, local rules apply synchronously inside the HTTP response (safe for macOS `DshClient.swift` timeouts), while unmatched items run LLM classification asynchronously in the background (or inline when `awaitAutoBucket: true`), guarding origin basket membership before moving and emitting `clip.autoBucket`.
+  - New HTTP ops: `listModels`, `testAutoBucketSource`, `previewAutoBucket`, `applyBucketPlan`, `classifyItem`, `undoMove` (bounded 8-entry in-memory undo stack restoring `bucketMeta` and cleaning emptied auto-created buckets), `updateBasket` (`title`, `description`, `keywords`, `status`, `target`, `group`), `mergeBaskets`, `deleteBasket` (refuses deleting sole basket; supports `moveItemsToBasketId`), `pruneEmptyBaskets`, and `removeItems`.
+  - Agent tool (`siling_clip`) & WorkspaceBridge (`clip.*`): extends `manage_basket` with `description` / `keywords` / `status` and adds `auto_bucket` (defaults to `dryRun: true`), `move_items`, and `merge_baskets`.
 
 ### Web Upstream Companion Bridge (`CompanionServer` `/companion/web/*` & `/api/siling.quick-chat-stage`)
 
@@ -936,3 +970,81 @@ loopback + `chrome-extension://*` CORS) delegates full-web upstream endpoints to
   gracefully to queuing the link with a warning when direct PDF download is unavailable.
 - `POST /companion/web/open`: Routes a Library/workspace deep-link `#workspace=...` to
   native `Siling.app` (`openWorkspace`) or returns `mode: "web"` for browser tab opening.
+
+### Library Scratchpad / 「随手记」 (`POST /api/siling.scratchpad` & `?view=scratchpad`)
+
+`apps/workspace/workspace/notes/scratchpad.mjs` + `scratchpad-view.jsx` provide a VS Code-style
+multi-tab temporary editor (`Untitled-1`, `Untitled-2`, ...) with local Hot Exit persistence under
+`Data/data/runtime/scratchpad/` (`state.json` + atomic `pages/<id>.txt`).
+
+- Operations: `view`, `get`, `create`, `save`, `activate`, `rename`, `close` (non-empty tabs move
+  into the bounded `closed` recently-closed trash; closing the last open tab spawns a fresh empty
+  tab), `restore` (reopens a specific or most-recently-closed tab, `⌘⇧T`), `purgeClosed`, `reorder`,
+  and `promote` (creates a durable Markdown note in `普通笔记` or `具身学习日志` via `Journal.create`,
+  wrapping non-Markdown code tabs in fenced code blocks and optionally closing the scratch tab).
+- Dual-entry live sync: renders inside the Library workspace (`#section=scratchpad` /
+  `#workspace=library&section=scratchpad`) and as a standalone always-on-top macOS floating panel
+  (`/?view=scratchpad`, `QuickNotePanel.swift`), triggered globally via `⌥N`, the floating dock,
+  Quick Launcher (`quick-note`), menu bar, or `POST /assistant/action` (`action: "openQuickNote"`).
+  Mutations emit `workspace.updated` (`workspace: "library", module: "scratchpad"`) with `clientId`
+  deduplication for real-time cross-window synchronization.
+
+### Built-in Remote Relay & Mobile PWA (`remoteRelay.*`, `/api/uaw.remote-relay.ca`, `/api/siling.pwa/*`)
+
+`apps/workspace/agent-hub/remote-relay.mjs`, `apps/workspace/workspace/shell/remote-relay-panel.jsx`,
+`apps/workspace/workspace/shell/pwa-host.mjs`, and `apps/workspace/workspace/shell/mobile.css` enable
+mobile browser / PWA access to Siling without external container runtimes (Docker / OrbStack).
+
+- **Local TLS Gateway + Managed `frpc` (`remote-relay.mjs`)**:
+  - Persists configuration (`0600`) and local CA + 730-day SAN server certificates under
+    `Data/data/runtime/dsh-siling/remote-relay/` (gitignored).
+  - Runs an in-process Node `https` reverse proxy on `127.0.0.1:<tlsPort>` (default `3089`) targeting
+    `127.0.0.1:<dshPort>` (`3081`), preserving browser-visible `Host`/`Origin` headers for DSH's
+    `--trusted-host` gate, appending `; Secure` to `Set-Cookie`, streaming SSE without buffering, and
+    forwarding WebSocket `Upgrade` sockets bidirectionally. `Library API (8787)` remains loopback-only.
+  - Manages the `frpc` child process within the Siling lifecycle (cleanly disposed on Siling exit).
+  - `apps/workspace/launch.py` reads `remote-relay/config.json` and passes `--trusted-host <host>`
+    to DSH so public browser access and device pairing approval pass DSH's authority boundary.
+- **UAW RPC (`POST /api/uaw.rpc`)**: `remoteRelay.status`, `remoteRelay.probe`, `remoteRelay.logs`,
+  `remoteRelay.saveConfig`, `remoteRelay.start`, `remoteRelay.stop`, and `remoteRelay.restartHost`
+  (delegates only to the launcher-provided `SILING_WORKSPACE_RESTART_ARGS`).
+- **CA Profile Download**: Authenticated `GET /api/uaw.remote-relay.ca?format=mobileconfig|crt` (and
+  gateway public CA-only path `/__siling_ca__/siling-local-ca.mobileconfig` / `.crt`) serves the
+  public local Root CA (never private keys or tokens) for one-time mobile trust installation.
+- **PWA Assets (`pwa-host.mjs`)**: `GET /api/siling.pwa/manifest.webmanifest`, `/api/siling.pwa/icon.png`,
+  `/api/siling.pwa/icon.svg`, and `/api/siling.pwa/sw.js` (minimal pass-through Service Worker with
+  `Service-Worker-Allowed: /`, no sensitive API caching). Paired with `<= 768px` responsive mobile
+  bottom-tab navigation, slide-over sidebar/inspector drawers, and full-screen mobile settings sheet.
+
+### Personal Manager storage (macOS)
+
+The local DSH owner UI calls `POST /api/siling.personal` with JSON
+`{session, op: "storage", command: {op, ...}}`. Storage checks the workspace session
+and loopback Host/Origin. The agent action `storage` (DSH `personal_manager` and the
+Personal workspace adapter) exposes only a read-only aggregate summary. It does
+not accept GUI commands, return paths, or grant transfer or cleanup permission.
+
+| command.op | Inputs and effects |
+| --- | --- |
+| `view` | Local capacity, drive identity status, previous scan, local archive index, pending and review counts, task history. No implicit scan. |
+| `choose` | Opens the macOS folder picker. A selection alone does not grant transfer permission. |
+| `settings` | `config` with `roots: [{path,kind}]` (downloads, exports, work), `apps`, `days`, `mib`, `warning`, `reserve`, `overrides: [{field,value,days,mib}]`, `daily`, `reconnect`, `auto`. Changing scan rules invalidates the scan and pending copies. |
+| `scan` | Reads directory entries and file attributes in the configured scope. Returns inaccessible paths separately. Never transfers a file. |
+| `mark` | `field` is keep, exclude or trip. Supply `path` and optional `remove: true`. Invalidates outstanding plans. |
+| `prepare` | `action: "bind"` plus an existing external `path`, or `copy`, `restore`, `trash` plus 1–500 scan/index `ids` and optional restore `destination`. Returns a preview and a session-bound two-minute token. |
+| `confirm` | Consumes the matching `token`, `action`, `approved: true`. The host uses its own revision-bound plan. Trash authorizations never enter a durable queue. |
+| `resume`, `cancel`, `cancelPending` | Resume confirmed transfers, interrupt the current operation, or withdraw queued transfer requests. Completed records remain queryable. |
+| `warning` | Returns a local low-space notice at most once per local calendar day. |
+
+`workspace/personal/storage.py` runs in an isolated Python 3 process. Its local state is
+`$SILING_HOME/data/user/personal-manager/storage/index.json` (atomic replacement, mode 0600,
+exclusive writer lock). The workspace timer checks opt-in daily scans and reconnections
+while the host is running. Automatic continuation only applies to previously confirmed
+items. No newly discovered file is auto-authorized.
+
+The archive must be an existing subdirectory of a mounted external volume with a
+stable VolumeUUID and matching `.siling-archive-id`. Reads and writes reject symlink
+ancestors. Copies and restores use private partial files, SHA-256 read-back and
+exclusive naming. Cleanup verifies both files and the current connection before
+using macOS Trash. Application storage is advisory only. Coverage is limited to the
+known application paths in `storage_scan.py` and the locally indexed archives.

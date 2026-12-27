@@ -38,6 +38,26 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
     public var clipboardAutoPaste: Bool
     public var screenshotHotkeysEnabled: Bool
     public var screenshotAutoDetectElements: Bool
+    public var hotkeyBindings: [String: HotKeyBinding]
+
+    public func resolvedHotKeyBinding(for action: HotKeyActionID) -> HotKeyBinding {
+        if let override = hotkeyBindings[action.rawValue], override.isValid {
+            return override
+        }
+        return action.defaultBinding
+    }
+
+    public func hotKeyHint(for action: HotKeyActionID) -> String {
+        let groupEnabled: Bool
+        switch action.group {
+        case "clip": groupEnabled = hotkeysEnabled
+        case "launcher": groupEnabled = launcherEnabled
+        case "screenshot": groupEnabled = screenshotHotkeysEnabled
+        default: groupEnabled = true
+        }
+        guard groupEnabled else { return "" }
+        return resolvedHotKeyBinding(for: action).displayString
+    }
 
     public static let defaultPetRestReminderIntervalMinutes = 45
     public static let minPetRestReminderIntervalMinutes = 1
@@ -119,7 +139,8 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         clipboardHistoryRetentionDays: Int = 30,
         clipboardAutoPaste: Bool = true,
         screenshotHotkeysEnabled: Bool = true,
-        screenshotAutoDetectElements: Bool = true
+        screenshotAutoDetectElements: Bool = true,
+        hotkeyBindings: [String: HotKeyBinding] = [:]
     ) {
         self.workspaceCheckout = workspaceCheckout
         self.libraryRoot = libraryRoot
@@ -158,6 +179,7 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         self.clipboardAutoPaste = clipboardAutoPaste
         self.screenshotHotkeysEnabled = screenshotHotkeysEnabled
         self.screenshotAutoDetectElements = screenshotAutoDetectElements
+        self.hotkeyBindings = hotkeyBindings.filter { HotKeyActionID(rawValue: $0.key) != nil && $0.value.isValid }
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -171,7 +193,7 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
              petRestReminderMode, petRestBreakDurationMinutes, petRestAggressiveAction,
              launcherEnabled, launcherAnchorMode, clipboardHistoryEnabled,
              clipboardHistoryMaxItems, clipboardHistoryRetentionDays, clipboardAutoPaste,
-             screenshotHotkeysEnabled, screenshotAutoDetectElements
+             screenshotHotkeysEnabled, screenshotAutoDetectElements, hotkeyBindings
     }
 
     public init(from decoder: Decoder) throws {
@@ -231,6 +253,8 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         self.clipboardAutoPaste = try c.decodeIfPresent(Bool.self, forKey: .clipboardAutoPaste) ?? true
         self.screenshotHotkeysEnabled = try c.decodeIfPresent(Bool.self, forKey: .screenshotHotkeysEnabled) ?? true
         self.screenshotAutoDetectElements = try c.decodeIfPresent(Bool.self, forKey: .screenshotAutoDetectElements) ?? true
+        let rawBindings = try c.decodeIfPresent([String: HotKeyBinding].self, forKey: .hotkeyBindings) ?? [:]
+        self.hotkeyBindings = rawBindings.filter { HotKeyActionID(rawValue: $0.key) != nil && $0.value.isValid }
     }
 
     public static var configFileURL: URL {
@@ -360,6 +384,10 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
         URL(string: "http://127.0.0.1:\(port)/?view=quick-chat")!
     }
 
+    public var scratchpadViewURL: URL {
+        URL(string: "http://127.0.0.1:\(port)/?view=scratchpad")!
+    }
+
     private static let strictQueryValueAllowed: CharacterSet = {
         var cs = CharacterSet.alphanumerics
         cs.insert(charactersIn: "-._~")
@@ -372,6 +400,26 @@ public struct ClipperConfig: Codable, Equatable, Sendable {
 
     public static let clipSectionFragment = "#section=clip"
     public static let meetingSectionFragment = "#section=meeting"
+    public static let scratchpadSectionFragment = "#section=scratchpad"
+
+    public static func scratchpadWorkspaceFragment(pageId: String = "") -> String {
+        let trimmed = pageId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty,
+           let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: Self.strictQueryValueAllowed) {
+            return "#workspace=library&section=scratchpad&page=\(encoded)"
+        }
+        return "#workspace=library&section=scratchpad"
+    }
+
+    public static func libraryNoteFragment(target: String, docId: String = "") -> String {
+        let section = target == "journal" ? "journal" : "notes"
+        let trimmed = docId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty,
+           let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: Self.strictQueryValueAllowed) {
+            return "#workspace=library&section=\(section)&doc=\(encoded)"
+        }
+        return "#workspace=library&section=\(section)"
+    }
 
     public static func mailWorkspaceFragment(threadId: String = "") -> String {
         let trimmed = threadId.trimmingCharacters(in: .whitespacesAndNewlines)

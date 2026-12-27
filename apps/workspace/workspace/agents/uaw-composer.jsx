@@ -10,9 +10,14 @@
  *          + optional Steer pill + circular 32px `↑` / `■` button
  */
 
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
-import { createImeCompositionTracker, isImeComposingEvent } from '../shell/ime-guard.mjs'
-import { uawRpc, uawUploadFile } from './uaw-api.mjs'
+import React, { forwardRef, useCallback, useEffect, useId, useImperativeHandle, useMemo, useRef, useState } from 'react'
+import { normalizeQuoteList } from '../../agent-hub/quotes.mjs'
+import { createImeCompositionTracker, isImeComposingEvent } from '../shared/ime-guard.mjs'
+import { prewarmUawSession, uawRpc, uawUploadFile } from './uaw-api.mjs'
+import { formatFileSize, validateFilesForUpload } from './uaw-file-drop.mjs'
+import { useFileDropZone } from './uaw-file-drop-zone.jsx'
+import { UawImageLightbox } from './uaw-image-lightbox.jsx'
+import { resolveRenderableImageSrc } from './uaw-image-preview.mjs'
 import { compactOptionLabel } from './uaw-menu-select.jsx'
 import { ModelEffortPicker, WebModelEffortPicker } from './uaw-model-effort.jsx'
 import {
@@ -21,9 +26,12 @@ import {
   CheckIcon,
   ChevronDownIcon,
   CloseIcon,
+  EditIcon,
   GlobeIcon,
+  LayersIcon,
   PaperclipIcon,
   PlusIcon,
+  QuoteIcon,
   ShieldIcon,
   SlashIcon,
   SparklesIcon,
@@ -451,45 +459,102 @@ export function PermissionPicker({
   )
 }
 
-export function UawComposer({
-  variant = 'docked', // 'hero' | 'docked'
-  compact = false,
-  providerMeta,
-  session,
-  config = null,
-  onWebConfigApplied,
-  selectedModel = '',
-  selectedEffort = '',
-  selectedMode = '',
-  selectedSandbox = '',
-  showModeInBar: _showModeInBar = false,
-  onSelectModel,
-  onSelectEffort,
-  onSelectMode,
-  onSelectSandbox,
-  onModeChange,
-  onSandboxChange,
-  onPermissionChange,
-  onOpenConsult,
-  onOpenBridgeSettings,
-  consultAvailable = true,
-  draftText = '',
-  onDraftChange,
-  onSend,
-  onSteer,
-  onInterrupt,
-  disabled = false,
-  allowReplyWhileWaiting = false,
-  placeholder = '',
-  inputRef = null,
-}) {
-  const [attachments, setAttachments] = useState([])
+export const UawComposer = forwardRef(function UawComposer(
+  {
+    variant = 'docked', // 'hero' | 'docked'
+    compact = false,
+    providerMeta,
+    session,
+    config = null,
+    onWebConfigApplied,
+    selectedModel = '',
+    selectedEffort = '',
+    selectedMode = '',
+    selectedSandbox = '',
+    showModeInBar: _showModeInBar = false,
+    onSelectModel,
+    onSelectEffort,
+    onSelectMode,
+    onSelectSandbox,
+    onModeChange,
+    onSandboxChange,
+    onPermissionChange,
+    onOpenConsult,
+    onOpenBridgeSettings,
+    consultAvailable = true,
+    draftText = '',
+    onDraftChange,
+    attachments: controlledAttachments = null,
+    onAttachmentsChange = null,
+    externalDragActive = false,
+    quotes = null,
+    onRemoveQuote = null,
+    onClearQuotes = null,
+    onRestoreQuotes = null,
+    onSend,
+    onEnqueue = null,
+    onPreempt = null,
+    onSteer,
+    onInterrupt,
+    queuedMessages = null,
+    onRemoveQueued = null,
+    onUpdateQueued = null,
+    onSendQueuedNow = null,
+    onMoveQueued = null,
+    onClearQueue = null,
+    disabled = false,
+    submitDisabled = false,
+    allowReplyWhileWaiting = false,
+    placeholder = '',
+    inputRef = null,
+  },
+  ref,
+) {
+  const isControlledAttachments =
+    Array.isArray(controlledAttachments) && typeof onAttachmentsChange === 'function'
+  const [internalAttachments, setInternalAttachments] = useState([])
+  const attachments = isControlledAttachments ? controlledAttachments : internalAttachments
+  const attachmentsRef = useRef(attachments)
+  attachmentsRef.current = attachments
+  const latestDraftRef = useRef(draftText || '')
+  latestDraftRef.current = draftText || ''
+  const latestSessionKeyRef = useRef(session?.sessionKey || '')
+  latestSessionKeyRef.current = session?.sessionKey || ''
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+  const prewarmTimerRef = useRef(null)
+  const submitSeqRef = useRef(0)
   const [references, setReferences] = useState([])
-  const [uploading, setUploading] = useState(false)
+  const [expandedQuoteIds, setExpandedQuoteIds] = useState({})
+  const [uploadingCount, setUploadingCount] = useState(0)
+  const uploadingCountRef = useRef(0)
+  uploadingCountRef.current = uploadingCount
+  const uploading = uploadingCount > 0
   const [uploadError, setUploadError] = useState('')
   const [webConfigBusy, setWebConfigBusy] = useState(false)
   const [sending, setSending] = useState(false)
+  const [sendingMode, setSendingMode] = useState('')
   const [plusMenuOpen, setPlusMenuOpen] = useState(false)
+  const [editingQueueId, setEditingQueueId] = useState('')
+  const [editingQueueText, setEditingQueueText] = useState('')
+  const [queueBusyId, setQueueBusyId] = useState('')
+  const [previewImage, setPreviewImage] = useState(null)
+
+  const setAttachments = useCallback(
+    (updater) => {
+      if (isControlledAttachments) {
+        onAttachmentsChange(updater)
+      } else {
+        setInternalAttachments(updater)
+      }
+    },
+    [isControlledAttachments, onAttachmentsChange],
+  )
 
   // `@` file search & `/` slash command popovers
   const [atQuery, setAtQuery] = useState(null)
@@ -503,6 +568,42 @@ export function UawComposer({
   const imeRef = useRef(null)
   if (!imeRef.current) imeRef.current = createImeCompositionTracker()
   const ime = imeRef.current
+  const editImeRef = useRef(null)
+  if (!editImeRef.current) editImeRef.current = createImeCompositionTracker()
+  const editIme = editImeRef.current
+
+  const queue = useMemo(() => {
+    if (Array.isArray(queuedMessages)) return queuedMessages
+    if (Array.isArray(session?.queuedMessages)) return session.queuedMessages
+    return []
+  }, [queuedMessages, session?.queuedMessages])
+
+  useEffect(() => {
+    if (editingQueueId && !queue.some((it) => it.id === editingQueueId)) {
+      setEditingQueueId('')
+      setEditingQueueText('')
+    }
+  }, [editingQueueId, queue])
+
+  const prevSessionKeyRef = useRef(session?.sessionKey || '')
+  useEffect(() => {
+    const prevKey = prevSessionKeyRef.current
+    const nextKey = session?.sessionKey || ''
+    prevSessionKeyRef.current = nextKey
+    setEditingQueueId('')
+    setEditingQueueText('')
+    setExpandedQuoteIds({})
+    setUploadError('')
+    setPreviewImage(null)
+    // In uncontrolled mode, isolate unsent attachments/references when switching between two sessions
+    // (preserving them during lazy empty -> created sessionKey transitions).
+    if (prevKey && nextKey && prevKey !== nextKey) {
+      setReferences([])
+      if (!isControlledAttachments) {
+        setInternalAttachments([])
+      }
+    }
+  }, [session?.sessionKey, isControlledAttachments])
 
   const isRunning =
     session?.status === 'running' ||
@@ -574,8 +675,35 @@ export function UawComposer({
     }
   }, [atQuery, session?.cwd, session?.targetId])
 
+  useEffect(() => {
+    return () => {
+      clearTimeout(prewarmTimerRef.current)
+      prewarmTimerRef.current = null
+    }
+  }, [session?.sessionKey, session?.providerId, session?.targetId, providerMeta?.id])
+
+  const schedulePrewarm = useCallback(() => {
+    if (disabled || isRunning || isChatGptWeb) return
+    const pid = session?.providerId || providerMeta?.id || ''
+    const skey = session?.__optimisticCreate ? '' : session?.sessionKey || ''
+    if (!pid && !skey) return
+    clearTimeout(prewarmTimerRef.current)
+    prewarmTimerRef.current = setTimeout(() => {
+      prewarmTimerRef.current = null
+      prewarmUawSession({
+        providerId: pid,
+        targetId: session?.targetId || 'local',
+        sessionKey: skey,
+        cwd: session?.cwd || '',
+      })
+    }, 200)
+  }, [disabled, isRunning, isChatGptWeb, session?.providerId, session?.targetId, session?.sessionKey, session?.cwd, session?.__optimisticCreate, providerMeta?.id])
+
   const handleTextChange = (val) => {
     onDraftChange?.(val)
+    if (String(val || '').trim()) {
+      schedulePrewarm()
+    }
     const cursor = textareaRef.current?.selectionStart ?? val.length
     const prefix = val.slice(0, cursor)
 
@@ -619,45 +747,260 @@ export function UawComposer({
     [onDraftChange],
   )
 
-  const handleUploadFiles = async (fileList) => {
-    const files = [...(fileList || [])]
-    if (!files.length) return
-    setUploading(true)
-    setUploadError('')
-    try {
-      const uploaded = []
-      for (const file of files.slice(0, 6)) {
-        const res = await uawUploadFile(file)
-        uploaded.push(res)
+  const handleUploadFiles = useCallback(
+    async (fileInput) => {
+      if (disabled) return
+      const isDropBundle =
+        fileInput &&
+        typeof fileInput === 'object' &&
+        !Array.isArray(fileInput) &&
+        !(typeof FileList !== 'undefined' && fileInput instanceof FileList) &&
+        ('files' in fileInput || 'skippedDirectoryCount' in fileInput)
+      const rawFiles = isDropBundle ? fileInput.files || [] : fileInput || []
+      const skippedDirectoryCount = isDropBundle ? Number(fileInput.skippedDirectoryCount || 0) : 0
+      if (!rawFiles.length && skippedDirectoryCount === 0) return
+
+      if (isChatGptWeb) {
+        setUploadError(
+          'ChatGPT 网页桥接暂不支持直接上传本地文件附件，请切换 DSH / Codex / Antigravity 或在 ChatGPT 网页中上传',
+        )
+        return
       }
-      setAttachments((prev) => [...prev, ...uploaded])
+
+      const { accepted, warnings } = validateFilesForUpload(rawFiles, {
+        existingCount: attachmentsRef.current.length + uploadingCountRef.current,
+        skippedDirectoryCount,
+      })
+
+      if (accepted.length === 0) {
+        if (warnings.length > 0) setUploadError(warnings.join('；'))
+        return
+      }
+
+      setUploadingCount((c) => c + accepted.length)
+      setUploadError(warnings.length > 0 ? warnings.join('；') : '')
+      const errors = [...warnings]
+      let succeededCount = 0
+
+      try {
+        for (const file of accepted) {
+          try {
+            const res = await uawUploadFile(file)
+            succeededCount += 1
+            setAttachments((prev) => [...prev, res])
+          } catch (err) {
+            const label = file?.name || '附件'
+            errors.push(`「${label}」上传失败：${err?.message || '请重试'}`)
+          } finally {
+            setUploadingCount((c) => Math.max(0, c - 1))
+          }
+        }
+        if (errors.length > 0) {
+          setUploadError(errors.join('；'))
+        }
+        if (succeededCount > 0) {
+          requestAnimationFrame(() => textareaRef.current?.focus?.())
+        }
+      } catch (err) {
+        setUploadError(err?.message || '上传附件失败')
+      }
+    },
+    [disabled, isChatGptWeb, setAttachments],
+  )
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      addFiles: (fileInput) => handleUploadFiles(fileInput),
+      focus: () => textareaRef.current?.focus?.(),
+    }),
+    [handleUploadFiles],
+  )
+
+  const { isDragActive: isComposerDragOver, dropZoneProps: composerDropProps } = useFileDropZone({
+    enabled: !disabled && !isChatGptWeb,
+    preventNavigation: true,
+    stopPropagation: false,
+    unsupportedReason: isChatGptWeb ? 'ChatGPT 网页桥接暂不支持直接上传本地文件附件' : '',
+    onDropFiles: (dropRes) => {
+      void handleUploadFiles(dropRes)
+    },
+  })
+
+  const activeQuotes = useMemo(() => normalizeQuoteList(quotes), [quotes])
+
+  const hasContent = Boolean(
+    (draftText || '').trim() || attachments.length > 0 || references.length > 0 || activeQuotes.length > 0,
+  )
+
+  const submit = async (submitMode = 'send') => {
+    const mode = submitMode === true ? 'steer' : submitMode === false ? 'send' : submitMode
+    const text = (draftText || '').trim()
+    const blockedByInFlight =
+      (sending && sendingMode === 'preempt') ||
+      (sending && sendingMode === 'send' && mode === 'send')
+    if (
+      (!text && attachments.length === 0 && references.length === 0 && activeQuotes.length === 0) ||
+      blockedByInFlight ||
+      uploading ||
+      disabled ||
+      submitDisabled ||
+      (isChatGptWeb && webConfigBusy)
+    )
+      return
+
+    clearTimeout(prewarmTimerRef.current)
+    prewarmTimerRef.current = null
+
+    const seq = ++submitSeqRef.current
+    const instantClear = mode !== 'preempt'
+    const snapshot = {
+      rawDraft: draftText || '',
+      attachments: [...attachments],
+      references: [...references],
+      quotes: [...activeQuotes],
+      sessionKey: session?.sessionKey || '',
+    }
+    const payload = {
+      text,
+      attachments: snapshot.attachments,
+      references: snapshot.references,
+      ...(snapshot.quotes.length > 0 ? { quotes: snapshot.quotes } : {}),
+    }
+
+    setUploadError('')
+    if (mode === 'preempt' || mode === 'send') {
+      setSending(true)
+      setSendingMode(mode)
+    }
+
+    if (instantClear) {
+      onDraftChange?.('')
+      onClearQuotes?.()
+      setAttachments([])
+      setReferences([])
+      setExpandedQuoteIds({})
+      setAtQuery(null)
+      setSlashQuery(null)
+    }
+
+    try {
+      if (mode === 'steer') await onSteer?.(payload)
+      else if (mode === 'preempt') await onPreempt?.(payload)
+      else if (mode === 'enqueue') await onEnqueue?.(payload)
+      else await onSend?.(payload)
+
+      if (!instantClear && mountedRef.current) {
+        onDraftChange?.('')
+        onClearQuotes?.()
+        setAttachments([])
+        setReferences([])
+        setExpandedQuoteIds({})
+        setAtQuery(null)
+        setSlashQuery(null)
+      }
     } catch (err) {
-      setUploadError(err.message)
+      if (mountedRef.current) {
+        if (!err?.__errorDisplayed) {
+          setUploadError(err?.message || '发送失败')
+        }
+        if (
+          instantClear &&
+          !err?.__handledRollback &&
+          latestSessionKeyRef.current === snapshot.sessionKey &&
+          !(latestDraftRef.current || '').trim() &&
+          attachmentsRef.current.length === 0
+        ) {
+          if (snapshot.rawDraft) onDraftChange?.(snapshot.rawDraft)
+          if (snapshot.attachments.length > 0) setAttachments(snapshot.attachments)
+          if (snapshot.references.length > 0) setReferences(snapshot.references)
+          if (snapshot.quotes.length > 0) onRestoreQuotes?.(snapshot.quotes)
+          requestAnimationFrame(() => textareaRef.current?.focus?.())
+        }
+      }
     } finally {
-      setUploading(false)
+      if (mountedRef.current && submitSeqRef.current === seq) {
+        setSending(false)
+        setSendingMode('')
+      }
     }
   }
 
-  const hasContent = Boolean((draftText || '').trim() || attachments.length > 0 || references.length > 0)
+  const handleQueueEditStart = async (item) => {
+    if (!item?.id) return
+    setUploadError('')
+    if (!hasContent && onRemoveQueued) {
+      setQueueBusyId(item.id)
+      try {
+        await onRemoveQueued(item.id)
+        onDraftChange?.(item.displayText ?? item.text ?? '')
+        if (Array.isArray(item.attachments) && item.attachments.length > 0) {
+          setAttachments(item.attachments)
+        }
+        if (Array.isArray(item.references) && item.references.length > 0) {
+          setReferences(item.references)
+        }
+        if (Array.isArray(item.quotes) && item.quotes.length > 0) {
+          onRestoreQuotes?.(item.quotes)
+        }
+        requestAnimationFrame(() => {
+          const el = textareaRef.current
+          if (!el) return
+          el.focus()
+          try {
+            const len = el.value.length
+            el.setSelectionRange(len, len)
+          } catch {}
+        })
+      } catch (err) {
+        setUploadError(err?.message || '回填排队消息失败')
+      } finally {
+        setQueueBusyId('')
+      }
+      return
+    }
+    if (onUpdateQueued) {
+      setEditingQueueId(item.id)
+      setEditingQueueText(item.displayText ?? item.text ?? '')
+    }
+  }
 
-  const submit = async (asSteer = false) => {
-    const text = (draftText || '').trim()
-    if ((!text && attachments.length === 0 && references.length === 0) || sending || uploading || disabled || (isChatGptWeb && webConfigBusy)) return
-    setSending(true)
+  const handleQueueEditSave = async (itemId) => {
+    if (!itemId || !onUpdateQueued) return
+    const nextText = editingQueueText.trim()
+    const targetItem = queue.find((it) => it.id === itemId)
+    if (
+      !nextText &&
+      !(targetItem?.attachments?.length) &&
+      !(targetItem?.references?.length) &&
+      !(targetItem?.quotes?.length)
+    ) {
+      setUploadError('消息内容不能为空')
+      return
+    }
+    setQueueBusyId(itemId)
     setUploadError('')
     try {
-      const payload = { text, attachments, references }
-      if (asSteer) await onSteer?.(payload)
-      else await onSend?.(payload)
-      onDraftChange?.('')
-      setAttachments([])
-      setReferences([])
-      setAtQuery(null)
-      setSlashQuery(null)
+      await onUpdateQueued(itemId, { text: nextText })
+      setEditingQueueId('')
+      setEditingQueueText('')
     } catch (err) {
-      setUploadError(err.message)
+      setUploadError(err?.message || '保存排队消息失败')
     } finally {
-      setSending(false)
+      setQueueBusyId('')
+    }
+  }
+
+  const runQueueAction = async (busyKey, fn) => {
+    if (typeof fn !== 'function') return
+    setQueueBusyId(busyKey)
+    setUploadError('')
+    try {
+      await fn()
+    } catch (err) {
+      setUploadError(err?.message || '队列操作失败')
+    } finally {
+      setQueueBusyId('')
     }
   }
 
@@ -710,10 +1053,20 @@ export function UawComposer({
 
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
-      if (isRunning && caps.steerWhileRunning) {
-        void submit(true)
-      } else if (!isRunning) {
-        void submit(false)
+      if (isRunning) {
+        if ((e.metaKey || e.ctrlKey) && caps.steerWhileRunning && onSteer) {
+          void submit('steer')
+        } else if ((e.metaKey || e.ctrlKey) && !caps.steerWhileRunning && caps.interrupt && onPreempt) {
+          void submit('preempt')
+        } else if (onEnqueue) {
+          void submit('enqueue')
+        } else if (caps.steerWhileRunning && onSteer) {
+          void submit('steer')
+        } else if (caps.interrupt && onPreempt) {
+          void submit('preempt')
+        }
+      } else {
+        void submit('send')
       }
     }
   }
@@ -727,14 +1080,17 @@ export function UawComposer({
   const effectiveSandboxHandler = onSelectSandbox || onSandboxChange
   const menuPlacement = variant === 'hero' ? 'bottom' : 'top'
 
+  const showDragRing = (isComposerDragOver || externalDragActive) && !disabled && !isChatGptWeb
+
   return (
     <div
-      className={'uaw-composer-card' + (variant === 'hero' ? ' is-hero' : '') + (compact ? ' is-compact' : '')}
-      onDragOver={(e) => e.preventDefault()}
-      onDrop={(e) => {
-        e.preventDefault()
-        if (e.dataTransfer?.files?.length) void handleUploadFiles(e.dataTransfer.files)
-      }}
+      className={
+        'uaw-composer-card' +
+        (variant === 'hero' ? ' is-hero' : '') +
+        (compact ? ' is-compact' : '') +
+        (showDragRing ? ' is-file-drag-over' : '')
+      }
+      {...composerDropProps}
     >
       {/* `@` File & `/` Slash Command Autocomplete Popovers */}
       {atQuery !== null && atItems.length > 0 && (
@@ -771,12 +1127,295 @@ export function UawComposer({
         </div>
       )}
 
+      {/* Queued Messages Tray (docked inside top of Composer Card) */}
+      {queue.length > 0 && (
+        <div
+          className={'uaw-queue-tray' + (!isRunning ? ' is-paused' : '')}
+          data-uaw-queue-tray=""
+          aria-label="待发消息队列"
+        >
+          <div className="uaw-queue-head">
+            <div className="uaw-queue-head-left">
+              <LayersIcon size={12} className="uaw-queue-ic" />
+              <span className="uaw-queue-title">待发队列 · {queue.length} 条</span>
+              {isRunning ? (
+                <span className="uaw-queue-hint">当前完成后自动发送</span>
+              ) : (
+                <span className="uaw-queue-status is-paused">已暂停</span>
+              )}
+            </div>
+            <div className="uaw-queue-head-actions">
+              {!isRunning && onSendQueuedNow && (
+                <button
+                  type="button"
+                  className="uaw-queue-head-btn is-primary"
+                  data-uaw-queue-resume=""
+                  disabled={Boolean(queueBusyId)}
+                  onClick={() => void runQueueAction('resume', () => onSendQueuedNow(queue[0].id, { mode: 'send' }))}
+                >
+                  立即发送
+                </button>
+              )}
+              {onClearQueue && (
+                <button
+                  type="button"
+                  className="uaw-queue-head-btn"
+                  data-uaw-queue-clear=""
+                  disabled={Boolean(queueBusyId)}
+                  onClick={() => void runQueueAction('clear', () => onClearQueue())}
+                >
+                  清空
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="uaw-queue-list" role="list">
+            {queue.map((item, idx) => {
+              const isEditing = editingQueueId === item.id
+              const isBusy = queueBusyId === item.id
+              const preview = item.displayText ?? item.text ?? ''
+              const itemRefs = Array.isArray(item.references) ? item.references : []
+              const itemAtts = Array.isArray(item.attachments) ? item.attachments : []
+              const itemQuotes = Array.isArray(item.quotes) ? item.quotes : []
+              return (
+                <div
+                  key={item.id}
+                  role="listitem"
+                  className={'uaw-queue-item' + (isEditing ? ' is-editing' : '')}
+                  data-uaw-queue-item={item.id}
+                >
+                  <span className="uaw-queue-idx">{idx + 1}</span>
+                  {isEditing ? (
+                    <div className="uaw-queue-edit-box">
+                      <textarea
+                        className="uaw-queue-edit-input"
+                        data-uaw-queue-edit-input=""
+                        rows={2}
+                        autoFocus
+                        value={editingQueueText}
+                        onChange={(e) => setEditingQueueText(e.target.value)}
+                        onCompositionStart={editIme.onCompositionStart}
+                        onCompositionUpdate={editIme.onCompositionUpdate}
+                        onCompositionEnd={editIme.onCompositionEnd}
+                        onBlur={editIme.reset}
+                        onKeyDown={(e) => {
+                          if (editIme.shouldIgnoreKeyDown(e)) return
+                          if (e.key === 'Enter' && !e.shiftKey) {
+                            e.preventDefault()
+                            void handleQueueEditSave(item.id)
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault()
+                            setEditingQueueId('')
+                            setEditingQueueText('')
+                          }
+                        }}
+                      />
+                      <div className="uaw-queue-edit-actions">
+                        <button
+                          type="button"
+                          className="uaw-queue-mini-btn is-primary"
+                          data-uaw-queue-edit-save=""
+                          disabled={isBusy}
+                          onClick={() => void handleQueueEditSave(item.id)}
+                        >
+                          保存
+                        </button>
+                        <button
+                          type="button"
+                          className="uaw-queue-mini-btn"
+                          onClick={() => {
+                            setEditingQueueId('')
+                            setEditingQueueText('')
+                          }}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="uaw-queue-item-body">
+                        {preview && (
+                          <div className="uaw-queue-item-text" title={preview}>
+                            {preview}
+                          </div>
+                        )}
+                        {(itemQuotes.length > 0 || itemRefs.length > 0 || itemAtts.length > 0) && (
+                          <div className="uaw-queue-item-meta">
+                            {itemQuotes.map((q, qIdx) => (
+                              <span key={q.id || qIdx} className="uaw-queue-meta-chip is-quote" title={q.text}>
+                                <QuoteIcon size={10} />
+                                <span>{String(q.text || '').replace(/\s+/g, ' ').slice(0, 36)}</span>
+                              </span>
+                            ))}
+                            {itemRefs.map((ref) => (
+                              <span key={ref.path || ref} className="uaw-queue-meta-chip">
+                                @{ref.path || ref}
+                              </span>
+                            ))}
+                            {itemAtts.map((att, attIdx) => {
+                              const imgSrc = resolveRenderableImageSrc(att)
+                              if (imgSrc) {
+                                return (
+                                  <button
+                                    key={att.id || att.name || attIdx}
+                                    type="button"
+                                    className="uaw-queue-meta-chip is-att is-previewable"
+                                    data-uaw-queue-image-preview={att.name || ''}
+                                    aria-label={att.name ? `放大查看图片：${att.name}` : '放大查看图片'}
+                                    title={att.name ? `点击放大查看：${att.name}` : '点击放大查看'}
+                                    onClick={() => setPreviewImage({ src: imgSrc, name: att.name || 'image' })}
+                                  >
+                                    <img src={imgSrc} alt={att.name || 'image'} className="uaw-queue-meta-thumb" />
+                                    <span className="uaw-queue-meta-name">{att.name || '附件'}</span>
+                                  </button>
+                                )
+                              }
+                              return (
+                                <span key={att.id || att.name || attIdx} className="uaw-queue-meta-chip is-att">
+                                  <PaperclipIcon size={10} />
+                                  <span className="uaw-queue-meta-name">{att.name || '附件'}</span>
+                                </span>
+                              )
+                            })}
+                          </div>
+                        )}
+                      </div>
+                      <div className="uaw-queue-item-actions">
+                        {idx > 0 && onMoveQueued && (
+                          <button
+                            type="button"
+                            className="uaw-queue-act-btn"
+                            data-uaw-queue-top={item.id}
+                            aria-label="移至队首"
+                            title="移至队首优先发送"
+                            disabled={isBusy}
+                            onClick={() => void runQueueAction(item.id, () => onMoveQueued(item.id, 0))}
+                          >
+                            <ArrowUpIcon size={12} />
+                          </button>
+                        )}
+                        {!isRunning && onSendQueuedNow && (
+                          <button
+                            type="button"
+                            className="uaw-queue-act-pill"
+                            data-uaw-queue-send={item.id}
+                            title="立即发送此条消息"
+                            disabled={isBusy}
+                            onClick={() => void runQueueAction(item.id, () => onSendQueuedNow(item.id, { mode: 'send' }))}
+                          >
+                            发送
+                          </button>
+                        )}
+                        {isRunning && caps.steerWhileRunning && onSendQueuedNow && (
+                          <button
+                            type="button"
+                            className="uaw-queue-act-pill"
+                            data-uaw-queue-steer={item.id}
+                            title="中途引导当前执行 (Steer)"
+                            disabled={isBusy}
+                            onClick={() => void runQueueAction(item.id, () => onSendQueuedNow(item.id, { mode: 'steer' }))}
+                          >
+                            引导
+                          </button>
+                        )}
+                        {isRunning && !caps.steerWhileRunning && caps.interrupt && onSendQueuedNow && (
+                          <button
+                            type="button"
+                            className="uaw-queue-act-pill is-preempt"
+                            data-uaw-queue-preempt={item.id}
+                            title="打断当前回复并立即发送此条消息"
+                            disabled={Boolean(queueBusyId)}
+                            onClick={() => void runQueueAction(item.id, () => onSendQueuedNow(item.id, { mode: 'preempt' }))}
+                          >
+                            {isBusy ? '插队中…' : '插队'}
+                          </button>
+                        )}
+                        {(onRemoveQueued || onUpdateQueued) && (
+                          <button
+                            type="button"
+                            className="uaw-queue-act-btn"
+                            data-uaw-queue-edit={item.id}
+                            aria-label="编辑排队消息"
+                            title={!hasContent && onRemoveQueued ? '回填到输入框编辑' : '编辑排队消息'}
+                            disabled={isBusy}
+                            onClick={() => void handleQueueEditStart(item)}
+                          >
+                            <EditIcon size={12} />
+                          </button>
+                        )}
+                        {onRemoveQueued && (
+                          <button
+                            type="button"
+                            className="uaw-queue-act-btn is-danger"
+                            data-uaw-queue-remove={item.id}
+                            aria-label="移除排队消息"
+                            title="移除此条排队消息"
+                            disabled={isBusy}
+                            onClick={() => void runQueueAction(item.id, () => onRemoveQueued(item.id))}
+                          >
+                            <CloseIcon size={12} />
+                          </button>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Quoted excerpts attached via `Quote ⌘L` */}
+      {activeQuotes.length > 0 && (
+        <div className="uaw-composer-quotes" data-uaw-composer-quotes="" aria-label="已引用内容">
+          {activeQuotes.map((q, idx) => {
+            const qKey = q.id || `quote-${idx}`
+            const isExpanded = Boolean(expandedQuoteIds[qKey])
+            const isLong = q.text.length > 140 || q.text.split('\n').length > 2
+            return (
+              <div
+                key={qKey}
+                className={'uaw-composer-quote' + (isExpanded ? ' is-expanded' : '')}
+                data-uaw-composer-quote={qKey}
+              >
+                <span className="uaw-composer-quote-ic" aria-hidden="true">
+                  <QuoteIcon size={12} />
+                </span>
+                <button
+                  type="button"
+                  className="uaw-composer-quote-body"
+                  title={isLong ? (isExpanded ? '点击收起' : '点击展开全文') : q.text}
+                  onClick={() => {
+                    if (!isLong) return
+                    setExpandedQuoteIds((prev) => ({ ...prev, [qKey]: !prev[qKey] }))
+                  }}
+                >
+                  <span className="uaw-composer-quote-text">{q.text}</span>
+                </button>
+                <button
+                  type="button"
+                  className="uaw-composer-quote-rm"
+                  data-uaw-composer-quote-remove={qKey}
+                  aria-label="移除此引用"
+                  title="移除此引用"
+                  onClick={() => onRemoveQuote?.(q.id || idx, idx)}
+                >
+                  <CloseIcon size={11} />
+                </button>
+              </div>
+            )
+          })}
+        </div>
+      )}
+
       {/* Attached files & `@` references */}
-      {(references.length > 0 || attachments.length > 0) && (
-        <div className="uaw-composer-chips">
+      {(references.length > 0 || attachments.length > 0 || uploadingCount > 0) && (
+        <div className="uaw-composer-chips" data-uaw-composer-chips="">
           {references.map((ref) => (
             <span key={ref.path} className="uaw-chip">
-              <span>@{ref.path}</span>
+              <span className="uaw-chip-name" title={ref.path}>@{ref.path}</span>
               <button
                 type="button"
                 aria-label={'移除 ' + ref.path}
@@ -786,25 +1425,69 @@ export function UawComposer({
               </button>
             </span>
           ))}
-          {attachments.map((att) => (
-            <span key={att.id} className="uaw-chip is-att">
-              {att.isImage && att.assetUrl && <img src={att.assetUrl} alt={att.name} className="uaw-chip-thumb" />}
-              <span>{att.name}</span>
-              <button
-                type="button"
-                aria-label={'移除 ' + att.name}
-                onClick={() => setAttachments((prev) => prev.filter((a) => a.id !== att.id))}
+          {attachments.map((att, idx) => {
+            const sizeLabel = typeof att.size === 'number' ? formatFileSize(att.size) : ''
+            const chipTitle = sizeLabel ? `${att.name || '附件'} (${sizeLabel})` : att.name || '附件'
+            const imgSrc = resolveRenderableImageSrc(att)
+            return (
+              <span
+                key={att.id || `${att.name || 'att'}-${idx}`}
+                className={'uaw-chip is-att' + (imgSrc ? ' is-image' : '')}
+                data-uaw-attachment-chip={att.name || ''}
+                title={imgSrc ? `${chipTitle}（点击放大查看）` : chipTitle}
               >
-                <CloseIcon size={11} />
-              </button>
+                {imgSrc ? (
+                  <button
+                    type="button"
+                    className="uaw-chip-preview-btn"
+                    data-uaw-attachment-preview={att.name || ''}
+                    aria-label={att.name ? `放大查看图片：${att.name}` : '放大查看图片'}
+                    onClick={() => setPreviewImage({ src: imgSrc, name: att.name || 'image' })}
+                  >
+                    <img src={imgSrc} alt={att.name || 'image'} className="uaw-chip-thumb" />
+                    <span className="uaw-chip-name">{att.name}</span>
+                  </button>
+                ) : (
+                  <>
+                    <PaperclipIcon size={11} className="uaw-chip-ic" />
+                    <span className="uaw-chip-name">{att.name}</span>
+                  </>
+                )}
+                <button
+                  type="button"
+                  className="uaw-chip-remove-btn"
+                  aria-label={'移除 ' + att.name}
+                  onClick={() =>
+                    setAttachments((prev) =>
+                      prev.filter((a, i) => (att.id ? a.id !== att.id : i !== idx)),
+                    )
+                  }
+                >
+                  <CloseIcon size={11} />
+                </button>
+              </span>
+            )
+          })}
+          {uploadingCount > 0 && (
+            <span className="uaw-chip is-uploading" data-uaw-uploading-chip="" role="status">
+              <span className="uaw-spin-xs" aria-hidden="true" />
+              <span>{uploadingCount > 1 ? `正在上传 ${uploadingCount} 个附件…` : '正在上传附件…'}</span>
             </span>
-          ))}
+          )}
         </div>
       )}
 
       {uploadError && (
-        <div className="uaw-composer-err" role="alert">
-          {uploadError}
+        <div className="uaw-composer-err" role="alert" data-uaw-upload-error="">
+          <span className="uaw-composer-err-text">{uploadError}</span>
+          <button
+            type="button"
+            className="uaw-composer-err-close"
+            aria-label="关闭错误提示"
+            onClick={() => setUploadError('')}
+          >
+            <CloseIcon size={11} />
+          </button>
         </div>
       )}
 
@@ -823,10 +1506,24 @@ export function UawComposer({
           placeholder ||
           (isChatGptWeb
             ? isRunning
-              ? 'ChatGPT 网页正在回复中…'
+              ? onEnqueue
+                ? caps.interrupt && onPreempt
+                  ? 'ChatGPT 正在回复中：回车加入队列，或点「插队」(⌘Enter) 打断并立即发送…'
+                  : 'ChatGPT 正在回复中：输入内容回车加入队列，完成后自动发送…'
+                : 'ChatGPT 网页正在回复中…'
               : '向 Chrome 中已登录的 ChatGPT 网页发消息…'
-            : isRunning && caps.steerWhileRunning
-              ? `任务运行中：输入补充指令可中途引导 ${providerMeta?.shortName || ''}…`
+            : isRunning
+              ? onEnqueue
+                ? caps.steerWhileRunning
+                  ? `任务运行中：输入消息回车加入队列，或点「引导」(⌘Enter) 中途插队…`
+                  : caps.interrupt && onPreempt
+                    ? `任务运行中：输入消息回车加入队列，或点「插队」(⌘Enter) 打断并立即发送…`
+                    : `任务运行中：输入消息回车加入队列，当前完成后自动发送…`
+                : caps.steerWhileRunning
+                  ? `任务运行中：输入补充指令可中途引导 ${providerMeta?.shortName || ''}…`
+                  : caps.interrupt && onPreempt
+                    ? `任务运行中：输入消息点「插队」(⌘Enter) 打断并立即发送…`
+                    : `任务运行中…`
               : !session?.cwd && variant === 'hero'
                 ? `输入问题开启无工作区对话，或在上方选择工作目录协作代码…`
                 : `描述你想要构建的内容，/ 调用指令，@ 引用文件`)
@@ -1061,16 +1758,47 @@ export function UawComposer({
             />
           )}
 
-          {/* Mid-turn Steer button (Codex only when running & draft non-empty) */}
-          {isRunning && caps.steerWhileRunning && hasContent && (
+          {/* Mid-turn Steer button (Codex / DSH when running & draft non-empty) */}
+          {isRunning && caps.steerWhileRunning && hasContent && onSteer && (
             <button
               type="button"
               className="uaw-steer-btn"
-              disabled={sending || uploading}
-              title="在不中断当前执行的情况下发送补充引导 (Steer)"
-              onClick={() => void submit(true)}
+              data-uaw-steer=""
+              disabled={(sending && sendingMode === 'preempt') || uploading || disabled || submitDisabled}
+              title="在不中断当前执行的情况下发送补充引导 (⌘Enter)"
+              onClick={() => void submit('steer')}
             >
               引导
+            </button>
+          )}
+
+          {/* Interrupt & Send Preempt button (Antigravity / ChatGPT Web when running & draft non-empty) */}
+          {isRunning && !caps.steerWhileRunning && caps.interrupt && hasContent && onPreempt && (
+            <button
+              type="button"
+              className="uaw-steer-btn is-preempt"
+              data-uaw-preempt=""
+              disabled={(sending && sendingMode === 'preempt') || uploading || disabled || submitDisabled || (isChatGptWeb && webConfigBusy)}
+              title="打断当前回复并立即发送此消息 (⌘Enter)"
+              onClick={() => void submit('preempt')}
+            >
+              {sending && sendingMode === 'preempt' ? '插队中…' : '插队'}
+            </button>
+          )}
+
+          {/* Queue Send button while running */}
+          {isRunning && onEnqueue && hasContent && (
+            <button
+              type="button"
+              className={'uaw-queue-submit-btn' + (compact ? ' is-icon' : '')}
+              data-uaw-enqueue=""
+              aria-label="加入发送队列"
+              title="加入消息队列，当前回复完成后自动发送 (Enter)"
+              disabled={disabled || submitDisabled || (sending && sendingMode === 'preempt') || uploading || (isChatGptWeb && webConfigBusy)}
+              onClick={() => void submit('enqueue')}
+            >
+              <ArrowUpIcon size={14} />
+              {!compact && <span>排队</span>}
             </button>
           )}
 
@@ -1079,8 +1807,10 @@ export function UawComposer({
             <button
               type="button"
               className="uaw-send-btn is-stop"
+              data-uaw-stop=""
               aria-label="停止生成"
-              title="停止当前执行"
+              title={submitDisabled ? '正在建立会话连接…' : '停止当前执行'}
+              disabled={submitDisabled}
               onClick={onInterrupt}
             >
               <StopSquareIcon size={13} />
@@ -1089,17 +1819,27 @@ export function UawComposer({
             <button
               type="button"
               className="uaw-send-btn"
-              data-uaw-send
-              aria-label="发送消息"
-              title="发送 (Enter)"
-              disabled={disabled || sending || uploading || isRunning || (isChatGptWeb && webConfigBusy) || !hasContent}
-              onClick={() => void submit(false)}
+              data-uaw-send=""
+              aria-label={isRunning && onEnqueue ? '加入发送队列' : '发送消息'}
+              title={isRunning && onEnqueue ? '加入发送队列 (Enter)' : '发送 (Enter)'}
+              disabled={
+                disabled ||
+                submitDisabled ||
+                (sending && (sendingMode === 'send' || sendingMode === 'preempt')) ||
+                uploading ||
+                (isRunning && !onEnqueue) ||
+                (isChatGptWeb && webConfigBusy) ||
+                !hasContent
+              }
+              onClick={() => void submit(isRunning && onEnqueue ? 'enqueue' : 'send')}
             >
-              <ArrowUpIcon size={16} />
+              {sending && sendingMode === 'send' ? <span className="uaw-spin-xs" aria-hidden="true" /> : <ArrowUpIcon size={16} />}
             </button>
           )}
         </div>
       </div>
+
+      <UawImageLightbox image={previewImage} onClose={() => setPreviewImage(null)} />
     </div>
   )
-}
+})

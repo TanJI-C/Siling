@@ -3,7 +3,7 @@ import { constants } from 'node:fs'
 import { readdir, readFile, realpath, stat, open, rename, link, unlink, mkdir } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { basename, dirname, extname, join, resolve, relative, sep } from 'node:path'
-import { journalWiki } from './journal-links.mjs'
+import { journalWiki } from '../shared/journal-links.mjs'
 import { identity } from '../library/paper-catalog.mjs'
 import {
   composeFrontmatter,
@@ -439,6 +439,8 @@ export class Journal {
       bodyRevision: entry?.bodyRevision ?? null,
       metadata: entry?.metadata ?? extractMetadata({}, contentSourceHash(title, ''), { title, group }),
       frontmatterWarning: entry?.frontmatterWarning || '',
+      sourceBasketId: typeof entry?.frontmatter?.source_basket_id === 'string' ? entry.frontmatter.source_basket_id : '',
+      sourceBasketTitle: typeof entry?.frontmatter?.source_basket_title === 'string' ? entry.frontmatter.source_basket_title : '',
       links,
       backlinks,
     }

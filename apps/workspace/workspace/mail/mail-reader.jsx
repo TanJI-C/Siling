@@ -6,8 +6,8 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import DOMPurify from 'dompurify'
-import { readSilingAccent } from '../shell/siling-brand.jsx'
-import { Markdown } from '../shell/markdown.jsx'
+import { readSilingAccent } from '../shared/siling-brand.jsx'
+import { Markdown } from '../shared/markdown.jsx'
 import {
   formatAddr,
   formatAddrShort,
@@ -24,6 +24,7 @@ function buildSandboxedSrcDoc(rawSafeHtml) {
     FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'svg', 'math', 'base', 'meta'],
     FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'srcdoc'],
   })
+  const isBlueAccent = readSilingAccent() === 'blue'
   return `<!doctype html>
 <html>
 <head>
@@ -42,6 +43,10 @@ function buildSandboxedSrcDoc(rawSafeHtml) {
     word-break: break-word;
     overflow-wrap: anywhere;
   }
+  ::selection {
+    background: ${isBlueAccent ? 'rgba(37, 99, 235, 0.42)' : 'rgba(224, 36, 36, 0.42)'};
+    color: #0f1115;
+  }
   img { max-width: 100%; height: auto; }
   img[data-blocked-img="1"] {
     display: inline-block;
@@ -52,7 +57,7 @@ function buildSandboxedSrcDoc(rawSafeHtml) {
     color: #64748b;
     font-size: 12px;
   }
-  a { color: ${readSilingAccent() === 'blue' ? '#2563eb' : '#C41C1C'}; }
+  a { color: ${isBlueAccent ? '#2563eb' : '#C41C1C'}; }
   pre, code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
   pre { background: #f4f4f5; padding: 10px 12px; border-radius: 6px; overflow-x: auto; }
   blockquote {

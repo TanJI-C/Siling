@@ -276,6 +276,40 @@ export async function resolveWorktreeSharedDirectories(repoRoot, configured = nu
 }
 
 /**
+ * Lightweight worktree listing for session-load reconciliation.
+ * Runs ONLY `git worktree list --porcelain` (skipping branch refs, `.worktreeinclude`,
+ * `git check-ignore`, and per-worktree config reads).
+ */
+export async function listRepoWorktreesLight(cwd) {
+  const primaryRoot = await resolvePrimaryRepoRoot(cwd)
+  const wtRes = await runGit(['worktree', 'list', '--porcelain'], { cwd: primaryRoot })
+  const rawWorktrees = []
+  let cur = null
+  for (const line of wtRes.stdout.split(/\r?\n/)) {
+    if (!line.trim()) {
+      if (cur?.path) rawWorktrees.push(cur)
+      cur = null
+      continue
+    }
+    if (line.startsWith('worktree ')) {
+      if (cur?.path) rawWorktrees.push(cur)
+      cur = { path: normalizePosix(line.slice(9).trim()), branch: '' }
+    } else if (cur && line.startsWith('branch ')) {
+      cur.branch = line.slice(7).trim().replace(/^refs\/heads\//, '')
+    }
+  }
+  if (cur?.path) rawWorktrees.push(cur)
+  return {
+    repoRoot: primaryRoot,
+    worktrees: rawWorktrees.map((wt, index) => ({
+      ...wt,
+      repoRoot: primaryRoot,
+      isPrimary: wt.path === primaryRoot || index === 0,
+    })),
+  }
+}
+
+/**
  * Inspect all worktrees, branches, setup config, and `.worktreeinclude` for a Git repository.
  */
 export async function listRepoWorktrees(cwd, worktreeMetaMap = {}) {
@@ -913,16 +947,20 @@ function resolveCandidatePath(raw = '', baseCwd = '') {
 }
 
 /**
- * Parse shell command text for `git [...flags] worktree add [...flags] <path>` targets.
- * Handles compound commands (`cd ... && git worktree add ...`, `;`, newlines) and `-C <dir>`.
+ * Parse shell command text for `git worktree add <path>`, `cd <dir>`, `pushd <dir>`, and `git -C <dir>`.
+ * Handles compound commands (`&&`, `||`, `;`, newlines).
  */
-export function parseGitWorktreeAddPaths(command = '', baseCwd = '') {
+export function parseShellWorktreePaths(command = '', baseCwd = '') {
   const text = String(command || '')
-  if (!text || !/worktree\s+add\b/i.test(text)) return []
+  const createdPaths = []
+  const commandPaths = []
+  if (!text) return { createdPaths, commandPaths }
 
-  const results = []
   let activeCwd = baseCwd ? normalizePosix(baseCwd) : ''
   const segments = text.split(/(?:&&|\|\||;|\r?\n)+/)
+  const pushUnique = (list, p) => {
+    if (p && !list.includes(p)) list.push(p)
+  }
 
   for (const rawSeg of segments) {
     const seg = rawSeg.trim()
@@ -930,10 +968,13 @@ export function parseGitWorktreeAddPaths(command = '', baseCwd = '') {
     const tokens = tokenizeShellSegment(seg)
     if (tokens.length === 0) continue
 
-    // Track `cd <dir>` within compound commands
-    if (tokens[0] === 'cd' && tokens[1] && !tokens[1].startsWith('-')) {
+    // Track `cd <dir>` / `pushd <dir>` within compound commands
+    if ((tokens[0] === 'cd' || tokens[0] === 'pushd') && tokens[1] && !tokens[1].startsWith('-')) {
       const nextDir = resolveCandidatePath(tokens[1], activeCwd)
-      if (nextDir) activeCwd = nextDir
+      if (nextDir) {
+        activeCwd = nextDir
+        pushUnique(commandPaths, nextDir)
+      }
       continue
     }
 
@@ -946,18 +987,25 @@ export function parseGitWorktreeAddPaths(command = '', baseCwd = '') {
 
     // Parse git global options before subcommand (`-C <dir>`, `-c k=v`, etc.)
     let gitCwd = activeCwd
+    let sawExplicitGitDir = false
     idx += 1
     while (idx < tokens.length) {
       const tok = tokens[idx]
       if (tok === '-C' && tokens[idx + 1]) {
         const nextDir = resolveCandidatePath(tokens[idx + 1], gitCwd)
-        if (nextDir) gitCwd = nextDir
+        if (nextDir) {
+          gitCwd = nextDir
+          sawExplicitGitDir = true
+        }
         idx += 2
         continue
       }
       if (tok.startsWith('-C') && tok.length > 2) {
         const nextDir = resolveCandidatePath(tok.slice(2), gitCwd)
-        if (nextDir) gitCwd = nextDir
+        if (nextDir) {
+          gitCwd = nextDir
+          sawExplicitGitDir = true
+        }
         idx += 1
         continue
       }
@@ -971,6 +1019,8 @@ export function parseGitWorktreeAddPaths(command = '', baseCwd = '') {
       }
       break
     }
+
+    if (sawExplicitGitDir) pushUnique(commandPaths, gitCwd)
 
     if (tokens[idx] !== 'worktree' || tokens[idx + 1] !== 'add') continue
 
@@ -999,11 +1049,20 @@ export function parseGitWorktreeAddPaths(command = '', baseCwd = '') {
 
     if (targetToken) {
       const resolved = resolveCandidatePath(targetToken, gitCwd)
-      if (resolved && !results.includes(resolved)) results.push(resolved)
+      pushUnique(createdPaths, resolved)
     }
   }
 
-  return results
+  return { createdPaths, commandPaths }
+}
+
+/**
+ * Parse shell command text for `git [...flags] worktree add [...flags] <path>` targets.
+ * Handles compound commands (`cd ... && git worktree add ...`, `;`, newlines) and `-C <dir>`.
+ */
+export function parseGitWorktreeAddPaths(command = '', baseCwd = '') {
+  if (!command || !/worktree\s+add\b/i.test(String(command))) return []
+  return parseShellWorktreePaths(command, baseCwd).createdPaths
 }
 
 function extractPathsFromToolArguments(args, baseCwd = '') {
@@ -1037,13 +1096,20 @@ function extractPathsFromToolArguments(args, baseCwd = '') {
 }
 
 /**
- * Extract high-confidence worktree creation (`git worktree add`) and file-edit signals
- * from a single normalized UAW timeline item. Read-only operations are intentionally ignored.
+ * Extract worktree creation (`git worktree add`), file-edit, shell-cwd/command, and read-only
+ * browsing signals from a single normalized UAW timeline item.
+ * Note: callers performing auto-bind only act on `createdPaths` / `editedPaths`.
  */
 export function extractWorktreeSignalsFromItem(item, baseCwd = '') {
   const createdPaths = []
   const editedPaths = []
-  if (!item || typeof item !== 'object') return { createdPaths, editedPaths }
+  const commandPaths = []
+  const readPaths = []
+  if (!item || typeof item !== 'object') return { createdPaths, editedPaths, commandPaths, readPaths }
+
+  const pushUnique = (list, p) => {
+    if (p && !list.includes(p)) list.push(p)
+  }
 
   const failed =
     item.status === 'failed' ||
@@ -1051,30 +1117,33 @@ export function extractWorktreeSignalsFromItem(item, baseCwd = '') {
     (typeof item.exitCode === 'number' && item.exitCode !== 0)
 
   if (item.type === 'command_execution') {
-    if (!failed && item.command) {
-      for (const p of parseGitWorktreeAddPaths(item.command, item.cwd || baseCwd)) {
-        if (!createdPaths.includes(p)) createdPaths.push(p)
+    if (!failed) {
+      const cmdCwd = resolveCandidatePath(item.cwd || '', baseCwd)
+      if (cmdCwd) pushUnique(commandPaths, cmdCwd)
+      if (item.command) {
+        const parsed = parseShellWorktreePaths(item.command, item.cwd || baseCwd)
+        for (const p of parsed.createdPaths) pushUnique(createdPaths, p)
+        for (const p of parsed.commandPaths) pushUnique(commandPaths, p)
       }
     }
-    return { createdPaths, editedPaths }
+    return { createdPaths, editedPaths, commandPaths, readPaths }
   }
 
   if (item.type === 'file_change') {
     if (!failed && Array.isArray(item.changes)) {
       for (const ch of item.changes) {
-        const resolved = resolveCandidatePath(ch?.path || '', baseCwd)
-        if (resolved && !editedPaths.includes(resolved)) editedPaths.push(resolved)
+        pushUnique(editedPaths, resolveCandidatePath(ch?.path || '', baseCwd))
       }
     }
-    return { createdPaths, editedPaths }
+    return { createdPaths, editedPaths, commandPaths, readPaths }
   }
 
   if (item.type === 'tool_call') {
-    if (failed) return { createdPaths, editedPaths }
+    if (failed) return { createdPaths, editedPaths, commandPaths, readPaths }
     const name = String(item.name || item.title || '').trim()
     const kind = String(item.kind || '').toLowerCase()
 
-    // Shell tool call running `git worktree add ...`
+    // Shell tool call running `git worktree add`, `cd <wt>`, or `git -C <wt>`
     if (SHELL_TOOL_NAME_RE.test(name) || kind === 'execute' || kind === 'command') {
       let cmd = ''
       let cmdCwd = item.cwd || baseCwd
@@ -1091,32 +1160,41 @@ export function extractWorktreeSignalsFromItem(item, baseCwd = '') {
         if (typeof argsObj.Cwd === 'string' && argsObj.Cwd.trim()) cmdCwd = argsObj.Cwd.trim()
         else if (typeof argsObj.cwd === 'string' && argsObj.cwd.trim()) cmdCwd = argsObj.cwd.trim()
       }
+      const resolvedCmdCwd = resolveCandidatePath(cmdCwd || '', baseCwd)
+      if (resolvedCmdCwd) pushUnique(commandPaths, resolvedCmdCwd)
       if (cmd) {
-        for (const p of parseGitWorktreeAddPaths(cmd, cmdCwd)) {
-          if (!createdPaths.includes(p)) createdPaths.push(p)
-        }
+        const parsed = parseShellWorktreePaths(cmd, cmdCwd)
+        for (const p of parsed.createdPaths) pushUnique(createdPaths, p)
+        for (const p of parsed.commandPaths) pushUnique(commandPaths, p)
       }
-      return { createdPaths, editedPaths }
+      return { createdPaths, editedPaths, commandPaths, readPaths }
     }
 
-    // Write/edit tool calls only (never trigger on read-only file inspection)
+    // Write/edit tool calls vs read-only browsing tool calls
     if (READ_ONLY_TOOL_NAME_RE.test(name) && kind !== 'edit') {
-      return { createdPaths, editedPaths }
+      if (Array.isArray(item.locations)) {
+        for (const loc of item.locations) {
+          pushUnique(readPaths, resolveCandidatePath(loc?.path || loc?.filePath || '', baseCwd))
+        }
+      }
+      for (const p of extractPathsFromToolArguments(item.arguments, baseCwd)) {
+        pushUnique(readPaths, p)
+      }
+      return { createdPaths, editedPaths, commandPaths, readPaths }
     }
     if (kind === 'edit' || WRITE_TOOL_NAME_RE.test(name)) {
       if (Array.isArray(item.locations)) {
         for (const loc of item.locations) {
-          const resolved = resolveCandidatePath(loc?.path || loc?.filePath || '', baseCwd)
-          if (resolved && !editedPaths.includes(resolved)) editedPaths.push(resolved)
+          pushUnique(editedPaths, resolveCandidatePath(loc?.path || loc?.filePath || '', baseCwd))
         }
       }
       for (const p of extractPathsFromToolArguments(item.arguments, baseCwd)) {
-        if (!editedPaths.includes(p)) editedPaths.push(p)
+        pushUnique(editedPaths, p)
       }
     }
   }
 
-  return { createdPaths, editedPaths }
+  return { createdPaths, editedPaths, commandPaths, readPaths }
 }
 
 function canonicalExistingPath(rawPath = '') {

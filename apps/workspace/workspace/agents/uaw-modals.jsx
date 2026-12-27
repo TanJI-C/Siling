@@ -211,6 +211,7 @@ const EMPTY_TARGET = {
   remoteCwd: '',
   codexBin: '',
   agyBin: '',
+  agyAppDataDir: '',
   wsUrl: '',
   wsTokenEnv: '',
 }
@@ -277,7 +278,18 @@ export function TargetsManagerPanel({
         ? await onSyncTarget(targetId)
         : await uawRpc('targets.sync', { targetId, force: true })
       const count = Array.isArray(res?.targetSessions) ? res.targetSessions.length : 0
-      setSyncNotice(`已同步「${targetId}」远端 CLI（发现 ${count} 条会话）`)
+      const agyStatus = res?.runtimes?.antigravity?.status
+      const agyHint = agyStatus?.error || (agyStatus?.sharedDirNeedsAuth ? agyStatus?.detail : '')
+      const warningText = Array.isArray(res?.warnings)
+        ? res.warnings.map((w) => w?.error).filter(Boolean).join('；')
+        : ''
+      setSyncNotice(
+        agyHint
+          ? `已同步「${targetId}」远端 CLI（发现 ${count} 条会话）。${agyHint}`
+          : warningText
+            ? `已同步「${targetId}」远端 CLI（发现 ${count} 条会话；告警：${warningText}）`
+            : `已同步「${targetId}」远端 CLI（发现 ${count} 条会话）`,
+      )
     } catch (err) {
       setError(err.message)
     } finally {
@@ -342,7 +354,10 @@ export function TargetsManagerPanel({
         {targets.map((t) => {
           const rt = targetRuntimes?.[t.id] || {}
           const codexState = rt.codex?.status?.state
-          const agyState = rt.antigravity?.status?.state
+          const agyStatus = rt.antigravity?.status
+          const agyState = agyStatus?.state
+          const agyDirLabel = agyStatus?.appDataDir || t.agyAppDataDir || ''
+          const agyHint = agyStatus?.error || (agyStatus?.sharedDirNeedsAuth ? agyStatus?.detail : '')
           return (
             <div key={t.id} className="uaw-target-card">
               <div>
@@ -352,7 +367,7 @@ export function TargetsManagerPanel({
                   {t.kind === 'local'
                     ? '本机原生进程'
                     : t.kind === 'ssh'
-                      ? `${t.user ? `${t.user}@` : ''}${t.host}${t.remoteCwd ? ` · ${t.remoteCwd}` : ''}`
+                      ? `${t.user ? `${t.user}@` : ''}${t.host}${t.remoteCwd ? ` · ${t.remoteCwd}` : ''}${t.agyAppDataDir ? ` · agy:${t.agyAppDataDir}` : ''}`
                       : t.wsUrl}
                 </div>
                 {!t.builtin && (codexState || agyState) && (
@@ -363,10 +378,34 @@ export function TargetsManagerPanel({
                       </span>
                     )}
                     {agyState && (
-                      <span className={'uaw-ws-badge ' + (agyState === 'ready' ? 'is-git' : 'is-muted')}>
-                        Antigravity: {agyState === 'ready' ? '在线' : agyState === 'auth_required' ? '需登录' : '未就绪'}
+                      <span
+                        className={
+                          'uaw-ws-badge ' +
+                          (agyState === 'auth_required' || agyStatus?.sharedDirNeedsAuth
+                            ? 'is-warn'
+                            : agyState === 'ready'
+                              ? 'is-git'
+                              : 'is-muted')
+                        }
+                      >
+                        Antigravity{agyDirLabel ? ` (${agyDirLabel})` : ''}:{' '}
+                        {agyState === 'ready'
+                          ? agyStatus?.sharedDirNeedsAuth
+                            ? '在线·IDE会话需登录'
+                            : '在线'
+                          : agyState === 'auth_required'
+                            ? '需登录'
+                            : '未就绪'}
                       </span>
                     )}
+                  </div>
+                )}
+                {!t.builtin && agyHint && (
+                  <div
+                    className={'uaw-notice ' + (agyState === 'auth_required' ? 'is-error' : 'is-info')}
+                    style={{ marginTop: 6, fontSize: 12, padding: '6px 10px' }}
+                  >
+                    {agyHint}
                   </div>
                 )}
               </div>
@@ -539,6 +578,23 @@ export function TargetsManagerPanel({
                 />
               </label>
             </div>
+            <label className="uaw-field">
+              <span>Antigravity 数据目录（--app-data-dir）</span>
+              <select
+                className="uaw-input"
+                value={draft.agyAppDataDir || ''}
+                onChange={(e) => setDraft((d) => ({ ...d, agyAppDataDir: e.target.value }))}
+              >
+                <option value="">自动探测（已登录 antigravity 时同步 IDE/Hub 会话，否则回退 antigravity-cli）</option>
+                <option value="antigravity">antigravity（与远端 Antigravity IDE / Hub 共用会话）</option>
+                <option value="antigravity-cli">antigravity-cli（仅远端 CLI 独立会话）</option>
+                {draft.agyAppDataDir &&
+                  draft.agyAppDataDir !== 'antigravity' &&
+                  draft.agyAppDataDir !== 'antigravity-cli' && (
+                    <option value={draft.agyAppDataDir}>{draft.agyAppDataDir}</option>
+                  )}
+              </select>
+            </label>
           </>
         ) : (
           <>
@@ -573,6 +629,19 @@ export function TargetsManagerPanel({
                 {probeResult.kind === 'ssh' && (
                   <div>
                     codex: <code>{probeResult.codexPath || '未检测到'}</code> · agy: <code>{probeResult.agyPath || '未检测到'}</code>
+                    {probeResult.agySharedDirExists && (
+                      <div>
+                        IDE/Hub 会话目录 <code>~/.gemini/antigravity</code>：
+                        {probeResult.agySharedAuth ? (
+                          <span>已就绪（自动同步）</span>
+                        ) : (
+                          <span>
+                            未登录 CLI（如需同步，请在远端运行{' '}
+                            <code>{`${draft.agyBin || 'agy'} acp --app-data-dir antigravity --login`}</code>）
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
               </>

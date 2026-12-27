@@ -12,6 +12,13 @@ import {
   sanitizeClipperPatch,
 } from '../workspace/shell/clipper-control.mjs'
 import { AgentDesktopNotifier } from '../agent-hub/desktop-bridge.mjs'
+import {
+  findHotKeyConflict,
+  formatHotKeyBinding,
+  parseKeyboardEventToHotKey,
+  resolveEffectiveBinding,
+  sanitizeHotKeyBindings,
+} from '../workspace/shell/hotkey-bindings.mjs'
 
 async function startMockBridge(handlers = {}) {
   const token = 'test-bridge-token-abc'
@@ -859,6 +866,70 @@ test('sanitizeClipperPatch validates port switching and controller proxies servi
     assert.deepEqual(executedActions, ['openLog', 'resetAccessibility', 'revealApp'])
   } finally {
     await bridge.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('hotkey-bindings validates, formats, detects conflicts, and persists custom/unbound overrides', async () => {
+  assert.deepEqual(
+    sanitizeHotKeyBindings({
+      summonWorkbench: null,
+      clipSelection: { key: 'J', modifiers: ['command', 'control', 'option'] },
+      toggleLauncher: { key: 'q', modifiers: ['command'] },
+      openClipboardHistory: { key: 'x', modifiers: [] },
+      captureScreenshot: { key: 'f9', modifiers: [] },
+      unknownAction: { key: 'k', modifiers: ['option'] },
+    }),
+    {
+      summonWorkbench: { key: '', modifiers: [], disabled: true },
+      clipSelection: { key: 'j', modifiers: ['control', 'option', 'command'], disabled: false },
+      captureScreenshot: { key: 'f9', modifiers: [], disabled: false },
+    },
+  )
+
+  assert.equal(formatHotKeyBinding({ key: 'j', modifiers: ['control', 'option'], disabled: false }), '⌃⌥J')
+  assert.equal(formatHotKeyBinding({ key: '', modifiers: [], disabled: true }), '未绑定')
+  assert.equal(resolveEffectiveBinding('summonWorkbench', { summonWorkbench: { disabled: true } }).disabled, true)
+  assert.equal(findHotKeyConflict('clipSelection', { key: 'x', modifiers: ['option'], disabled: false }, {})?.id, 'summonWorkbench')
+  assert.equal(findHotKeyConflict('clipSelection', { key: 'x', modifiers: ['option'], disabled: false }, { summonWorkbench: { disabled: true } }), null)
+
+  assert.deepEqual(parseKeyboardEventToHotKey({ code: 'Escape', ctrlKey: false, altKey: false, shiftKey: false, metaKey: false }), { kind: 'cancel' })
+  assert.deepEqual(parseKeyboardEventToHotKey({ code: 'ShiftLeft', shiftKey: true }), { kind: 'ignore' })
+  assert.equal(parseKeyboardEventToHotKey({ code: 'KeyQ', metaKey: true }).kind, 'error')
+  assert.equal(parseKeyboardEventToHotKey({ code: 'KeyK' }).kind, 'error')
+  assert.deepEqual(
+    parseKeyboardEventToHotKey({ code: 'KeyJ', ctrlKey: true, altKey: true, shiftKey: false, metaKey: false }),
+    { kind: 'binding', binding: { key: 'j', modifiers: ['control', 'option'], disabled: false } },
+  )
+
+  const dir = await mkdtemp(join(tmpdir(), 'clipper-hotkeys-'))
+  try {
+    const configFile = join(dir, '.siling.json')
+    const ctrl = new DesktopAssistantController(dir, {
+      platform: 'darwin',
+      homeDir: dir,
+      configFile,
+      bridgeFile: join(dir, 'missing-bridge.json'),
+      dshPort: 3081,
+    })
+
+    const updated = await ctrl.updateConfig({
+      hotkeyBindings: {
+        summonWorkbench: null,
+        clipSelection: { key: 'j', modifiers: ['control', 'option'] },
+      },
+    })
+    assert.deepEqual(updated.config.hotkeyBindings, {
+      summonWorkbench: { key: '', modifiers: [], disabled: true },
+      clipSelection: { key: 'j', modifiers: ['control', 'option'], disabled: false },
+    })
+
+    const saved = JSON.parse(await readFile(configFile, 'utf8'))
+    assert.deepEqual(saved.hotkeyBindings.summonWorkbench, { key: '', modifiers: [], disabled: true })
+
+    const reset = await ctrl.updateConfig({ hotkeyBindings: {} })
+    assert.deepEqual(reset.config.hotkeyBindings, {})
+  } finally {
     await rm(dir, { recursive: true, force: true })
   }
 })

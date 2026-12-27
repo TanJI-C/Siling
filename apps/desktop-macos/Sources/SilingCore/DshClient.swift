@@ -69,6 +69,65 @@ public struct ClipAddedItemRef: Codable, Equatable, Sendable {
     }
 }
 
+public struct ClipAutoBucketResult: Codable, Equatable, Sendable {
+    public let fromBasketId: String?
+    public let toBasketId: String?
+    public let toBasketTitle: String?
+    public let basketCount: Int?
+    public let method: String?
+    public let confidence: Double?
+    public let reason: String?
+    public let undoId: String?
+    public let pending: Bool?
+
+    public init(
+        fromBasketId: String? = nil,
+        toBasketId: String? = nil,
+        toBasketTitle: String? = nil,
+        basketCount: Int? = nil,
+        method: String? = nil,
+        confidence: Double? = nil,
+        reason: String? = nil,
+        undoId: String? = nil,
+        pending: Bool? = nil
+    ) {
+        self.fromBasketId = fromBasketId
+        self.toBasketId = toBasketId
+        self.toBasketTitle = toBasketTitle
+        self.basketCount = basketCount
+        self.method = method
+        self.confidence = confidence
+        self.reason = reason
+        self.undoId = undoId
+        self.pending = pending
+    }
+}
+
+public struct ClipAutoBucketStatusEntry: Codable, Equatable, Sendable {
+    public let itemId: String
+    public let state: String
+    public let fromBasketId: String?
+    public let toBasketId: String?
+    public let toBasketTitle: String?
+    public let basketCount: Int?
+    public let method: String?
+    public let confidence: Double?
+    public let reason: String?
+    public let source: String?
+    public let model: String?
+    public let error: String?
+    public let undoId: String?
+    public let updatedAt: String?
+}
+
+public struct ClipAutoBucketStatusResponse: Codable, Equatable, Sendable {
+    public let status: ClipAutoBucketStatusEntry?
+    public let activeBasketId: String?
+    public let baskets: [ClipBasketSummary]?
+    public let revision: Int?
+    public let llmError: String?
+}
+
 public struct ClipAddResponse: Codable, Equatable, Sendable {
     public let item: ClipAddedItemRef?
     public let basketId: String
@@ -80,6 +139,9 @@ public struct ClipAddResponse: Codable, Equatable, Sendable {
     public let features: [String]
     public let strategy: String
     public let revision: Int
+    public let autoBucketEnabled: Bool?
+    public let autoBucketPending: Bool?
+    public let autoBucketed: ClipAutoBucketResult?
 }
 
 public struct ClipAddedFileSummary: Codable, Equatable, Sendable {
@@ -102,6 +164,8 @@ public struct ClipAddFilesResponse: Codable, Equatable, Sendable {
     public let items: [ClipAddedFileSummary]
     public let warnings: [String]
     public let revision: Int
+    public let autoBucketEnabled: Bool?
+    public let autoBucketPending: Bool?
 }
 
 public struct ClipBasketsSnapshot: Codable, Equatable, Sendable {
@@ -489,6 +553,41 @@ public final class DshClient: @unchecked Sendable {
         ])
         let encoded = try JSONSerialization.data(withJSONObject: parsed)
         return try JSONDecoder().decode(ClipBasketsSnapshot.self, from: encoded)
+    }
+
+    public func fetchAutoBucketStatus(itemId: String) async throws -> ClipAutoBucketStatusResponse {
+        let parsed = try await postClipRaw(body: [
+            "session": "native-clipper",
+            "op": "autoBucketStatus",
+            "itemId": itemId,
+        ])
+        let encoded = try JSONSerialization.data(withJSONObject: parsed)
+        return try JSONDecoder().decode(ClipAutoBucketStatusResponse.self, from: encoded)
+    }
+
+    public func undoClipMove(undoId: String) async throws -> ClipBasketsSnapshot {
+        let parsed = try await postClipRaw(body: [
+            "session": "native-clipper",
+            "op": "undoMove",
+            "undoId": undoId,
+        ])
+        let encoded = try JSONSerialization.data(withJSONObject: parsed)
+        return try JSONDecoder().decode(ClipBasketsSnapshot.self, from: encoded)
+    }
+
+    public func classifyAndApplyClipItem(basketId: String, itemId: String) async throws -> ClipAutoBucketStatusResponse {
+        let parsed = try await postClipRaw(
+            body: [
+                "session": "native-clipper",
+                "op": "classifyItem",
+                "basketId": basketId,
+                "itemId": itemId,
+                "apply": true,
+            ],
+            useExtendedTimeout: true
+        )
+        let encoded = try JSONSerialization.data(withJSONObject: parsed)
+        return try JSONDecoder().decode(ClipAutoBucketStatusResponse.self, from: encoded)
     }
 
     public func moveClipItems(

@@ -8,13 +8,21 @@
  */
 
 import { execFile } from 'node:child_process'
-import { access, readdir, readFile } from 'node:fs/promises'
-import { constants as fsConstants, existsSync, watch as fsWatch } from 'node:fs'
+import { access, readdir, readFile, stat } from 'node:fs/promises'
+import { constants as fsConstants, createReadStream, existsSync, watch as fsWatch } from 'node:fs'
+import { createInterface } from 'node:readline'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { normalizeQuotaBucket, normalizeTurn } from '../../agent-hub/contract.mjs'
-import { enrichedEnv, JsonRpcClient, spawnStdioProcess } from '../../agent-hub/jsonrpc.mjs'
+import { gunzipSync } from 'node:zlib'
+import {
+  cleanSessionSnippet,
+  normalizeQuotaBucket,
+  normalizeTurn,
+  stripInjectedPromptEnvelopes,
+} from '../../agent-hub/contract.mjs'
+import { buildSshControlArgs, enrichedEnv, JsonRpcClient, spawnStdioProcess } from '../../agent-hub/jsonrpc.mjs'
 import {
   applyUnifiedPermissionToConfig,
   inferUnifiedPermissionProfile,
@@ -138,12 +146,12 @@ export function normalizeCodexItem(item) {
         else if (b?.type === 'localImage' && b.path) {
           attachments.push({ kind: 'image', isImage: true, path: b.path, name: b.path.split(/[\\/]/).pop() || 'image' })
         } else if (b?.type === 'image' && b.url) {
+          const isDataUri = String(b.url).startsWith('data:image/')
           attachments.push({
             kind: 'image',
             isImage: true,
-            url: b.url,
             name: b.name || 'image',
-            ...(String(b.url).startsWith('data:image/') ? { dataUrl: b.url } : {}),
+            ...(isDataUri ? { dataUrl: b.url } : { url: b.url }),
           })
         } else if (b?.type === 'mention' && b.path) {
           attachments.push({ kind: 'file', path: b.path, name: b.name || b.path })
@@ -156,14 +164,22 @@ export function normalizeCodexItem(item) {
         attachments,
       }
     }
-    case 'agentMessage':
+    case 'agentMessage': {
+      let text = typeof item.text === 'string' ? item.text : ''
+      if (!text && Array.isArray(item.content)) {
+        text = item.content
+          .map((c) => (typeof c?.text === 'string' ? c.text : ''))
+          .filter(Boolean)
+          .join('\n')
+      }
       return {
         id,
         type: 'assistant_message',
-        text: String(item.text || ''),
+        text,
         phase: item.phase || null,
         streaming: false,
       }
+    }
     case 'reasoning': {
       const summary = Array.isArray(item.summary) ? item.summary.join('\n') : String(item.summary || '')
       const content = Array.isArray(item.content) ? item.content.join('\n') : String(item.content || '')
@@ -296,6 +312,400 @@ function extractMcpOutput(result) {
   return JSON.stringify(result, null, 2)
 }
 
+function stripFileUri(raw) {
+  const s = String(raw || '')
+  if (!s) return ''
+  if (s.startsWith('file://')) {
+    try {
+      return fileURLToPath(s)
+    } catch {
+      return s.replace(/^file:\/\//, '')
+    }
+  }
+  return s
+}
+
+function durationMsFromRollout(dur) {
+  if (typeof dur === 'number' && Number.isFinite(dur)) return dur
+  if (dur && typeof dur === 'object') {
+    const secs = Number(dur.secs || 0)
+    const nanos = Number(dur.nanos || 0)
+    if (Number.isFinite(secs) && Number.isFinite(nanos)) {
+      return Math.round(secs * 1000 + nanos / 1e6)
+    }
+  }
+  return null
+}
+
+function formatRolloutCommand(cmd) {
+  if (typeof cmd === 'string') return cmd
+  if (!Array.isArray(cmd) || !cmd.length) return ''
+  if (cmd.length === 3 && /(?:^|\/)(?:ba|z|da|a)?sh$/i.test(String(cmd[0])) && /^-[a-z]*c$/i.test(String(cmd[1]))) {
+    return String(cmd[2] || '')
+  }
+  return cmd.map((part) => String(part ?? '')).join(' ')
+}
+
+function normalizeCodexRolloutItem(item) {
+  if (!item || typeof item !== 'object') return null
+  const id = String(item.id || `item-${Math.random().toString(36).slice(2, 9)}`)
+  switch (item.type) {
+    case 'UserMessage':
+    case 'userMessage': {
+      const blocks = Array.isArray(item.content) ? item.content : []
+      const textParts = []
+      const attachments = []
+      for (const b of blocks) {
+        if (!b || typeof b !== 'object') continue
+        const bt = String(b.type || '').toLowerCase()
+        if (bt === 'text' && typeof b.text === 'string') textParts.push(b.text)
+        else if ((bt === 'local_image' || bt === 'localimage') && b.path) {
+          const p = stripFileUri(b.path)
+          attachments.push({ kind: 'image', isImage: true, path: p, name: p.split(/[\\/]/).pop() || 'image' })
+        } else if (bt === 'image' && b.url) {
+          const isDataUri = String(b.url).startsWith('data:image/')
+          attachments.push({
+            kind: 'image',
+            isImage: true,
+            name: b.name || 'image',
+            ...(isDataUri ? { dataUrl: b.url } : { url: b.url }),
+          })
+        } else if (bt === 'mention' && b.path) {
+          const p = stripFileUri(b.path)
+          attachments.push({ kind: 'file', path: p, name: b.name || p })
+        }
+      }
+      return {
+        id,
+        type: 'user_message',
+        text: textParts.join('\n'),
+        attachments,
+      }
+    }
+    case 'AgentMessage':
+    case 'agentMessage': {
+      let text = typeof item.text === 'string' ? item.text : ''
+      if (!text && Array.isArray(item.content)) {
+        text = item.content
+          .map((c) => (typeof c?.text === 'string' ? c.text : ''))
+          .filter(Boolean)
+          .join('\n')
+      }
+      return {
+        id,
+        type: 'assistant_message',
+        text,
+        phase: item.phase || null,
+        streaming: false,
+      }
+    }
+    case 'Reasoning':
+    case 'reasoning': {
+      const rawSummary = item.summary_text ?? item.summary
+      const rawContent = item.raw_content ?? item.content
+      const summary = Array.isArray(rawSummary) ? rawSummary.join('\n') : String(rawSummary || '')
+      const content = Array.isArray(rawContent) ? rawContent.join('\n') : String(rawContent || '')
+      if (!summary && !content) return null
+      return {
+        id,
+        type: 'reasoning',
+        summary,
+        text: content,
+        streaming: false,
+      }
+    }
+    case 'CommandExecution':
+    case 'commandExecution':
+      return {
+        id,
+        type: 'command_execution',
+        command: formatRolloutCommand(item.command),
+        cwd: stripFileUri(item.cwd),
+        status: normalizeStatus(item.status),
+        exitCode:
+          typeof item.exit_code === 'number'
+            ? item.exit_code
+            : typeof item.exitCode === 'number'
+              ? item.exitCode
+              : null,
+        output: String(item.aggregated_output ?? item.aggregatedOutput ?? ''),
+        durationMs: durationMsFromRollout(item.duration ?? item.durationMs),
+      }
+    case 'FileChange':
+    case 'fileChange': {
+      let changes = []
+      if (Array.isArray(item.changes)) {
+        changes = item.changes.map((c) => {
+          const diff = String(c.diff || c.unified_diff || '')
+          const stats = countDiffLines(diff)
+          return {
+            path: stripFileUri(c.path || ''),
+            kind: typeof c.kind === 'string' ? c.kind : c.kind?.type || c.type || 'modify',
+            diff,
+            additions: stats.additions,
+            deletions: stats.deletions,
+          }
+        })
+      } else if (item.changes && typeof item.changes === 'object') {
+        changes = Object.entries(item.changes).map(([rawPath, c]) => {
+          const kind = String(c?.type || 'modify')
+          let diff = String(c?.unified_diff || c?.diff || '')
+          if (!diff && kind === 'add' && typeof c?.content === 'string') {
+            const lines = c.content.split(/\r?\n/)
+            diff = lines.map((l) => `+${l}`).join('\n')
+          }
+          const stats = countDiffLines(diff)
+          return {
+            path: stripFileUri(rawPath),
+            kind,
+            diff,
+            additions: stats.additions,
+            deletions: stats.deletions,
+          }
+        })
+      }
+      return {
+        id,
+        type: 'file_change',
+        status: normalizeStatus(item.status),
+        changes,
+      }
+    }
+    case 'McpToolCall':
+    case 'mcpToolCall':
+      return {
+        id,
+        type: 'tool_call',
+        server: item.server || 'mcp',
+        name: item.tool || 'mcp_tool',
+        title: item.server ? `${item.server} · ${item.tool}` : item.tool || 'MCP Tool',
+        status: normalizeStatus(item.status),
+        arguments: item.arguments ?? null,
+        output: extractMcpOutput(item.result),
+        error: item.error ? (typeof item.error === 'string' ? item.error : JSON.stringify(item.error)) : null,
+        durationMs: durationMsFromRollout(item.duration ?? item.durationMs),
+      }
+    case 'DynamicToolCall':
+    case 'dynamicToolCall': {
+      const contentItems = Array.isArray(item.content_items)
+        ? item.content_items
+        : Array.isArray(item.contentItems)
+          ? item.contentItems
+          : []
+      return {
+        id,
+        type: 'tool_call',
+        server: item.namespace || 'tool',
+        name: item.tool || 'tool',
+        title: item.tool || 'Tool',
+        status: item.status ? normalizeStatus(item.status) : item.success === false ? 'failed' : 'completed',
+        arguments: item.arguments ?? null,
+        output: contentItems.map((c) => c?.text || JSON.stringify(c)).join('\n'),
+        durationMs: durationMsFromRollout(item.duration ?? item.durationMs),
+      }
+    }
+    case 'Extension':
+      if (item.kind === 'web.search') {
+        return {
+          id,
+          type: 'web_search',
+          query: String(item.query || ''),
+          action: item.action || null,
+          status: 'completed',
+          results: Array.isArray(item.results) ? item.results : null,
+        }
+      }
+      return null
+    case 'WebSearch':
+    case 'webSearch':
+      return {
+        id,
+        type: 'web_search',
+        query: String(item.query || ''),
+        action: item.action || null,
+        status: 'completed',
+        results: Array.isArray(item.results) ? item.results : null,
+      }
+    case 'Plan':
+    case 'plan':
+      return {
+        id,
+        type: 'plan',
+        text: String(item.text || ''),
+      }
+    case 'ImageView':
+    case 'imageView': {
+      const p = stripFileUri(item.path || '')
+      return {
+        id,
+        type: 'image_output',
+        path: p,
+        caption: p ? `查看图片: ${p}` : '查看图片',
+      }
+    }
+    case 'ImageGeneration':
+    case 'imageGeneration': {
+      const savedPath = stripFileUri(item.saved_path || item.savedPath || '')
+      const revisedPrompt = item.revised_prompt || item.revisedPrompt || ''
+      return {
+        id,
+        type: 'image_output',
+        path: savedPath,
+        prompt: revisedPrompt,
+        caption: revisedPrompt || savedPath || '生成图片',
+      }
+    }
+    case 'ContextCompaction':
+    case 'contextCompaction':
+      return {
+        id,
+        type: 'system_notice',
+        level: 'info',
+        title: '上下文已自动压缩',
+        text: 'Codex 运行时已对该线程执行上下文压缩以释放窗口空间。',
+      }
+    default:
+      return null
+  }
+}
+
+/**
+ * Fast local parser for `~/.codex/sessions/.../rollout-*.jsonl` files.
+ * Skips bulky `world_state`, `response_item`, and `encrypted_content` lines via
+ * substring pre-filtering before `JSON.parse` so multi-megabyte rollouts load in a few ms.
+ */
+export function parseCodexRolloutJsonl(rawText = '') {
+  const lines = String(rawText || '').split('\n')
+  const turns = []
+  const turnMap = new Map()
+  let currentTurn = null
+  const meta = { cwd: '', model: '', effort: '' }
+  let latestUsage = null
+
+  const ensureTurn = (turnId, startedAt = null) => {
+    const id = String(turnId || `turn-${turns.length + 1}`)
+    let turn = turnMap.get(id)
+    if (!turn) {
+      turn = {
+        id,
+        status: 'completed',
+        startedAt: isoFromUnix(startedAt),
+        completedAt: null,
+        durationMs: null,
+        error: null,
+        items: [],
+        _itemIds: new Set(),
+      }
+      turnMap.set(id, turn)
+      turns.push(turn)
+    }
+    currentTurn = turn
+    return turn
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (!line || line.length < 10) continue
+    if (!line.includes('"event_msg"') && !line.includes('"turn_context"') && !line.includes('"session_meta"')) {
+      continue
+    }
+    let obj
+    try {
+      obj = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (!obj || typeof obj !== 'object') continue
+    if (obj.type === 'session_meta') {
+      if (obj.payload?.cwd) meta.cwd = stripFileUri(obj.payload.cwd)
+      continue
+    }
+    if (obj.type === 'turn_context') {
+      if (obj.payload?.model) meta.model = obj.payload.model
+      if (obj.payload?.effort) meta.effort = obj.payload.effort
+      if (obj.payload?.cwd) meta.cwd = stripFileUri(obj.payload.cwd)
+      continue
+    }
+    if (obj.type !== 'event_msg' || !obj.payload) continue
+    const p = obj.payload
+    if (p.type === 'task_started') {
+      ensureTurn(p.turn_id, p.started_at)
+    } else if (p.type === 'item_completed' && p.item) {
+      const turn = p.turn_id ? ensureTurn(p.turn_id) : currentTurn || ensureTurn(null)
+      const normalized = normalizeCodexRolloutItem(p.item)
+      if (normalized && !turn._itemIds.has(normalized.id)) {
+        turn._itemIds.add(normalized.id)
+        turn.items.push(normalized)
+      }
+    } else if (p.type === 'agent_message' && typeof p.message === 'string' && p.message.trim()) {
+      const turn = p.turn_id ? ensureTurn(p.turn_id) : currentTurn || ensureTurn(null)
+      const msgId = String(p.id || `${turn.id}-agent-msg-${i}`)
+      if (!turn._itemIds.has(msgId)) {
+        turn._itemIds.add(msgId)
+        turn.items.push({
+          id: msgId,
+          type: 'assistant_message',
+          text: p.message,
+          phase: p.phase || null,
+          streaming: false,
+        })
+      }
+    } else if (p.type === 'task_complete') {
+      const turn = p.turn_id ? turnMap.get(String(p.turn_id)) || currentTurn : currentTurn
+      if (turn) {
+        turn.status = 'completed'
+        if (obj.timestamp) turn.completedAt = obj.timestamp
+        const lastAgentMsg = typeof p.last_agent_message === 'string' ? p.last_agent_message : ''
+        const trimmedLast = lastAgentMsg.trim()
+        const hasFinalMatch =
+          Boolean(trimmedLast) &&
+          turn.items.some(
+            (it) =>
+              it.type === 'assistant_message' &&
+              (it.phase === 'final_answer' || String(it.text || '').trim() === trimmedLast),
+          )
+        if (trimmedLast && !hasFinalMatch) {
+          turn.items.push({
+            id: `${turn.id}-final-msg`,
+            type: 'assistant_message',
+            text: lastAgentMsg,
+            phase: 'final_answer',
+            streaming: false,
+          })
+        }
+      }
+    } else if (p.type === 'turn_aborted') {
+      const turn = p.turn_id ? turnMap.get(String(p.turn_id)) || currentTurn : currentTurn
+      if (turn) turn.status = 'interrupted'
+    } else if (p.type === 'token_count' && p.info?.total_token_usage) {
+      const u = p.info.total_token_usage
+      latestUsage = {
+        inputTokens: u.input_tokens ?? 0,
+        outputTokens: u.output_tokens ?? 0,
+        cachedInputTokens: u.cached_input_tokens ?? 0,
+        reasoningTokens: u.reasoning_output_tokens ?? 0,
+        totalTokens: u.total_tokens ?? 0,
+      }
+    }
+  }
+
+  const normalizedTurns = turns
+    .filter((t) => t.items.length > 0)
+    .map((t) =>
+      normalizeTurn({
+        id: t.id,
+        status: t.status,
+        startedAt: t.startedAt,
+        completedAt: t.completedAt,
+        durationMs: t.durationMs,
+        error: t.error,
+        items: t.items,
+      }),
+    )
+
+  return { turns: normalizedTurns, meta, usage: latestUsage }
+}
+
 function normalizeCodexTurn(turn) {
   const items = Array.isArray(turn?.items)
     ? turn.items.map(normalizeCodexItem).filter(Boolean)
@@ -418,6 +828,10 @@ export class CodexProvider {
 
     /** @type {Map<string, object>} targetId -> connection state */
     this.connections = new Map()
+    /** @type {Map<string, Promise<object>>} targetId -> in-flight connection promise (prevents duplicate spawns) */
+    this._connecting = new Map()
+    /** @type {Map<string, Promise<void>>} `${targetId}:${threadId}` -> in-flight thread/resume promise */
+    this._resumingThreads = new Map()
     /** @type {Map<string, { targetId: string, threadId: string, resolve: Function, reject: Function, kind: string, rawMethod: string }>} */
     this.pendingServerRequests = new Map()
     /** @type {Map<string, object>} `${targetId}:${threadId}` -> active turn & session override state */
@@ -432,6 +846,12 @@ export class CodexProvider {
         : Number.isFinite(envIdle) && envIdle >= 0
           ? envIdle
           : 120_000
+    // Keep remote SSH tunnels warm longer (15 min) because local RAM overhead is negligible
+    // while SSH reconnect + remote cold-boot costs 2-6s per session click.
+    this.remoteIdleTimeoutMs =
+      typeof config.idleTimeoutMs === 'number'
+        ? this.idleTimeoutMs
+        : Math.max(this.idleTimeoutMs, 15 * 60_000)
     this._idleSweepTimer = null
   }
 
@@ -472,7 +892,8 @@ export class CodexProvider {
         continue
       }
       const idleFor = now - (conn.lastActivityAt || conn.connectedAt || now)
-      if (idleFor >= this.idleTimeoutMs) {
+      const limitMs = targetId === 'local' ? this.idleTimeoutMs : this.remoteIdleTimeoutMs
+      if (limitMs > 0 && idleFor >= limitMs) {
         this.connections.delete(targetId)
         try { conn.rpc?.close() } catch {}
         try { conn.proc?.kill?.() } catch {}
@@ -729,10 +1150,21 @@ export class CodexProvider {
         }
         whereParts.push(`(${cwdClauses.join(' OR ')})`)
       }
+      const stripSqlEnvelope = (col) => `
+        CASE
+          WHEN instr(${col}, '<!-- uaw-branch-context:end -->') > 0
+            THEN substr(${col}, instr(${col}, '<!-- uaw-branch-context:end -->') + 31, 260)
+          WHEN instr(${col}, '<!-- uaw-bot-context:end -->') > 0
+            THEN substr(${col}, instr(${col}, '<!-- uaw-bot-context:end -->') + 28, 260)
+          WHEN instr(${col}, '</workspace_context>') > 0
+            THEN substr(${col}, instr(${col}, '</workspace_context>') + 20, 260)
+          ELSE substr(${col}, 1, 260)
+        END
+      `
       const cols = `
         id, created_at, updated_at, cwd, title, name,
-        substr(preview, 1, 260) AS preview,
-        substr(first_user_message, 1, 260) AS first_user_message,
+        ${stripSqlEnvelope('preview')} AS preview,
+        ${stripSqlEnvelope('first_user_message')} AS first_user_message,
         archived, source, model, reasoning_effort, git_branch, git_sha, git_origin_url
       `
       const activeWhere = ['archived = 0', ...whereParts].join(' AND ')
@@ -759,9 +1191,13 @@ export class CodexProvider {
         archivedRows = archStmt.all(...whereParams)
       }
       return [...activeRows, ...archivedRows].map((t) => {
-        const preview = String(t.preview || t.first_user_message || '')
+        const preview = cleanSessionSnippet(t.preview || '', 240) || cleanSessionSnippet(t.first_user_message || '', 240)
         const firstLine = preview ? preview.split(/\r?\n/)[0].slice(0, 90) : ''
-        const title = String(t.name || t.title || firstLine || 'Codex 会话')
+        const title =
+          cleanSessionSnippet(t.name || '', 160) ||
+          cleanSessionSnippet(t.title || '', 160) ||
+          firstLine ||
+          'Codex 会话'
         const gitInfo =
           t.git_branch || t.git_sha || t.git_origin_url
             ? {
@@ -825,6 +1261,8 @@ export class CodexProvider {
       conn.proc?.kill?.()
     }
     this.connections.clear()
+    this._connecting.clear()
+    this._resumingThreads.clear()
   }
 
   async _ensureConnection(targetId = 'local') {
@@ -833,14 +1271,14 @@ export class CodexProvider {
       existing.lastActivityAt = Date.now()
       return existing
     }
-    if (existing?.connecting) {
-      return existing.connecting
+    const inFlight = this._connecting.get(targetId)
+    if (inFlight) {
+      return inFlight
     }
 
     const target = this.hostApi?.getTarget?.(targetId) || { id: 'local', kind: 'local' }
-    const placeholder = { connecting: null, rpc: { closed: false }, proc: null, ready: false }
-    this.connections.set(targetId, placeholder)
 
+    let conn = null
     const connecting = (async () => {
       const rpc = new JsonRpcClient({ label: `codex:${targetId}` })
       let proc = null
@@ -882,7 +1320,7 @@ export class CodexProvider {
         rpc.attachStreams(proc.stdout, proc.stdin, proc.stderr, () => proc?.kill())
       }
 
-      const conn = {
+      conn = {
         targetId,
         target,
         rpc,
@@ -935,12 +1373,20 @@ export class CodexProvider {
       return conn
     })()
 
-    placeholder.connecting = connecting
+    this._connecting.set(targetId, connecting)
     try {
       return await connecting
     } catch (err) {
-      if (this.connections.get(targetId) === placeholder) this.connections.delete(targetId)
+      if (conn && this.connections.get(targetId) === conn) {
+        this.connections.delete(targetId)
+        try { conn.rpc?.close?.() } catch {}
+        try { conn.proc?.kill?.() } catch {}
+      }
       throw err
+    } finally {
+      if (this._connecting.get(targetId) === connecting) {
+        this._connecting.delete(targetId)
+      }
     }
   }
 
@@ -1370,10 +1816,18 @@ export class CodexProvider {
       if (fast) return fast
     }
     const conn = await this._ensureConnection(targetId)
-    const [modelsRes, cfgRes] = await Promise.all([
-      conn.rpc.request('model/list', { limit: 50 }),
-      conn.rpc.request('config/read', { includeLayers: false }),
-    ])
+    let modelsRes = conn.cachedModelsRes || null
+    let cfgRes = conn.cachedCfgRes || null
+    const cacheFresh = modelsRes && cfgRes && Date.now() - (conn.cachedConfigAt || 0) < 5 * 60_000
+    if (!cacheFresh) {
+      ;[modelsRes, cfgRes] = await Promise.all([
+        conn.rpc.request('model/list', { limit: 50 }),
+        conn.rpc.request('config/read', { includeLayers: false }),
+      ])
+      conn.cachedModelsRes = modelsRes
+      conn.cachedCfgRes = cfgRes
+      conn.cachedConfigAt = Date.now()
+    }
     const cfg = cfgRes?.config || {}
     const models = (modelsRes?.data || [])
       .filter((m) => !m.hidden)
@@ -1460,6 +1914,7 @@ export class CodexProvider {
     }
 
     if (patch.persistGlobal || !nativeSessionId) {
+      conn.cachedConfigAt = 0
       const writes = []
       if (patch.model) writes.push(['model', patch.model])
       if (patch.effort) writes.push(['model_reasoning_effort', patch.effort])
@@ -1508,22 +1963,26 @@ export class CodexProvider {
       includeArchived ? fetchPaged(true, 1, 50).catch(() => []) : Promise.resolve([]),
     ])
     const rows = [...activeRows, ...archivedRows]
-    return rows.map((t) => ({
-      nativeSessionId: t.id,
-      targetId,
-      title: t.name || (t.preview ? t.preview.split(/\r?\n/)[0].slice(0, 90) : 'Codex 会话'),
-      preview: t.preview || '',
-      cwd: t.cwd || '',
-      createdAt: isoFromUnix(t.createdAt),
-      updatedAt: isoFromUnix(t.updatedAt),
-      status: t.status?.type === 'active' ? 'running' : 'idle',
-      model: t.model || null,
-      effort: t.reasoningEffort || null,
-      source: t.source || 'codex',
-      archivedNative: Boolean(t._archived),
-      gitInfo: t.gitInfo || null,
-      ephemeral: Boolean(t.ephemeral),
-    }))
+    return rows.map((t) => {
+      const cleanPreview = cleanSessionSnippet(t.preview || '', 240)
+      const firstLine = cleanPreview ? cleanPreview.split(/\r?\n/)[0].slice(0, 90) : ''
+      return {
+        nativeSessionId: t.id,
+        targetId,
+        title: cleanSessionSnippet(t.name || '', 160) || firstLine || 'Codex 会话',
+        preview: cleanPreview,
+        cwd: t.cwd || '',
+        createdAt: isoFromUnix(t.createdAt),
+        updatedAt: isoFromUnix(t.updatedAt),
+        status: t.status?.type === 'active' ? 'running' : 'idle',
+        model: t.model || null,
+        effort: t.reasoningEffort || null,
+        source: t.source || 'codex',
+        archivedNative: Boolean(t._archived),
+        gitInfo: t.gitInfo || null,
+        ephemeral: Boolean(t.ephemeral),
+      }
+    })
   }
 
   async createSession({ targetId = 'local', cwd, model, effort, mode, sandbox, permissionProfile } = {}) {
@@ -1576,9 +2035,255 @@ export class CodexProvider {
     }
   }
 
-  async loadSession(nativeSessionId, { targetId = 'local' } = {}) {
-    const conn = await this._ensureConnection(targetId)
+  async _readLocalSessionFast(nativeSessionId) {
+    const codexHome = this._codexHomeDir()
+    const dbPath = join(codexHome, 'state_5.sqlite')
+    if (!existsSync(dbPath)) return null
+    let db = null
+    let row = null
+    try {
+      const { DatabaseSync } = await import('node:sqlite')
+      db = new DatabaseSync(dbPath, { readOnly: true })
+      row = db
+        .prepare(
+          `SELECT id, rollout_path, created_at, updated_at, cwd, title, name,
+                  preview, first_user_message, has_user_event, archived, source,
+                  model, reasoning_effort, git_branch, git_sha, git_origin_url
+           FROM threads WHERE id = ? LIMIT 1`,
+        )
+        .get(nativeSessionId)
+    } catch {
+      return null
+    } finally {
+      try { db?.close() } catch {}
+    }
+    if (!row || !row.rollout_path || !existsSync(row.rollout_path)) return null
+
+    try {
+      const st = await stat(row.rollout_path)
+      if (!st.isFile() || st.size > 128 * 1024 * 1024) return null
+      const readRolloutFiltered = async () => {
+        if (st.size <= 4 * 1024 * 1024) {
+          return readFile(row.rollout_path, 'utf8')
+        }
+        // Stream large rollout JSONL files line-by-line and discard bulky non-relevant records
+        // (such as raw response_item / base64 payloads) so V8 heap never spikes on 20-80MB logs.
+        const kept = []
+        let keptChars = 0
+        const MAX_KEPT_CHARS = 32 * 1024 * 1024
+        const stream = createReadStream(row.rollout_path, { encoding: 'utf8' })
+        const rl = createInterface({ input: stream, crlfDelay: Infinity })
+        try {
+          for await (const line of rl) {
+            if (!line || line.length < 10) continue
+            if (!line.includes('"event_msg"') && !line.includes('"turn_context"') && !line.includes('"session_meta"')) {
+              continue
+            }
+            if (keptChars + line.length > MAX_KEPT_CHARS) continue
+            kept.push(line)
+            keptChars += line.length + 1
+          }
+        } finally {
+          rl.close()
+          stream.destroy()
+        }
+        return kept.join('\n')
+      }
+      const [rawText, fastConfig] = await Promise.all([
+        readRolloutFiltered(),
+        this._readLocalConfigFast(nativeSessionId),
+      ])
+      if (!fastConfig) return null
+      const parsed = parseCodexRolloutJsonl(rawText)
+      // Safety fallback: if Codex recorded a user event in SQLite but our rollout parser found 0 turns
+      // (e.g. an older legacy rollout format), fall back to `codex app-server` `thread/read`.
+      if (row.has_user_event && parsed.turns.length === 0) {
+        return null
+      }
+      const tKey = this._threadKey('local', nativeSessionId)
+      const existing = this.threadState.get(tKey) || {}
+      const effectiveModel = existing.model || parsed.meta.model || row.model || fastConfig.current?.model || null
+      const effectiveEffort =
+        existing.effort || parsed.meta.effort || row.reasoning_effort || fastConfig.current?.effort || null
+      const effectiveCwd = row.cwd || parsed.meta.cwd || existing.cwd || ''
+      const firstRolloutUser = cleanSessionSnippet(
+        parsed.turns[0]?.items?.find((i) => i.type === 'user_message')?.text || '',
+        240,
+      )
+      const preview =
+        cleanSessionSnippet(row.preview || '', 240) ||
+        cleanSessionSnippet(row.first_user_message || '', 240) ||
+        firstRolloutUser
+      const firstLine = preview ? preview.split(/\r?\n/)[0].slice(0, 90) : ''
+      const title =
+        cleanSessionSnippet(row.name || '', 160) ||
+        cleanSessionSnippet(row.title || '', 160) ||
+        cleanSessionSnippet(existing.title || '', 160) ||
+        firstLine ||
+        'Codex 会话'
+      const gitInfo =
+        row.git_branch || row.git_sha || row.git_origin_url
+          ? {
+              branch: row.git_branch || null,
+              sha: row.git_sha || null,
+              originUrl: row.git_origin_url || null,
+            }
+          : existing.gitInfo || null
+
+      this.threadState.set(tKey, {
+        ...existing,
+        model: effectiveModel,
+        effort: effectiveEffort,
+        cwd: effectiveCwd,
+        title,
+        gitInfo,
+      })
+
+      const config = {
+        ...fastConfig,
+        current: {
+          ...fastConfig.current,
+          ...(effectiveModel ? { model: effectiveModel } : {}),
+          ...(effectiveEffort ? { effort: effectiveEffort } : {}),
+        },
+      }
+      return {
+        nativeSessionId,
+        title,
+        preview,
+        cwd: effectiveCwd,
+        createdAt: isoFromUnix(row.created_at),
+        updatedAt: isoFromUnix(row.updated_at),
+        status: existing.activeTurnId ? 'running' : 'idle',
+        model: config.current.model,
+        effort: config.current.effort,
+        mode: config.current.mode,
+        gitInfo,
+        usage: parsed.usage || null,
+        turns: parsed.turns,
+        config,
+        commands: [],
+      }
+    } catch {
+      return null
+    }
+  }
+
+  async _readRemoteSessionFast(targetId, nativeSessionId, { cwd = '' } = {}) {
+    if (!/^[A-Za-z0-9._-]{4,128}$/.test(String(nativeSessionId || ''))) return null
+    const target = this.hostApi?.getTarget?.(targetId)
+    if (!target || target.kind !== 'ssh' || !target.host) return null
+    const sshArgs = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', ...buildSshControlArgs()]
+    if (target.port) sshArgs.push('-p', String(target.port))
+    if (target.identityFile) sshArgs.push('-i', String(target.identityFile))
+    const dest = target.user ? `${target.user}@${target.host}` : target.host
+    // Filter out bulky `world_state`/`response_item`/`encrypted_content` ON the remote server
+    // and gzip before transfer — turns a 10MB rollout into ~50-200KB in ~150-350ms!
+    const script = [
+      `f=$(find "$HOME/.codex/sessions" "$HOME/.codex/archived_sessions" -maxdepth 4 -type f -name "*${nativeSessionId}.jsonl" 2>/dev/null | head -n 1)`,
+      `[ -s "$f" ] || exit 1`,
+      `grep -E '"(event_msg|turn_context|session_meta)"' "$f" | gzip -1`,
+    ].join('; ')
+    sshArgs.push(dest, script)
+    try {
+      const [{ stdout }, fastConfig] = await Promise.all([
+        execFileAsync('ssh', sshArgs, {
+          env: enrichedEnv(),
+          timeout: 8000,
+          encoding: 'buffer',
+          maxBuffer: 64 * 1024 * 1024,
+        }),
+        this._readLocalConfigFast(nativeSessionId).catch(() => null),
+      ])
+      if (!stdout || !stdout.length) return null
+      const rawText = gunzipSync(stdout).toString('utf8')
+      const parsed = parseCodexRolloutJsonl(rawText)
+      if (!parsed.turns.length) return null
+
+      const tKey = this._threadKey(targetId, nativeSessionId)
+      const existing = this.threadState.get(tKey) || {}
+      const effectiveModel = existing.model || parsed.meta.model || fastConfig?.current?.model || null
+      const effectiveEffort = existing.effort || parsed.meta.effort || fastConfig?.current?.effort || null
+      const effectiveCwd = cwd || parsed.meta.cwd || existing.cwd || target.remoteCwd || ''
+      const firstUserText = stripInjectedPromptEnvelopes(
+        parsed.turns[0]?.items?.find((i) => i.type === 'user_message')?.text || '',
+      ).trim()
+      const title =
+        cleanSessionSnippet(existing.title || '', 160) ||
+        (firstUserText ? firstUserText.split(/\r?\n/)[0].slice(0, 90) : 'Codex 会话')
+
+      this.threadState.set(tKey, {
+        ...existing,
+        model: effectiveModel,
+        effort: effectiveEffort,
+        cwd: effectiveCwd,
+        title,
+      })
+
+      const baseCfg = fastConfig || {
+        source: 'codex:remote-fast',
+        current: { model: effectiveModel || '', effort: effectiveEffort || 'medium', mode: 'on-request', sandbox: 'workspace-write' },
+        models: effectiveModel ? [{ id: effectiveModel, name: effectiveModel }] : [],
+        efforts: [
+          { id: 'low', label: 'low' },
+          { id: 'medium', label: 'medium' },
+          { id: 'high', label: 'high' },
+          { id: 'xhigh', label: 'xhigh' },
+        ],
+        modes: [
+          { id: 'on-request', name: '按需审批 (on-request)' },
+          { id: 'untrusted', name: '严格审批 (untrusted)' },
+          { id: 'never', name: '自动执行 (never)' },
+        ],
+        sandboxes: [
+          { id: 'read-only', name: '只读 (read-only)' },
+          { id: 'workspace-write', name: '工作区可写 (workspace-write)' },
+          { id: 'danger-full-access', name: '完全访问 (full-access)' },
+        ],
+        syncContract: this.syncContract,
+      }
+      const config = {
+        ...baseCfg,
+        current: {
+          ...baseCfg.current,
+          ...(effectiveModel ? { model: effectiveModel } : {}),
+          ...(effectiveEffort ? { effort: effectiveEffort } : {}),
+        },
+      }
+      return {
+        nativeSessionId,
+        title,
+        preview: firstUserText.slice(0, 260),
+        cwd: effectiveCwd,
+        createdAt: parsed.turns[0]?.startedAt || null,
+        updatedAt: parsed.turns[parsed.turns.length - 1]?.completedAt || parsed.turns[0]?.startedAt || null,
+        status: existing.activeTurnId ? 'running' : 'idle',
+        model: config.current.model,
+        effort: config.current.effort,
+        mode: config.current.mode,
+        gitInfo: existing.gitInfo || null,
+        usage: parsed.usage || null,
+        turns: parsed.turns,
+        config,
+        commands: [],
+      }
+    } catch {
+      return null
+    }
+  }
+
+  async loadSession(nativeSessionId, { targetId = 'local', cwd = '', forceRpc = false } = {}) {
     const tKey = this._threadKey(targetId, nativeSessionId)
+    if (!forceRpc && this._canUseLocalSessionDbFastPath(targetId) && !this.threadState.get(tKey)?.activeTurnId) {
+      const fast = await this._readLocalSessionFast(nativeSessionId)
+      if (fast) return fast
+    }
+    if (!forceRpc && targetId !== 'local' && !this.threadState.get(tKey)?.activeTurnId) {
+      const remoteFast = await this._readRemoteSessionFast(targetId, nativeSessionId, { cwd })
+      if (remoteFast) return remoteFast
+    }
+    const conn = await this._ensureConnection(targetId)
+    const configPromise = this.getConfig(targetId, nativeSessionId)
     let res = null
     try {
       res = await conn.rpc.request('thread/read', { threadId: nativeSessionId, includeTurns: true })
@@ -1600,10 +2305,12 @@ export class CodexProvider {
               },
             }
           } else {
+            configPromise.catch(() => {})
             throw err
           }
         }
       } else {
+        configPromise.catch(() => {})
         throw err
       }
     }
@@ -1618,22 +2325,29 @@ export class CodexProvider {
       gitInfo: thread.gitInfo || existing.gitInfo || null,
     })
 
-    // Ensure thread is resumed in live app-server memory if not already loaded
-    if (!conn.loadedThreads.has(nativeSessionId)) {
-      try {
-        await conn.rpc.request('thread/resume', { threadId: nativeSessionId, excludeTurns: true })
-        conn.loadedThreads.add(nativeSessionId)
-      } catch (err) {
-        this.hostApi?.logDiagnostic('warn', `[${targetId}] thread/resume warning for ${nativeSessionId}: ${err?.message}`)
-      }
-    }
-
+    // Note: Do NOT eagerly block read-only session loads with `thread/resume`.
+    // `sendPrompt` and `revertTurn` lazily resume the thread only when mutating it,
+    // avoiding both extra RPC latency and writer-lock contention on viewed threads.
     const turns = Array.isArray(thread.turns) ? thread.turns.map(normalizeCodexTurn) : []
-    const config = await this.getConfig(targetId, nativeSessionId)
+    const baseConfig = await configPromise
+    const config = {
+      ...baseConfig,
+      current: {
+        ...baseConfig.current,
+        ...(this.threadState.get(tKey)?.model ? { model: this.threadState.get(tKey).model } : {}),
+        ...(this.threadState.get(tKey)?.effort ? { effort: this.threadState.get(tKey).effort } : {}),
+      },
+    }
+    const firstTurnUser = cleanSessionSnippet(
+      turns[0]?.items?.find((i) => i.type === 'user_message')?.text || '',
+      240,
+    )
+    const cleanPreview = cleanSessionSnippet(thread.preview || '', 240) || firstTurnUser
+    const firstLine = cleanPreview ? cleanPreview.split(/\r?\n/)[0].slice(0, 90) : ''
     return {
       nativeSessionId,
-      title: thread.name || (thread.preview ? thread.preview.split(/\r?\n/)[0].slice(0, 90) : 'Codex 会话'),
-      preview: thread.preview || '',
+      title: cleanSessionSnippet(thread.name || '', 160) || firstLine || 'Codex 会话',
+      preview: cleanPreview,
       cwd: thread.cwd || '',
       createdAt: isoFromUnix(thread.createdAt),
       updatedAt: isoFromUnix(thread.updatedAt),
@@ -1658,16 +2372,42 @@ export class CodexProvider {
     const forkedId = res?.thread?.id
     if (!forkedId) throw new Error('Codex 未返回 Fork 后的线程 ID')
     conn.loadedThreads.add(forkedId)
-    return this.loadSession(forkedId, { targetId })
+    return this.loadSession(forkedId, { targetId, forceRpc: true })
+  }
+
+  async _ensureThreadResumed(conn, targetId, nativeSessionId) {
+    if (!nativeSessionId || conn.loadedThreads.has(nativeSessionId)) return
+    const key = this._threadKey(targetId, nativeSessionId)
+    const inFlight = this._resumingThreads.get(key)
+    if (inFlight) {
+      await inFlight
+      return
+    }
+    const task = (async () => {
+      await conn.rpc.request('thread/resume', { threadId: nativeSessionId, excludeTurns: true })
+      conn.loadedThreads.add(nativeSessionId)
+    })()
+    this._resumingThreads.set(key, task)
+    try {
+      await task
+    } finally {
+      if (this._resumingThreads.get(key) === task) {
+        this._resumingThreads.delete(key)
+      }
+    }
+  }
+
+  async prewarm({ targetId = 'local', nativeSessionId = '' } = {}) {
+    const conn = await this._ensureConnection(targetId)
+    if (nativeSessionId) {
+      await this._ensureThreadResumed(conn, targetId, nativeSessionId)
+    }
   }
 
   async revertTurn(nativeSessionId, beforeTurnId, { targetId = 'local' } = {}) {
     if (!beforeTurnId) throw new Error('缺少要回退的轮次 ID (beforeTurnId)')
     const conn = await this._ensureConnection(targetId)
-    if (!conn.loadedThreads.has(nativeSessionId)) {
-      await conn.rpc.request('thread/resume', { threadId: nativeSessionId, excludeTurns: true })
-      conn.loadedThreads.add(nativeSessionId)
-    }
+    await this._ensureThreadResumed(conn, targetId, nativeSessionId)
     await conn.rpc.request('thread/revert', {
       threadId: nativeSessionId,
       beforeTurnId,
@@ -1675,7 +2415,7 @@ export class CodexProvider {
     const tKey = this._threadKey(targetId, nativeSessionId)
     const state = this.threadState.get(tKey) || {}
     this.threadState.set(tKey, { ...state, activeTurnId: null })
-    return this.loadSession(nativeSessionId, { targetId })
+    return this.loadSession(nativeSessionId, { targetId, forceRpc: true })
   }
 
   async renameSession(nativeSessionId, title, { targetId = 'local' } = {}) {
@@ -1714,10 +2454,7 @@ export class CodexProvider {
   async sendPrompt(nativeSessionId, input, opts = {}) {
     const targetId = opts.targetId || 'local'
     const conn = await this._ensureConnection(targetId)
-    if (!conn.loadedThreads.has(nativeSessionId)) {
-      await conn.rpc.request('thread/resume', { threadId: nativeSessionId, excludeTurns: true })
-      conn.loadedThreads.add(nativeSessionId)
-    }
+    await this._ensureThreadResumed(conn, targetId, nativeSessionId)
 
     const tKey = this._threadKey(targetId, nativeSessionId)
     const state = this.threadState.get(tKey) || {}
@@ -1741,6 +2478,8 @@ export class CodexProvider {
     const turnId = res?.turn?.id || `turn-${Date.now()}`
     this.threadState.set(tKey, {
       ...state,
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
       ...(nativePerm
         ? {
             permissionProfile: nativePerm.profile,

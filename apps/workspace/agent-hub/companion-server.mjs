@@ -595,7 +595,10 @@ export class CompanionServer {
 
       if (req.method === 'POST' && pathname === '/companion/workspaces/context') {
         const body = await readJsonBody(req)
-        const context = await this.hub.resolveWorkspaceContext(body || {})
+        const rawContext = await this.hub.resolveWorkspaceContext(body || {})
+        const context = this.hub.formatExternalWorkspaceContext
+          ? this.hub.formatExternalWorkspaceContext(rawContext)
+          : rawContext
         this._sendJson(res, 200, { ok: true, context })
         return
       }

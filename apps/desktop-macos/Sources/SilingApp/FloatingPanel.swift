@@ -8,6 +8,13 @@ private final class ClipNSPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if handleStandardEditKeyEquivalent(event) {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
     override func cancelOperation(_ sender: Any?) {
         onEscape?()
     }
@@ -79,12 +86,20 @@ final class FloatingClipController: NSObject, WKNavigationDelegate, WKUIDelegate
     }
 
     func show(returningFocusTo app: NSRunningApplication? = nil) {
-        if let app, app.bundleIdentifier != Bundle.main.bundleIdentifier {
-            previousApp = app
+        if let app {
+            previousApp = (app.bundleIdentifier != Bundle.main.bundleIdentifier) ? app : nil
+        } else if NSApp.isActive {
+            previousApp = nil
         }
         positionIfOffscreen()
         panel.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if let fr = panel.firstResponder as? NSView {
+            if fr !== webView && !fr.isDescendant(of: webView) {
+                panel.makeFirstResponder(webView)
+            }
+        } else {
+            panel.makeFirstResponder(webView)
+        }
         loadIfNeeded()
         notifyFocusInput()
     }
@@ -92,7 +107,7 @@ final class FloatingClipController: NSObject, WKNavigationDelegate, WKUIDelegate
     func hide(restoreFocus: Bool = true) {
         saveFrame()
         panel.orderOut(nil)
-        if restoreFocus, let prev = previousApp, !prev.isTerminated {
+        if restoreFocus, NSApp.isActive, let prev = previousApp, !prev.isTerminated {
             prev.activate(options: [])
         }
     }

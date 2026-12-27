@@ -32,6 +32,7 @@ import {
   CopyIcon,
   FolderIcon,
   MessageSquareIcon,
+  MoreHorizontalIcon,
   PlayIcon,
   RotateCcwIcon,
   TerminalIcon,
@@ -45,12 +46,11 @@ const QUICK_PRESETS = [
   { label: 'ls -la', cmd: 'ls -la' },
 ]
 
-const DARK_XTERM_THEME = {
+const DARK_XTERM_BASE = {
   background: '#111318',
   foreground: '#e6edf3',
-  cursor: '#58a6ff',
   cursorAccent: '#111318',
-  selectionBackground: 'rgba(88, 166, 255, 0.28)',
+  selectionForeground: '#ffffff',
   black: '#1f242c',
   red: '#ff7b72',
   green: '#3fb950',
@@ -69,12 +69,11 @@ const DARK_XTERM_THEME = {
   brightWhite: '#f0f6fc',
 }
 
-const LIGHT_XTERM_THEME = {
+const LIGHT_XTERM_BASE = {
   background: '#fafbfc',
   foreground: '#1f2328',
-  cursor: '#2563eb',
-  cursorAccent: '#fafbfc',
-  selectionBackground: 'rgba(37, 99, 235, 0.22)',
+  cursorAccent: '#ffffff',
+  selectionForeground: '#0f1115',
   black: '#24292f',
   red: '#cf222e',
   green: '#116329',
@@ -94,7 +93,35 @@ const LIGHT_XTERM_THEME = {
 }
 
 function isDarkThemeActive() {
-  return typeof document !== 'undefined' && document.body?.hasAttribute('data-ds-dark-theme')
+  if (typeof document === 'undefined') return false
+  return (
+    Boolean(document.body?.hasAttribute('data-ds-dark-theme')) ||
+    document.documentElement?.getAttribute('data-theme') === 'dark'
+  )
+}
+
+function isBlueAccentActive() {
+  if (typeof document === 'undefined') return false
+  return document.documentElement?.getAttribute('data-siling-accent') === 'blue'
+}
+
+function buildXtermTheme() {
+  const dark = isDarkThemeActive()
+  const blue = isBlueAccentActive()
+  if (dark) {
+    return {
+      ...DARK_XTERM_BASE,
+      cursor: blue ? '#60a5fa' : '#ff6464',
+      selectionBackground: blue ? 'rgba(59, 130, 246, 0.54)' : 'rgba(255, 77, 79, 0.52)',
+      selectionInactiveBackground: blue ? 'rgba(59, 130, 246, 0.30)' : 'rgba(255, 77, 79, 0.28)',
+    }
+  }
+  return {
+    ...LIGHT_XTERM_BASE,
+    cursor: blue ? '#2563eb' : '#e02424',
+    selectionBackground: blue ? 'rgba(37, 99, 235, 0.40)' : 'rgba(224, 36, 36, 0.40)',
+    selectionInactiveBackground: blue ? 'rgba(37, 99, 235, 0.22)' : 'rgba(224, 36, 36, 0.22)',
+  }
 }
 
 function readTerminalFontFamily() {
@@ -131,6 +158,35 @@ export function UawTerminalPanel({
   const [runsFilter, setRunsFilter] = useState('all') // 'all' | 'failed' | 'running'
   const [expandedRunId, setExpandedRunId] = useState('')
   const [copiedId, setCopiedId] = useState('')
+  const [termMenuOpen, setTermMenuOpen] = useState(false)
+  const termMenuRef = useRef(null)
+  const termMenuBtnRef = useRef(null)
+
+  useEffect(() => {
+    setTermMenuOpen(false)
+  }, [subTab, shellCwd])
+
+  useEffect(() => {
+    if (!termMenuOpen) return
+    const onDown = (e) => {
+      if (termMenuRef.current && !termMenuRef.current.contains(e.target)) {
+        setTermMenuOpen(false)
+      }
+    }
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        setTermMenuOpen(false)
+        termMenuBtnRef.current?.focus()
+      }
+    }
+    document.addEventListener('pointerdown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('pointerdown', onDown)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [termMenuOpen])
 
   const stageRef = useRef(null)
   const termRef = useRef(null)
@@ -218,11 +274,14 @@ export function UawTerminalPanel({
 
     const term = new Terminal({
       cursorBlink: true,
+      cursorStyle: 'block',
+      cursorWidth: 2,
+      cursorInactiveStyle: 'outline',
       fontSize: readTerminalFontSize(),
       lineHeight: 1.25,
       fontFamily: readTerminalFontFamily(),
       scrollback: 4000,
-      theme: isDarkThemeActive() ? DARK_XTERM_THEME : LIGHT_XTERM_THEME,
+      theme: buildXtermTheme(),
       allowTransparency: false,
     })
     const fitAddon = new FitAddon()
@@ -276,10 +335,10 @@ export function UawTerminalPanel({
       enqueuePtyInput(data)
     })
 
-    // Sync xterm color palette and terminal typography whenever Siling theme settings change
+    // Sync xterm color palette and terminal typography whenever Siling theme or accent changes
     const themeObserver = new MutationObserver(() => {
       if (disposed) return
-      term.options.theme = isDarkThemeActive() ? DARK_XTERM_THEME : LIGHT_XTERM_THEME
+      term.options.theme = buildXtermTheme()
       const nextFontFamily = readTerminalFontFamily()
       const nextFontSize = readTerminalFontSize()
       if (term.options.fontFamily !== nextFontFamily || term.options.fontSize !== nextFontSize) {
@@ -290,6 +349,12 @@ export function UawTerminalPanel({
     })
     if (document.body) {
       themeObserver.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme', 'style'] })
+    }
+    if (document.documentElement) {
+      themeObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['data-siling-accent', 'data-theme'],
+      })
     }
     if (typeof document !== 'undefined' && document.fonts?.ready) {
       document.fonts.ready.then(() => {
@@ -501,10 +566,10 @@ export function UawTerminalPanel({
   const ptyStatusLabel =
     ptyState.status === 'running'
       ? ptyState.isRemote
-        ? `SSH TTY · ${ptyState.targetLabel || targetId}`
-        : 'TTY 已连接'
+        ? `SSH · ${ptyState.targetLabel || targetId}`
+        : ''
       : ptyState.status === 'connecting'
-        ? '正在连接 TTY…'
+        ? '连接中…'
         : ptyState.status === 'exited'
           ? `已退出 (${ptyState.exitCode ?? 0})`
           : ptyState.status === 'error'
@@ -581,60 +646,11 @@ export function UawTerminalPanel({
                   根目录
                 </button>
               )}
-              {shellCwd && (
-                <>
-                  <button
-                    type="button"
-                    className="uaw-ghost-icon is-sm"
-                    title="复制选中文本或最近终端输出"
-                    aria-label="复制终端输出"
-                    onClick={() => void handleCopyPty()}
-                  >
-                    {copiedId === 'pty-copy' ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
-                  </button>
-                  <button
-                    type="button"
-                    className="uaw-ghost-icon is-sm"
-                    title="清屏 (⌘K)"
-                    aria-label="清空终端屏幕"
-                    onClick={handleClearScreen}
-                  >
-                    <TrashIcon size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    className="uaw-ghost-icon is-sm"
-                    title="重启交互式终端会话"
-                    aria-label="重启交互式终端"
-                    onClick={() => void handleRestartPty()}
-                  >
-                    <RotateCcwIcon size={12} />
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
-
-          {/* Quick Command Presets + Send to Agent */}
-          {shellCwd && (
-            <div className="uaw-term-presets" aria-label="快捷命令">
-              {QUICK_PRESETS.map((p) => (
-                <button
-                  key={p.cmd}
-                  type="button"
-                  className="uaw-term-preset-chip"
-                  disabled={!ptyRunning}
-                  title={`在终端中执行: ${p.cmd}`}
-                  onClick={() => sendCommandToPty(p.cmd)}
-                >
-                  {p.label}
-                </button>
-              ))}
-              {onInsertToComposer && (
+              {shellCwd && onInsertToComposer && (
                 <button
                   type="button"
-                  className="uaw-tiny-btn is-accent uaw-term-preset-send"
-                  disabled={!ptyIdRef.current}
+                  className="uaw-tiny-btn uaw-term-preset-send"
+                  disabled={!ptyState.ptyId}
                   title="将选中文本或最近终端输出发给 Agent (@terminal)"
                   onClick={() => void handleSendPtyToAgent()}
                 >
@@ -642,8 +658,84 @@ export function UawTerminalPanel({
                   <span>发给 Agent</span>
                 </button>
               )}
+              {shellCwd && (
+                <div className="uaw-shortcuts-pop-wrap" ref={termMenuRef}>
+                  <button
+                    ref={termMenuBtnRef}
+                    type="button"
+                    className={'uaw-ghost-icon is-sm' + (termMenuOpen ? ' is-active' : '')}
+                    data-uaw-term-menu=""
+                    title="终端操作与快捷命令"
+                    aria-label="终端操作与快捷命令"
+                    aria-haspopup="menu"
+                    aria-expanded={termMenuOpen}
+                    onClick={() => setTermMenuOpen((v) => !v)}
+                  >
+                    <MoreHorizontalIcon size={13} />
+                  </button>
+                  {termMenuOpen && (
+                    <div className="uaw-menu-pop uaw-insp-tools-pop" role="menu" aria-label="终端操作">
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="uaw-menu-item"
+                        onClick={() => {
+                          setTermMenuOpen(false)
+                          void handleCopyPty()
+                        }}
+                      >
+                        {copiedId === 'pty-copy' ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+                        <span>{copiedId === 'pty-copy' ? '已复制输出' : '复制终端输出'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="uaw-menu-item"
+                        onClick={() => {
+                          setTermMenuOpen(false)
+                          handleClearScreen()
+                        }}
+                      >
+                        <TrashIcon size={13} />
+                        <span>清屏</span>
+                        <span className="uaw-insp-menu-kbd">⌘K</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="uaw-menu-item"
+                        onClick={() => {
+                          setTermMenuOpen(false)
+                          void handleRestartPty()
+                        }}
+                      >
+                        <RotateCcwIcon size={13} />
+                        <span>重启交互式终端</span>
+                      </button>
+                      <div className="uaw-menu-sep" />
+                      <div className="uaw-menu-group-label">快捷命令</div>
+                      {QUICK_PRESETS.map((p) => (
+                        <button
+                          key={p.cmd}
+                          type="button"
+                          role="menuitem"
+                          className="uaw-menu-item"
+                          disabled={!ptyRunning}
+                          onClick={() => {
+                            setTermMenuOpen(false)
+                            sendCommandToPty(p.cmd)
+                          }}
+                        >
+                          <PlayIcon size={11} />
+                          <code>{p.label}</code>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
-          )}
+          </div>
 
           {/* Real Interactive xterm.js PTY Canvas */}
           {!shellCwd ? (

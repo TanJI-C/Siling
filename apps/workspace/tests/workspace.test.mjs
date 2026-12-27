@@ -76,6 +76,12 @@ test('evidence fallback reports real line anchors and refuses external originals
 })
 test('session-scoped agent and GUI share operations, review and restart state', async (t) => {
   const { index, root } = await fixture(t)
+  const prevDshHome = process.env.DSH_HOME
+  process.env.DSH_HOME = join(root, 'data/runtime/dsh-siling')
+  t.after(() => {
+    if (prevDshHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevDshHome
+  })
   let tool, route, context
   const sessions = new Map([
     ['A', { id: 'A', cwd: root }],
