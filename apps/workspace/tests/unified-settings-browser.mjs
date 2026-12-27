@@ -280,13 +280,19 @@ try {
     return modal
   }
 
-  // 1. Agent 工作台: verify single topbar right trigger, NO duplicate sidebar gear, theme + desktop dock control
+  // 1. Agent 工作台: verify single canonical settings button at bottom-left of session sidebar (NO settings gear in topbar)
   assert.equal(
-    await page.locator('.uaw-side-footer button[aria-label="设置"]').count(),
+    await page.locator('.uaw-topbar [data-workspace-settings-trigger="agents"]').count(),
     0,
-    'Sidebar footer must not have a duplicate settings gear icon',
+    'Agent workspace topbar must not render a settings gear icon',
   )
-  const agentsTrigger = await verifyTopbarRightSettingsButton('agents')
+  const agentsTrigger = page.locator('.uaw-side-footer [data-workspace-settings-trigger="agents"]')
+  await agentsTrigger.waitFor({ state: 'visible', timeout: 10_000 })
+  const agentsTriggerBox = await agentsTrigger.boundingBox()
+  assert.ok(
+    agentsTriggerBox && agentsTriggerBox.x < 120 && agentsTriggerBox.y > 400,
+    `agents settings button must sit at bottom-left of sidebar footer (got ${JSON.stringify(agentsTriggerBox)})`,
+  )
   await agentsTrigger.click()
   const agentsModal = await verifyUnifiedModalTabs('agents', 'ws-agents')
 

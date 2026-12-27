@@ -159,7 +159,7 @@ if (existsSync(clientJsPath)) {
   }
   const chunksDir = join(rootDir, 'workspace/dist/chunks')
   const chunkFiles = existsSync(chunksDir) ? readdirSync(chunksDir) : []
-  for (const id of ['editors', 'pdf', 'calendar', 'terminal']) {
+  for (const id of ['editors', 'pdf', 'calendar', 'terminal', 'mermaid']) {
     const matched = chunkFiles.find((f) => new RegExp(`^chunk-${id}\\.[0-9a-f]{12}\\.js$`).test(f))
     if (!matched) {
       errors.push(`Missing lazy chunk in workspace/dist/chunks/: chunk-${id}.<hash>.js`)

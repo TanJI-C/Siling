@@ -417,13 +417,14 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 4px;
   min-height: 36px;
-  padding: 5px 10px;
+  padding: 5px 8px;
   box-sizing: border-box;
   border-bottom: 1px solid var(--dsw-alias-border-subtle, rgba(128, 128, 128, 0.16));
   background: var(--dsw-alias-bg-layer-2, rgba(128, 128, 128, 0.05));
   flex-shrink: 0;
+  container-type: inline-size;
 }
 
 .acw-runtime-pills {
@@ -444,7 +445,7 @@
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  padding: 3px 6px;
+  padding: 3px 5px;
   border-radius: 7px;
   border: 1px solid transparent;
   background: transparent;
@@ -476,16 +477,31 @@
 .acw-runtime-actions {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
+  gap: 2px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.acw-runtime-actions .acw-origin-tag {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 92px;
+  margin-inline-end: 2px;
+}
+
+@container (max-width: 410px) {
+  .acw-runtime-actions .acw-origin-tag {
+    display: none;
+  }
 }
 
 .acw-strip-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
   border: none;
   border-radius: 6px;
   background: transparent;
@@ -1347,20 +1363,29 @@ body:not([data-ds-dark-theme]) .acw-drawer-mod.is-mail {
   box-sizing: border-box;
 }
 
-/* Floating action pill overlay on hover/focus — takes ZERO layout width when hidden */
+.acw-drawer-row:hover .acw-drawer-top,
+.acw-drawer-row:focus-within .acw-drawer-top {
+  padding-right: 92px;
+}
+
+.acw-drawer-row:hover .acw-drawer-time,
+.acw-drawer-row:focus-within .acw-drawer-time {
+  display: none;
+}
+
+/* Top-right action pill on hover/focus — aligned to title line so it never collides with title, timestamp, or meta row */
 .acw-drawer-row-actions {
   position: absolute;
   right: 6px;
-  top: 50%;
-  transform: translateY(-50%);
+  top: 4px;
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 2px 3px;
-  border-radius: 8px;
+  padding: 1px 2px;
+  border-radius: 7px;
   border: 1px solid var(--dsw-alias-border-subtle, rgba(128, 128, 128, 0.22));
-  background: var(--dsw-alias-bg-elevated, var(--dsw-alias-bg-base, #1e2025));
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.22);
+  background: var(--dsw-alias-bg-layer-1, var(--dsw-alias-bg-base, #1e2025));
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14);
   opacity: 0;
   pointer-events: none;
   transition: opacity 110ms ease;
@@ -1373,8 +1398,8 @@ body:not([data-ds-dark-theme]) .acw-drawer-mod.is-mail {
 }
 
 .acw-drawer-row-actions > button {
-  width: 22px;
-  height: 22px;
+  width: 20px;
+  height: 20px;
   border: none;
   border-radius: 6px;
   background: transparent;

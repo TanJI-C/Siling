@@ -16,12 +16,13 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { formatRelativeTime, prefetchSessionDetail, uawRpc } from './uaw-api.mjs'
 import { AddWorkspaceDialog } from './uaw-add-workspace-dialog.jsx'
 import { WorkspaceCleanupModal } from './uaw-workspace-cleanup-modal.jsx'
 import { createImeCompositionTracker, isImeComposingEvent } from '../shared/ime-guard.mjs'
 import { UawContextMenu } from './uaw-context-menu.jsx'
-import { SettingsIcon } from '../shell/workbench.jsx'
+import { SettingsIcon, WorkspaceSettingsButton } from '../shell/workbench.jsx'
 import { formatWorkspaceOriginBadge } from '../../agent-chat-window/contract.mjs'
 import {
   ArchiveIcon,
@@ -294,7 +295,7 @@ export const UawSidebar = React.memo(function UawSidebar({
   onSyncTarget,
   onTargetSaved,
   onOpenTargets,
-  onOpenInspector,
+  onBeforeOpenSettings,
   onOpenSettings,
   onOpenBridgeSettings,
   onOpenWorkspace,
@@ -369,6 +370,9 @@ export const UawSidebar = React.memo(function UawSidebar({
 
   const searchInputRef = useRef(null)
   const filterMenuRef = useRef(null)
+  const filterTriggerRef = useRef(null)
+  const filterPopRef = useRef(null)
+  const [filterPopPos, setFilterPopPos] = useState(null)
 
   const providerMap = useMemo(() => new Map(providers.map((p) => [p.id, p])), [providers])
   const targetMap = useMemo(() => new Map(targets.map((t) => [t.id, t])), [targets])
@@ -419,19 +423,43 @@ export const UawSidebar = React.memo(function UawSidebar({
   }, [searchOpen])
 
   useEffect(() => {
-    if (!filterMenuOpen) return
-    const onDocClick = (e) => {
-      if (filterMenuRef.current && !filterMenuRef.current.contains(e.target)) {
+    if (!filterMenuOpen) {
+      setFilterPopPos(null)
+      return
+    }
+    const updatePos = () => {
+      const btn = filterTriggerRef.current
+      if (!btn || typeof window === 'undefined') return
+      const rect = btn.getBoundingClientRect()
+      const menuW = 228
+      const vw = window.innerWidth
+      const vh = window.innerHeight
+      const left = Math.max(8, Math.min(rect.right - menuW, vw - menuW - 8))
+      const top = Math.min(rect.bottom + 6, Math.max(8, vh - 240))
+      const maxHeight = Math.max(200, Math.min(520, vh - top - 14))
+      setFilterPopPos({ left: Math.round(left), top: Math.round(top), maxHeight: Math.round(maxHeight) })
+    }
+    updatePos()
+    const onDocDown = (e) => {
+      const inTrigger = filterMenuRef.current && filterMenuRef.current.contains(e.target)
+      const inPop = filterPopRef.current && filterPopRef.current.contains(e.target)
+      if (!inTrigger && !inPop) {
         setFilterMenuOpen(false)
       }
     }
     const onKey = (e) => {
-      if (e.key === 'Escape') setFilterMenuOpen(false)
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        setFilterMenuOpen(false)
+        filterTriggerRef.current?.focus()
+      }
     }
-    document.addEventListener('mousedown', onDocClick)
+    window.addEventListener('resize', updatePos)
+    document.addEventListener('pointerdown', onDocDown)
     document.addEventListener('keydown', onKey)
     return () => {
-      document.removeEventListener('mousedown', onDocClick)
+      window.removeEventListener('resize', updatePos)
+      document.removeEventListener('pointerdown', onDocDown)
       document.removeEventListener('keydown', onKey)
     }
   }, [filterMenuOpen])
@@ -954,6 +982,24 @@ export const UawSidebar = React.memo(function UawSidebar({
         })
       }
 
+      if (triggerHandoff) {
+        items.push({
+          id: 'handoff',
+          label: '迁移到其他 Agent…',
+          icon: <SwapIcon size={14} />,
+          onSelect: () => triggerHandoff(s),
+        })
+      }
+
+      if (p?.capabilities?.sessionFork && onForkSession) {
+        items.push({
+          id: 'fork',
+          label: '原生 Fork 会话',
+          icon: <ForkIcon size={14} />,
+          onSelect: () => void onForkSession(s.sessionKey),
+        })
+      }
+
       if (
         onBindSessionWorktree &&
         (s.targetId || 'local') === 'local' &&
@@ -1038,33 +1084,16 @@ export const UawSidebar = React.memo(function UawSidebar({
         })
       }
 
-      if (p?.capabilities?.sessionFork && onForkSession) {
-        items.push({
-          id: 'fork',
-          label: '原生 Fork 会话',
-          icon: <ForkIcon size={14} />,
-          onSelect: () => void onForkSession(s.sessionKey),
-        })
-      }
-
-      items.push(
-        {
-          id: 'handoff',
-          label: '迁移到其他 Agent…',
-          icon: <SwapIcon size={14} />,
-          onSelect: () => triggerHandoff?.(s),
+      items.push({
+        id: 'copy-title',
+        label: '复制会话标题',
+        icon: <CopyIcon size={14} />,
+        disabled: !s.title,
+        onSelect: async () => {
+          const ok = await copyTextToClipboard(s.title)
+          if (ok) showToast('已复制会话标题')
         },
-        {
-          id: 'copy-title',
-          label: '复制会话标题',
-          icon: <CopyIcon size={14} />,
-          disabled: !s.title,
-          onSelect: async () => {
-            const ok = await copyTextToClipboard(s.title)
-            if (ok) showToast('已复制会话标题')
-          },
-        },
-      )
+      })
 
       if (isChatGpt && s.externalUrl) {
         items.push({
@@ -2294,44 +2323,15 @@ export const UawSidebar = React.memo(function UawSidebar({
             {hasQuickAction && (
               <span className="uaw-ws-section-actions" onClick={(e) => e.stopPropagation()}>
                 {wsId === AGENT_WORKSPACE_ID ? (
-                  <>
-                    <button
-                      type="button"
-                      className="uaw-project-new-btn"
-                      title="新增本地项目"
-                      aria-label="新增本地项目"
-                      onClick={() => openAddWorkspace('local')}
-                    >
-                      <PlusIcon size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      className="uaw-project-new-btn"
-                      title="连接远程 SSH 服务器 / 新增远程项目"
-                      aria-label="新增远程 SSH 项目"
-                      onClick={() => openAddWorkspace('remote')}
-                    >
-                      <ServerIcon size={11} />
-                    </button>
-                    <button
-                      type="button"
-                      className="uaw-project-new-btn"
-                      title="在 Agent 工作台新建会话"
-                      aria-label="在 Agent 工作台新建会话"
-                      onClick={() => {
-                        if (!expanded) toggleGroup(wsNode, false)
-                        const providerId =
-                          agentFilter === 'all' ? selectedNewProviderId || providers[0]?.id || 'codex' : agentFilter
-                        if (providerId === 'chatgpt-web' && !providerMap.get(providerId)?.status?.bridgeConnected) {
-                          openBridgeSettings()
-                        } else {
-                          onStartNew?.(providerId)
-                        }
-                      }}
-                    >
-                      <NewChatIcon size={12} />
-                    </button>
-                  </>
+                  <button
+                    type="button"
+                    className="uaw-project-new-btn"
+                    title="新增本地或远程项目"
+                    aria-label="新增项目"
+                    onClick={() => openAddWorkspace('local')}
+                  >
+                    <PlusIcon size={12} />
+                  </button>
                 ) : (
                   <button
                     type="button"
@@ -2542,7 +2542,7 @@ export const UawSidebar = React.memo(function UawSidebar({
             onClick={toggleBotsSection}
           >
             <TriangleRightIcon size={9} className={'uaw-tri' + (botsSectionOpen ? ' is-open' : '')} />
-            <BotIcon size={12} className="uaw-bots-sec-ic" />
+            <BotIcon size={15} className="uaw-bots-sec-ic" />
             <span className="uaw-side-sec-title">
               常驻 Bots{bots.length > 0 ? ` · ${bots.length}` : ''}
             </span>
@@ -2678,7 +2678,7 @@ export const UawSidebar = React.memo(function UawSidebar({
         )}
       </div>
 
-      {/* `工作区` Section Header with Add Workspace (`+`), Search, Cleanup, View Options, Sync */}
+      {/* `工作区` Section Header: Minimal 2-control bar (Search + Unified View & Workspace Menu) */}
       <div className={'uaw-side-sec-head' + (searchOpen ? ' is-search-open' : '')} ref={filterMenuRef}>
         {!searchOpen ? (
           <>
@@ -2686,28 +2686,9 @@ export const UawSidebar = React.memo(function UawSidebar({
               工作区
               {runningCount > 0 ? ` · ${runningCount} 运行中` : ''}
               {statusFilter === 'archived' ? ' · 归档' : ''}
+              {refreshing && <span className="uaw-spin-xs uaw-side-sync-spin" aria-label="正在同步" />}
             </span>
             <div className="uaw-side-sec-tools">
-              <button
-                type="button"
-                className="uaw-ghost-icon is-sm"
-                data-uaw-add-workspace=""
-                title="新增本地或远程项目"
-                aria-label="新增工作区"
-                onClick={() => openAddWorkspace('local')}
-              >
-                <PlusIcon size={14} />
-              </button>
-              <button
-                type="button"
-                className={'uaw-ghost-icon is-sm uaw-side-ssh-btn' + (remoteCount > 0 ? ' has-remotes' : '')}
-                data-uaw-add-remote-ssh=""
-                title={remoteCount > 0 ? `新增远程 SSH 项目（已配置 ${remoteCount} 台服务器）` : '连接远程 SSH 服务器 / 新增远程项目'}
-                aria-label="新增远程 SSH 项目"
-                onClick={() => openAddWorkspace('remote')}
-              >
-                <ServerIcon size={13} />
-              </button>
               <button
                 type="button"
                 className="uaw-ghost-icon is-sm"
@@ -2717,43 +2698,24 @@ export const UawSidebar = React.memo(function UawSidebar({
               >
                 <SearchIcon size={14} />
               </button>
-              {showCleanupShortcut && (
-                <button
-                  type="button"
-                  className="uaw-ghost-icon is-sm"
-                  data-uaw-cleanup-workspaces=""
-                  title="清理工作区（批量归档 / 隐藏 / 恢复）"
-                  aria-label="清理工作区"
-                  onClick={() => setCleanupModalOpen(true)}
-                >
-                  <CleanupIcon size={13} />
-                </button>
-              )}
               <button
+                ref={filterTriggerRef}
                 type="button"
                 data-uaw-filter-trigger=""
                 className={
-                  'uaw-ghost-icon is-sm' +
+                  'uaw-ghost-icon is-sm uaw-side-menu-trigger' +
                   (filterMenuOpen || agentFilter !== 'all' || statusFilter !== 'active' || groupBy !== 'workspace' || hasManualOrder
                     ? ' is-active'
-                    : '')
+                    : '') +
+                  (agentFilter !== 'all' || statusFilter !== 'active' || groupBy !== 'workspace' ? ' has-filter-dot' : '')
                 }
-                title="视图与筛选选项（按 Coding Agent、状态与分组）"
-                aria-label="视图与筛选选项"
+                title="视图筛选与工作区管理（新增项目 / SSH / 清理 / 刷新）"
+                aria-label="视图与工作区选项"
+                aria-haspopup="menu"
                 aria-expanded={filterMenuOpen}
                 onClick={() => setFilterMenuOpen((v) => !v)}
               >
                 <SlidersIcon size={14} />
-              </button>
-              <button
-                type="button"
-                className={'uaw-ghost-icon is-sm' + (refreshing ? ' is-spinning' : '')}
-                disabled={refreshing}
-                title="同步全部原生会话与配额"
-                aria-label="同步全部原生会话与配额"
-                onClick={onRefreshAll}
-              >
-                <RefreshIcon size={14} />
               </button>
             </div>
           </>
@@ -2790,155 +2752,187 @@ export const UawSidebar = React.memo(function UawSidebar({
           </div>
         )}
 
-        {filterMenuOpen && (
-          <div className="uaw-menu-pop uaw-side-filter-pop" role="menu" data-uaw-filter-menu="">
-            <div className="uaw-menu-group-label">按 Coding Agent 筛选</div>
-            <button
-              type="button"
-              role="menuitem"
-              data-uaw-filter-agent="all"
-              className={'uaw-menu-item' + (agentFilter === 'all' ? ' is-selected' : '')}
-              onClick={() => {
-                setAgentFilter('all')
-                setFilterMenuOpen(false)
+        {filterMenuOpen &&
+          filterPopPos &&
+          typeof document !== 'undefined' &&
+          createPortal(
+            <div
+              ref={filterPopRef}
+              className="uaw-menu-pop uaw-side-filter-pop is-portaled"
+              role="menu"
+              data-uaw-filter-menu=""
+              style={{
+                left: `${filterPopPos.left}px`,
+                top: `${filterPopPos.top}px`,
+                maxHeight: `${filterPopPos.maxHeight}px`,
               }}
             >
-              <LayersIcon size={14} />
-              <span>全部 Agent</span>
-              <span className="uaw-menu-pill">{activeSessionsTotal}</span>
-              {agentFilter === 'all' && <CheckIcon size={14} className="uaw-menu-check" />}
-            </button>
-            {providers.map((p) => {
-              const selected = agentFilter === p.id
-              const state = p.status?.state || 'unavailable'
-              const count = activeCountByProvider.get(p.id) || 0
-              const shortName = String(p.name || p.id).replace(/\s+CLI$/i, '')
-              return (
+              <div className="uaw-menu-group-label">工作区操作</div>
+              <button
+                type="button"
+                role="menuitem"
+                data-uaw-add-workspace=""
+                className="uaw-menu-item"
+                onClick={() => {
+                  setFilterMenuOpen(false)
+                  openAddWorkspace('local')
+                }}
+              >
+                <PlusIcon size={14} />
+                <span>新增本地项目…</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                data-uaw-add-remote-ssh=""
+                className="uaw-menu-item"
+                onClick={() => {
+                  setFilterMenuOpen(false)
+                  openAddWorkspace('remote')
+                }}
+              >
+                <ServerIcon size={14} />
+                <span>新增远程 SSH 项目…</span>
+                {remoteCount > 0 && <span className="uaw-menu-pill">{remoteCount}</span>}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                data-uaw-open-cleanup=""
+                data-uaw-cleanup-workspaces=""
+                className="uaw-menu-item"
+                onClick={() => {
+                  setFilterMenuOpen(false)
+                  setCleanupModalOpen(true)
+                }}
+              >
+                <CleanupIcon size={14} />
+                <span>清理工作区…</span>
+                {(discovered.active.length > 0 || discovered.hidden.length > 0) && (
+                  <span className="uaw-menu-pill">{discovered.active.length}</span>
+                )}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="uaw-menu-item"
+                disabled={refreshing}
+                onClick={() => {
+                  setFilterMenuOpen(false)
+                  onRefreshAll?.()
+                }}
+              >
+                <RefreshIcon size={14} className={refreshing ? 'is-spinning' : ''} />
+                <span>{refreshing ? '正在同步会话…' : '同步刷新会话'}</span>
+              </button>
+              <div className="uaw-menu-sep" />
+              <div className="uaw-menu-group-label">按 Coding Agent 筛选</div>
+              <button
+                type="button"
+                role="menuitem"
+                data-uaw-filter-agent="all"
+                className={'uaw-menu-item' + (agentFilter === 'all' ? ' is-selected' : '')}
+                onClick={() => {
+                  setAgentFilter('all')
+                  setFilterMenuOpen(false)
+                }}
+              >
+                <LayersIcon size={14} />
+                <span>全部 Agent</span>
+                <span className="uaw-menu-pill">{activeSessionsTotal}</span>
+                {agentFilter === 'all' && <CheckIcon size={14} className="uaw-menu-check" />}
+              </button>
+              {providers.map((p) => {
+                const selected = agentFilter === p.id
+                const state = p.status?.state || 'unavailable'
+                const count = activeCountByProvider.get(p.id) || 0
+                const shortName = String(p.name || p.id).replace(/\s+CLI$/i, '')
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    role="menuitem"
+                    data-uaw-filter-agent={p.id}
+                    className={'uaw-menu-item' + (selected ? ' is-selected' : '')}
+                    onClick={() => {
+                      setAgentFilter(selected ? 'all' : p.id)
+                      setFilterMenuOpen(false)
+                    }}
+                  >
+                    <RuntimeMark providerId={p.id} size={14} />
+                    <span>{shortName}</span>
+                    <span className={'uaw-dot is-' + state} aria-hidden="true" />
+                    <span className="uaw-menu-pill">{count}</span>
+                    {selected && <CheckIcon size={14} className="uaw-menu-check" />}
+                  </button>
+                )
+              })}
+              <div className="uaw-menu-sep" />
+              <div className="uaw-menu-group-label">筛选会话</div>
+              {[
+                ['active', '隐藏已归档'],
+                ['running', `仅运行中 (${runningCount})`],
+                ['show_archived', '全部对话（含归档）'],
+                ['archived', '仅显示已归档'],
+              ].map(([id, label]) => (
                 <button
-                  key={p.id}
+                  key={id}
                   type="button"
                   role="menuitem"
-                  data-uaw-filter-agent={p.id}
-                  className={'uaw-menu-item' + (selected ? ' is-selected' : '')}
+                  data-uaw-filter-status={id}
+                  className={'uaw-menu-item' + (statusFilter === id ? ' is-selected' : '')}
                   onClick={() => {
-                    setAgentFilter(selected ? 'all' : p.id)
+                    setStatusFilter(id)
                     setFilterMenuOpen(false)
                   }}
                 >
-                  <RuntimeMark providerId={p.id} size={14} />
-                  <span>{shortName}</span>
-                  <span className={'uaw-dot is-' + state} aria-hidden="true" />
-                  <span className="uaw-menu-pill">{count}</span>
-                  {selected && <CheckIcon size={14} className="uaw-menu-check" />}
+                  <span>{label}</span>
+                  {statusFilter === id && <CheckIcon size={14} className="uaw-menu-check" />}
                 </button>
-              )
-            })}
-            <div className="uaw-menu-sep" />
-            <div className="uaw-menu-group-label">筛选会话</div>
-            {[
-              ['active', '隐藏已归档'],
-              ['running', `仅运行中 (${runningCount})`],
-              ['show_archived', '全部对话（含归档）'],
-              ['archived', '仅显示已归档'],
-            ].map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                role="menuitem"
-                data-uaw-filter-status={id}
-                className={'uaw-menu-item' + (statusFilter === id ? ' is-selected' : '')}
-                onClick={() => {
-                  setStatusFilter(id)
-                  setFilterMenuOpen(false)
-                }}
-              >
-                <span>{label}</span>
-                {statusFilter === id && <CheckIcon size={14} className="uaw-menu-check" />}
-              </button>
-            ))}
-            <div className="uaw-menu-sep" />
-            <div className="uaw-menu-group-label">分组方式</div>
-            {[
-              ['workspace', '按工作区（项目 / 功能）', <FolderIcon key="w" size={14} />],
-              ['workspace-tree', '按工作区 · 子目录树', <WorkspaceTreeIcon key="wt" size={14} />],
-              ['directory-tree', '仅按目录树', <FolderOpenIcon key="dt" size={14} />],
-              ['agent', '按 Agent', <LayersIcon key="a" size={14} />],
-              ['flat', '平铺列表', <FlatListIcon key="f" size={14} />],
-            ].map(([id, label, icon]) => (
-              <button
-                key={id}
-                type="button"
-                role="menuitem"
-                className={'uaw-menu-item' + (groupBy === id ? ' is-selected' : '')}
-                onClick={() => {
-                  changeGroupBy(id)
-                  setFilterMenuOpen(false)
-                }}
-              >
-                {icon}
-                <span>{label}</span>
-                {groupBy === id && <CheckIcon size={14} className="uaw-menu-check" />}
-              </button>
-            ))}
-            <div className="uaw-menu-sep" />
-            <button
-              type="button"
-              role="menuitem"
-              data-uaw-open-cleanup=""
-              className="uaw-menu-item"
-              onClick={() => {
-                setFilterMenuOpen(false)
-                setCleanupModalOpen(true)
-              }}
-            >
-              <CleanupIcon size={14} />
-              <span>清理工作区…</span>
-              {(discovered.active.length > 0 || discovered.hidden.length > 0) && (
-                <span className="uaw-menu-pill">{discovered.active.length}</span>
+              ))}
+              <div className="uaw-menu-sep" />
+              <div className="uaw-menu-group-label">分组方式</div>
+              {[
+                ['workspace', '按工作区（项目 / 功能）', <FolderIcon key="w" size={14} />],
+                ['workspace-tree', '按工作区 · 子目录树', <WorkspaceTreeIcon key="wt" size={14} />],
+                ['directory-tree', '仅按目录树', <FolderOpenIcon key="dt" size={14} />],
+                ['agent', '按 Agent', <LayersIcon key="a" size={14} />],
+                ['flat', '平铺列表', <FlatListIcon key="f" size={14} />],
+              ].map(([id, label, icon]) => (
+                <button
+                  key={id}
+                  type="button"
+                  role="menuitem"
+                  className={'uaw-menu-item' + (groupBy === id ? ' is-selected' : '')}
+                  onClick={() => {
+                    changeGroupBy(id)
+                    setFilterMenuOpen(false)
+                  }}
+                >
+                  {icon}
+                  <span>{label}</span>
+                  {groupBy === id && <CheckIcon size={14} className="uaw-menu-check" />}
+                </button>
+              ))}
+              {hasManualOrder && (
+                <>
+                  <div className="uaw-menu-sep" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="uaw-menu-item uaw-menu-action"
+                    onClick={() => {
+                      resetManualOrder()
+                      setFilterMenuOpen(false)
+                    }}
+                  >
+                    <span>恢复默认按时间排序</span>
+                  </button>
+                </>
               )}
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              className="uaw-menu-item"
-              onClick={() => {
-                setFilterMenuOpen(false)
-                openAddWorkspace('local')
-              }}
-            >
-              <PlusIcon size={14} />
-              <span>新增本地项目…</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              className="uaw-menu-item"
-              onClick={() => {
-                setFilterMenuOpen(false)
-                openAddWorkspace('remote')
-              }}
-            >
-              <ServerIcon size={14} />
-              <span>新增远程 SSH 项目…</span>
-            </button>
-            {hasManualOrder && (
-              <>
-                <div className="uaw-menu-sep" />
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="uaw-menu-item uaw-menu-action"
-                  onClick={() => {
-                    resetManualOrder()
-                    setFilterMenuOpen(false)
-                  }}
-                >
-                  <span>恢复默认按时间排序</span>
-                </button>
-              </>
-            )}
-          </div>
-        )}
+            </div>,
+            document.body,
+          )}
       </div>
 
       {/* Active Filter Chip Strip (only visible when filtering by Coding Agent or Status) */}
@@ -3009,6 +3003,8 @@ export const UawSidebar = React.memo(function UawSidebar({
                     : '未指定项目'
                 const badge = isChatGpt ? 'GPT' : p?.badge || s.providerId
                 const isSelected = s.sessionKey === activeSessionKey
+                const isRenamingRow = renamingKey === s.sessionKey
+                const isContextOpenRow = contextMenu?.targetKey === s.sessionKey
                 const wsId = resolveSessionWorkspace(s)
                 const wsMeta = getWorkspaceSectionMeta(wsId, s)
                 const originBadge = s.workspaceOrigin ? formatWorkspaceOriginBadge(s.workspaceOrigin) : null
@@ -3016,10 +3012,15 @@ export const UawSidebar = React.memo(function UawSidebar({
                   <button
                     key={s.sessionKey}
                     type="button"
-                    className={'uaw-search-result-row' + (isSelected ? ' is-active' : '')}
+                    className={
+                      'uaw-search-result-row' +
+                      (isSelected ? ' is-active' : '') +
+                      (isContextOpenRow ? ' is-context-open' : '')
+                    }
                     onContextMenu={(e) => openSessionContextMenu(e, s)}
                     onPointerDown={() => prefetchSessionDetail(s.sessionKey)}
                     onClick={() => {
+                      if (isRenamingRow) return
                       expandPathForSession(s.sessionKey)
                       setQuery('')
                       setSearchOpen(false)
@@ -3028,7 +3029,35 @@ export const UawSidebar = React.memo(function UawSidebar({
                   >
                     <span className="uaw-search-result-head">
                       <RuntimeMark providerId={s.providerId} size={14} className="uaw-session-lead" />
-                      <span className="uaw-search-result-title">{s.title}</span>
+                      {isRenamingRow ? (
+                        <input
+                          type="text"
+                          className="uaw-inline-rename"
+                          autoFocus
+                          value={renameDraft}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => setRenameDraft(e.target.value)}
+                          onCompositionStart={renameIme.onCompositionStart}
+                          onCompositionUpdate={renameIme.onCompositionUpdate}
+                          onCompositionEnd={renameIme.onCompositionEnd}
+                          onBlur={() => {
+                            renameIme.reset()
+                            void commitRename(s.sessionKey)
+                          }}
+                          onKeyDown={(e) => {
+                            if (renameIme.shouldIgnoreKeyDown(e)) return
+                            if (e.key === 'Enter') {
+                              e.preventDefault()
+                              void commitRename(s.sessionKey)
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault()
+                              setRenamingKey('')
+                            }
+                          }}
+                        />
+                      ) : (
+                        <span className="uaw-search-result-title">{s.title}</span>
+                      )}
                       {s.pinned && !s.archived && <PinIcon size={11} className="uaw-pin-ic is-pinned" />}
                     </span>
                     <span className="uaw-search-result-meta">
@@ -3118,28 +3147,24 @@ export const UawSidebar = React.memo(function UawSidebar({
         </div>
       )}
 
-      {/* Minimal Bottom Footer */}
+      {/* Unified Bottom-Left Settings Footer (mirrors DSH SidebarRoot footArea) */}
       <div className="uaw-side-footer">
-        <button
-          type="button"
-          className="uaw-nav-row uaw-side-more"
-          onClick={onOpenInspector}
-          title="查看运行状态、原生配额与工作台设置"
+        <WorkspaceSettingsButton
+          workspace="agents"
+          tab="general"
+          className="uaw-nav-row uaw-side-settings-btn"
+          title="Siling 设置（外观、工作细节、运行时额度、远程服务器与快捷键 ⌘,）"
+          onClick={() => {
+            onBeforeOpenSettings?.()
+            onOpenSettings?.('general')
+          }}
         >
-          <MoreHorizontalIcon size={15} className="uaw-nav-icon" />
-          <span className="uaw-nav-label">状态与额度</span>
-          {sseStatus !== 'connected' && <span className="uaw-dot is-auth_required" title="正在重连事件流" />}
-        </button>
-        <button
-          type="button"
-          className="uaw-ghost-icon uaw-footer-btn uaw-remote-footer-btn"
-          aria-label="远程服务器 CLI"
-          title={remoteCount > 0 ? `远程服务器 CLI（已配置 ${remoteCount} 台）` : '远程服务器 CLI 连接管理'}
-          onClick={onOpenTargets}
-        >
-          <ServerIcon size={15} />
-          {remoteCount > 0 && <span className="uaw-remote-count-badge">{remoteCount}</span>}
-        </button>
+          <SettingsIcon size={15} className="uaw-nav-icon" />
+          <span className="uaw-nav-label">设置</span>
+          {sseStatus !== 'connected' && (
+            <span className="uaw-dot is-auth_required" title="正在重连事件流" />
+          )}
+        </WorkspaceSettingsButton>
       </div>
 
       {/* Portaled Right-Click Context Menu */}

@@ -859,6 +859,37 @@ export function buildRemoteAntigravityTranscriptScript(dirs = ['antigravity', 'a
  * any truncated `USER_INPUT`, `PLANNER_RESPONSE` (`content`/`thinking`/`tool_calls`), or tool/command
  * output entries that `transcript.jsonl` compacted with `truncated_fields`.
  */
+const COMMAND_TOOL_NAME_RE = /^(?:run_command|execute_command|bash|shell|execute|command)$/i
+const COMMAND_TOOL_TITLE_RE = /^(?:run_command|execute_command|bash|shell|execute|command)\b/i
+
+/**
+ * Single command-vs-tool classifier shared across Antigravity live ACP events,
+ * ACP `session/load` replay, and local/remote `transcript.jsonl` parsing.
+ * Trusts explicit ACP `kind` so file paths like `.../shell/...` in titles never
+ * misclassify read/edit/search tools as shell command executions.
+ */
+export function isAntigravityCommandTool({
+  name = '',
+  kind = '',
+  title = '',
+  rawInput = null,
+  prevType = '',
+} = {}) {
+  if (prevType === 'command_execution') return true
+  if (rawInput && typeof rawInput === 'object' && typeof rawInput.CommandLine === 'string' && rawInput.CommandLine.trim()) {
+    return true
+  }
+  const cleanKind = String(kind || '').trim().toLowerCase()
+  if (cleanKind) {
+    return cleanKind === 'execute'
+  }
+  const cleanName = String(name || '').trim()
+  if (cleanName) {
+    return COMMAND_TOOL_NAME_RE.test(cleanName)
+  }
+  return COMMAND_TOOL_TITLE_RE.test(String(title || '').trim())
+}
+
 export function parseAntigravityTranscriptJsonl(rawText = '', { fullLines = null } = {}) {
   const lines = String(rawText || '').split('\n')
   const turns = []
@@ -996,7 +1027,7 @@ export function parseAntigravityTranscriptJsonl(rawText = '', { fullLines = null
         const toolName = String(tc.name || 'tool')
         const rawArgs = unwrapTranscriptArgs(tc.args || tc.arguments || {})
         const callId = String(tc.id || `transcript-tool-${stepIdx}-${t}`)
-        const isCmd = toolName === 'run_command' || /^(bash|shell|execute|command)$/i.test(toolName)
+        const isCmd = isAntigravityCommandTool({ name: toolName, rawInput: rawArgs })
         let item
         if (isCmd) {
           const cmd =
@@ -1881,10 +1912,13 @@ export class AntigravityProvider {
         const textOut = extractAcpContentText(update.content)
         const hasExplicitStatus =
           update.status !== undefined && update.status !== null && String(update.status).trim() !== ''
-        const isBash =
-          prev.type === 'command_execution' ||
-          update.kind === 'execute' ||
-          /run_command|bash|shell/i.test(String(update.title || prev.title || ''))
+        const isBash = isAntigravityCommandTool({
+          name: update.name || prev.name || '',
+          kind: update.kind || '',
+          title: update.title || prev.title || '',
+          rawInput: update.rawInput ?? update.args ?? null,
+          prevType: prev.type || '',
+        })
         const nextStatus = hasExplicitStatus
           ? normalizeAcpStatus(update.status)
           : kind === 'tool_call_update' && update.rawOutput !== undefined
@@ -2102,18 +2136,36 @@ export class AntigravityProvider {
       const existing = collector.currentTurn.items.find((it) => it.id === callId)
       const diffs = extractAcpToolDiffs(update.content)
       const textOut = extractAcpContentText(update.content)
+      const rawInput = update.rawInput ?? update.args ?? existing?.arguments ?? null
+      const isCmd = isAntigravityCommandTool({
+        name: update.name || existing?.name || '',
+        kind: update.kind || '',
+        title: update.title || existing?.title || '',
+        rawInput,
+        prevType: existing?.type || '',
+      })
       const next = diffs.length
         ? { id: callId, type: 'file_change', status: normalizeAcpStatus(update.status), changes: diffs }
-        : {
-            id: callId,
-            type: 'tool_call',
-            name: update.name || update.kind || existing?.name || 'tool',
-            title: update.title || existing?.title || 'Tool Call',
-            status: normalizeAcpStatus(update.status || existing?.status || 'completed'),
-            arguments: update.rawInput ?? update.args ?? existing?.arguments ?? null,
-            output: textOut || existing?.output || '',
-            locations: Array.isArray(update.locations) ? update.locations : existing?.locations || [],
-          }
+        : isCmd
+          ? {
+              id: callId,
+              type: 'command_execution',
+              command: String(rawInput?.CommandLine || rawInput?.command || update.title || existing?.command || 'command'),
+              cwd: rawInput?.Cwd || '',
+              status: normalizeAcpStatus(update.status || existing?.status || 'completed'),
+              exitCode: typeof update.rawOutput?.exitCode === 'number' ? update.rawOutput.exitCode : existing?.exitCode ?? null,
+              output: textOut || (typeof update.rawOutput === 'string' ? update.rawOutput : existing?.output || ''),
+            }
+          : {
+              id: callId,
+              type: 'tool_call',
+              name: update.name || update.kind || existing?.name || 'tool',
+              title: update.title || existing?.title || 'Tool Call',
+              status: normalizeAcpStatus(update.status || existing?.status || 'completed'),
+              arguments: rawInput,
+              output: textOut || existing?.output || '',
+              locations: Array.isArray(update.locations) ? update.locations : existing?.locations || [],
+            }
       if (existing) Object.assign(existing, next)
       else collector.currentTurn.items.push(next)
     }

@@ -1179,7 +1179,7 @@ test('remote server source badge is rendered after the project name in sidebar, 
   assert.match(pillCssMatch[0], /display:\s*inline-block;/, 'host pill should use inline-block so text-overflow ellipsis applies')
 })
 
-test('sidebar workspace sections use thin bordered fieldset-legend layout with leftmost title', async () => {
+test('sidebar workspace sections use calm borderless editorial layout with leftmost title', async () => {
   const agentsDir = resolve(dirname(fileURLToPath(import.meta.url)), '../workspace/agents')
   const [sidebarSrc, sidebarCss] = await Promise.all([
     readFile(join(agentsDir, 'uaw-sidebar.jsx'), 'utf8'),
@@ -1199,20 +1199,11 @@ test('sidebar workspace sections use thin bordered fieldset-legend layout with l
 
   const sectionCssMatch = sidebarCss.match(/\.uaw-ws-section\s*\{[\s\S]*?\}/)
   assert.ok(sectionCssMatch, 'expected .uaw-ws-section CSS rule')
-  assert.match(sectionCssMatch[0], /border:\s*1px solid/, 'workspace section should render a thin 1px outline border')
-  assert.match(sectionCssMatch[0], /border-radius:/, 'workspace section outline should be rounded')
-
-  const expandedHeadMatch = sidebarCss.match(/\.uaw-ws-section-head\.is-expanded\s*\{[\s\S]*?\}/)
-  assert.ok(expandedHeadMatch, 'expected .uaw-ws-section-head.is-expanded CSS rule')
-  assert.match(expandedHeadMatch[0], /margin:\s*-[0-9.]+px/, 'expanded workspace header should straddle the top border')
-
-  const expandedLegendMatch = sidebarCss.match(/\.uaw-ws-section-head\.is-expanded\s+\.uaw-ws-section-legend\s*\{[\s\S]*?\}/)
-  assert.ok(expandedLegendMatch, 'expected expanded legend border-mask rule')
-  assert.match(expandedLegendMatch[0], /background:\s*var\(--dsw-specific-sidebar-fill/, 'expanded legend should mask the top border with sidebar fill')
+  assert.match(sectionCssMatch[0], /border:\s*none;/, 'workspace section should stay borderless without heavy fieldset boxes')
 
   const bodyCssMatch = sidebarCss.match(/\.uaw-ws-section-body\s*\{[\s\S]*?\}/)
   assert.ok(bodyCssMatch, 'expected .uaw-ws-section-body CSS rule')
-  assert.match(bodyCssMatch[0], /padding-left:\s*0;/, 'workspace section body should not add extra left padding inside the bordered frame')
+  assert.match(bodyCssMatch[0], /padding-left:\s*0;/, 'workspace section body should keep clean flush alignment')
 })
 
 test('buildChangedFilesTree builds compact VS Code folder hierarchy for modified files only', () => {

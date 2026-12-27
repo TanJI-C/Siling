@@ -372,8 +372,21 @@ test('Library modules and Mail workspace produce compact, non-duplicated, module
       ensureResearch: async () => ({
         apply: async () => ({
           current: { title: 'Test Paper', view: 'pdf', page: 3, excerpts: [{ text: 'DUP_EXCERPT' }] },
-          card: { id: 'p1', title: 'Test Paper', status: 'reading', tags: ['rl'] },
-          src: { pdf: '/tmp/p1.pdf', pdfRelPath: 'p1.pdf' },
+          card: {
+            id: 'a7c36337b5d4d7170ea842cc',
+            paperId: 'arxiv:2606.17846',
+            title: 'Qwen-RobotManip｜多源异构操作数据三维对齐与 VLA Scaling',
+            status: '阅读中',
+            tags: ['vla'],
+          },
+          src: {
+            pdf: true,
+            pdfRelPath: 'data/user/paper-pdfs/a7c36337-arxiv_2606.17846.pdf',
+            pdfAbsPath: '/abs/Data/data/user/paper-pdfs/a7c36337-arxiv_2606.17846.pdf',
+            parsedPath: '/abs/Data/data/tmp/pdf-bbox-cache/166bd5bb8ad0bdef2d33e77a14f7176c.blocks.md',
+            parsedKind: 'pdf-blocks',
+            numPages: 44,
+          },
           latest: { version: 1 },
           state: { insights: [{ text: 'i1' }, { text: 'i2' }], related: [{ id: 'p2' }] },
         }),
@@ -438,25 +451,49 @@ test('Library modules and Mail workspace produce compact, non-duplicated, module
     assert.equal(notesPrompt.split('UNIQUE_EXCERPT_TOKEN').length - 1, 1, 'Excerpt must appear exactly once')
     assert.doesNotMatch(notesPrompt, /queue\.list/)
 
-    // 4. Paper adapts DSH tool name `siling_research`, trims bulky arrays, and does NOT duplicate excerpts
+    // 4. Paper adapts DSH tool name `siling_research`, stays <= 900 chars, exposes parsedPath/pdfAbsPath, and does NOT duplicate excerpts
     const paperPrompt = await hub._buildExternalWorkspacePrompt({
       sessionKey: 'codex:local:lib-paper',
       nativeSessionId: 'lib-paper',
-      text: '解释第三页公式',
-      workspaceOrigin: { workspace: 'library', module: 'paper', entityId: 'p1', entityTitle: 'Test Paper' },
+      text: '介绍下这篇工作',
+      workspaceOrigin: {
+        workspace: 'library',
+        module: 'paper',
+        entityId: 'a7c36337b5d4d7170ea842cc',
+        entityTitle: 'Qwen-RobotManip｜多源异构操作数据三维对齐与 VLA Scaling',
+      },
       workspaceContext: {
         workspace: 'library',
         module: 'paper',
-        entityId: 'p1',
+        entityId: 'a7c36337b5d4d7170ea842cc',
         excerpts: [{ label: '第3页', text: 'DUP_EXCERPT' }],
       },
       providerId: 'codex',
       sessionCwd: dir,
     })
     assert.doesNotMatch(paperPrompt, /\bsiling_research\b/)
-    assert.match(paperPrompt, /"insightCount":2/)
+    assert.doesNotMatch(paperPrompt, /当前对象：/)
+    assert.doesNotMatch(paperPrompt, /【工作区动作】/)
+    assert.match(paperPrompt, /parsedPath: \/abs\/Data\/data\/tmp\/pdf-bbox-cache\/166bd5bb8ad0bdef2d33e77a14f7176c\.blocks\.md/)
+    assert.match(paperPrompt, /pdfAbsPath: \/abs\/Data\/data\/user\/paper-pdfs\/a7c36337-arxiv_2606\.17846\.pdf/)
+    assert.match(paperPrompt, /洞察: 2/)
     assert.equal(paperPrompt.split('DUP_EXCERPT').length - 1, 1, 'Paper excerpt must appear exactly once')
     assert.doesNotMatch(paperPrompt, /queue\.add/)
+    const paperEnvelope = paperPrompt.slice(0, paperPrompt.indexOf('</workspace_context>') + '</workspace_context>'.length)
+    assert.ok(paperEnvelope.length <= 900, `Expected compact paper <workspace_context> <= 900 chars, got ${paperEnvelope.length}:\n${paperEnvelope}`)
+
+    // 4-mcp. formatExternalWorkspaceContext removes siling_research, availableActions, and double JSON escaping
+    const rawPaperCtx = await hub.resolveWorkspaceContext({
+      workspace: 'library',
+      module: 'paper',
+      entityId: 'a7c36337b5d4d7170ea842cc',
+    })
+    const formattedPaperCtx = hub.formatExternalWorkspaceContext(rawPaperCtx)
+    assert.doesNotMatch(formattedPaperCtx.promptGuide, /\bsiling_research\b/)
+    assert.equal(formattedPaperCtx.availableActions, undefined)
+    assert.equal(formattedPaperCtx.summaryText, undefined)
+    assert.equal(typeof formattedPaperCtx.summary, 'object')
+    assert.equal(formattedPaperCtx.summary.src.parsedPath, '/abs/Data/data/tmp/pdf-bbox-cache/166bd5bb8ad0bdef2d33e77a14f7176c.blocks.md')
 
     // 4b. Meeting prunes empty fields and adapts DSH tool name `siling_meeting`
     const meetingRec = await meetingMod.store.createMeeting({ title: '周会同步' })

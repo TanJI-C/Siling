@@ -13,9 +13,13 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { formatPromptWithQuotes, normalizeQuoteList } from '../../agent-hub/quotes.mjs'
 import { createImeCompositionTracker } from '../shared/ime-guard.mjs'
+import { UawImageLightbox } from './uaw-image-lightbox.jsx'
+import { isSafePreviewImageSrc, resolveRenderableImageSrc } from './uaw-image-preview.mjs'
+import { copyTextToClipboard, useUawFileLinkContextMenu } from './uaw-file-link-menu.jsx'
 import { UawMarkdown } from './uaw-markdown.jsx'
 import { UawSelectionToolbar, UawSideQuestionPanel } from './uaw-side-question.jsx'
 import { formatDuration, formatRelativeTime, formatTokens, stripAnsi } from './uaw-api.mjs'
+import { computeSessionRunningState } from './uaw-chat-session-core.mjs'
 import {
   findLastAssistantItemId,
   segmentTurnItems,
@@ -50,34 +54,6 @@ import {
   TerminalIcon,
   WrenchIcon,
 } from './uaw-icons.jsx'
-
-async function copyTextToClipboard(text) {
-  const value = String(text ?? '')
-  if (!value) return false
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(value)
-      return true
-    } catch {
-      // Fall back to execCommand below
-    }
-  }
-  try {
-    const ta = document.createElement('textarea')
-    ta.value = value
-    ta.setAttribute('readonly', '')
-    ta.style.position = 'fixed'
-    ta.style.opacity = '0'
-    ta.style.pointerEvents = 'none'
-    document.body.appendChild(ta)
-    ta.select()
-    const ok = document.execCommand('copy')
-    document.body.removeChild(ta)
-    return ok
-  } catch {
-    return false
-  }
-}
 
 function CopyActionButton({ text = '', label = '复制内容', className = '' }) {
   const [copied, setCopied] = useState(false)
@@ -158,24 +134,7 @@ function InheritedHistoryDivider({ count = 0, reason = 'branch' }) {
   )
 }
 
-const SAFE_IMAGE_SRC_RE =
-  /^(?:\/?api\/uaw\.asset\?|data:image\/(?:png|jpeg|jpg|gif|webp|bmp|avif);base64,|https?:\/\/)/i
-
-export function resolveRenderableImageSrc(att) {
-  if (!att || typeof att !== 'object') return ''
-  const isImage = Boolean(
-    att.isImage ||
-      att.kind === 'image' ||
-      /^image\//i.test(String(att.mimeType || '')) ||
-      /^data:image\//i.test(String(att.dataUrl || att.url || '')),
-  )
-  if (!isImage) return ''
-  for (const candidate of [att.assetUrl, att.dataUrl, att.url]) {
-    const src = typeof candidate === 'string' ? candidate.trim() : ''
-    if (src && SAFE_IMAGE_SRC_RE.test(src)) return src
-  }
-  return ''
-}
+export { resolveRenderableImageSrc }
 
 function UserQuoteBlock({ quote, findQuery = '', findCaseSensitive = false }) {
   const [expanded, setExpanded] = useState(false)
@@ -344,15 +303,30 @@ function UserMessageItem({
               {draftAtts.map((att, idx) => {
                 const imgSrc = resolveRenderableImageSrc(att)
                 return (
-                  <span key={`${att.id || att.path || att.name || idx}-${idx}`} className="uaw-chip is-att">
+                  <span
+                    key={`${att.id || att.path || att.name || idx}-${idx}`}
+                    className={'uaw-chip is-att' + (imgSrc ? ' is-image' : '')}
+                  >
                     {imgSrc ? (
-                      <img src={imgSrc} alt={att.name || 'image'} className="uaw-chip-thumb" />
+                      <button
+                        type="button"
+                        className="uaw-chip-preview-btn"
+                        aria-label={att.name ? `放大查看图片：${att.name}` : '放大查看图片'}
+                        title={att.name ? `点击放大查看：${att.name}` : '点击放大查看'}
+                        onClick={() => onPreviewImage?.({ src: imgSrc, name: att.name || 'image' })}
+                      >
+                        <img src={imgSrc} alt={att.name || 'image'} className="uaw-chip-thumb" />
+                        <span className="uaw-chip-name">{att.name || att.path || '附件'}</span>
+                      </button>
                     ) : (
-                      <PaperclipIcon size={11} />
+                      <>
+                        <PaperclipIcon size={11} className="uaw-chip-ic" />
+                        <span className="uaw-chip-name">{att.name || att.path || '附件'}</span>
+                      </>
                     )}
-                    <span>{att.name || att.path || '附件'}</span>
                     <button
                       type="button"
+                      className="uaw-chip-remove-btn"
                       aria-label={`移除附件 ${att.name || att.path || ''}`}
                       disabled={submitting}
                       onClick={() => setDraftAtts((prev) => prev.filter((_, i) => i !== idx))}
@@ -449,6 +423,8 @@ function UserMessageItem({
                   key={att.id || att.path || i}
                   type="button"
                   className="uaw-code-loc"
+                  data-uaw-file={att.path || undefined}
+                  title={att.path ? `点击预览：${att.path}（右键复制路径 / 在 Finder 中打开）` : undefined}
                   onClick={() => att.path && onOpenFile?.({ filePath: att.path })}
                 >
                   <PaperclipIcon size={12} /> {att.name || att.path || '附件'}
@@ -738,12 +714,13 @@ function FileChangeDetail({ ch, defaultOpen, onOpenFile, findQuery = '', findCas
         <button
           type="button"
           className="uaw-file-jump"
+          data-uaw-file={ch.path || undefined}
           onClick={(e) => {
             e.preventDefault()
             e.stopPropagation()
             onOpenFile?.({ filePath: ch.path })
           }}
-          title="在右侧预览文件"
+          title="在右侧预览文件（右键复制路径 / 在 Finder 中打开）"
         >
           {ch.path}
         </button>
@@ -838,6 +815,9 @@ function ToolCallRow({ item, isRunning = false, onOpenFile, findQuery = '', find
                   key={i}
                   type="button"
                   className="uaw-code-loc"
+                  data-uaw-file={loc.path || undefined}
+                  data-uaw-line={loc.line || undefined}
+                  title={`点击预览：${loc.path}${loc.line ? `:${loc.line}` : ''}（右键复制路径 / 在 Finder 中打开）`}
                   onClick={() => onOpenFile?.({ filePath: loc.path, line: loc.line || null })}
                 >
                   {loc.path}
@@ -1458,7 +1438,13 @@ const TimelineTurnSection = React.memo(function TimelineTurnSection({
   findQuery = '',
   findCaseSensitive = false,
 }) {
-  const isTurnRunning = !isInherited && turnSource === 'live' && isLatestTurn && turn.status === 'running'
+  const isLiveLatestTurn = !isInherited && turnSource === 'live' && isLatestTurn
+  const isTurnRunning = isLiveLatestTurn && turn.status === 'running'
+  // When session-level state is authoritatively running (e.g. from AgentHub activeRuns)
+  // while the loaded turn snapshot defaulted to non-running, still show the live footer
+  // indicator without blinking settled historical tool rows.
+  const showSessionRunningFoot = isLiveLatestTurn && !isTurnRunning && session?.status === 'running'
+  const showActiveTurnFoot = isTurnRunning || showSessionRunningFoot
   const items = Array.isArray(turn.items) ? turn.items : []
   const segments = segmentTurnItems(items, {
     detailMode,
@@ -1468,7 +1454,7 @@ const TimelineTurnSection = React.memo(function TimelineTurnSection({
 
   const lastAssistantItemId = findLastAssistantItemId(items)
   const hasCompletedFooterMeta =
-    !isTurnRunning && (turn.status === 'interrupted' || turn.durationMs != null || turn.usage?.totalTokens > 0)
+    !showActiveTurnFoot && (turn.status === 'interrupted' || turn.durationMs != null || turn.usage?.totalTokens > 0)
   const turnFooterMeta = hasCompletedFooterMeta ? (
     <>
       {turn.status === 'interrupted' && <span className="uaw-pill-muted">已中断</span>}
@@ -1485,7 +1471,7 @@ const TimelineTurnSection = React.memo(function TimelineTurnSection({
   ) : null
 
   const showStandaloneTurnFoot =
-    isTurnRunning ||
+    showActiveTurnFoot ||
     (!lastAssistantItemId &&
       (hasCompletedFooterMeta || (!isInherited && (isReadOnly ? Boolean(onOpenHandoff) : Boolean(onBranchTurn)))))
 
@@ -1560,7 +1546,7 @@ const TimelineTurnSection = React.memo(function TimelineTurnSection({
 
       {showStandaloneTurnFoot && (
         <div className="uaw-turn-foot">
-          {isTurnRunning ? (
+          {showActiveTurnFoot ? (
             <span className="uaw-running-text" data-uaw-turn-status={isOptimisticTurn ? optimisticStage || 'sending' : 'running'}>
               <span className="uaw-spin-xs" aria-hidden="true" />
               <span>{runningStatusLabel}</span>
@@ -1622,6 +1608,13 @@ export const UawTimeline = React.memo(function UawTimeline({
   const [previewImage, setPreviewImage] = useState(null)
   const [visibleTailCount, setVisibleTailCount] = useState(INITIAL_VISIBLE_TURNS)
   const [sideQuestion, setSideQuestion] = useState({ open: false, quote: '', turnId: '', nonce: 0 })
+  const fileLinkMenu = useUawFileLinkContextMenu({
+    cwd: session?.cwd || '',
+    targetId: session?.targetId || 'local',
+    onOpenFile,
+    openLabel: compact ? '在工作台预览' : '在右侧预览',
+  })
+  const closeFileLinkMenu = fileLinkMenu.closeMenu
 
   useEffect(() => {
     stickBottomRef.current = true
@@ -1632,7 +1625,8 @@ export const UawTimeline = React.memo(function UawTimeline({
     setPreviewImage(null)
     setVisibleTailCount(INITIAL_VISIBLE_TURNS)
     setSideQuestion((prev) => (prev.open ? { open: false, quote: '', turnId: '', nonce: prev.nonce } : prev))
-  }, [session?.sessionKey])
+    closeFileLinkMenu()
+  }, [session?.sessionKey, closeFileLinkMenu])
 
   const handleOpenSideQuestion = useCallback(
     (sel) => {
@@ -1659,15 +1653,6 @@ export const UawTimeline = React.memo(function UawTimeline({
   const handleCloseSideQuestion = useCallback(() => {
     setSideQuestion((prev) => ({ ...prev, open: false }))
   }, [])
-
-  useEffect(() => {
-    if (!previewImage) return undefined
-    const onKeyDown = (e) => {
-      if (e.key === 'Escape') setPreviewImage(null)
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [previewImage])
 
   const activeFindQuery = normalizeFindQuery(findQuery)
   const inheritedTurns = Array.isArray(session?.inheritedTurns) ? session.inheritedTurns : []
@@ -1736,16 +1721,8 @@ export const UawTimeline = React.memo(function UawTimeline({
 
   const isReadOnly = Boolean(session?.readOnly || providerMeta?.capabilities?.readOnly)
   const lastTurnRunning = Boolean(lastTurn && lastTurn.status === 'running')
-  const hasOnlyNextTurnInput =
-    session?.status === 'waiting_input' &&
-    pendingRequests.length > 0 &&
-    pendingRequests.every((r) => r.nextTurnReply) &&
-    !lastTurnRunning
-  const isSessionRunning =
-    session?.status === 'running' ||
-    session?.status === 'waiting_approval' ||
-    (session?.status === 'waiting_input' && !hasOnlyNextTurnInput) ||
-    lastTurnRunning
+  const { isRunning: sessionStateRunning } = computeSessionRunningState(session, pendingRequests)
+  const isSessionRunning = sessionStateRunning || lastTurnRunning
 
   // Identify the latest user message in live turns so its action row stays persistently visible
   let latestUserKey = ''
@@ -1785,18 +1762,33 @@ export const UawTimeline = React.memo(function UawTimeline({
       : -1
 
   const handleContainerClick = (e) => {
-    if (!onLinkClick) return
     const link = e.target?.closest?.('a[href]')
-    if (!link) return
-    const href = link.getAttribute('href') || ''
-    if (href && onLinkClick(href, e) === true) {
-      e.preventDefault()
-      e.stopPropagation()
+    if (link) {
+      if (!onLinkClick) return
+      const href = link.getAttribute('href') || ''
+      if (href && onLinkClick(href, e) === true) {
+        e.preventDefault()
+        e.stopPropagation()
+      }
+      return
+    }
+    const mdImg = e.target?.closest?.('img.uaw-md-img')
+    if (mdImg && !mdImg.closest('a, button')) {
+      const src = mdImg.getAttribute('src') || ''
+      if (isSafePreviewImageSrc(src)) {
+        setPreviewImage({ src, name: mdImg.getAttribute('alt') || 'image' })
+      }
     }
   }
   return (
     <div className={'uaw-timeline-wrap' + (compact ? ' is-compact' : '')}>
-      <div className="uaw-timeline" ref={containerRef} onScroll={handleScroll} onClick={handleContainerClick}>
+      <div
+        className="uaw-timeline"
+        ref={containerRef}
+        onScroll={handleScroll}
+        onClick={handleContainerClick}
+        onContextMenu={fileLinkMenu.handleContextMenu}
+      >
         <div className="uaw-timeline-inner">
           {(session?.providerId === 'chatgpt-web' || session?.webCompanion || session?.readOnly) && (
             <div className="uaw-web-companion-banner" data-uaw-web-companion-banner>
@@ -2047,28 +2039,8 @@ export const UawTimeline = React.memo(function UawTimeline({
         onRespondUserInput={onRespondUserInput}
       />
 
-      {previewImage && (
-        <div
-          className="uaw-img-lightbox"
-          role="dialog"
-          aria-modal="true"
-          aria-label={previewImage.name || '图片预览'}
-          onClick={() => setPreviewImage(null)}
-        >
-          <div className="uaw-img-lightbox-inner" onClick={(e) => e.stopPropagation()}>
-            <button
-              type="button"
-              className="uaw-img-lightbox-close"
-              aria-label="关闭图片预览"
-              onClick={() => setPreviewImage(null)}
-            >
-              <CloseIcon size={16} />
-            </button>
-            <img src={previewImage.src} alt={previewImage.name || 'image'} className="uaw-img-lightbox-img" />
-            {previewImage.name && <div className="uaw-img-lightbox-caption">{previewImage.name}</div>}
-          </div>
-        </div>
-      )}
+      <UawImageLightbox image={previewImage} onClose={() => setPreviewImage(null)} />
+      {fileLinkMenu.overlay}
     </div>
   )
 })

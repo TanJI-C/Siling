@@ -16,6 +16,8 @@ import { WorkspaceErrorBoundary } from '../shared/error-boundary.jsx'
 import { getCachedBootstrap, prefetchUawBootstrap } from '../agents/uaw-api.mjs'
 import { UawComposer } from '../agents/uaw-composer.jsx'
 import { UawFileDropOverlay, useFileDropZone } from '../agents/uaw-file-drop-zone.jsx'
+import { UawImageLightbox } from '../agents/uaw-image-lightbox.jsx'
+import { isSafePreviewImageSrc, resolveRenderableImageSrc } from '../agents/uaw-image-preview.mjs'
 import { UawFindBar } from '../agents/uaw-find-bar.jsx'
 import {
   ChevronDownIcon,
@@ -208,6 +210,7 @@ export function QuickChatView() {
   const [selectionExpanded, setSelectionExpanded] = useState(false)
   // Screenshot / image context (populated via F1 screenshot, pinned image, or clipboard history image)
   const [imageCtx, setImageCtx] = useState(null)
+  const [previewImage, setPreviewImage] = useState(null)
 
   const selectionCtxRef = useRef(selectionCtx)
   selectionCtxRef.current = selectionCtx
@@ -229,6 +232,10 @@ export function QuickChatView() {
   }, [])
 
   useEffect(() => () => clearTimeout(noticeTimerRef.current), [])
+
+  useEffect(() => {
+    if (!imageCtx) setPreviewImage(null)
+  }, [imageCtx])
 
   const focusInput = useCallback(() => {
     requestAnimationFrame(() => {
@@ -834,11 +841,35 @@ export function QuickChatView() {
         {hasImage && (
           <div className="qchat-selection-card qchat-image-card" data-qchat-image-card="">
             <div className="qchat-image-row">
-              <img
-                src={imageCtx.dataUrl}
-                alt={imageCtx.name || '截屏预览'}
-                className="qchat-image-thumb"
-              />
+              {(() => {
+                const imgSrc = isSafePreviewImageSrc(imageCtx.dataUrl)
+                  ? imageCtx.dataUrl.trim()
+                  : resolveRenderableImageSrc({
+                      isImage: true,
+                      assetUrl: imageCtx.attachment?.assetUrl,
+                    })
+                const thumbImg = (
+                  <img
+                    src={imageCtx.dataUrl}
+                    alt={imageCtx.name || '截屏预览'}
+                    className="qchat-image-thumb"
+                  />
+                )
+                return imgSrc ? (
+                  <button
+                    type="button"
+                    className="qchat-image-thumb-btn"
+                    data-qchat-image-preview=""
+                    aria-label={imageCtx.name ? `放大查看截图：${imageCtx.name}` : '放大查看截图'}
+                    title="点击放大查看"
+                    onClick={() => setPreviewImage({ src: imgSrc, name: imageCtx.name || 'screenshot.png' })}
+                  >
+                    {thumbImg}
+                  </button>
+                ) : (
+                  thumbImg
+                )
+              })()}
               <div className="qchat-image-meta">
                 <div className="qchat-image-meta-top">
                   <span className="qchat-selection-badge">截屏图像</span>
@@ -998,6 +1029,8 @@ export function QuickChatView() {
           }
         />
       </div>
+
+      <UawImageLightbox image={previewImage} onClose={() => setPreviewImage(null)} />
     </div>
   )
 }

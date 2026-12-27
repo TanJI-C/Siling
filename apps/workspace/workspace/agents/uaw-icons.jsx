@@ -211,6 +211,16 @@ export function MoreHorizontalIcon(props) {
   )
 }
 
+export function MoreVerticalIcon(props) {
+  return (
+    <Svg {...props}>
+      <circle cx="12" cy="5.5" r="1.25" fill="currentColor" stroke="none" />
+      <circle cx="12" cy="12" r="1.25" fill="currentColor" stroke="none" />
+      <circle cx="12" cy="18.5" r="1.25" fill="currentColor" stroke="none" />
+    </Svg>
+  )
+}
+
 export function SwapIcon(props) {
   return (
     <Svg {...props}>
@@ -777,6 +787,33 @@ export function KeyboardIcon(props) {
     <Svg {...props}>
       <rect x="2.5" y="5.5" width="19" height="13" rx="2.5" />
       <path d="M6.5 9.5h.01M10 9.5h.01M13.5 9.5h.01M17 9.5h.01M7.5 13h.01M11 13h.01M14.5 13h.01M17.5 13h.01M8 16h8" />
+    </Svg>
+  )
+}
+
+export function DownloadIcon(props) {
+  return (
+    <Svg {...props}>
+      <path d="M12 4v11m0 0-4-4m4 4 4-4M5 19h14" />
+    </Svg>
+  )
+}
+
+export function MusicIcon(props) {
+  return (
+    <Svg {...props}>
+      <path d="M9 18V6l10-2v12" />
+      <circle cx="6.5" cy="18" r="2.5" />
+      <circle cx="16.5" cy="16" r="2.5" />
+    </Svg>
+  )
+}
+
+export function VideoIcon(props) {
+  return (
+    <Svg {...props}>
+      <rect x="3" y="6" width="13" height="12" rx="2.5" />
+      <path d="m16 10 5-3v10l-5-3" />
     </Svg>
   )
 }

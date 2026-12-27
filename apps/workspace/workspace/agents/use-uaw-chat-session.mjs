@@ -24,10 +24,13 @@ import {
 import {
   appendOptimisticTurn,
   createOptimisticTurn,
+  getCachedBootstrap,
   getCachedSessionDetail,
   mergeOptimisticTurnsIntoSession,
   mergeSessionSnapshotSafely,
+  mergeSessionSummaryIntoDetail,
   removeOptimisticTurn,
+  shouldSkipFreshSessionLoad,
   subscribeUawStream,
   uawRpc,
 } from './uaw-api.mjs'
@@ -289,18 +292,20 @@ export function useUawChatSession({
       return undefined
     }
 
+    const summary =
+      (getCachedBootstrap()?.sessions || []).find((s) => s.sessionKey === sessionKey) || null
     const cachedEntry = getCachedSessionDetail(sessionKey)
     const hasCached = Boolean(cachedEntry?.data && cachedEntry.data.sessionKey === sessionKey)
     if (hasCached) {
+      const mergedCached = mergeSessionSummaryIntoDetail(cachedEntry.data, summary)
       setSession((prev) => {
-        const next = mergeSessionSnapshotSafely(prev, cachedEntry.data)
+        const next = mergeSessionSnapshotSafely(prev, mergedCached)
         sessionRef.current = next
         return next
       })
       setLocalPendingRequests(Array.isArray(cachedEntry.data?.pendingRequests) ? cachedEntry.data.pendingRequests : [])
       setLoading(false)
-      const cacheAgeMs = Date.now() - (cachedEntry.cachedAt || 0)
-      if (cacheAgeMs < 5_000) {
+      if (shouldSkipFreshSessionLoad(cachedEntry, summary, 5_000)) {
         return undefined
       }
     } else {
@@ -462,11 +467,19 @@ export function useUawChatSession({
         }
 
         if (next.needsReload && curKey) {
-          void uawRpc('sessions.load', { sessionKey: curKey, fast: false })
+          void uawRpc(
+            'sessions.load',
+            { sessionKey: curKey, fast: false },
+            null,
+            { cacheMerge: { allowCompletion: true, authoritative: true } },
+          )
             .then((fresh) => {
               if (fresh && (activeKeyRef.current || sessionRef.current?.sessionKey) === curKey) {
                 setSession((prev) => {
-                  const merged = mergeSessionSnapshotSafely(prev, fresh, { allowCompletion: true })
+                  const merged = mergeSessionSnapshotSafely(prev, fresh, {
+                    allowCompletion: true,
+                    authoritative: true,
+                  })
                   sessionRef.current = merged
                   return merged
                 })

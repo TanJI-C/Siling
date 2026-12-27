@@ -8,6 +8,17 @@ import {
   parseLocalPathReferences,
 } from './clip-files.mjs'
 import { detectMarkdownFeatures, extractClipContent } from './clip-markdown.mjs'
+import {
+  DEFAULT_AUTO_BUCKET_CONFIG,
+  computeBucketPlan,
+  listBucketModelSources,
+  matchBucketByRules,
+  redactAutoBucketConfig,
+  resolveOpenAiEnv,
+  sanitizeAutoBucketConfig,
+  sanitizeBucketMeta,
+  testAutoBucketConnection,
+} from './clip-bucketing.mjs'
 import { notesCli } from '../notes/notes.mjs'
 import { getDefaultPromptText } from '../library/prompts.mjs'
 
@@ -22,11 +33,17 @@ export const DEFAULT_CLIP_CONFIG = {
   agentEnabled: true,
   autoClearAfterSave: false,
   preserveSourceMeta: true,
+  autoBucket: {
+    ...DEFAULT_AUTO_BUCKET_CONFIG,
+    openai: { ...DEFAULT_AUTO_BUCKET_CONFIG.openai },
+    rules: [],
+  },
 }
 
 const MAX_BASKETS = 30
 const MAX_ITEMS_PER_BASKET = 60
 const MAX_CLIP_CHARS = 120_000
+const MAX_UNDO_HISTORY = 8
 const CLIP_SESSION_RE = /^siling-clip-[a-f0-9-]{36}$/
 const dateFmt = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' })
 const timeFmt = new Intl.DateTimeFormat('zh-CN', {
@@ -53,17 +70,45 @@ function formatLocalTime(iso) {
   return timeFmt.format(d)
 }
 
-function sanitizeConfig(raw) {
+function cleanBasketKeywords(input) {
+  let raw = []
+  if (Array.isArray(input)) raw = input
+  else if (typeof input === 'string') raw = input.split(/[,，、;；\n]+/)
+  const seen = new Set()
+  const out = []
+  for (const x of raw) {
+    const s = String(x || '').trim().slice(0, 48)
+    if (!s) continue
+    const k = s.toLowerCase()
+    if (seen.has(k)) continue
+    seen.add(k)
+    out.push(s)
+    if (out.length >= 24) break
+  }
+  return out
+}
+
+function sanitizeConfig(raw, prev = null) {
   const src = raw && typeof raw === 'object' ? raw : {}
+  const base = prev && typeof prev === 'object' ? prev : DEFAULT_CLIP_CONFIG
   return {
-    enabled: typeof src.enabled === 'boolean' ? src.enabled : DEFAULT_CLIP_CONFIG.enabled,
-    defaultTarget: CLIP_TARGETS.includes(src.defaultTarget) ? src.defaultTarget : DEFAULT_CLIP_CONFIG.defaultTarget,
-    defaultGroup: CLIP_GROUPS.includes(src.defaultGroup) ? src.defaultGroup : DEFAULT_CLIP_CONFIG.defaultGroup,
-    agentEnabled: typeof src.agentEnabled === 'boolean' ? src.agentEnabled : DEFAULT_CLIP_CONFIG.agentEnabled,
+    enabled: typeof src.enabled === 'boolean' ? src.enabled : Boolean(base.enabled),
+    defaultTarget: CLIP_TARGETS.includes(src.defaultTarget)
+      ? src.defaultTarget
+      : CLIP_TARGETS.includes(base.defaultTarget)
+        ? base.defaultTarget
+        : DEFAULT_CLIP_CONFIG.defaultTarget,
+    defaultGroup: CLIP_GROUPS.includes(src.defaultGroup)
+      ? src.defaultGroup
+      : CLIP_GROUPS.includes(base.defaultGroup)
+        ? base.defaultGroup
+        : DEFAULT_CLIP_CONFIG.defaultGroup,
+    agentEnabled: typeof src.agentEnabled === 'boolean' ? src.agentEnabled : Boolean(base.agentEnabled),
     autoClearAfterSave:
-      typeof src.autoClearAfterSave === 'boolean' ? src.autoClearAfterSave : DEFAULT_CLIP_CONFIG.autoClearAfterSave,
+      typeof src.autoClearAfterSave === 'boolean' ? src.autoClearAfterSave : Boolean(base.autoClearAfterSave),
     preserveSourceMeta:
-      typeof src.preserveSourceMeta === 'boolean' ? src.preserveSourceMeta : DEFAULT_CLIP_CONFIG.preserveSourceMeta,
+      typeof src.preserveSourceMeta === 'boolean' ? src.preserveSourceMeta : Boolean(base.preserveSourceMeta),
+    autoBucket: sanitizeAutoBucketConfig(src.autoBucket, base.autoBucket),
   }
 }
 
@@ -72,6 +117,8 @@ function createEmptyBasket(config) {
   return {
     id: 'clip-basket-' + randomUUID(),
     title: '',
+    description: '',
+    keywords: [],
     status: 'active',
     createdAt: ts,
     updatedAt: ts,
@@ -114,7 +161,19 @@ export class ClipStore {
     this.configFile = join(this.dir, 'config.json')
     this.stateFile = join(this.dir, 'baskets.json')
     this.loaded = false
-    this.config = { ...DEFAULT_CLIP_CONFIG }
+    this.config = {
+      ...DEFAULT_CLIP_CONFIG,
+      autoBucket: {
+        ...DEFAULT_AUTO_BUCKET_CONFIG,
+        openai: { ...DEFAULT_AUTO_BUCKET_CONFIG.openai },
+        rules: [],
+      },
+    }
+    this._envInfo = null
+    this._undoHistory = []
+    this._pendingAutoBucket = new Set()
+    this._autoBucketStatuses = new Map()
+    this._lastAutoBucket = null
     this.revision = 0
     this.activeBasketId = ''
     this.baskets = []
@@ -137,8 +196,13 @@ export class ClipStore {
           readJsonOrNull(this.stateFile).catch(() => null),
         ])
         this.config = sanitizeConfig(cfg)
+        this._envInfo = await resolveOpenAiEnv(this.root, this.config.autoBucket?.openai || {}).catch(() => null)
         if (state && Array.isArray(state.baskets) && state.baskets.length > 0) {
-          this.baskets = state.baskets.slice(0, MAX_BASKETS)
+          this.baskets = state.baskets.slice(0, MAX_BASKETS).map((b) => ({
+            ...b,
+            description: typeof b.description === 'string' ? b.description : '',
+            keywords: Array.isArray(b.keywords) ? b.keywords : [],
+          }))
           this.activeBasketId =
             this.baskets.some((b) => b.id === state.activeBasketId) ? state.activeBasketId : this.baskets[0].id
           this.revision = Number.isSafeInteger(state.revision) ? state.revision : 1
@@ -155,6 +219,101 @@ export class ClipStore {
       })
     }
     return this._loadPromise
+  }
+
+  trackPendingAutoBucket(promise) {
+    const p = Promise.resolve(promise).finally(() => {
+      this._pendingAutoBucket.delete(p)
+    })
+    this._pendingAutoBucket.add(p)
+    return p
+  }
+
+  async flushPendingAutoBucket() {
+    while (this._pendingAutoBucket.size > 0) {
+      await Promise.allSettled([...this._pendingAutoBucket])
+    }
+  }
+
+  setAutoBucketStatus(itemId, patch = {}) {
+    const id = String(itemId || '').trim()
+    if (!id) return null
+    const entry = {
+      itemId: id,
+      state: ['pending', 'moved', 'kept', 'error'].includes(patch.state) ? patch.state : 'kept',
+      fromBasketId: String(patch.fromBasketId || ''),
+      toBasketId: String(patch.toBasketId || ''),
+      toBasketTitle: String(patch.toBasketTitle || ''),
+      basketCount: Number.isFinite(Number(patch.basketCount)) ? Number(patch.basketCount) : 0,
+      method: String(patch.method || ''),
+      confidence: typeof patch.confidence === 'number' ? patch.confidence : null,
+      reason: String(patch.reason || ''),
+      source: String(patch.source || ''),
+      model: String(patch.model || ''),
+      error: String(patch.error || ''),
+      undoId: String(patch.undoId || ''),
+      updatedAt: nowIso(),
+    }
+    this._autoBucketStatuses.set(id, entry)
+    while (this._autoBucketStatuses.size > 30) {
+      const oldest = this._autoBucketStatuses.keys().next().value
+      if (!oldest) break
+      this._autoBucketStatuses.delete(oldest)
+    }
+    this._lastAutoBucket = entry
+    return entry
+  }
+
+  getAutoBucketStatus(itemId = '') {
+    const id = String(itemId || '').trim()
+    if (id && this._autoBucketStatuses.has(id)) return this._autoBucketStatuses.get(id)
+    return null
+  }
+
+  redactedConfig() {
+    return {
+      ...this.config,
+      autoBucket: redactAutoBucketConfig(this.config.autoBucket, this._envInfo),
+    }
+  }
+
+  _pushUndo(record) {
+    if (!record || !Array.isArray(record.moves) || !record.moves.length) return ''
+    const undoId = 'clip-undo-' + randomUUID().slice(0, 10)
+    const entry = {
+      id: undoId,
+      createdAt: nowIso(),
+      summary: record.summary || `已移动 ${record.moves.length} 条片段`,
+      moves: record.moves,
+      createdBasketIds: Array.isArray(record.createdBasketIds) ? record.createdBasketIds : [],
+    }
+    this._undoHistory.unshift(entry)
+    if (this._undoHistory.length > MAX_UNDO_HISTORY) {
+      this._undoHistory.length = MAX_UNDO_HISTORY
+    }
+    return undoId
+  }
+
+  async _moveAttachmentFile(item, destBasketId) {
+    if (!item?.attachment?.storedPath || typeof item.attachment.storedPath !== 'string') return
+    const resolvedStored = resolve(item.attachment.storedPath)
+    const resolvedBase = resolve(this.attachmentsDir)
+    if (!resolvedStored.startsWith(resolvedBase + '/')) return
+    const destDir = join(this.attachmentsDir, destBasketId)
+    const destPath = join(destDir, basename(resolvedStored))
+    if (destPath === resolvedStored) return
+    try {
+      await mkdir(destDir, { recursive: true })
+      try {
+        await rename(resolvedStored, destPath)
+      } catch {
+        await copyFile(resolvedStored, destPath)
+        await unlink(resolvedStored).catch(() => {})
+      }
+      item.attachment.storedPath = destPath
+    } catch {
+      // Keep existing path if filesystem move fails
+    }
   }
 
   async _persistState() {
@@ -201,6 +360,8 @@ export class ClipStore {
     return this.baskets.map((b) => ({
       id: b.id,
       title: this._basketTitle(b),
+      description: b.description || '',
+      keywords: Array.isArray(b.keywords) ? b.keywords : [],
       status: b.status,
       count: b.items.length,
       target: b.target,
@@ -213,12 +374,17 @@ export class ClipStore {
 
   snapshot(basketId) {
     const current = basketId ? this.findBasket(basketId) : this.activeBasket()
+    const latestUndo = this._undoHistory[0] || null
     return {
       revision: this.revision,
-      config: { ...this.config },
+      config: this.redactedConfig(),
       activeBasketId: this.activeBasketId,
       basket: current,
       baskets: this._basketSummaries(),
+      lastUndo: latestUndo
+        ? { id: latestUndo.id, summary: latestUndo.summary, createdAt: latestUndo.createdAt }
+        : null,
+      lastAutoBucket: this._lastAutoBucket,
     }
   }
 
@@ -227,7 +393,8 @@ export class ClipStore {
       await this.ensureLoaded()
       const prevDefaultTarget = this.config.defaultTarget
       const prevDefaultGroup = this.config.defaultGroup
-      this.config = sanitizeConfig({ ...this.config, ...(patch || {}) })
+      this.config = sanitizeConfig({ ...this.config, ...(patch || {}) }, this.config)
+      this._envInfo = await resolveOpenAiEnv(this.root, this.config.autoBucket?.openai || {}).catch(() => null)
       // If active basket is still empty and matched old defaults, follow the updated default cleanly.
       const active = this.activeBasket()
       if (active.items.length === 0) {
@@ -490,6 +657,22 @@ export class ClipStore {
     })
   }
 
+  removeItems(basketId, itemIds = []) {
+    return this._serialize(async () => {
+      await this.ensureLoaded()
+      const basket = this.findBasket(basketId)
+      const idSet = new Set((Array.isArray(itemIds) ? itemIds : []).map((x) => String(x || '').trim()).filter(Boolean))
+      if (!idSet.size) throw Error('请先选择要移除的片段')
+      const before = basket.items.length
+      basket.items = basket.items.filter((x) => !idSet.has(x.id))
+      const removedCount = before - basket.items.length
+      if (!removedCount) throw Error('未找到匹配的片段')
+      basket.updatedAt = nowIso()
+      await this._persistState()
+      return { ...this.snapshot(basket.id), removedCount }
+    })
+  }
+
   reorderItems(basketId, ids) {
     return this._serialize(async () => {
       await this.ensureLoaded()
@@ -570,29 +753,20 @@ export class ClipStore {
       }
 
       fromBasket.items = fromBasket.items.filter((x) => !idSet.has(x.id))
+      const undoMoves = []
       for (const item of matchedItems) {
-        if (item.attachment?.storedPath && typeof item.attachment.storedPath === 'string') {
-          const resolvedStored = resolve(item.attachment.storedPath)
-          const resolvedBase = resolve(this.attachmentsDir)
-          if (resolvedStored.startsWith(resolvedBase + '/')) {
-            const destDir = join(this.attachmentsDir, toBasket.id)
-            const destPath = join(destDir, basename(resolvedStored))
-            if (destPath !== resolvedStored) {
-              try {
-                await mkdir(destDir, { recursive: true })
-                try {
-                  await rename(resolvedStored, destPath)
-                } catch {
-                  await copyFile(resolvedStored, destPath)
-                  await unlink(resolvedStored).catch(() => {})
-                }
-                item.attachment.storedPath = destPath
-              } catch {
-                // Keep existing path if filesystem move fails
-              }
-            }
-          }
-        }
+        undoMoves.push({
+          itemId: item.id,
+          fromBasketId: fromBasket.id,
+          toBasketId: toBasket.id,
+          prevBucketMeta: item.bucketMeta ? { ...item.bucketMeta } : null,
+        })
+        await this._moveAttachmentFile(item, toBasket.id)
+        item.bucketMeta = sanitizeBucketMeta({
+          method: 'manual',
+          fromBasketId: fromBasket.id,
+          reason: createNew ? '手动移入新桶' : '手动移桶',
+        })
         toBasket.items.push(item)
       }
 
@@ -601,11 +775,17 @@ export class ClipStore {
       toBasket.updatedAt = ts
       if (toBasket.status === 'archived') toBasket.status = 'active'
       if (activateTarget) this.activeBasketId = toBasket.id
+      const undoId = this._pushUndo({
+        summary: `已将 ${matchedItems.length} 条片段移至「${this._basketTitle(toBasket)}」`,
+        moves: undoMoves,
+        createdBasketIds: createNew ? [toBasket.id] : [],
+      })
       await this._persistState()
 
       return {
         ...this.snapshot(activateTarget ? toBasket.id : fromBasket.id),
         movedCount: matchedItems.length,
+        undoId,
         movedTo: {
           id: toBasket.id,
           title: this._basketTitle(toBasket),
@@ -613,6 +793,367 @@ export class ClipStore {
           createdNew: Boolean(createNew),
         },
       }
+    })
+  }
+
+  applyBucketPlan(planEntries = [], { activateLast = false, guardOrigin = false } = {}) {
+    return this._serialize(async () => {
+      await this.ensureLoaded()
+      const entries = Array.isArray(planEntries) ? planEntries : []
+      const warnings = []
+      const undoMoves = []
+      const createdBaskets = []
+      const createdByTitle = new Map()
+      const ts = nowIso()
+      let movedCount = 0
+      let skippedCount = 0
+      let lastTargetBasket = null
+
+      for (const entry of entries) {
+        const itemId = String(entry?.itemId || '').trim()
+        if (!itemId) {
+          skippedCount += 1
+          continue
+        }
+        let fromBasket = entry.fromBasketId ? this.baskets.find((b) => b.id === entry.fromBasketId) : null
+        let item = fromBasket?.items.find((x) => x.id === itemId) || null
+        if (!item && !guardOrigin) {
+          for (const b of this.baskets) {
+            const found = b.items.find((x) => x.id === itemId)
+            if (found) {
+              fromBasket = b
+              item = found
+              break
+            }
+          }
+        }
+        if (!fromBasket || !item) {
+          skippedCount += 1
+          continue
+        }
+
+        const decision = entry.decision || (entry.createNew ? 'new' : entry.basketId || entry.toBasketId ? 'existing' : 'keep')
+        if (decision === 'keep') continue
+
+        let toBasket = null
+        let createdNew = false
+        if (entry.createNew || decision === 'new') {
+          const cleanTitle = String(entry.newTitle || '').trim().slice(0, 60)
+          if (!cleanTitle) {
+            skippedCount += 1
+            continue
+          }
+          const titleKey = cleanTitle.toLowerCase()
+          const existingMatch =
+            createdByTitle.get(titleKey) ||
+            this.baskets.find(
+              (b) => b.status !== 'archived' && String(b.title || '').trim().toLowerCase() === titleKey,
+            )
+          if (existingMatch) {
+            toBasket = existingMatch
+          } else {
+            if (this.baskets.length >= MAX_BASKETS) {
+              warnings.push(`收集篮总数已达上限（${MAX_BASKETS}），无法继续新建「${cleanTitle}」`)
+              skippedCount += 1
+              continue
+            }
+            toBasket = createEmptyBasket(this.config)
+            toBasket.title = cleanTitle
+            const fromIdx = this.baskets.findIndex((b) => b.id === fromBasket.id)
+            this.baskets.splice(fromIdx >= 0 ? fromIdx + 1 : 0, 0, toBasket)
+            createdByTitle.set(titleKey, toBasket)
+            createdBaskets.push({ id: toBasket.id, title: cleanTitle })
+            createdNew = true
+          }
+        } else {
+          const targetId = String(entry.toBasketId || entry.basketId || '').trim()
+          toBasket = this.baskets.find((b) => b.id === targetId) || null
+          if (!toBasket) {
+            warnings.push(`目标收集篮不存在，已跳过 1 条片段`)
+            skippedCount += 1
+            continue
+          }
+        }
+
+        const nextMeta = sanitizeBucketMeta({
+          method: entry.method === 'rule' ? 'rule' : entry.method === 'llm' ? 'llm' : 'manual',
+          ruleId: entry.ruleId,
+          ruleName: entry.ruleName,
+          confidence: entry.confidence,
+          reason: entry.reason,
+          source: entry.source,
+          model: entry.model,
+          fromBasketId: toBasket.id !== fromBasket.id ? fromBasket.id : item.bucketMeta?.fromBasketId || '',
+          routedAt: ts,
+        })
+
+        if (toBasket.id === fromBasket.id) {
+          item.bucketMeta = nextMeta
+          fromBasket.updatedAt = ts
+          lastTargetBasket = toBasket
+          continue
+        }
+
+        if (toBasket.items.length >= MAX_ITEMS_PER_BASKET) {
+          warnings.push(`目标收集篮「${this._basketTitle(toBasket)}」已满（${MAX_ITEMS_PER_BASKET} 条）`)
+          skippedCount += 1
+          continue
+        }
+
+        undoMoves.push({
+          itemId: item.id,
+          fromBasketId: fromBasket.id,
+          toBasketId: toBasket.id,
+          prevBucketMeta: item.bucketMeta ? { ...item.bucketMeta } : null,
+        })
+        fromBasket.items = fromBasket.items.filter((x) => x.id !== item.id)
+        await this._moveAttachmentFile(item, toBasket.id)
+        item.bucketMeta = nextMeta
+        toBasket.items.push(item)
+        fromBasket.updatedAt = ts
+        toBasket.updatedAt = ts
+        if (toBasket.status === 'archived') toBasket.status = 'active'
+        movedCount += 1
+        lastTargetBasket = toBasket
+        if (createdNew) {
+          // Already recorded above
+        }
+      }
+
+      if (activateLast && lastTargetBasket) {
+        this.activeBasketId = lastTargetBasket.id
+      }
+      const undoId =
+        undoMoves.length > 0
+          ? this._pushUndo({
+              summary:
+                createdBaskets.length > 0
+                  ? `已分桶移动 ${movedCount} 条（新建 ${createdBaskets.length} 个桶）`
+                  : `已分桶移动 ${movedCount} 条片段`,
+              moves: undoMoves,
+              createdBasketIds: createdBaskets.map((b) => b.id),
+            })
+          : ''
+      if (movedCount > 0 || createdBaskets.length > 0 || entries.length > 0) {
+        await this._persistState()
+      }
+
+      return {
+        ...this.snapshot(activateLast && lastTargetBasket ? lastTargetBasket.id : undefined),
+        movedCount,
+        createdCount: createdBaskets.length,
+        skippedCount,
+        createdBaskets,
+        undoId,
+        warnings,
+        lastTarget: lastTargetBasket
+          ? { id: lastTargetBasket.id, title: this._basketTitle(lastTargetBasket), count: lastTargetBasket.items.length }
+          : null,
+      }
+    })
+  }
+
+  undoMove(undoId = '') {
+    return this._serialize(async () => {
+      await this.ensureLoaded()
+      const idx = undoId
+        ? this._undoHistory.findIndex((u) => u.id === undoId)
+        : 0
+      if (idx < 0 || !this._undoHistory[idx]) {
+        throw Error('没有可撤销的移桶记录')
+      }
+      const record = this._undoHistory.splice(idx, 1)[0]
+      let restoredCount = 0
+      let skippedCount = 0
+      const ts = nowIso()
+
+      for (const mv of [...record.moves].reverse()) {
+        const curBasket = this.baskets.find((b) => b.items.some((x) => x.id === mv.itemId))
+        const origBasket = this.baskets.find((b) => b.id === mv.fromBasketId)
+        if (!curBasket || !origBasket) {
+          skippedCount += 1
+          continue
+        }
+        const item = curBasket.items.find((x) => x.id === mv.itemId)
+        if (!item) {
+          skippedCount += 1
+          continue
+        }
+        if (curBasket.id !== origBasket.id) {
+          if (origBasket.items.length >= MAX_ITEMS_PER_BASKET) {
+            skippedCount += 1
+            continue
+          }
+          curBasket.items = curBasket.items.filter((x) => x.id !== item.id)
+          await this._moveAttachmentFile(item, origBasket.id)
+          origBasket.items.push(item)
+          curBasket.updatedAt = ts
+          origBasket.updatedAt = ts
+        }
+        if (mv.prevBucketMeta) item.bucketMeta = mv.prevBucketMeta
+        else delete item.bucketMeta
+        restoredCount += 1
+      }
+
+      // Remove empty baskets that were auto-created specifically by that undone operation
+      let removedEmptyCount = 0
+      for (const createdId of record.createdBasketIds || []) {
+        if (this.baskets.length <= 1) break
+        const target = this.baskets.find((b) => b.id === createdId)
+        if (target && target.items.length === 0 && !target.proposal && !(target.savedLinks?.length)) {
+          this.baskets = this.baskets.filter((b) => b.id !== createdId)
+          if (this.activeBasketId === createdId) {
+            this.activeBasketId = this.baskets[0].id
+          }
+          removedEmptyCount += 1
+        }
+      }
+
+      await this._persistState()
+      return {
+        ...this.snapshot(),
+        restoredCount,
+        skippedCount,
+        removedEmptyCount,
+      }
+    })
+  }
+
+  updateBasket(basketId, patch = {}) {
+    return this._serialize(async () => {
+      await this.ensureLoaded()
+      const basket = this.findBasket(basketId)
+      if (typeof patch.title === 'string') basket.title = patch.title.trim().slice(0, 160)
+      if (typeof patch.description === 'string') basket.description = patch.description.trim().slice(0, 400)
+      if (patch.keywords !== undefined) basket.keywords = cleanBasketKeywords(patch.keywords)
+      if (patch.status === 'active' || patch.status === 'archived') basket.status = patch.status
+      if (patch.target && CLIP_TARGETS.includes(patch.target)) basket.target = patch.target
+      if (patch.group && CLIP_GROUPS.includes(patch.group)) basket.group = patch.group
+      basket.updatedAt = nowIso()
+      await this._persistState()
+      return this.snapshot(basket.id)
+    })
+  }
+
+  mergeBaskets(sourceBasketId, targetBasketId, { deleteSource = false, archiveSource = true } = {}) {
+    return this._serialize(async () => {
+      await this.ensureLoaded()
+      const source = this.findBasket(sourceBasketId)
+      const target = this.findBasket(targetBasketId)
+      if (source.id === target.id) throw Error('不能将收集篮合并到自身')
+      if (target.items.length + source.items.length > MAX_ITEMS_PER_BASKET) {
+        throw Error(`合并后超出上限（${MAX_ITEMS_PER_BASKET} 条），请先清理部分片段`)
+      }
+
+      const ts = nowIso()
+      const undoMoves = []
+      const itemsToMove = [...source.items]
+      source.items = []
+      for (const item of itemsToMove) {
+        undoMoves.push({
+          itemId: item.id,
+          fromBasketId: source.id,
+          toBasketId: target.id,
+          prevBucketMeta: item.bucketMeta ? { ...item.bucketMeta } : null,
+        })
+        await this._moveAttachmentFile(item, target.id)
+        item.bucketMeta = sanitizeBucketMeta({
+          method: 'manual',
+          fromBasketId: source.id,
+          reason: `合并自「${this._basketTitle(source)}」`,
+          routedAt: ts,
+        })
+        target.items.push(item)
+      }
+      target.updatedAt = ts
+      if (target.status === 'archived') target.status = 'active'
+
+      let deletedSource = false
+      if (deleteSource && this.baskets.length > 1) {
+        this.baskets = this.baskets.filter((b) => b.id !== source.id)
+        deletedSource = true
+      } else {
+        source.updatedAt = ts
+        if (archiveSource) source.status = 'archived'
+      }
+      if (this.activeBasketId === source.id) {
+        this.activeBasketId = target.id
+      }
+      const undoId = this._pushUndo({
+        summary: `已将「${this._basketTitle(source)}」的 ${itemsToMove.length} 条片段合并到「${this._basketTitle(target)}」`,
+        moves: undoMoves,
+      })
+      await this._persistState()
+      return {
+        ...this.snapshot(target.id),
+        mergedCount: itemsToMove.length,
+        deletedSource,
+        undoId,
+        targetTitle: this._basketTitle(target),
+      }
+    })
+  }
+
+  deleteBasket(basketId, { moveItemsToBasketId = '' } = {}) {
+    return this._serialize(async () => {
+      await this.ensureLoaded()
+      const basket = this.findBasket(basketId)
+      if (this.baskets.length <= 1) {
+        throw Error('至少需要保留一个收集篮')
+      }
+      let movedCount = 0
+      if (basket.items.length > 0 && moveItemsToBasketId) {
+        const dest = this.findBasket(moveItemsToBasketId)
+        if (dest.id === basket.id) throw Error('请选择不同的目标收集篮')
+        if (dest.items.length + basket.items.length > MAX_ITEMS_PER_BASKET) {
+          throw Error(`目标收集篮「${this._basketTitle(dest)}」容量不足（上限 ${MAX_ITEMS_PER_BASKET} 条）`)
+        }
+        const ts = nowIso()
+        for (const item of basket.items) {
+          await this._moveAttachmentFile(item, dest.id)
+          dest.items.push(item)
+        }
+        movedCount = basket.items.length
+        dest.updatedAt = ts
+        if (dest.status === 'archived') dest.status = 'active'
+      }
+      const deletedTitle = this._basketTitle(basket)
+      this.baskets = this.baskets.filter((b) => b.id !== basket.id)
+      if (this.activeBasketId === basket.id) {
+        this.activeBasketId = (this.baskets.find((b) => b.status !== 'archived') || this.baskets[0]).id
+      }
+      await this._persistState()
+      return {
+        ...this.snapshot(this.activeBasketId),
+        deletedId: basket.id,
+        deletedTitle,
+        movedCount,
+      }
+    })
+  }
+
+  pruneEmptyBaskets() {
+    return this._serialize(async () => {
+      await this.ensureLoaded()
+      const removable = this.baskets.filter(
+        (b) =>
+          b.id !== this.activeBasketId &&
+          b.status === 'archived' &&
+          b.items.length === 0 &&
+          !b.proposal &&
+          !(b.savedLinks?.length),
+      )
+      if (!removable.length) {
+        return { ...this.snapshot(), removedCount: 0 }
+      }
+      const removeSet = new Set(removable.map((b) => b.id))
+      const kept = this.baskets.filter((b) => !removeSet.has(b.id))
+      if (!kept.length) {
+        return { ...this.snapshot(), removedCount: 0 }
+      }
+      this.baskets = kept
+      await this._persistState()
+      return { ...this.snapshot(), removedCount: removable.length }
     })
   }
 
@@ -635,27 +1176,40 @@ export class ClipStore {
       if (options.target && CLIP_TARGETS.includes(options.target)) basket.target = options.target
       if (options.group && CLIP_GROUPS.includes(options.group)) basket.group = options.group
       if (typeof options.title === 'string') basket.title = options.title.trim().slice(0, 160)
+      if (typeof options.description === 'string') basket.description = options.description.trim().slice(0, 400)
+      if (options.keywords !== undefined) basket.keywords = cleanBasketKeywords(options.keywords)
+      if (options.status === 'active' || options.status === 'archived') basket.status = options.status
       basket.updatedAt = nowIso()
       await this._persistState()
       return this.snapshot(basket.id)
     })
   }
 
-  newBasket({ archiveCurrent = true } = {}) {
+  newBasket({ archiveCurrent = true, force = false, title = '', description = '', keywords = [], target = '', group = '', status = 'active' } = {}) {
     return this._serialize(async () => {
       await this.ensureLoaded()
       const current = this.activeBasket()
-      if (archiveCurrent && current.items.length > 0) {
-        current.status = 'archived'
-        current.updatedAt = nowIso()
-      } else if (current.items.length === 0 && !current.proposal) {
-        // Reuse existing empty basket
-        return this.snapshot(current.id)
+      if (!force) {
+        if (archiveCurrent && current.items.length > 0) {
+          current.status = 'archived'
+          current.updatedAt = nowIso()
+        } else if (current.items.length === 0 && !current.proposal && !title) {
+          // Reuse existing empty basket
+          return this.snapshot(current.id)
+        }
       }
       const fresh = createEmptyBasket(this.config)
+      if (typeof title === 'string' && title.trim()) fresh.title = title.trim().slice(0, 160)
+      if (typeof description === 'string' && description.trim()) fresh.description = description.trim().slice(0, 400)
+      if (keywords !== undefined) fresh.keywords = cleanBasketKeywords(keywords)
+      if (target && CLIP_TARGETS.includes(target)) fresh.target = target
+      if (group && CLIP_GROUPS.includes(group)) fresh.group = group
+      if (status === 'archived') fresh.status = 'archived'
       this.baskets.unshift(fresh)
       if (this.baskets.length > MAX_BASKETS) this.baskets.length = MAX_BASKETS
-      this.activeBasketId = fresh.id
+      if (fresh.status !== 'archived') {
+        this.activeBasketId = fresh.id
+      }
       await this._persistState()
       return this.snapshot(fresh.id)
     })
@@ -695,11 +1249,57 @@ export class ClipStore {
     })
   }
 
+  findBasketForNote({ target = '', id = '', sourceBasketId = '' } = {}) {
+    const cleanTarget = String(target || '').trim()
+    const cleanId = String(id || '').trim()
+    const cleanBasketId = String(sourceBasketId || '').trim()
+    let matched = null
+    if (cleanId && cleanTarget) {
+      matched =
+        this.baskets.find((b) =>
+          (b.savedLinks || []).some(
+            (link) =>
+              link &&
+              link.id === cleanId &&
+              (link.target === cleanTarget || (!link.target && cleanTarget === 'notes')),
+          ),
+        ) || null
+    }
+    if (!matched && cleanBasketId) {
+      matched = this.baskets.find((b) => b.id === cleanBasketId) || null
+    }
+    if (!matched) return { basket: null, siblings: [] }
+    const seen = new Set()
+    const siblings = []
+    for (const link of matched.savedLinks || []) {
+      if (!link?.id) continue
+      const key = `${link.target || 'notes'}::${link.id}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      siblings.push({
+        ...link,
+        basketId: matched.id,
+      })
+    }
+    return {
+      basket: {
+        id: matched.id,
+        title: matched.title || (matched.items?.length ? `剪藏篮 (${matched.items.length} 条)` : '剪藏篮'),
+        status: matched.status || 'active',
+        count: matched.items?.length || 0,
+        savedCount: siblings.length,
+        updatedAt: matched.updatedAt || '',
+      },
+      siblings,
+    }
+  }
+
   recordSave(basketId, receipt) {
     return this._serialize(async () => {
       await this.ensureLoaded()
       const basket = this.findBasket(basketId)
-      basket.savedLinks = [receipt, ...(basket.savedLinks || [])].slice(0, 20)
+      const enriched = receipt && typeof receipt === 'object' ? { ...receipt, basketId: basket.id } : receipt
+      basket.savedLinks = [enriched, ...(basket.savedLinks || [])].slice(0, 30)
       basket.proposal = null
       basket.updatedAt = nowIso()
       if (this.config.autoClearAfterSave && basket.items.length > 0) {
@@ -747,7 +1347,7 @@ export function formatClipsAsMarkdown(basket, { userNote = '', preserveSourceMet
 }
 
 function buildQuickFrontmatter(title, basket, group, extra = {}) {
-  const sources = [...new Set(basket.items.map((x) => x.source?.label).filter(Boolean))]
+  const sources = [...new Set((basket?.items || []).map((x) => x.source?.label).filter(Boolean))]
   const docType = group === '每日日志' ? 'daily_log' : group === '外部资料' ? 'reference' : 'topic'
   const lines = [
     '---',
@@ -759,7 +1359,9 @@ function buildQuickFrontmatter(title, basket, group, extra = {}) {
     `tags: ${JSON.stringify(extra.tags || ['AI讨论摘录', ...sources])}`,
     `research_problems: []`,
     `sources: ${JSON.stringify(sources)}`,
-    `retrieval_summary: ${JSON.stringify(extra.summary || `来自 ${sources.join('、') || 'AI 对话'} 的 ${basket.items.length} 条讨论摘录整理。`)}`,
+    ...(basket?.id ? [`source_basket_id: ${JSON.stringify(basket.id)}`] : []),
+    ...(basket?.title ? [`source_basket_title: ${JSON.stringify(basket.title)}`] : []),
+    `retrieval_summary: ${JSON.stringify(extra.summary || `来自 ${sources.join('、') || 'AI 对话'} 的 ${basket?.items?.length || 0} 条讨论摘录整理。`)}`,
     `retrieval_keywords: ${JSON.stringify(sources)}`,
     `retrieval_questions: []`,
     '---',
@@ -908,6 +1510,7 @@ export async function commitDestinationNote({
         title: saved.title,
         group: saved.group,
         revision: saved.revision,
+        basketId: basket?.id || '',
         savedAt: nowIso(),
       }
     }
@@ -930,6 +1533,7 @@ export async function commitDestinationNote({
       title: doc.title,
       group: doc.group,
       revision: saved.revision,
+      basketId: basket?.id || '',
       savedAt: nowIso(),
     }
   }
@@ -963,7 +1567,11 @@ export async function commitDestinationNote({
         tags: Array.isArray(tags) ? tags : [],
         ...(summary ? { retrieval_summary: summary } : {}),
         sources: sources.slice(0, 20),
-        origin: { channel: 'dsh-quick-clip', capture: 'reviewed_clip_basket' },
+        origin: {
+          channel: 'dsh-quick-clip',
+          capture: 'reviewed_clip_basket',
+          ...(basket?.id ? { basket_id: basket.id } : {}),
+        },
         authorship: 'user_reviewed',
       }
       const receipt = await notesCli(
@@ -982,6 +1590,7 @@ export async function commitDestinationNote({
         revision: receipt.note.revision,
         viewPath: receipt.path || '',
         viewError: receipt.view_error || null,
+        basketId: basket?.id || '',
         savedAt: nowIso(),
       }
     }
@@ -1044,6 +1653,8 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
   const prompts = options.prompts || null
   const journals = options.journals || {}
   const notesStorage = options.notesStorage || {}
+  const fetchImpl = options.fetchImpl || globalThis.fetch
+  const llmCallerOverride = options.llmCallerOverride || null
   const store = new ClipStore(papers.root, { storageDir: options.storageDir })
   let focusSeq = 0
   const json = (data, status = 200) =>
@@ -1052,6 +1663,184 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
   function authorize(session) {
     if (session === 'native-clipper' || session === 'quick-chat') return session
     return scope(session)
+  }
+
+  async function maybeAutoBucketAfterIngest({
+    originBasketId,
+    addedItems = [],
+    explicitBasketId = false,
+    skipAutoBucket = false,
+    forceAutoBucket = false,
+    awaitAutoBucket = false,
+  }) {
+    const abCfg = store.config.autoBucket
+    const shouldRun =
+      addedItems.length > 0 &&
+      (forceAutoBucket || (abCfg?.enabled && abCfg?.autoOnIngest !== false && !explicitBasketId && !skipAutoBucket))
+    if (!shouldRun) return null
+
+    // Fast synchronous rule match first (zero latency, safe for Swift 6s timeout)
+    const ruleEntries = []
+    const unmatchedItems = []
+    if (abCfg.mode !== 'llm') {
+      for (const item of addedItems) {
+        const hit = matchBucketByRules(item, store.baskets, abCfg.rules)
+        if (hit) ruleEntries.push({ ...hit, fromBasketId: originBasketId })
+        else unmatchedItems.push(item)
+      }
+    } else {
+      unmatchedItems.push(...addedItems)
+    }
+
+    let syncResult = null
+    if (ruleEntries.length > 0) {
+      syncResult = await store.applyBucketPlan(ruleEntries, { activateLast: false, guardOrigin: true })
+      for (const entry of ruleEntries) {
+        const destBasket = store.baskets.find((b) => b.items.some((x) => x.id === entry.itemId))
+        if (destBasket) {
+          store.setAutoBucketStatus(entry.itemId, {
+            state: 'moved',
+            fromBasketId: originBasketId,
+            toBasketId: destBasket.id,
+            toBasketTitle: store._basketTitle(destBasket),
+            basketCount: destBasket.items.length,
+            method: 'rule',
+            confidence: 1,
+            reason: entry.reason || '',
+            source: 'rule',
+            undoId: syncResult.undoId || '',
+          })
+        }
+      }
+      if (syncResult.movedCount > 0) {
+        notifyHub('clip.autoBucket', syncResult.lastTarget?.id || originBasketId)
+      }
+    }
+
+    if (unmatchedItems.length > 0 && abCfg.mode !== 'rules-only') {
+      for (const item of unmatchedItems) {
+        store.setAutoBucketStatus(item.id, {
+          state: 'pending',
+          fromBasketId: originBasketId,
+          toBasketId: originBasketId,
+          toBasketTitle: store._basketTitle(store.baskets.find((b) => b.id === originBasketId) || store.activeBasket()),
+          method: 'llm',
+          source: abCfg.source,
+        })
+      }
+
+      const runBgLlm = async () => {
+        try {
+          const computed = await computeBucketPlan({
+            ctx,
+            root: papers.root,
+            config: store.config.autoBucket,
+            items: unmatchedItems,
+            baskets: store.baskets,
+            fromBasketId: originBasketId,
+            fetchImpl,
+            llmCallerOverride,
+          })
+          const actionable = computed.plan.filter((p) => p.decision !== 'keep' && !p.unchanged)
+          let applied = null
+          if (actionable.length > 0) {
+            applied = await store.applyBucketPlan(actionable, { activateLast: false, guardOrigin: true })
+          }
+
+          for (const item of unmatchedItems) {
+            const p = computed.plan.find((x) => x.itemId === item.id)
+            if (computed.llmError && (!p || p.decision === 'keep')) {
+              store.setAutoBucketStatus(item.id, {
+                state: 'error',
+                fromBasketId: originBasketId,
+                toBasketId: originBasketId,
+                toBasketTitle: store._basketTitle(store.baskets.find((b) => b.id === originBasketId) || store.activeBasket()),
+                method: 'llm',
+                source: computed.generator?.source || abCfg.source,
+                model: computed.generator?.model || '',
+                error: computed.llmError,
+              })
+            } else if (applied && p && p.decision !== 'keep' && !p.unchanged) {
+              const destBasket = store.baskets.find((b) => b.items.some((x) => x.id === item.id))
+              if (destBasket && destBasket.id !== originBasketId) {
+                store.setAutoBucketStatus(item.id, {
+                  state: 'moved',
+                  fromBasketId: originBasketId,
+                  toBasketId: destBasket.id,
+                  toBasketTitle: store._basketTitle(destBasket),
+                  basketCount: destBasket.items.length,
+                  method: p.method || 'llm',
+                  confidence: typeof p.confidence === 'number' ? p.confidence : null,
+                  reason: p.reason || '',
+                  source: p.source || computed.generator?.source || abCfg.source,
+                  model: p.model || computed.generator?.model || '',
+                  undoId: applied.undoId || '',
+                })
+              } else {
+                store.setAutoBucketStatus(item.id, {
+                  state: 'kept',
+                  fromBasketId: originBasketId,
+                  toBasketId: originBasketId,
+                  toBasketTitle: store._basketTitle(store.baskets.find((b) => b.id === originBasketId) || store.activeBasket()),
+                  method: p.method || 'llm',
+                  confidence: typeof p.confidence === 'number' ? p.confidence : null,
+                  reason: p.reason || '已留在当前收集篮',
+                  source: p.source || computed.generator?.source || abCfg.source,
+                  model: p.model || computed.generator?.model || '',
+                })
+              }
+            } else {
+              const curBasket = store.baskets.find((b) => b.id === originBasketId) || store.activeBasket()
+              store.setAutoBucketStatus(item.id, {
+                state: 'kept',
+                fromBasketId: originBasketId,
+                toBasketId: curBasket.id,
+                toBasketTitle: store._basketTitle(curBasket),
+                basketCount: curBasket.items.length,
+                method: p?.method || 'llm',
+                confidence: typeof p?.confidence === 'number' ? p.confidence : null,
+                reason: p?.reason || '未匹配到更合适的其他收集篮',
+                source: p?.source || computed.generator?.source || abCfg.source,
+                model: p?.model || computed.generator?.model || '',
+              })
+            }
+          }
+
+          if (computed.llmError) {
+            console.warn('[clip.autoBucket] classification failed:', computed.llmError)
+          }
+          notifyHub('clip.autoBucket', applied?.lastTarget?.id || originBasketId)
+          if (applied) {
+            return { ...applied, generator: computed.generator, llmError: computed.llmError }
+          }
+          return { movedCount: 0, createdCount: 0, generator: computed.generator, llmError: computed.llmError }
+        } catch (err) {
+          const msg = err?.message || String(err)
+          console.warn('[clip.autoBucket] unexpected error:', msg)
+          for (const item of unmatchedItems) {
+            store.setAutoBucketStatus(item.id, {
+              state: 'error',
+              fromBasketId: originBasketId,
+              toBasketId: originBasketId,
+              method: 'llm',
+              source: abCfg.source,
+              error: msg,
+            })
+          }
+          notifyHub('clip.autoBucket', originBasketId)
+          return { movedCount: 0, createdCount: 0, llmError: msg }
+        }
+      }
+
+      if (awaitAutoBucket) {
+        const llmApplied = await runBgLlm()
+        return { syncResult, llmApplied, pending: false }
+      }
+      store.trackPendingAutoBucket(runBgLlm())
+      return { syncResult, llmApplied: null, pending: true }
+    }
+
+    return { syncResult, llmApplied: null, pending: false }
   }
 
   ctx.connection.fetch.register({
@@ -1088,30 +1877,289 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
             throw Error('随手剪藏功能当前已关闭，请先在工作台或菜单栏中开启')
           }
           const added = await store.addClip(q, q.basketId || '')
+          const autoRes = await maybeAutoBucketAfterIngest({
+            originBasketId: added.basketId,
+            addedItems: added.item ? [added.item] : [],
+            explicitBasketId: Boolean(q.basketId),
+            skipAutoBucket: Boolean(q.skipAutoBucket),
+            forceAutoBucket: Boolean(q.autoBucket),
+            awaitAutoBucket: Boolean(q.awaitAutoBucket),
+          })
+          const autoBucketEnabled = Boolean(
+            store.config.autoBucket?.enabled &&
+              store.config.autoBucket?.autoOnIngest !== false &&
+              !q.basketId &&
+              !q.skipAutoBucket,
+          )
+          const finalSnap = autoRes?.llmApplied?.basket ? autoRes.llmApplied : autoRes?.syncResult
+          if (finalSnap?.lastTarget && (finalSnap.movedCount > 0 || finalSnap.createdCount > 0)) {
+            const movedItem = finalSnap.baskets
+              ? store.baskets.find((b) => b.id === finalSnap.lastTarget.id)?.items.find((x) => x.id === added.item?.id)
+              : null
+            const itemStatus = added.item?.id ? store.getAutoBucketStatus(added.item.id) : null
+            notifyHub('clip.add', finalSnap.lastTarget.id)
+            return json({
+              ...added,
+              item: movedItem || added.item,
+              basketId: finalSnap.lastTarget.id,
+              basketTitle: finalSnap.lastTarget.title,
+              count: finalSnap.lastTarget.count,
+              baskets: finalSnap.baskets,
+              revision: finalSnap.revision,
+              autoBucketEnabled,
+              autoBucketPending: Boolean(autoRes?.pending),
+              autoBucketed: {
+                fromBasketId: added.basketId,
+                toBasketId: finalSnap.lastTarget.id,
+                toBasketTitle: finalSnap.lastTarget.title,
+                basketCount: finalSnap.lastTarget.count,
+                method: itemStatus?.method || movedItem?.bucketMeta?.method || 'rule',
+                confidence: itemStatus?.confidence ?? movedItem?.bucketMeta?.confidence ?? null,
+                reason: itemStatus?.reason || movedItem?.bucketMeta?.reason || '',
+                undoId: finalSnap.undoId || '',
+                pending: Boolean(autoRes?.pending),
+              },
+            })
+          }
           notifyHub('clip.add', added.basketId)
-          return json(added)
+          return json({
+            ...added,
+            autoBucketEnabled,
+            ...(autoRes?.pending ? { autoBucketPending: true } : {}),
+          })
         }
         if (q.op === 'addFiles') {
           if (!store.config.enabled && !q.force) {
             throw Error('随手剪藏功能当前已关闭，请先在工作台或菜单栏中开启')
           }
           const added = await store.addFiles(q, q.basketId || '')
+          const originBasket = store.baskets.find((b) => b.id === added.basketId)
+          const addedIds = new Set((added.items || []).map((x) => x.id))
+          const fullAddedItems = originBasket ? originBasket.items.filter((x) => addedIds.has(x.id)) : []
+          const autoRes = await maybeAutoBucketAfterIngest({
+            originBasketId: added.basketId,
+            addedItems: fullAddedItems,
+            explicitBasketId: Boolean(q.basketId),
+            skipAutoBucket: Boolean(q.skipAutoBucket),
+            forceAutoBucket: Boolean(q.autoBucket),
+            awaitAutoBucket: Boolean(q.awaitAutoBucket),
+          })
+          const autoBucketEnabled = Boolean(
+            store.config.autoBucket?.enabled &&
+              store.config.autoBucket?.autoOnIngest !== false &&
+              !q.basketId &&
+              !q.skipAutoBucket,
+          )
           notifyHub('clip.addFiles', added.basketId)
-          return json({ ...added, root: papers.root })
+          return json({
+            ...(autoRes?.llmApplied?.basket ? autoRes.llmApplied : autoRes?.syncResult?.basket ? autoRes.syncResult : added),
+            addedCount: added.addedCount,
+            skippedCount: added.skippedCount,
+            label: added.label,
+            items: added.items,
+            warnings: [...(added.warnings || []), ...(autoRes?.syncResult?.warnings || [])],
+            autoBucketEnabled,
+            ...(autoRes?.pending ? { autoBucketPending: true } : {}),
+            root: papers.root,
+          })
         }
         if (q.op === 'uploadFiles') {
           if (!store.config.enabled && !q.force) {
             throw Error('随手剪藏功能当前已关闭，请先在工作台或菜单栏中开启')
           }
           const added = await store.uploadFiles(q, q.basketId || '')
+          const originBasket = store.baskets.find((b) => b.id === added.basketId)
+          const addedIds = new Set((added.items || []).map((x) => x.id))
+          const fullAddedItems = originBasket ? originBasket.items.filter((x) => addedIds.has(x.id)) : []
+          const autoRes = await maybeAutoBucketAfterIngest({
+            originBasketId: added.basketId,
+            addedItems: fullAddedItems,
+            explicitBasketId: Boolean(q.basketId) && q.autoBucket !== true,
+            skipAutoBucket: Boolean(q.skipAutoBucket),
+            forceAutoBucket: Boolean(q.autoBucket),
+            awaitAutoBucket: Boolean(q.awaitAutoBucket),
+          })
           notifyHub('clip.uploadFiles', added.basketId)
-          return json({ ...added, root: papers.root })
+          return json({
+            ...(autoRes?.llmApplied?.basket ? autoRes.llmApplied : autoRes?.syncResult?.basket ? autoRes.syncResult : added),
+            addedCount: added.addedCount,
+            skippedCount: added.skippedCount,
+            label: added.label,
+            items: added.items,
+            warnings: [...(added.warnings || []), ...(autoRes?.syncResult?.warnings || [])],
+            ...(autoRes?.pending ? { autoBucketPending: true } : {}),
+            root: papers.root,
+          })
         }
         if (q.op === 'updateItem') {
           return json({ ...(await store.updateItem(q.basketId, q.itemId, q)), root: papers.root })
         }
         if (q.op === 'removeItem') {
           return json({ ...(await store.removeItem(q.basketId, q.itemId)), root: papers.root })
+        }
+        if (q.op === 'removeItems') {
+          return json({ ...(await store.removeItems(q.basketId, q.itemIds)), root: papers.root })
+        }
+        if (q.op === 'listModels') {
+          const catalog = await listBucketModelSources({
+            ctx,
+            root: papers.root,
+            openaiCfg: store.config.autoBucket?.openai || {},
+          })
+          return json(catalog)
+        }
+        if (q.op === 'testAutoBucketSource') {
+          const mergedAutoCfg = q.autoBucket
+            ? sanitizeAutoBucketConfig(q.autoBucket, store.config.autoBucket)
+            : store.config.autoBucket
+          const result = await testAutoBucketConnection({
+            ctx,
+            root: papers.root,
+            config: mergedAutoCfg,
+            fetchImpl,
+            llmCallerOverride,
+          })
+          return json(result)
+        }
+        if (q.op === 'previewAutoBucket') {
+          const basket = store.findBasket(q.basketId)
+          const itemIds = Array.isArray(q.itemIds) && q.itemIds.length > 0 ? new Set(q.itemIds) : null
+          const targetItems = itemIds ? basket.items.filter((x) => itemIds.has(x.id)) : basket.items
+          if (!targetItems.length) throw Error('没有可供分桶的片段')
+          const result = await computeBucketPlan({
+            ctx,
+            root: papers.root,
+            config: store.config.autoBucket,
+            items: targetItems,
+            baskets: store.baskets,
+            fromBasketId: basket.id,
+            modeOverride: q.mode || '',
+            sourceOverride: q.source || '',
+            modelOverride: q.model || '',
+            fetchImpl,
+            llmCallerOverride,
+          })
+          return json({
+            ...result,
+            fromBasketId: basket.id,
+            fromBasketTitle: store._basketTitle(basket),
+            baskets: store._basketSummaries(),
+            revision: store.revision,
+          })
+        }
+        if (q.op === 'applyBucketPlan') {
+          const applied = await store.applyBucketPlan(q.plan || [], {
+            activateLast: Boolean(q.activateLast),
+            guardOrigin: Boolean(q.guardOrigin),
+          })
+          notifyHub('clip.applyBucketPlan', applied.lastTarget?.id || q.basketId || '')
+          return json({ ...applied, root: papers.root })
+        }
+        if (q.op === 'autoBucketStatus') {
+          return json({
+            status: store.getAutoBucketStatus(q.itemId || ''),
+            lastAutoBucket: store._lastAutoBucket,
+            activeBasketId: store.activeBasketId,
+            baskets: store._basketSummaries(),
+            revision: store.revision,
+          })
+        }
+        if (q.op === 'classifyItem') {
+          const basket = store.findBasket(q.basketId)
+          const item = basket.items.find((x) => x.id === q.itemId)
+          if (!item) throw Error('找不到该片段')
+          const result = await computeBucketPlan({
+            ctx,
+            root: papers.root,
+            config: store.config.autoBucket,
+            items: [item],
+            baskets: store.baskets,
+            fromBasketId: basket.id,
+            modeOverride: q.mode || '',
+            sourceOverride: q.source || '',
+            modelOverride: q.model || '',
+            fetchImpl,
+            llmCallerOverride,
+          })
+          const suggestion = result.plan[0] || null
+          if (q.apply && suggestion && suggestion.decision !== 'keep' && !suggestion.unchanged) {
+            const applied = await store.applyBucketPlan([suggestion], { activateLast: false, guardOrigin: true })
+            const destBasket = store.baskets.find((b) => b.items.some((x) => x.id === item.id)) || basket
+            const status = store.setAutoBucketStatus(item.id, {
+              state: destBasket.id !== basket.id ? 'moved' : 'kept',
+              fromBasketId: basket.id,
+              toBasketId: destBasket.id,
+              toBasketTitle: store._basketTitle(destBasket),
+              basketCount: destBasket.items.length,
+              method: suggestion.method || 'llm',
+              confidence: typeof suggestion.confidence === 'number' ? suggestion.confidence : null,
+              reason: suggestion.reason || '',
+              source: suggestion.source || result.generator?.source || '',
+              model: suggestion.model || result.generator?.model || '',
+              undoId: applied.undoId || '',
+            })
+            notifyHub('clip.classifyItem', applied.lastTarget?.id || basket.id)
+            return json({
+              ...applied,
+              suggestion,
+              status,
+              generator: result.generator,
+              llmError: result.llmError,
+              root: papers.root,
+            })
+          }
+          const status = q.apply
+            ? store.setAutoBucketStatus(item.id, {
+                state: result.llmError ? 'error' : 'kept',
+                fromBasketId: basket.id,
+                toBasketId: basket.id,
+                toBasketTitle: store._basketTitle(basket),
+                basketCount: basket.items.length,
+                method: suggestion?.method || 'llm',
+                confidence: typeof suggestion?.confidence === 'number' ? suggestion.confidence : null,
+                reason: suggestion?.reason || '',
+                source: suggestion?.source || result.generator?.source || '',
+                model: suggestion?.model || result.generator?.model || '',
+                error: result.llmError || '',
+              })
+            : null
+          return json({
+            ...store.snapshot(basket.id),
+            suggestion,
+            ...(status ? { status } : {}),
+            generator: result.generator,
+            llmError: result.llmError,
+          })
+        }
+        if (q.op === 'undoMove') {
+          const undone = await store.undoMove(q.undoId || '')
+          notifyHub('clip.undoMove', undone.activeBasketId || '')
+          return json({ ...undone, root: papers.root })
+        }
+        if (q.op === 'updateBasket') {
+          const snap = await store.updateBasket(q.basketId, q)
+          notifyHub('clip.updateBasket', q.basketId || '')
+          return json({ ...snap, root: papers.root })
+        }
+        if (q.op === 'mergeBaskets') {
+          const merged = await store.mergeBaskets(q.sourceBasketId, q.targetBasketId, {
+            deleteSource: Boolean(q.deleteSource),
+            archiveSource: q.archiveSource !== false,
+          })
+          notifyHub('clip.mergeBaskets', q.targetBasketId || '')
+          return json({ ...merged, root: papers.root })
+        }
+        if (q.op === 'deleteBasket') {
+          const deleted = await store.deleteBasket(q.basketId, {
+            moveItemsToBasketId: q.moveItemsToBasketId || '',
+          })
+          notifyHub('clip.deleteBasket', deleted.activeBasketId || '')
+          return json({ ...deleted, root: papers.root })
+        }
+        if (q.op === 'pruneEmptyBaskets') {
+          const pruned = await store.pruneEmptyBaskets()
+          notifyHub('clip.pruneEmptyBaskets', pruned.activeBasketId || '')
+          return json({ ...pruned, root: papers.root })
         }
         if (q.op === 'reorder') {
           return json({ ...(await store.reorderItems(q.basketId, q.ids)), root: papers.root })
@@ -1133,7 +2181,19 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
           return json({ ...(await store.setOptions(q.basketId, q)), root: papers.root })
         }
         if (q.op === 'newBasket') {
-          return json({ ...(await store.newBasket({ archiveCurrent: q.archiveCurrent !== false })), root: papers.root })
+          return json({
+            ...(await store.newBasket({
+              archiveCurrent: q.archiveCurrent !== false,
+              force: Boolean(q.force),
+              title: q.title || '',
+              description: q.description || '',
+              keywords: q.keywords,
+              target: q.target || '',
+              group: q.group || '',
+              status: q.status || 'active',
+            })),
+            root: papers.root,
+          })
         }
         if (q.op === 'selectBasket') {
           const snap = await store.selectBasket(q.basketId)
@@ -1161,6 +2221,27 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
             offset: q.offset || 0,
           })
           return json({ note })
+        }
+        if (q.op === 'basketForNote') {
+          return json(
+            store.findBasketForNote({
+              target: q.target || '',
+              id: q.id || '',
+              sourceBasketId: q.sourceBasketId || '',
+            }),
+          )
+        }
+        if (q.op === 'notesForBasket') {
+          const basket = store.findBasket(q.basketId)
+          return json({
+            basket: {
+              id: basket.id,
+              title: basket.title || '',
+              status: basket.status || 'active',
+              count: basket.items?.length || 0,
+            },
+            notes: (basket.savedLinks || []).map((link) => ({ ...link, basketId: basket.id })),
+          })
         }
         if (q.op === 'quickSave') {
           const basket = store.findBasket(q.basketId)
@@ -1195,7 +2276,8 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
             addFrontmatterIfMissing: mode === 'create',
           })
           const snap = await store.recordSave(basket.id, receipt)
-          return json({ ...snap, receipt, root: papers.root })
+          notifyHub('clip.save_note', receipt.id || basket.id, receipt.target)
+          return json({ ...snap, receipt, basketId: basket.id, root: papers.root })
         }
         if (q.op === 'saveProposal') {
           const basket = store.findBasket(q.basketId)
@@ -1225,7 +2307,8 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
             addFrontmatterIfMissing: mode === 'create',
           })
           const snap = await store.recordSave(basket.id, receipt)
-          return json({ ...snap, receipt, root: papers.root })
+          notifyHub('clip.save_note', receipt.id || basket.id, receipt.target)
+          return json({ ...snap, receipt, basketId: basket.id, root: papers.root })
         }
         if (q.op === 'dismissProposal') {
           return json({ ...(await store.dismissProposal(q.basketId, q.proposalId)), root: papers.root })
@@ -1417,14 +2500,25 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
       if (args.itemId && typeof args.note === 'string') {
         snap = await store.updateItem(basket.id, args.itemId, { note: args.note })
       }
-      if (args.target || args.group || typeof args.title === 'string') {
-        snap = await store.setOptions(basket.id, {
+      if (
+        args.target ||
+        args.group ||
+        typeof args.title === 'string' ||
+        typeof args.description === 'string' ||
+        args.keywords !== undefined ||
+        args.status === 'active' ||
+        args.status === 'archived'
+      ) {
+        snap = await store.updateBasket(basket.id, {
           ...(args.target ? { target: args.target } : {}),
           ...(args.group ? { group: args.group } : {}),
           ...(typeof args.title === 'string' ? { title: args.title } : {}),
+          ...(typeof args.description === 'string' ? { description: args.description } : {}),
+          ...(args.keywords !== undefined ? { keywords: args.keywords } : {}),
+          ...(args.status ? { status: args.status } : {}),
         })
       }
-      if (!snap) throw Error('manage_basket 请指定 target / group / title 或 itemId + note')
+      if (!snap) throw Error('manage_basket 请指定 target / group / title / description / keywords / status 或 itemId + note')
       notifyHub('clip.manage_basket', basket.id)
       return {
         status: '已更新收集篮设置',
@@ -1432,6 +2526,81 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
         target: snap.basket.target,
         group: snap.basket.group,
         title: snap.basket.title,
+        description: snap.basket.description || '',
+        keywords: snap.basket.keywords || [],
+        basketStatus: snap.basket.status,
+      }
+    }
+    if (args.action === 'auto_bucket') {
+      const idSet = Array.isArray(args.itemIds) && args.itemIds.length > 0 ? new Set(args.itemIds) : null
+      const targetItems = idSet ? basket.items.filter((x) => idSet.has(x.id)) : basket.items
+      if (!targetItems.length) throw Error('没有可供分桶的片段')
+      const computed = await computeBucketPlan({
+        ctx,
+        root: papers.root,
+        config: store.config.autoBucket,
+        items: targetItems,
+        baskets: store.baskets,
+        fromBasketId: basket.id,
+        modeOverride: args.mode || '',
+        sourceOverride: args.source || '',
+        modelOverride: args.model || '',
+        fetchImpl,
+        llmCallerOverride,
+      })
+      if (args.dryRun === false) {
+        const applied = await store.applyBucketPlan(
+          computed.plan.filter((p) => p.decision !== 'keep' && !p.unchanged),
+          { activateLast: false, guardOrigin: true },
+        )
+        notifyHub('clip.auto_bucket', applied.lastTarget?.id || basket.id)
+        return {
+          status: '已执行自动分桶',
+          movedCount: applied.movedCount,
+          createdCount: applied.createdCount,
+          createdBaskets: applied.createdBaskets,
+          undoId: applied.undoId,
+          warnings: applied.warnings,
+          generator: computed.generator,
+          plan: computed.plan,
+          llmError: computed.llmError,
+        }
+      }
+      return {
+        status: '预览完成（未改动数据，传 dryRun: false 执行）',
+        generator: computed.generator,
+        llmError: computed.llmError,
+        plan: computed.plan,
+        baskets: store._basketSummaries(),
+      }
+    }
+    if (args.action === 'move_items') {
+      const moved = await store.moveItem(args.fromBasketId || basket.id, args.toBasketId || '', args.itemId || '', {
+        createNew: Boolean(args.createNew),
+        newTitle: args.newTitle || '',
+        activateTarget: Boolean(args.activateTarget),
+        itemIds: Array.isArray(args.itemIds) ? args.itemIds : null,
+      })
+      notifyHub('clip.move_items', moved.movedTo?.id || basket.id)
+      return {
+        status: '已移动片段',
+        movedCount: moved.movedCount,
+        movedTo: moved.movedTo,
+        undoId: moved.undoId || '',
+      }
+    }
+    if (args.action === 'merge_baskets') {
+      const merged = await store.mergeBaskets(args.sourceBasketId || basket.id, args.targetBasketId, {
+        deleteSource: Boolean(args.deleteSource),
+        archiveSource: true,
+      })
+      notifyHub('clip.merge_baskets', args.targetBasketId)
+      return {
+        status: '已合并收集篮',
+        mergedCount: merged.mergedCount,
+        targetTitle: merged.targetTitle,
+        deletedSource: merged.deletedSource,
+        undoId: merged.undoId || '',
       }
     }
     if (args.action === 'save_note') {
@@ -1577,21 +2746,49 @@ export function registerClip(ctx, papers, belongs, scope, options = {}) {
   ctx.tools.register({
     name: 'siling_clip',
     description:
-      'Read the clip basket, manage basket metadata, search/read notes across notes, journal and research-notes, propose a new or revised note for GUI Diff review (propose), or directly create and place a new note in the target notebook (save_note, create-only) when explicitly requested by the user.',
+      'Read the clip basket, manage basket metadata/bucketing (manage_basket, auto_bucket, move_items, merge_baskets), search/read notes across notes, journal and research-notes, propose a new or revised note for GUI Diff review (propose), or directly create and place a new note in the target notebook (save_note, create-only) when explicitly requested by the user.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['context', 'search_notes', 'read_note', 'propose', 'save_note', 'manage_basket'] },
+        action: {
+          type: 'string',
+          enum: [
+            'context',
+            'search_notes',
+            'read_note',
+            'propose',
+            'save_note',
+            'manage_basket',
+            'auto_bucket',
+            'move_items',
+            'merge_baskets',
+          ],
+        },
         basketId: { type: 'string' },
+        fromBasketId: { type: 'string' },
+        toBasketId: { type: 'string' },
+        sourceBasketId: { type: 'string' },
+        targetBasketId: { type: 'string' },
         itemId: { type: 'string' },
+        itemIds: { type: 'array', items: { type: 'string' } },
+        createNew: { type: 'boolean' },
+        newTitle: { type: 'string' },
+        activateTarget: { type: 'boolean' },
+        deleteSource: { type: 'boolean' },
+        description: { type: 'string' },
+        keywords: { type: 'array', items: { type: 'string' } },
+        status: { type: 'string', enum: ['active', 'archived'] },
+        dryRun: { type: 'boolean' },
+        source: { type: 'string', enum: ['dsh', 'openai-compat', 'agent-hub'] },
+        model: { type: 'string' },
         note: { type: 'string' },
         target: { type: 'string', enum: ['notes', 'journal', 'research-notes', 'all', 'auto'] },
         query: { type: 'string' },
         id: { type: 'string' },
         offset: { type: 'integer', minimum: 0 },
-        mode: { type: 'string', enum: ['create', 'append', 'update'] },
+        mode: { type: 'string', enum: ['create', 'append', 'update', 'rules-first', 'llm', 'rules-only'] },
         group: { type: 'string', enum: CLIP_GROUPS },
         targetId: { type: 'string' },
         title: { type: 'string' },

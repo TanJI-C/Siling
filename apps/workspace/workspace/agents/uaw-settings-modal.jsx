@@ -355,6 +355,8 @@ export function UawSettingsModal({
   workspaceSettingsState = null,
   onRefreshWorkspaceSettings,
   onSaveClipConfig,
+  onLoadClipModels,
+  onTestClipAutoBucket,
   onSaveMeetingConfig,
   onSavePersonalSettings,
   onSyncAllMail,
@@ -1246,12 +1248,16 @@ export function UawSettingsModal({
             {activeTab === 'ws-library' && (
               <LibraryWorkspaceSettingsPanel
                 clipConfig={workspaceSettingsState?.library?.clipConfig || null}
+                clipModelSources={workspaceSettingsState?.library?.clipModelSources || null}
+                clipModelsLoading={Boolean(workspaceSettingsState?.library?.clipModelsLoading)}
                 meetingConfig={workspaceSettingsState?.library?.meetingConfig || null}
                 loading={Boolean(workspaceSettingsState?.loading)}
                 saving={Boolean(workspaceSettingsState?.saving)}
                 error={workspaceSettingsState?.error || ''}
                 savedMsg={workspaceSettingsState?.savedMsg || ''}
                 onSaveClipConfig={onSaveClipConfig}
+                onLoadClipModels={onLoadClipModels}
+                onTestClipAutoBucket={onTestClipAutoBucket}
                 onSaveMeetingConfig={onSaveMeetingConfig}
                 onRefresh={() => onRefreshWorkspaceSettings?.('library')}
               />

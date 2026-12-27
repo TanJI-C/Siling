@@ -176,6 +176,10 @@ export class AgentHub {
     this._localImageAssets = new Map()
     /** @type {Map<string, string>} Reverse lookup from resolved local image path -> token */
     this._localImageTokenByPath = new Map()
+    /** @type {Map<string, { path: string, name: string, mimeType: string, size: number, target: object|null }>} Server-minted scoped tokens for workspace file previews */
+    this._workspaceFileAssets = new Map()
+    /** @type {Map<string, string>} Reverse lookup from targetId:path -> workspace file asset token */
+    this._workspaceFileTokenByKey = new Map()
     /** @type {Map<string, { buffer: Buffer, mimeType: string }>} Short-lived memory cache for offloaded inline base64 images */
     this._inlineAssetsMem = new Map()
     this._inlineAssetsWritten = new Set()

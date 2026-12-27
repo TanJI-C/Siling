@@ -606,6 +606,62 @@ extension AppDelegate {
                     }
                 }
             },
+            onPollAutoBucket: { [weak self] itemId, completion in
+                guard let self else { return }
+                Task { [weak self] in
+                    guard let self else { return }
+                    do {
+                        let status = try await self.client.fetchAutoBucketStatus(itemId: itemId)
+                        if status.status?.state == "moved" {
+                            await MainActor.run {
+                                if let count = status.status?.basketCount {
+                                    self.dockController.updateClipCount(count)
+                                }
+                                self.panelController.notifyClipUpdated()
+                            }
+                        }
+                        completion(.success(status))
+                    } catch {
+                        completion(.failure(error))
+                    }
+                }
+            },
+            onRetryAutoBucket: { [weak self] basketId, itemId, completion in
+                guard let self else { return }
+                Task { [weak self] in
+                    guard let self else { return }
+                    do {
+                        let status = try await self.client.classifyAndApplyClipItem(basketId: basketId, itemId: itemId)
+                        await MainActor.run {
+                            if let count = status.status?.basketCount {
+                                self.dockController.updateClipCount(count)
+                            }
+                            self.panelController.notifyClipUpdated()
+                        }
+                        completion(.success(status))
+                    } catch {
+                        completion(.failure(error))
+                    }
+                }
+            },
+            onUndoMove: { [weak self] undoId, completion in
+                guard let self else { return }
+                self.enqueueClipOperation { [weak self] in
+                    guard let self else { return }
+                    do {
+                        let snap = try await self.client.undoClipMove(undoId: undoId)
+                        await MainActor.run {
+                            if let activeCount = snap.baskets.first(where: { $0.id == snap.activeBasketId })?.count {
+                                self.dockController.updateClipCount(activeCount)
+                            }
+                            self.panelController.notifyClipUpdated()
+                        }
+                        completion(.success(snap))
+                    } catch {
+                        completion(.failure(error))
+                    }
+                }
+            },
             onOpenWorkbench: { [weak self] in
                 self?.summonWorkbench()
             }
@@ -657,14 +713,22 @@ extension AppDelegate {
                     self.dockController.updateClipCount(res.count)
                     self.panelController.notifyClipUpdated()
                     if res.addedCount > 0 && !itemIds.isEmpty {
+                        let abMode: ClipToastAutoBucketMode
+                        if res.autoBucketPending == true, let firstId = itemIds.first {
+                            abMode = .pending(itemId: firstId)
+                        } else {
+                            abMode = .disabled
+                        }
                         let presentation = ClipToastPresentation(
                             headerTitle: toastHeader,
+                            autoBucketHeaderTitle: "✓ 已自动分桶 · \(res.label)",
                             itemIds: itemIds,
                             currentBasketId: res.basketId,
                             currentBasketTitle: basketTitle,
                             currentBasketCount: res.count,
                             baskets: resolvedBaskets,
-                            warningNote: warnNote
+                            warningNote: warnNote,
+                            autoBucketMode: abMode
                         )
                         self.toast.showClipBucketPicker(presentation, callbacks: self.makeClipToastCallbacks())
                     } else {
@@ -791,13 +855,23 @@ extension AppDelegate {
                     self.dockController.updateClipCount(res.count)
                     self.panelController.notifyClipUpdated()
                     if !itemIds.isEmpty {
+                        let abMode: ClipToastAutoBucketMode
+                        if let ab = res.autoBucketed, ab.pending != true {
+                            abMode = .moved(ab)
+                        } else if res.autoBucketPending == true, let firstId = itemIds.first {
+                            abMode = .pending(itemId: firstId)
+                        } else {
+                            abMode = .disabled
+                        }
                         let presentation = ClipToastPresentation(
                             headerTitle: interactiveHeaderText,
+                            autoBucketHeaderTitle: "✓ 已自动分桶 · \(res.label)\(suffix)",
                             itemIds: itemIds,
                             currentBasketId: res.basketId,
                             currentBasketTitle: basketTitle,
                             currentBasketCount: res.count,
-                            baskets: resolvedBaskets
+                            baskets: resolvedBaskets,
+                            autoBucketMode: abMode
                         )
                         self.toast.showClipBucketPicker(presentation, callbacks: self.makeClipToastCallbacks())
                     } else {

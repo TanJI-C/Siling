@@ -33,10 +33,19 @@ import {
   ShieldIcon,
 } from './uaw-icons.jsx'
 
-function ArtifactSection({ title, icon, count = 0, accent = '', defaultOpen = true, action = null, children }) {
+function ArtifactSection({
+  title,
+  icon,
+  count = 0,
+  accent = '',
+  isEmpty = false,
+  defaultOpen = true,
+  action = null,
+  children,
+}) {
   const [open, setOpen] = useState(defaultOpen)
   return (
-    <section className="uaw-art-section">
+    <section className={'uaw-art-section' + (isEmpty ? ' is-empty' : ' has-items')}>
       <div className="uaw-art-sec-head-row">
         <button
           type="button"
@@ -126,6 +135,8 @@ export function UawArtifactsPanel({
       session.turns.length > 0 &&
       session.turns[session.turns.length - 1]?.status === 'running')
 
+  const parallelCount = childSubtopics.length + parallelActiveSessions.length
+
   return (
     <div className="uaw-art-panel" data-uaw-artifacts-panel>
       {/* 1. Pending Approvals & Q&A Review Inbox */}
@@ -135,6 +146,7 @@ export function UawArtifactsPanel({
           icon={<BellIcon size={13} className="uaw-art-sec-ic is-warn" />}
           count={inboxCount}
           accent="warn"
+          isEmpty={false}
           defaultOpen
         >
           {pendingRequests.map((req) => {
@@ -198,6 +210,7 @@ export function UawArtifactsPanel({
         title="执行计划"
         icon={<ListChecksIcon size={13} className="uaw-art-sec-ic is-accent" />}
         count={plan?.total || 0}
+        isEmpty={!plan}
         defaultOpen
         action={
           plan && onInsertToComposer ? (
@@ -219,7 +232,7 @@ export function UawArtifactsPanel({
       >
         {!plan ? (
           <div className="uaw-art-empty">
-            当前会话尚未生成结构化计划。开启 Plan 模式或让 Agent 拆解步骤后，进度将实时同步在此。
+            尚未生成结构化计划 — 开启 Plan 模式或让 Agent 拆解步骤后将在此同步进度。
           </div>
         ) : (
           <div className="uaw-art-plan-card">
@@ -263,6 +276,7 @@ export function UawArtifactsPanel({
         title="会话产出物"
         icon={<LayersIcon size={13} className="uaw-art-sec-ic" />}
         count={artifacts.length}
+        isEmpty={artifacts.length === 0}
         defaultOpen
       >
         {artifacts.length > 0 && (
@@ -294,7 +308,7 @@ export function UawArtifactsPanel({
         {filteredArtifacts.length === 0 ? (
           <div className="uaw-art-empty">
             {artifacts.length === 0
-              ? '本会话生成的文档、报告、图表或修改的代码文件会自动汇聚于此，支持一键预览与 @ 引用。'
+              ? '本会话生成的文档、报告、图表及修改的代码文件将汇聚于此，支持一键预览与 @ 引用。'
               : '该分类下暂无产出物。'}
           </div>
         ) : (
@@ -346,10 +360,11 @@ export function UawArtifactsPanel({
       <ArtifactSection
         title="并行任务与子话题"
         icon={<CornerDownRightIcon size={13} className="uaw-art-sec-ic" />}
-        count={childSubtopics.length + parallelActiveSessions.length}
+        count={parallelCount}
+        isEmpty={parallelCount === 0}
         defaultOpen
         action={
-          session && onCreateSubtopic ? (
+          parallelCount > 0 && session && onCreateSubtopic ? (
             <button
               type="button"
               className="uaw-tiny-btn"
@@ -362,9 +377,19 @@ export function UawArtifactsPanel({
           ) : null
         }
       >
-        {childSubtopics.length === 0 && parallelActiveSessions.length === 0 ? (
-          <div className="uaw-art-empty">
-            暂无正在运行的并行 Agent 或子话题。点击右上角「+ 子话题」可派发独立子任务。
+        {parallelCount === 0 ? (
+          <div className="uaw-art-empty-with-cta">
+            <span className="uaw-art-empty">暂无运行中的并行任务或子话题。</span>
+            {session && onCreateSubtopic && (
+              <button
+                type="button"
+                className="uaw-art-inline-cta"
+                onClick={() => onCreateSubtopic(session)}
+              >
+                <PlusIcon size={12} />
+                <span>派发独立子话题</span>
+              </button>
+            )}
           </div>
         ) : (
           <div className="uaw-art-sessions-list">

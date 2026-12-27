@@ -22,6 +22,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createImeCompositionTracker, isImeComposingEvent } from '../shared/ime-guard.mjs'
 import { formatRelativeTime, uawRpc } from './uaw-api.mjs'
+import { buildFileLinkMeta } from './uaw-file-link-helpers.mjs'
+import { buildFileEntryMenuItems, useUawFileLinkContextMenu } from './uaw-file-link-menu.jsx'
 import {
   buildChangedFilesTree,
   buildSplitDiffRows,
@@ -30,8 +32,11 @@ import {
   formatReviewCommentPrompt,
   highlightCodeLine,
   inferLanguageFromPath,
+  normalizeWorktreePath,
   renderHighlightedMatchLine,
   resolveCodeFileBadge,
+  shortenWorktreePathLabel,
+  summarizeSessionWorktrees,
 } from './uaw-inspector-helpers.mjs'
 import { UawCodeFindBar } from './uaw-code-find-bar.jsx'
 import {
@@ -55,6 +60,7 @@ import {
   RefreshIcon,
   RotateCcwIcon,
   SearchIcon,
+  SwapIcon,
   TerminalIcon,
   TrashIcon,
   WorkspaceTreeIcon,
@@ -1038,7 +1044,11 @@ function ChangedFileTreeNodes({
   collapsedDirs,
   onToggleDir,
   selectedKey = '',
+  ctxOpenKey = '',
+  baseCwd = '',
   onSelectFile,
+  onDirContextMenu,
+  onFileContextMenu,
   renderFileActions,
   renderDirActions,
   renderInlineDiff,
@@ -1050,12 +1060,14 @@ function ChangedFileTreeNodes({
           const isCollapsed = Boolean(collapsedDirs[node.key])
           const isOpen = !isCollapsed
           const dirActions = renderDirActions ? renderDirActions(node) : null
+          const dirCtxKey = `git-dir:${baseCwd}:${node.key}`
           return (
             <React.Fragment key={node.key}>
               <div
-                className="uaw-vsc-tree-row is-dir"
+                className={'uaw-vsc-tree-row is-dir' + (ctxOpenKey === dirCtxKey ? ' is-ctx-open' : '')}
                 style={{ '--uaw-tree-depth': depth }}
                 data-uaw-change-dir={node.path}
+                onContextMenu={(e) => onDirContextMenu?.(e, node, isOpen, baseCwd, dirCtxKey)}
               >
                 <button
                   type="button"
@@ -1091,7 +1103,11 @@ function ChangedFileTreeNodes({
                   collapsedDirs={collapsedDirs}
                   onToggleDir={onToggleDir}
                   selectedKey={selectedKey}
+                  ctxOpenKey={ctxOpenKey}
+                  baseCwd={baseCwd}
                   onSelectFile={onSelectFile}
+                  onDirContextMenu={onDirContextMenu}
+                  onFileContextMenu={onFileContextMenu}
                   renderFileActions={renderFileActions}
                   renderDirActions={renderDirActions}
                   renderInlineDiff={renderInlineDiff}
@@ -1105,12 +1121,18 @@ function ChangedFileTreeNodes({
         const isSelected = selectedKey === item.key
         const pill = normalizeStatusPill(item.statusRaw)
         const fileActions = renderFileActions ? renderFileActions(item) : null
+        const fileCtxKey = `git-file:${item.key}`
         return (
           <React.Fragment key={item.key}>
             <div
-              className={'uaw-vsc-tree-row is-file' + (isSelected ? ' is-selected' : '')}
+              className={
+                'uaw-vsc-tree-row is-file' +
+                (isSelected ? ' is-selected' : '') +
+                (ctxOpenKey === fileCtxKey ? ' is-ctx-open' : '')
+              }
               style={{ '--uaw-tree-depth': depth }}
               data-uaw-change-file={item.relPath}
+              onContextMenu={(e) => onFileContextMenu?.(e, item, baseCwd, fileCtxKey)}
             >
               <button
                 type="button"
@@ -1176,6 +1198,17 @@ export function UawGitPanel({
   session = null,
   cwd = '',
   targetId = 'local',
+  selectedWorktreePath: controlledSelectedWt = undefined,
+  onSelectWorktree: onControlledSelectWorktree = null,
+  worktreeInspectCache: controlledWtCache = null,
+  onInspectWorktree: onControlledInspectWorktree = null,
+  activeGitInfo: controlledActiveGitInfo = null,
+  activeGitLoading: controlledActiveGitLoading = undefined,
+  sessionWtSummary: controlledSessionWtSummary = null,
+  onCopyWorktreePath = null,
+  copiedWtPath = '',
+  onOpenExternalWorktree = null,
+  compareTrigger = null,
   onRefreshGit,
   onOpenFile,
   onInsertToComposer,
@@ -1207,9 +1240,12 @@ export function UawGitPanel({
   const [worktreesOpen, setWorktreesOpen] = useState(true)
   const [branchesOpen, setBranchesOpen] = useState(false)
 
-  // Multi-worktree inspection: clicking ANY worktree inspects its live staged/unstaged changes
-  const [selectedWorktreePath, setSelectedWorktreePath] = useState('')
-  const [worktreeInspectCache, setWorktreeInspectCache] = useState({}) // path -> { loading, data, error }
+  // Multi-worktree inspection: controlled by UawInspector when mounted together with Files tab
+  const [internalSelectedWt, setInternalSelectedWt] = useState('')
+  const [internalWtCache, setInternalWtCache] = useState({}) // path -> { loading, data, error }
+  const isControlledWt = typeof onControlledSelectWorktree === 'function'
+  const selectedWorktreePath = isControlledWt ? controlledSelectedWt || '' : internalSelectedWt
+  const worktreeInspectCache = controlledWtCache || internalWtCache
 
   // Diff & Main Canvas Tab state
   const [openCanvasTabs, setOpenCanvasTabs] = useState([]) // Array<DiffDescriptor>
@@ -1235,57 +1271,85 @@ export function UawGitPanel({
   const [confirmDiscardKey, setConfirmDiscardKey] = useState('')
   const [commitMessage, setCommitMessage] = useState('')
 
-  // Git Graph commit inspection state
+  // Git Graph commit inspection & filter state
   const [selectedCommitHash, setSelectedCommitHash] = useState('')
+  const [commitFilter, setCommitFilter] = useState('')
   const [commitDetails, setCommitDetails] = useState({})
   const [expandedCommitFile, setExpandedCommitFile] = useState('')
   const [showFullCommitPatch, setShowFullCommitPatch] = useState(false)
   const [copiedHash, setCopiedHash] = useState('')
+
+  // Compare (Worktree <-> Worktree / Branch <-> Branch) state
+  const [cmpBaseKey, setCmpBaseKey] = useState('')
+  const [cmpTargetKey, setCmpTargetKey] = useState('')
+  const cmpUserPickedBaseRef = useRef(false)
+  const cmpUserPickedTargetRef = useRef(false)
+  const [cmpMode, setCmpMode] = useState('merge-base') // 'merge-base' | 'two-dot'
+  const [cmpIncludeUncommitted, setCmpIncludeUncommitted] = useState(false)
+  const [cmpLoading, setCmpLoading] = useState(false)
+  const [cmpError, setCmpError] = useState('')
+  const [cmpResult, setCmpResult] = useState(null)
+  const [cmpExpandedFile, setCmpExpandedFile] = useState('')
+  const [cmpRefreshTick, setCmpRefreshTick] = useState(0)
+  const cmpSeqRef = useRef(0)
+  const lastCmpTriggerRef = useRef(0)
 
   const effectiveCwd = cwd || session?.cwd || gitInfo?.cwd || ''
   const defaultRepoRoot = normalizePathSlashes(gitInfo?.repoRoot || effectiveCwd)
 
   // Reset per-repo caches when session root or target changes
   useEffect(() => {
-    setSelectedWorktreePath('')
-    setWorktreeInspectCache({})
+    if (!isControlledWt) setInternalSelectedWt('')
+    if (!controlledWtCache) setInternalWtCache({})
     setOpenCanvasTabs([])
     setActiveCanvasTabKey('')
     setNarrowExpandedKey('')
     setDiffCache({})
     setSelectedCommitHash('')
+    setCommitFilter('')
     setCommitDetails({})
     setExpandedCommitFile('')
     setShowFullCommitPatch(false)
     setConfirmDiscardKey('')
     setCollapsedDirs({})
-  }, [defaultRepoRoot, targetId])
+    setCmpBaseKey('')
+    setCmpTargetKey('')
+    cmpUserPickedBaseRef.current = false
+    cmpUserPickedTargetRef.current = false
+    setCmpResult(null)
+    setCmpError('')
+    setCmpExpandedFile('')
+  }, [defaultRepoRoot, targetId, isControlledWt, controlledWtCache])
 
   const normSelectedWt = normalizePathSlashes(selectedWorktreePath)
   const isInspectingOtherWt = Boolean(normSelectedWt && normSelectedWt !== defaultRepoRoot)
 
   const inspectWorktree = useCallback(
     async (wtPath, { force = false } = {}) => {
+      if (onControlledInspectWorktree) {
+        await onControlledInspectWorktree(wtPath, { force })
+        return
+      }
       const norm = normalizePathSlashes(wtPath)
       if (!norm || norm === defaultRepoRoot) return
-      setWorktreeInspectCache((prev) => {
+      setInternalWtCache((prev) => {
         if (!force && prev[norm]?.data && !prev[norm]?.error) return prev
         return { ...prev, [norm]: { ...(prev[norm] || {}), loading: true, error: '' } }
       })
       try {
         const data = await uawRpc('git.inspect', { cwd: wtPath, targetId })
-        setWorktreeInspectCache((prev) => ({
+        setInternalWtCache((prev) => ({
           ...prev,
           [norm]: { loading: false, data: data || null, error: '' },
         }))
       } catch (err) {
-        setWorktreeInspectCache((prev) => ({
+        setInternalWtCache((prev) => ({
           ...prev,
           [norm]: { loading: false, data: null, error: err?.message || '无法读取工作树 Git 状态' },
         }))
       }
     },
-    [defaultRepoRoot, targetId],
+    [onControlledInspectWorktree, defaultRepoRoot, targetId],
   )
 
   const handleSelectWorktree = useCallback(
@@ -1295,22 +1359,29 @@ export function UawGitPanel({
       setConfirmDiscardKey('')
       setCollapsedDirs({})
       setNarrowExpandedKey('')
-      if (norm === defaultRepoRoot) {
-        setSelectedWorktreePath('')
+      if (isControlledWt) {
+        onControlledSelectWorktree(norm === defaultRepoRoot ? '' : wtPath)
+      } else if (norm === defaultRepoRoot) {
+        setInternalSelectedWt('')
       } else {
-        setSelectedWorktreePath(wtPath)
+        setInternalSelectedWt(wtPath)
         void inspectWorktree(wtPath, { force: true })
       }
       if (!isWide && subTab === 'worktrees') {
         setSubTab('changes')
       }
     },
-    [defaultRepoRoot, inspectWorktree, isWide, subTab],
+    [isControlledWt, onControlledSelectWorktree, defaultRepoRoot, inspectWorktree, isWide, subTab],
   )
 
   const otherWtState = isInspectingOtherWt ? worktreeInspectCache[normSelectedWt] : null
-  const activeGitInfo = isInspectingOtherWt ? otherWtState?.data || gitInfo : gitInfo
-  const activeGitLoading = isInspectingOtherWt ? Boolean(otherWtState?.loading) : gitLoading
+  const activeGitInfo = controlledActiveGitInfo || (isInspectingOtherWt ? otherWtState?.data || gitInfo : gitInfo)
+  const activeGitLoading =
+    typeof controlledActiveGitLoading === 'boolean'
+      ? controlledActiveGitLoading
+      : isInspectingOtherWt
+        ? Boolean(otherWtState?.loading)
+        : gitLoading
   const activeRepoRoot = normalizePathSlashes(
     isInspectingOtherWt ? selectedWorktreePath : activeGitInfo?.repoRoot || effectiveCwd,
   )
@@ -1353,10 +1424,38 @@ export function UawGitPanel({
     return map
   }, [worktrees])
 
-  const sessionChanges = useMemo(
-    () => (isInspectingOtherWt ? [] : extractSessionFileChanges(session, activeRepoRoot, effectiveCwd)),
-    [isInspectingOtherWt, session, activeRepoRoot, effectiveCwd],
+  const localSessionWtSummary = useMemo(
+    () =>
+      controlledSessionWtSummary ||
+      summarizeSessionWorktrees(session, worktrees, defaultRepoRoot, effectiveCwd),
+    [controlledSessionWtSummary, session, worktrees, defaultRepoRoot, effectiveCwd],
   )
+  const displayedWorktrees = useMemo(
+    () => (localSessionWtSummary.list.length > 0 ? localSessionWtSummary.list : worktrees),
+    [localSessionWtSummary.list, worktrees],
+  )
+  const activeWtMeta = useMemo(
+    () =>
+      displayedWorktrees.find((wt) => normalizeWorktreePath(wt.path) === normalizeWorktreePath(activeRepoRoot)) ||
+      null,
+    [displayedWorktrees, activeRepoRoot],
+  )
+  const otherTouchedWt = useMemo(() => {
+    if ((activeWtMeta?.sessionCount || 0) > 0) return null
+    return (
+      displayedWorktrees.find(
+        (wt) =>
+          (wt.sessionCount || 0) > 0 &&
+          normalizeWorktreePath(wt.path) !== normalizeWorktreePath(activeRepoRoot),
+      ) || null
+    )
+  }, [displayedWorktrees, activeWtMeta, activeRepoRoot])
+
+  const sessionChanges = useMemo(() => {
+    const bucket = localSessionWtSummary.byPath.get(normalizeWorktreePath(activeRepoRoot))
+    if (bucket) return bucket.files
+    return isInspectingOtherWt ? [] : extractSessionFileChanges(session, activeRepoRoot, effectiveCwd)
+  }, [localSessionWtSummary, activeRepoRoot, isInspectingOtherWt, session, effectiveCwd])
 
   const { stagedFiles, unstagedFiles, untrackedFiles } = useMemo(() => {
     const hasSplit =
@@ -1393,9 +1492,19 @@ export function UawGitPanel({
   }, [stagedFiles, unstagedFiles, untrackedFiles, sessionChanges])
 
   const commits = useMemo(() => (Array.isArray(activeGitInfo?.commits) ? activeGitInfo.commits : []), [activeGitInfo?.commits])
+  const filteredCommits = useMemo(() => {
+    const q = commitFilter.trim().toLowerCase()
+    if (!q) return commits
+    return commits.filter((c) => {
+      const refs = Array.isArray(c.refs) ? c.refs.join(' ') : String(c.refs || '')
+      return `${c.subject || ''} ${c.author || ''} ${c.hash || ''} ${c.shortHash || ''} ${refs}`
+        .toLowerCase()
+        .includes(q)
+    })
+  }, [commits, commitFilter])
   const branches = useMemo(() => (Array.isArray(activeGitInfo?.branches) ? activeGitInfo.branches : []), [activeGitInfo?.branches])
   const localBranchSet = useMemo(() => new Set(branches.map((b) => b?.name).filter(Boolean)), [branches])
-  const graphLayout = useMemo(() => computeGitGraphLayout(commits, localBranchSet), [commits, localBranchSet])
+  const graphLayout = useMemo(() => computeGitGraphLayout(filteredCommits, localBranchSet), [filteredCommits, localBranchSet])
 
   const normalizedFilter = changeFilter.trim().toLowerCase()
   const matchesFilter = useCallback(
@@ -1507,6 +1616,177 @@ export function UawGitPanel({
   )
   const sessionTree = useMemo(() => buildChangedFilesTree(sessionEntries, { compactFolders: true }), [sessionEntries])
 
+  const compareOptions = useMemo(() => {
+    const opts = []
+    const wtList = displayedWorktrees.filter((w) => !w.bare && w.path)
+    for (const wt of wtList) {
+      const branch = wt.branch || (wt.detached ? 'detached' : 'worktree')
+      const dirtySuffix = wt.dirtyCount > 0 ? ` · ${wt.dirtyCount} 改` : ''
+      const wtLabel = `${branch}${wt.isPrimary ? ' (主)' : ''}${dirtySuffix}`
+      opts.push({
+        key: `wt:${normalizeWorktreePath(wt.path)}`,
+        kind: 'worktree',
+        group: 'Worktrees',
+        ref: wt.branch || wt.head || 'HEAD',
+        wtPath: wt.path,
+        baseBranch: wt.baseBranch || '',
+        isPrimary: Boolean(wt.isPrimary),
+        branch: wt.branch || '',
+        dirtyCount: wt.dirtyCount || 0,
+        label: wtLabel,
+      })
+    }
+    const wtBranches = new Set(wtList.map((w) => w.branch).filter(Boolean))
+    for (const b of branches) {
+      if (!b?.name) continue
+      opts.push({
+        key: `branch:${b.name}`,
+        kind: 'branch',
+        group: '分支',
+        ref: b.name,
+        wtPath: '',
+        baseBranch: '',
+        isPrimary: false,
+        branch: b.name,
+        dirtyCount: 0,
+        label: wtBranches.has(b.name) ? `${b.name} (分支引用)` : b.name,
+      })
+    }
+    return opts
+  }, [displayedWorktrees, branches])
+
+  // Auto-seed sensible Compare base & target defaults (waits until >= 2 options exist to avoid self-compare race)
+  useEffect(() => {
+    if (!activeGitInfo?.isGitRepo || compareOptions.length === 0) return
+    const activeWtOpt =
+      compareOptions.find((o) => o.kind === 'worktree' && o.key === `wt:${normalizeWorktreePath(activeRepoRoot)}`) ||
+      compareOptions.find((o) => o.kind === 'worktree') ||
+      compareOptions[0]
+    let nextTargetKey = cmpTargetKey
+    if (!nextTargetKey || !compareOptions.some((o) => o.key === nextTargetKey)) {
+      nextTargetKey = activeWtOpt?.key || ''
+      if (nextTargetKey) setCmpTargetKey(nextTargetKey)
+    }
+    if (compareOptions.length < 2) return
+    const targetOpt = compareOptions.find((o) => o.key === nextTargetKey) || activeWtOpt
+    const hasValidBase = Boolean(cmpBaseKey && compareOptions.some((o) => o.key === cmpBaseKey))
+    const baseEqualsTarget =
+      hasValidBase &&
+      !cmpUserPickedBaseRef.current &&
+      (cmpBaseKey === nextTargetKey ||
+        Boolean(targetOpt?.branch && compareOptions.find((o) => o.key === cmpBaseKey)?.branch === targetOpt.branch))
+    if (!hasValidBase || baseEqualsTarget) {
+      let baseOpt = null
+      if (targetOpt?.baseBranch && targetOpt.baseBranch !== targetOpt.branch) {
+        baseOpt =
+          compareOptions.find((o) => o.kind === 'worktree' && o.branch === targetOpt.baseBranch) ||
+          compareOptions.find((o) => o.kind === 'branch' && o.branch === targetOpt.baseBranch)
+      }
+      if (!baseOpt) {
+        const diffBranch = (o) => o.key !== targetOpt?.key && (!targetOpt?.branch || o.branch !== targetOpt.branch)
+        baseOpt =
+          compareOptions.find((o) => o.kind === 'worktree' && o.isPrimary && diffBranch(o)) ||
+          compareOptions.find((o) => diffBranch(o) && (o.branch === 'main' || o.branch === 'master')) ||
+          compareOptions.find((o) => diffBranch(o)) ||
+          compareOptions.find((o) => o.key !== targetOpt?.key) ||
+          compareOptions[0]
+      }
+      if (baseOpt && baseOpt.key !== cmpBaseKey) setCmpBaseKey(baseOpt.key)
+    }
+  }, [activeGitInfo?.isGitRepo, compareOptions, activeRepoRoot, cmpTargetKey, cmpBaseKey])
+
+  // Open Compare tab when triggered from global Worktree bar
+  useEffect(() => {
+    if (!compareTrigger?.nonce || compareTrigger.nonce === lastCmpTriggerRef.current) return
+    lastCmpTriggerRef.current = compareTrigger.nonce
+    const activeWtKey = `wt:${normalizeWorktreePath(activeRepoRoot)}`
+    if (compareOptions.some((o) => o.key === activeWtKey)) {
+      setCmpTargetKey(activeWtKey)
+    }
+    setSubTab('compare')
+    if (isWide) setActiveCanvasTabKey('compare')
+  }, [compareTrigger, activeRepoRoot, compareOptions, isWide])
+
+  const cmpBaseOpt = useMemo(() => compareOptions.find((o) => o.key === cmpBaseKey) || null, [compareOptions, cmpBaseKey])
+  const cmpTargetOpt = useMemo(() => compareOptions.find((o) => o.key === cmpTargetKey) || null, [compareOptions, cmpTargetKey])
+  const canCmpUncommitted =
+    (!targetId || targetId === 'local') &&
+    Boolean(cmpBaseOpt?.wtPath || cmpTargetOpt?.wtPath)
+  const effectiveCmpUncommitted = cmpIncludeUncommitted && canCmpUncommitted
+
+  const isCompareActive = isWide ? activeCanvasTabKey === 'compare' : subTab === 'compare'
+  useEffect(() => {
+    if (!isCompareActive || !activeGitInfo?.isGitRepo || !cmpBaseOpt || !cmpTargetOpt) return
+    const seq = ++cmpSeqRef.current
+    setCmpLoading(true)
+    setCmpError('')
+    setCmpExpandedFile('')
+    uawRpc('git.compare', {
+      cwd: defaultRepoRoot || effectiveCwd,
+      baseRef: cmpBaseOpt.ref,
+      targetRef: cmpTargetOpt.ref,
+      baseWorktreePath: effectiveCmpUncommitted ? cmpBaseOpt.wtPath : '',
+      targetWorktreePath: effectiveCmpUncommitted ? cmpTargetOpt.wtPath : '',
+      mode: cmpMode,
+      includeUncommitted: effectiveCmpUncommitted,
+      targetId,
+    })
+      .then((res) => {
+        if (cmpSeqRef.current !== seq) return
+        setCmpResult(res || null)
+      })
+      .catch((err) => {
+        if (cmpSeqRef.current !== seq) return
+        setCmpResult(null)
+        setCmpError(err?.message || '比较失败')
+      })
+      .finally(() => {
+        if (cmpSeqRef.current === seq) setCmpLoading(false)
+      })
+  }, [
+    isCompareActive,
+    activeGitInfo?.isGitRepo,
+    cmpBaseOpt,
+    cmpTargetOpt,
+    cmpMode,
+    effectiveCmpUncommitted,
+    cmpRefreshTick,
+    defaultRepoRoot,
+    effectiveCwd,
+    targetId,
+  ])
+
+  const cmpEntries = useMemo(() => {
+    if (!cmpResult?.files?.length) return []
+    const root = cmpTargetOpt?.wtPath || defaultRepoRoot || activeRepoRoot
+    return cmpResult.files
+      .filter((f) => matchesFilter(f.path))
+      .map((f) => {
+        const disp = formatDisplayPath(f.path, root, root)
+        return {
+          key: `cmp::${cmpResult.leftRef}::${cmpResult.rightRef}::${f.path}`,
+          scope: 'compare',
+          scopeLabel: `${cmpResult.baseLabel} → ${cmpResult.targetLabel}`,
+          staged: false,
+          untracked: false,
+          leftRef: cmpResult.leftRef,
+          rightRef: cmpResult.rightRef,
+          oldPath: f.oldPath || '',
+          path: f.path,
+          relPath: disp.relPath || f.path,
+          fileName: disp.fileName || f.path,
+          dirPath: disp.dirPath,
+          fullPath: resolveRepoFilePath(f.path, root),
+          cwd: root,
+          statusRaw: f.status || 'M',
+          additions: f.additions || 0,
+          deletions: f.deletions || 0,
+        }
+      })
+  }, [cmpResult, cmpTargetOpt?.wtPath, defaultRepoRoot, activeRepoRoot, matchesFilter])
+
+  const cmpTree = useMemo(() => buildChangedFilesTree(cmpEntries, { compactFolders: true }), [cmpEntries])
+
   const loadFileDiff = useCallback(
     async (entry, { force = false } = {}) => {
       if (!entry?.key) return
@@ -1539,12 +1819,22 @@ export function UawGitPanel({
         [entry.key]: { loading: true, diff: '', additions: 0, deletions: 0, truncated: false, error: '' },
       }))
       try {
-        const res = await uawRpc('git.fileDiff', {
-          cwd: entry.cwd,
-          filePath: entry.path,
-          staged: Boolean(entry.staged),
-          targetId,
-        })
+        const res =
+          entry.scope === 'compare' && entry.leftRef && entry.rightRef
+            ? await uawRpc('git.compareDiff', {
+                cwd: defaultRepoRoot || entry.cwd,
+                leftRef: entry.leftRef,
+                rightRef: entry.rightRef,
+                filePath: entry.path,
+                oldPath: entry.oldPath || '',
+                targetId,
+              })
+            : await uawRpc('git.fileDiff', {
+                cwd: entry.cwd,
+                filePath: entry.path,
+                staged: Boolean(entry.staged),
+                targetId,
+              })
         setDiffCache((prev) => ({
           ...prev,
           [entry.key]: {
@@ -1600,7 +1890,7 @@ export function UawGitPanel({
   // Auto-open the first changed file in wide mode when switching worktree or opening Git panel with nothing selected
   useEffect(() => {
     if (!isWide) return
-    if (activeCanvasTabKey === 'graph') return
+    if (activeCanvasTabKey === 'graph' || activeCanvasTabKey === 'compare') return
     if (activeCanvasTabKey && openCanvasTabs.some((t) => t.key === activeCanvasTabKey)) return
     const first =
       uncommittedEntries[0] ||
@@ -1630,6 +1920,34 @@ export function UawGitPanel({
       return next
     })
   }, [activeCanvasTabKey])
+
+  const handleCloseOtherCanvasTabs = useCallback((tabKey) => {
+    setOpenCanvasTabs((prev) => {
+      const target = prev.find((t) => t.key === tabKey)
+      return target ? [target] : prev
+    })
+    setActiveCanvasTabKey(tabKey)
+  }, [])
+
+  const handleCloseRightCanvasTabs = useCallback(
+    (tabKey) => {
+      setOpenCanvasTabs((prev) => {
+        const idx = prev.findIndex((t) => t.key === tabKey)
+        if (idx < 0) return prev
+        const next = prev.slice(0, idx + 1)
+        if (activeCanvasTabKey !== 'graph' && activeCanvasTabKey !== 'compare' && !next.some((t) => t.key === activeCanvasTabKey)) {
+          setActiveCanvasTabKey(tabKey)
+        }
+        return next
+      })
+    },
+    [activeCanvasTabKey],
+  )
+
+  const handleCloseAllCanvasTabs = useCallback(() => {
+    setOpenCanvasTabs([])
+    setActiveCanvasTabKey('graph')
+  }, [])
 
   // Keyboard tab navigation (`⌥[` / `⌥]` / `⌥W`) for Git Main Canvas
   const lastGitTabCmdNonceRef = useRef(0)
@@ -1772,6 +2090,30 @@ export function UawGitPanel({
     }
   }
 
+  const handleStageAllAndCommit = async () => {
+    const msg = commitMessage.trim()
+    if (!msg || !activeRepoRoot || gitBusyKey) return
+    setGitBusyKey('commit')
+    setGitActionNotice(null)
+    try {
+      await uawRpc('git.stage', { cwd: activeRepoRoot, targetId, all: true })
+      const res = await uawRpc('git.commit', { cwd: activeRepoRoot, targetId, message: msg })
+      setDiffCache({})
+      setConfirmDiscardKey('')
+      if (res?.ok) {
+        setCommitMessage('')
+        setGitActionNotice({ tone: 'ok', text: '已暂存全部并提交' })
+        setTimeout(() => setGitActionNotice((prev) => (prev?.text === '已暂存全部并提交' ? null : prev)), 2600)
+      }
+      refreshActiveWorktree()
+    } catch (err) {
+      setGitActionNotice({ tone: 'err', text: err?.message || '暂存或提交失败' })
+      refreshActiveWorktree()
+    } finally {
+      setGitBusyKey('')
+    }
+  }
+
   const startSplitResize = useCallback(
     (event) => {
       event.preventDefault()
@@ -1806,8 +2148,106 @@ export function UawGitPanel({
     setCollapsedDirs((prev) => ({ ...prev, [dirKey]: !prev[dirKey] }))
   }, [])
 
-  const ahead = typeof activeGitInfo?.ahead === 'number' ? activeGitInfo.ahead : 0
-  const behind = typeof activeGitInfo?.behind === 'number' ? activeGitInfo.behind : 0
+  const gitCtxMenu = useUawFileLinkContextMenu({ cwd: activeRepoRoot, targetId })
+  const gitCtxOpenKey = gitCtxMenu.openEntryKey
+  const gitShowToast = gitCtxMenu.showToast
+  const gitOpenMenu = gitCtxMenu.openMenu
+
+  const openGitDirMenu = useCallback(
+    (event, node, isOpen, baseCwd = '', entryKey = '') => {
+      const root = baseCwd || activeRepoRoot
+      const absPath = resolveRepoFilePath(node.path, root)
+      if (!absPath) return
+      const meta = buildFileLinkMeta({ filePath: absPath, cwd: root, targetId })
+      const items = buildFileEntryMenuItems({
+        meta,
+        kind: 'dir',
+        showToast: gitShowToast,
+        isExpanded: isOpen,
+        onToggleExpand: () => toggleDirCollapse(node.key),
+        onOpenTerminal: onOpenTerminalInCwd ? () => onOpenTerminalInCwd(meta.resolvedPath || absPath) : null,
+      })
+      gitOpenMenu({
+        event,
+        entryKey,
+        ariaLabel: `${meta.baseName} 文件夹操作`,
+        items,
+      })
+    },
+    [activeRepoRoot, targetId, gitShowToast, toggleDirCollapse, onOpenTerminalInCwd, gitOpenMenu],
+  )
+
+  const openGitFileMenu = useCallback(
+    (event, item, baseCwd = '', entryKey = '', onViewDiff = null) => {
+      const root = item?.cwd || baseCwd || activeRepoRoot
+      const absPath = item?.fullPath || resolveRepoFilePath(item?.path || '', root)
+      if (!absPath) return
+      const meta = buildFileLinkMeta({ filePath: absPath, cwd: root, targetId })
+      const items = buildFileEntryMenuItems({
+        meta,
+        kind: 'file',
+        showToast: gitShowToast,
+        onViewDiff,
+        onOpenPreview: onOpenFile
+          ? () => onOpenFile({ filePath: meta.resolvedPath || absPath, cwd: root })
+          : null,
+        onInsertToComposer,
+      })
+      gitOpenMenu({
+        event,
+        entryKey,
+        ariaLabel: `${meta.baseName} 文件操作`,
+        items,
+      })
+    },
+    [activeRepoRoot, targetId, gitShowToast, onOpenFile, onInsertToComposer, gitOpenMenu],
+  )
+
+  const openGitTabMenu = useCallback(
+    (event, tab, tabIdx) => {
+      const root = tab?.cwd || activeRepoRoot
+      const absPath = tab?.fullPath || resolveRepoFilePath(tab?.path || '', root)
+      if (!absPath) return
+      const meta = buildFileLinkMeta({ filePath: absPath, cwd: root, targetId })
+      const items = buildFileEntryMenuItems({
+        meta,
+        kind: 'file',
+        showToast: gitShowToast,
+        onOpenPreview: onOpenFile
+          ? () => onOpenFile({ filePath: meta.resolvedPath || absPath, cwd: root })
+          : null,
+        onInsertToComposer,
+        tabActions: {
+          onClose: () => handleCloseCanvasTab(tab.key),
+          onCloseOthers: () => handleCloseOtherCanvasTabs(tab.key),
+          canCloseOthers: openCanvasTabs.length > 1,
+          onCloseRight: () => handleCloseRightCanvasTabs(tab.key),
+          canCloseRight: tabIdx < openCanvasTabs.length - 1,
+          onCloseAll: handleCloseAllCanvasTabs,
+        },
+      })
+      gitOpenMenu({
+        event,
+        entryKey: `git-tab:${tab.key}`,
+        ariaLabel: `${tab.fileName} 标签操作`,
+        items,
+      })
+    },
+    [
+      activeRepoRoot,
+      targetId,
+      gitShowToast,
+      onOpenFile,
+      onInsertToComposer,
+      handleCloseCanvasTab,
+      handleCloseOtherCanvasTabs,
+      handleCloseRightCanvasTabs,
+      handleCloseAllCanvasTabs,
+      openCanvasTabs.length,
+      gitOpenMenu,
+    ],
+  )
+
   const svgWidth = Math.max(26, graphLayout.maxCols * LANE_STEP + LANE_PAD_X * 2 - 4)
 
   const activeCanvasTab = useMemo(
@@ -1961,12 +2401,20 @@ export function UawGitPanel({
     entries.map((entry) => {
       const pill = normalizeStatusPill(entry.statusRaw)
       const isSelected = isWide ? activeCanvasTabKey === entry.key : narrowExpandedKey === entry.key
+      const fileCtxKey = `git-file:${entry.key}`
       return (
         <React.Fragment key={entry.key}>
           <div
-            className={'uaw-vsc-tree-row is-file is-flat' + (isSelected ? ' is-selected' : '')}
+            className={
+              'uaw-vsc-tree-row is-file is-flat' +
+              (isSelected ? ' is-selected' : '') +
+              (gitCtxOpenKey === fileCtxKey ? ' is-ctx-open' : '')
+            }
             style={{ '--uaw-tree-depth': 0 }}
             data-uaw-change-file={entry.relPath}
+            onContextMenu={(e) =>
+              openGitFileMenu(e, entry, activeRepoRoot, fileCtxKey, () => handleSelectChangeFile(entry))
+            }
           >
             <button
               type="button"
@@ -2023,21 +2471,25 @@ export function UawGitPanel({
 
       {worktreesOpen && (
         <div className="uaw-vsc-wt-list">
-          {worktrees.length === 0 ? (
+          {displayedWorktrees.length === 0 ? (
             <div className="uaw-vsc-empty-hint">暂无 Worktree</div>
           ) : (
-            worktrees.map((wt, idx) => {
+            displayedWorktrees.map((wt, idx) => {
               const normWt = normalizePathSlashes(wt.path)
               const isSelected = normWt === activeRepoRoot
               const isSessionCurrent = Boolean(wt.isCurrent) || normWt === defaultRepoRoot
-              const isPrimary = Boolean(wt.isPrimary) || idx === 0
+              const isPrimary = Boolean(wt.isPrimary) || (idx === 0 && displayedWorktrees.every((w) => !w.isPrimary))
               const branchLabel = wt.branch || (wt.detached ? 'detached HEAD' : 'bare')
               const wtDirty = typeof wt.dirtyCount === 'number' ? wt.dirtyCount : 0
               const wtAhead = typeof wt.ahead === 'number' ? wt.ahead : 0
               const wtBehind = typeof wt.behind === 'number' ? wt.behind : 0
+              const wtSessionCount = typeof wt.sessionCount === 'number' ? wt.sessionCount : 0
+              const wtShortPath = wt.shortPath || shortenWorktreePathLabel(wt.path, defaultRepoRoot) || shortenWorktreePath(wt.path)
               const stId = wt.status || 'in-progress'
               const stMeta = WORKTREE_STATUS_META[stId] || WORKTREE_STATUS_META['in-progress']
               const isEditingComment = editingWtPath === wt.path
+              const isLocal = !targetId || targetId === 'local'
+              const isCopied = copiedWtPath === wt.path
 
               const saveComment = async () => {
                 const nextText = wtCommentDraft.trim()
@@ -2054,7 +2506,8 @@ export function UawGitPanel({
                     'uaw-wt-card uaw-vsc-wt-item' +
                     (isSelected ? ' is-selected' : '') +
                     (isSessionCurrent ? ' is-current' : '') +
-                    (isPrimary ? ' is-primary' : '')
+                    (isPrimary ? ' is-primary' : '') +
+                    (wtSessionCount > 0 || wt.isBound ? ' is-session-touched' : '')
                   }
                   data-uaw-worktree-row={wt.path}
                 >
@@ -2069,57 +2522,91 @@ export function UawGitPanel({
                       <GitBranchIcon size={12} className="uaw-vsc-wt-ic" />
                       <span className="uaw-vsc-wt-branch">{branchLabel}</span>
                       {wtDirty > 0 && <span className="uaw-vsc-wt-dirty-star">*</span>}
+                      {wt.signalLabel ? (
+                        <span
+                          className={
+                            'uaw-wt-session-pill uaw-tabular' +
+                            (wt.confidence === 'command'
+                              ? ' is-cmd'
+                              : wt.confidence === 'read'
+                                ? ' is-read'
+                                : '')
+                          }
+                          title={
+                            wt.confidence === 'write'
+                              ? `本会话在此 Worktree 改了 ${wtSessionCount || wt.writeToolCount || 0} 个文件`
+                              : wt.confidence === 'command'
+                                ? `本会话在此 Worktree 执行了 ${wt.commandCount || 0} 次命令`
+                                : wt.confidence === 'read'
+                                  ? `本会话在此 Worktree 浏览了 ${wt.readCount || 0} 个文件`
+                                  : '当前会话已关联此 Worktree'
+                          }
+                        >
+                          {wt.signalLabel}
+                        </span>
+                      ) : wtSessionCount > 0 ? (
+                        <span className="uaw-wt-session-pill uaw-tabular" title={`本会话在此 Worktree 改了 ${wtSessionCount} 个文件`}>
+                          本会话 {wtSessionCount}
+                        </span>
+                      ) : wt.isBound ? (
+                        <span className="uaw-wt-session-pill" title="当前会话已关联此 Worktree">
+                          关联
+                        </span>
+                      ) : null}
                       {isPrimary && <span className="uaw-vsc-wt-tag">主</span>}
                       {wt.head && <code className="uaw-vsc-wt-sha">{wt.head.slice(0, 7)}</code>}
                       {(wtAhead > 0 || wtBehind > 0) && (
                         <span className="uaw-vsc-wt-sync uaw-tabular">
-                          {wtBehind > 0 ? `${wtBehind}↓` : ''}
-                          {wtAhead > 0 ? `${wtAhead}↑` : ''}
+                          {wtAhead > 0 ? `↑${wtAhead}` : ''}
+                          {wtAhead > 0 && wtBehind > 0 ? ' ' : ''}
+                          {wtBehind > 0 ? `↓${wtBehind}` : ''}
                         </span>
                       )}
                     </button>
 
-                    <div className="uaw-vsc-wt-acts">
-                      {onOpenTerminalInCwd && (
-                        <button
-                          type="button"
-                          className="uaw-vsc-act-btn"
-                          title="在终端打开此 Worktree"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            onOpenTerminalInCwd(wt.path)
-                          }}
-                        >
-                          <TerminalIcon size={11} />
-                        </button>
-                      )}
-                      {onNewSessionInCwd && (
-                        <button
-                          type="button"
-                          className="uaw-vsc-act-btn"
-                          title="在此 Worktree 新建 Agent 会话"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            onNewSessionInCwd(wt.path)
-                          }}
-                        >
-                          <PlusIcon size={11} />
-                        </button>
-                      )}
-                      {!isPrimary && targetId === 'local' && onDeleteWorktree && (
-                        <button
-                          type="button"
-                          className="uaw-vsc-act-btn is-danger"
-                          title="安全删除 Worktree"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            onDeleteWorktree({ ...wt, repoRoot: defaultRepoRoot || effectiveCwd })
-                          }}
-                        >
-                          <TrashIcon size={11} />
-                        </button>
-                      )}
-                    </div>
+                    {compact && (
+                      <div className="uaw-vsc-wt-acts">
+                        {onOpenTerminalInCwd && (
+                          <button
+                            type="button"
+                            className="uaw-vsc-act-btn"
+                            title="在终端打开此 Worktree"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              onOpenTerminalInCwd(wt.path)
+                            }}
+                          >
+                            <TerminalIcon size={11} />
+                          </button>
+                        )}
+                        {onNewSessionInCwd && (
+                          <button
+                            type="button"
+                            className="uaw-vsc-act-btn"
+                            title="在此 Worktree 新建 Agent 会话"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              onNewSessionInCwd(wt.path)
+                            }}
+                          >
+                            <PlusIcon size={11} />
+                          </button>
+                        )}
+                        {!isPrimary && isLocal && onDeleteWorktree && (
+                          <button
+                            type="button"
+                            className="uaw-vsc-act-btn is-danger"
+                            title="安全删除 Worktree"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              onDeleteWorktree({ ...wt, repoRoot: defaultRepoRoot || effectiveCwd })
+                            }}
+                          >
+                            <TrashIcon size={11} />
+                          </button>
+                        )}
+                      </div>
+                    )}
 
                     {wtDirty > 0 && (
                       <span
@@ -2131,64 +2618,154 @@ export function UawGitPanel({
                     )}
                   </div>
 
-                  {/* Expanded worktree details in narrow Worktrees tab */}
-                  {!compact && !isPrimary && targetId === 'local' && onUpdateWorktreeMeta && (
-                    <div className="uaw-vsc-wt-extra">
-                      <span className="uaw-vsc-wt-path" title={wt.path}>
-                        {shortenWorktreePath(wt.path)}
-                      </span>
+                  {/* Always show concise worktree path + copy / Finder / external Git tool actions */}
+                  <div className="uaw-vsc-wt-extra">
+                    <span className="uaw-vsc-wt-path" title={wt.path}>
+                      {wtShortPath}
+                    </span>
+                    <span className="uaw-wt-quick-acts is-compact">
                       <button
                         type="button"
-                        className={'uaw-wt-status-pill is-' + stMeta.tone}
-                        title="点击切换工作树状态"
-                        onClick={() => {
-                          const curIdx = WORKTREE_STATUS_ORDER.indexOf(stId)
-                          const nextSt = WORKTREE_STATUS_ORDER[(curIdx + 1) % WORKTREE_STATUS_ORDER.length]
-                          void onUpdateWorktreeMeta(wt.path, { status: nextSt })
+                        className="uaw-vsc-act-btn is-always"
+                        data-uaw-wt-copy=""
+                        title={`复制路径：${wt.path}`}
+                        aria-label={`复制 ${branchLabel} 路径`}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          if (onCopyWorktreePath) onCopyWorktreePath(wt.path)
+                          else navigator.clipboard?.writeText(wt.path).catch(() => {})
                         }}
                       >
-                        <span className="uaw-wt-status-dot" />
-                        <span>{stMeta.label}</span>
+                        {isCopied ? <CheckIcon size={11} /> : <CopyIcon size={11} />}
                       </button>
-                      {isEditingComment ? (
-                        <input
-                          className="uaw-wt-comment-input"
-                          autoFocus
-                          placeholder="进度备注…"
-                          value={wtCommentDraft}
-                          onChange={(e) => setWtCommentDraft(e.target.value)}
-                          onCompositionStart={wtCommentIme.onCompositionStart}
-                          onCompositionUpdate={wtCommentIme.onCompositionUpdate}
-                          onCompositionEnd={wtCommentIme.onCompositionEnd}
-                          onBlur={() => {
-                            wtCommentIme.reset()
-                            void saveComment()
-                          }}
-                          onKeyDown={(e) => {
-                            if (wtCommentIme.shouldIgnoreKeyDown(e)) return
-                            if (e.key === 'Enter') {
-                              e.preventDefault()
-                              void saveComment()
-                            } else if (e.key === 'Escape') {
-                              setEditingWtPath('')
-                            }
-                          }}
-                        />
-                      ) : (
+                      {isLocal && onOpenExternalWorktree && (
+                        <>
+                          <button
+                            type="button"
+                            className="uaw-vsc-act-btn is-always"
+                            data-uaw-wt-finder=""
+                            title="在 Finder 打开此 Worktree 目录"
+                            aria-label={`在 Finder 打开 ${branchLabel}`}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              void onOpenExternalWorktree(wt.path, 'finder')
+                            }}
+                          >
+                            <FolderOpenIcon size={11} />
+                          </button>
+                          <button
+                            type="button"
+                            className="uaw-vsc-act-btn is-always"
+                            data-uaw-wt-open-ext=""
+                            title="用 Git 工具或编辑器打开（自动优先 Fork / Tower / Sourcetree / GitKraken / GitHub Desktop / Sublime Merge，回退 VS Code / Cursor）"
+                            aria-label={`在外部 Git 工具打开 ${branchLabel}`}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              void onOpenExternalWorktree(wt.path, 'auto')
+                            }}
+                          >
+                            <ExternalLinkIcon size={11} />
+                          </button>
+                        </>
+                      )}
+                      {!compact && onOpenTerminalInCwd && (
                         <button
                           type="button"
                           className="uaw-vsc-act-btn is-always"
-                          title={wt.comment || '添加 Checkpoint 备注'}
-                          onClick={() => {
-                            setEditingWtPath(wt.path)
-                            setWtCommentDraft(wt.comment || '')
+                          title="在终端打开此 Worktree"
+                          aria-label={`在终端打开 ${branchLabel}`}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onOpenTerminalInCwd(wt.path)
                           }}
                         >
-                          <EditIcon size={11} />
+                          <TerminalIcon size={11} />
                         </button>
                       )}
-                    </div>
-                  )}
+                      {!compact && onNewSessionInCwd && (
+                        <button
+                          type="button"
+                          className="uaw-vsc-act-btn is-always"
+                          title="在此 Worktree 新建 Agent 会话"
+                          aria-label={`在 ${branchLabel} 新建会话`}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onNewSessionInCwd(wt.path)
+                          }}
+                        >
+                          <PlusIcon size={11} />
+                        </button>
+                      )}
+                      {!compact && !isPrimary && isLocal && onDeleteWorktree && (
+                        <button
+                          type="button"
+                          className="uaw-vsc-act-btn is-always is-danger"
+                          title="安全删除 Worktree"
+                          aria-label={`删除 ${branchLabel}`}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onDeleteWorktree({ ...wt, repoRoot: defaultRepoRoot || effectiveCwd })
+                          }}
+                        >
+                          <TrashIcon size={11} />
+                        </button>
+                      )}
+                    </span>
+                    {!compact && !isPrimary && isLocal && onUpdateWorktreeMeta && (
+                      <>
+                        <button
+                          type="button"
+                          className={'uaw-wt-status-pill is-' + stMeta.tone}
+                          title="点击切换工作树状态"
+                          onClick={() => {
+                            const curIdx = WORKTREE_STATUS_ORDER.indexOf(stId)
+                            const nextSt = WORKTREE_STATUS_ORDER[(curIdx + 1) % WORKTREE_STATUS_ORDER.length]
+                            void onUpdateWorktreeMeta(wt.path, { status: nextSt })
+                          }}
+                        >
+                          <span className="uaw-wt-status-dot" />
+                          <span>{stMeta.label}</span>
+                        </button>
+                        {isEditingComment ? (
+                          <input
+                            className="uaw-wt-comment-input"
+                            autoFocus
+                            placeholder="进度备注…"
+                            value={wtCommentDraft}
+                            onChange={(e) => setWtCommentDraft(e.target.value)}
+                            onCompositionStart={wtCommentIme.onCompositionStart}
+                            onCompositionUpdate={wtCommentIme.onCompositionUpdate}
+                            onCompositionEnd={wtCommentIme.onCompositionEnd}
+                            onBlur={() => {
+                              wtCommentIme.reset()
+                              void saveComment()
+                            }}
+                            onKeyDown={(e) => {
+                              if (wtCommentIme.shouldIgnoreKeyDown(e)) return
+                              if (e.key === 'Enter') {
+                                e.preventDefault()
+                                void saveComment()
+                              } else if (e.key === 'Escape') {
+                                setEditingWtPath('')
+                              }
+                            }}
+                          />
+                        ) : (
+                          <button
+                            type="button"
+                            className="uaw-vsc-act-btn is-always"
+                            title={wt.comment || '添加 Checkpoint 备注'}
+                            onClick={() => {
+                              setEditingWtPath(wt.path)
+                              setWtCommentDraft(wt.comment || '')
+                            }}
+                          >
+                            <EditIcon size={11} />
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
                 </div>
               )
             })
@@ -2277,49 +2854,63 @@ export function UawGitPanel({
   // Render helper: Changes Sidebar (Commit Box + Staged Tree + Uncommitted Tree)
   const renderChangesPane = () => (
     <div className="uaw-vsc-changes-wrap" data-uaw-git-changes>
-      {/* Changes Header Bar */}
-      <div className="uaw-vsc-sec-head is-changes-head">
-        <div className="uaw-vsc-changes-title">
-          <span>更改</span>
-          {activeGitInfo?.branch && (
-            <span className="uaw-vsc-active-wt-pill" title={activeRepoRoot}>
-              {activeGitInfo.branch}
-            </span>
-          )}
-          {activeGitLoading && <span className="uaw-spin-xs" />}
-        </div>
-        <div className="uaw-vsc-sec-acts">
-          {sessionChanges.length > 0 && !isInspectingOtherWt && (
+      {/* Changes Header Bar (wide split only — narrow mode already shows branch & controls in status strip) */}
+      {isWide && (
+        <div className="uaw-vsc-sec-head is-changes-head">
+          <div className="uaw-vsc-changes-title">
+            <span>更改</span>
+            {activeGitLoading && <span className="uaw-spin-xs" />}
+          </div>
+          <div className="uaw-vsc-sec-acts">
+            {sessionChanges.length > 0 && (
+              <button
+                type="button"
+                className={'uaw-vsc-mini-pill' + (changeScope === 'session' ? ' is-active' : '')}
+                title="切换查看本会话改过的文件 / 工作区 Git 更改"
+                onClick={() => setChangeScope((v) => (v === 'session' ? 'working' : 'session'))}
+              >
+                会话({sessionChanges.length})
+              </button>
+            )}
             <button
               type="button"
-              className={'uaw-vsc-mini-pill' + (changeScope === 'session' ? ' is-active' : '')}
-              title="切换查看本会话改过的文件 / 工作区 Git 更改"
-              onClick={() => setChangeScope((v) => (v === 'session' ? 'working' : 'session'))}
+              className="uaw-vsc-act-btn is-always"
+              title={changeViewMode === 'tree' ? '切换为平铺列表' : '按文件目录树结构显示'}
+              aria-label={changeViewMode === 'tree' ? '切换为平铺列表' : '按目录树显示'}
+              onClick={() => setChangeViewMode((v) => (v === 'tree' ? 'flat' : 'tree'))}
             >
-              会话({sessionChanges.length})
+              {changeViewMode === 'tree' ? <FlatListIcon size={12} /> : <WorkspaceTreeIcon size={12} />}
             </button>
-          )}
+            <button
+              type="button"
+              className={'uaw-vsc-act-btn is-always' + (activeGitLoading ? ' is-spinning' : '')}
+              disabled={activeGitLoading}
+              title="刷新当前 Worktree 状态"
+              aria-label="刷新 Git 状态"
+              onClick={refreshActiveWorktree}
+            >
+              <RefreshIcon size={12} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* One-click jump when standalone (UawInspector renders this in global bar when controlled) */}
+      {!isControlledWt && otherTouchedWt && (
+        <div className="uaw-wt-jump-hint uaw-vsc-jump-hint" data-uaw-wt-jump-hint="">
+          <GitBranchIcon size={11} />
+          <span className="uaw-wt-jump-text" title={otherTouchedWt.path}>
+            本会话改了 <strong>{otherTouchedWt.branch || otherTouchedWt.shortPath}</strong> ({otherTouchedWt.sessionCount})
+          </span>
           <button
             type="button"
-            className="uaw-vsc-act-btn is-always"
-            title={changeViewMode === 'tree' ? '切换为平铺列表' : '按文件目录树结构显示'}
-            aria-label={changeViewMode === 'tree' ? '切换为平铺列表' : '按目录树显示'}
-            onClick={() => setChangeViewMode((v) => (v === 'tree' ? 'flat' : 'tree'))}
+            className="uaw-tiny-btn is-accent"
+            onClick={() => handleSelectWorktree(otherTouchedWt.path)}
           >
-            {changeViewMode === 'tree' ? <FlatListIcon size={12} /> : <WorkspaceTreeIcon size={12} />}
-          </button>
-          <button
-            type="button"
-            className={'uaw-vsc-act-btn is-always' + (activeGitLoading ? ' is-spinning' : '')}
-            disabled={activeGitLoading}
-            title="刷新当前 Worktree 状态"
-            aria-label="刷新 Git 状态"
-            onClick={refreshActiveWorktree}
-          >
-            <RefreshIcon size={12} />
+            切换
           </button>
         </div>
-      </div>
+      )}
 
       {/* Compact VS Code-style Commit Box */}
       {activeGitInfo?.isGitRepo && workingTreeCount > 0 && changeScope !== 'session' && (
@@ -2329,8 +2920,8 @@ export function UawGitPanel({
             rows={2}
             placeholder={
               stagedFiles.length > 0
-                ? `消息 (⌘Enter 在 "${activeGitInfo.branch || 'HEAD'}" 提交 ${stagedFiles.length} 项)`
-                : `消息 (先暂存文件再提交，或点击下方「暂存全部」)`
+                ? `提交说明（⌘↵ 提交已暂存的 ${stagedFiles.length} 项）`
+                : `提交说明（输入后可一键暂存并提交）`
             }
             value={commitMessage}
             disabled={Boolean(gitBusyKey)}
@@ -2341,25 +2932,51 @@ export function UawGitPanel({
             onBlur={commitIme.reset}
             onKeyDown={(e) => {
               if (commitIme.shouldIgnoreKeyDown(e)) return
-              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && stagedFiles.length > 0 && commitMessage.trim()) {
+              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && commitMessage.trim()) {
                 e.preventDefault()
-                void handleCommit()
+                if (stagedFiles.length > 0) void handleCommit()
+                else void handleStageAllAndCommit()
               }
             }}
           />
           <div className="uaw-vsc-commit-actions">
             {stagedFiles.length === 0 ? (
-              <button
-                type="button"
-                className="uaw-vsc-commit-btn is-secondary"
-                disabled={Boolean(gitBusyKey)}
-                onClick={() =>
-                  void runGitMutation('stage-all', 'git.stage', { all: true }, '已暂存全部更改')
-                }
-              >
-                <PlusIcon size={12} />
-                <span>暂存全部 ({workingTreeCount})</span>
-              </button>
+              commitMessage.trim() ? (
+                <>
+                  <button
+                    type="button"
+                    className="uaw-vsc-commit-btn is-primary"
+                    disabled={Boolean(gitBusyKey)}
+                    onClick={() => void handleStageAllAndCommit()}
+                  >
+                    <CheckIcon size={12} />
+                    <span>{gitBusyKey === 'commit' ? '提交中…' : `暂存并提交 (${workingTreeCount})`}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="uaw-vsc-commit-btn is-secondary is-fit"
+                    disabled={Boolean(gitBusyKey)}
+                    title="仅暂存全部更改，暂不提交"
+                    onClick={() =>
+                      void runGitMutation('stage-all', 'git.stage', { all: true }, '已暂存全部更改')
+                    }
+                  >
+                    <span>仅暂存</span>
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="uaw-vsc-commit-btn is-secondary"
+                  disabled={Boolean(gitBusyKey)}
+                  onClick={() =>
+                    void runGitMutation('stage-all', 'git.stage', { all: true }, '已暂存全部更改')
+                  }
+                >
+                  <PlusIcon size={12} />
+                  <span>暂存全部 ({workingTreeCount})</span>
+                </button>
+              )
             ) : (
               <button
                 type="submit"
@@ -2374,30 +2991,57 @@ export function UawGitPanel({
         </form>
       )}
 
-      {/* Optional compact path filter when many files changed */}
-      {totalChangesCount >= 8 && (
+      {/* Compact path filter + narrow-mode scope/view toggles (single row, zero duplicate strip) */}
+      {(totalChangesCount >= 8 || (!isWide && (sessionChanges.length > 0 || workingTreeCount > 0))) && (
         <div className="uaw-vsc-filter-wrap">
-          <div className="uaw-files-search-box uaw-vsc-filter-box">
-            <SearchIcon size={11} className="uaw-files-search-ic" />
-            <input
-              type="text"
-              className="uaw-files-search-input"
-              placeholder="筛选修改路径…"
-              aria-label="筛选更改文件"
-              value={changeFilter}
-              onChange={(e) => setChangeFilter(e.target.value)}
-            />
-            {changeFilter && (
+          {totalChangesCount >= 8 || changeFilter ? (
+            <div className="uaw-files-search-box uaw-vsc-filter-box">
+              <SearchIcon size={11} className="uaw-files-search-ic" />
+              <input
+                type="text"
+                className="uaw-files-search-input"
+                placeholder="筛选修改路径…"
+                aria-label="筛选更改文件"
+                value={changeFilter}
+                onChange={(e) => setChangeFilter(e.target.value)}
+              />
+              {changeFilter && (
+                <button
+                  type="button"
+                  className="uaw-ghost-icon is-sm"
+                  aria-label="清除筛选"
+                  onClick={() => setChangeFilter('')}
+                >
+                  <CloseIcon size={11} />
+                </button>
+              )}
+            </div>
+          ) : (
+            <span className="uaw-vsc-filter-spacer" />
+          )}
+          {!isWide && (
+            <div className="uaw-vsc-filter-acts">
+              {sessionChanges.length > 0 && (
+                <button
+                  type="button"
+                  className={'uaw-vsc-mini-pill' + (changeScope === 'session' ? ' is-active' : '')}
+                  title="切换查看本会话改过的文件 / 工作区 Git 更改"
+                  onClick={() => setChangeScope((v) => (v === 'session' ? 'working' : 'session'))}
+                >
+                  会话({sessionChanges.length})
+                </button>
+              )}
               <button
                 type="button"
-                className="uaw-ghost-icon is-sm"
-                aria-label="清除筛选"
-                onClick={() => setChangeFilter('')}
+                className="uaw-vsc-act-btn is-always"
+                title={changeViewMode === 'tree' ? '切换为平铺列表' : '按文件目录树结构显示'}
+                aria-label={changeViewMode === 'tree' ? '切换为平铺列表' : '按目录树显示'}
+                onClick={() => setChangeViewMode((v) => (v === 'tree' ? 'flat' : 'tree'))}
               >
-                <CloseIcon size={11} />
+                {changeViewMode === 'tree' ? <FlatListIcon size={12} /> : <WorkspaceTreeIcon size={12} />}
               </button>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -2416,7 +3060,13 @@ export function UawGitPanel({
                   collapsedDirs={collapsedDirs}
                   onToggleDir={toggleDirCollapse}
                   selectedKey={isWide ? activeCanvasTabKey : narrowExpandedKey}
+                  ctxOpenKey={gitCtxOpenKey}
+                  baseCwd={activeRepoRoot}
                   onSelectFile={handleSelectChangeFile}
+                  onDirContextMenu={openGitDirMenu}
+                  onFileContextMenu={(e, item, root, key) =>
+                    openGitFileMenu(e, item, root, key, () => handleSelectChangeFile(item))
+                  }
                   renderInlineDiff={renderNarrowInlineDiff}
                 />
               ) : (
@@ -2462,7 +3112,13 @@ export function UawGitPanel({
                     collapsedDirs={collapsedDirs}
                     onToggleDir={toggleDirCollapse}
                     selectedKey={isWide ? activeCanvasTabKey : narrowExpandedKey}
+                    ctxOpenKey={gitCtxOpenKey}
+                    baseCwd={activeRepoRoot}
                     onSelectFile={handleSelectChangeFile}
+                    onDirContextMenu={openGitDirMenu}
+                    onFileContextMenu={(e, item, root, key) =>
+                      openGitFileMenu(e, item, root, key, () => handleSelectChangeFile(item))
+                    }
                     renderFileActions={renderStagedFileActions}
                     renderDirActions={renderStagedDirActions}
                     renderInlineDiff={renderNarrowInlineDiff}
@@ -2478,23 +3134,25 @@ export function UawGitPanel({
                 title="更改"
                 count={uncommittedEntries.length}
                 actions={
-                  <button
-                    type="button"
-                    className="uaw-vsc-act-btn"
-                    disabled={Boolean(gitBusyKey)}
-                    title="暂存全部未提交文件"
-                    aria-label="暂存全部更改"
-                    onClick={() =>
-                      void runGitMutation(
-                        'stage-uncommitted',
-                        'git.stage',
-                        { paths: uncommittedEntries.map((f) => f.path) },
-                        `已暂存 ${uncommittedEntries.length} 个文件`,
-                      )
-                    }
-                  >
-                    <PlusIcon size={11} />
-                  </button>
+                  stagedEntries.length > 0 ? (
+                    <button
+                      type="button"
+                      className="uaw-vsc-act-btn"
+                      disabled={Boolean(gitBusyKey)}
+                      title="暂存全部未提交文件"
+                      aria-label="暂存全部更改"
+                      onClick={() =>
+                        void runGitMutation(
+                          'stage-uncommitted',
+                          'git.stage',
+                          { paths: uncommittedEntries.map((f) => f.path) },
+                          `已暂存 ${uncommittedEntries.length} 个文件`,
+                        )
+                      }
+                    >
+                      <PlusIcon size={11} />
+                    </button>
+                  ) : null
                 }
               >
                 {changeViewMode === 'tree' ? (
@@ -2503,7 +3161,13 @@ export function UawGitPanel({
                     collapsedDirs={collapsedDirs}
                     onToggleDir={toggleDirCollapse}
                     selectedKey={isWide ? activeCanvasTabKey : narrowExpandedKey}
+                    ctxOpenKey={gitCtxOpenKey}
+                    baseCwd={activeRepoRoot}
                     onSelectFile={handleSelectChangeFile}
+                    onDirContextMenu={openGitDirMenu}
+                    onFileContextMenu={(e, item, root, key) =>
+                      openGitFileMenu(e, item, root, key, () => handleSelectChangeFile(item))
+                    }
                     renderFileActions={renderUncommittedFileActions}
                     renderDirActions={renderUncommittedDirActions}
                     renderInlineDiff={renderNarrowInlineDiff}
@@ -2519,7 +3183,217 @@ export function UawGitPanel({
     </div>
   )
 
-  // Render helper: Full-width VS Code Git Graph (with commit detail + changed-files tree)
+  // Render helper: Compare two Worktrees or Branches
+  const renderCompareView = () => (
+    <div className={'uaw-cmp-wrap' + (isWide ? ' is-canvas' : '')} data-uaw-git-compare="">
+      {!activeGitInfo?.isGitRepo ? (
+        <div className="uaw-git-empty-card">
+          <GitBranchIcon size={18} />
+          <strong>当前目录不是 Git 仓库</strong>
+        </div>
+      ) : compareOptions.length < 2 ? (
+        <div className="uaw-git-empty-card">
+          <SwapIcon size={18} />
+          <strong>至少需要 2 个分支或 Worktree 才能比较</strong>
+        </div>
+      ) : (
+        <>
+          <div className="uaw-cmp-controls">
+            <div className="uaw-cmp-pick-row">
+              <label className="uaw-cmp-field">
+                <span>基准</span>
+                <select
+                  aria-label="选择基准分支或 Worktree"
+                  data-uaw-cmp-base=""
+                  value={cmpBaseKey}
+                  onChange={(e) => {
+                    cmpUserPickedBaseRef.current = true
+                    setCmpBaseKey(e.target.value)
+                  }}
+                >
+                  {compareOptions.map((o) => (
+                    <option key={o.key} value={o.key}>
+                      [{o.group === 'Worktrees' ? 'WT' : '分支'}] {o.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button
+                type="button"
+                className="uaw-ghost-icon is-sm uaw-cmp-swap-btn"
+                title="交换基准与目标"
+                aria-label="交换基准与目标"
+                onClick={() => {
+                  const prevBase = cmpBaseKey
+                  cmpUserPickedBaseRef.current = true
+                  cmpUserPickedTargetRef.current = true
+                  setCmpBaseKey(cmpTargetKey)
+                  setCmpTargetKey(prevBase)
+                }}
+              >
+                <SwapIcon size={12} />
+              </button>
+              <label className="uaw-cmp-field">
+                <span>目标</span>
+                <select
+                  aria-label="选择目标分支或 Worktree"
+                  data-uaw-cmp-target=""
+                  value={cmpTargetKey}
+                  onChange={(e) => {
+                    cmpUserPickedTargetRef.current = true
+                    setCmpTargetKey(e.target.value)
+                  }}
+                >
+                  {compareOptions.map((o) => (
+                    <option key={o.key} value={o.key}>
+                      [{o.group === 'Worktrees' ? 'WT' : '分支'}] {o.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <div className="uaw-cmp-opts-row">
+              <button
+                type="button"
+                className={'uaw-vsc-mini-pill' + (!effectiveCmpUncommitted && cmpMode === 'merge-base' ? ' is-active' : '')}
+                disabled={effectiveCmpUncommitted}
+                title="从共同祖先（merge-base）对比，等价于 PR 改动视角"
+                onClick={() => setCmpMode((m) => (m === 'merge-base' ? 'two-dot' : 'merge-base'))}
+              >
+                {cmpMode === 'merge-base' ? '分叉点 (...)' : '直接对比 (..)'}
+              </button>
+              <button
+                type="button"
+                className={'uaw-vsc-mini-pill' + (effectiveCmpUncommitted ? ' is-active' : '')}
+                disabled={!canCmpUncommitted}
+                data-uaw-cmp-uncommitted=""
+                title={
+                  canCmpUncommitted
+                    ? '使用临时 Git 索引生成快照，对比含未提交与未追踪文件（不改动工作区）'
+                    : '含未提交对比仅支持本地 Worktree'
+                }
+                onClick={() => setCmpIncludeUncommitted((v) => !v)}
+              >
+                含未提交
+              </button>
+              <button
+                type="button"
+                className={'uaw-ghost-icon is-sm' + (cmpLoading ? ' is-spinning' : '')}
+                disabled={cmpLoading}
+                title="重新比较"
+                aria-label="重新比较"
+                onClick={() => setCmpRefreshTick((n) => n + 1)}
+              >
+                <RefreshIcon size={12} />
+              </button>
+            </div>
+          </div>
+
+          <div className="uaw-cmp-body">
+            {cmpLoading ? (
+              <div className="uaw-vsc-empty-card">
+                <span className="uaw-spin-xs" /> 正在计算差异…
+              </div>
+            ) : cmpError ? (
+              <div className="uaw-vsc-empty-card is-error">{cmpError}</div>
+            ) : cmpResult && cmpEntries.length === 0 ? (
+              <div className="uaw-vsc-empty-card">
+                <strong>
+                  {cmpBaseKey === cmpTargetKey ? '当前选择了同一引用' : '两侧无差异'}
+                </strong>
+                <p>
+                  {cmpBaseKey === cmpTargetKey
+                    ? '请在上方选择不同的基准与目标分支或 Worktree 进行比较。'
+                    : `${cmpResult.baseLabel} ↔ ${cmpResult.targetLabel}`}
+                </p>
+              </div>
+            ) : cmpResult ? (
+              <>
+                <div className="uaw-cmp-summary uaw-tabular">
+                  <span>
+                    {cmpResult.totalFiles} 个文件
+                    {cmpResult.truncated ? `（仅显示前 ${cmpResult.files.length} 个）` : ''}
+                  </span>
+                  <span className="uaw-diff-stat-add">+{cmpResult.additions}</span>
+                  <span className="uaw-diff-stat-del">-{cmpResult.deletions}</span>
+                  {cmpResult.mergeBase && !cmpResult.includeUncommitted && (
+                    <code className="uaw-vsc-wt-sha" title={`merge-base: ${cmpResult.mergeBase}`}>
+                      base {cmpResult.mergeBase.slice(0, 7)}
+                    </code>
+                  )}
+                </div>
+                <div className="uaw-cmp-files">
+                  <ChangedFileTreeNodes
+                    nodes={cmpTree}
+                    collapsedDirs={collapsedDirs}
+                    onToggleDir={toggleDirCollapse}
+                    selectedKey={isWide ? activeCanvasTabKey : cmpExpandedFile}
+                    ctxOpenKey={gitCtxOpenKey}
+                    baseCwd={cmpEntries[0]?.cwd || activeRepoRoot}
+                    onDirContextMenu={openGitDirMenu}
+                    onFileContextMenu={(e, item, root, key) =>
+                      openGitFileMenu(e, item, root, key, () => {
+                        if (isWide) {
+                          setOpenCanvasTabs((prev) => {
+                            if (prev.some((t) => t.key === item.key)) return prev
+                            return [...prev.slice(-9), item]
+                          })
+                          setActiveCanvasTabKey(item.key)
+                          void loadFileDiff(item)
+                        } else {
+                          setCmpExpandedFile((prev) => {
+                            const next = prev === item.key ? '' : item.key
+                            if (next) void loadFileDiff(item)
+                            return next
+                          })
+                        }
+                      })
+                    }
+                    onSelectFile={(entry) => {
+                      if (isWide) {
+                        setOpenCanvasTabs((prev) => {
+                          if (prev.some((t) => t.key === entry.key)) return prev
+                          return [...prev.slice(-9), entry]
+                        })
+                        setActiveCanvasTabKey(entry.key)
+                        void loadFileDiff(entry)
+                      } else {
+                        setCmpExpandedFile((prev) => {
+                          const next = prev === entry.key ? '' : entry.key
+                          if (next) void loadFileDiff(entry)
+                          return next
+                        })
+                      }
+                    }}
+                    renderInlineDiff={(entry) =>
+                      !isWide && cmpExpandedFile === entry.key ? (
+                        <DiffViewer
+                          variant="inline"
+                          findTrigger={findTrigger}
+                          diff={diffCache[entry.key]?.diff || ''}
+                          loading={Boolean(diffCache[entry.key]?.loading)}
+                          error={diffCache[entry.key]?.error || ''}
+                          truncated={Boolean(diffCache[entry.key]?.truncated)}
+                          filePath={entry.fullPath}
+                          relPath={entry.relPath}
+                          cwd={entry.cwd}
+                          onOpenFile={onOpenFile}
+                          onInsertToComposer={onInsertToComposer}
+                          onToggleExpandWidth={onToggleExpandWidth}
+                        />
+                      ) : null
+                    }
+                  />
+                </div>
+              </>
+            ) : null}
+          </div>
+        </>
+      )}
+    </div>
+  )
+
+  // Render helper: Full-width VS Code Git Graph (with commit filter + detail + changed-files tree)
   const renderGitGraphView = () => (
     <div className={'uaw-gg-wrap' + (isWide ? ' is-canvas' : '')} data-uaw-git-graph>
       {!activeGitInfo?.isGitRepo ? (
@@ -2527,14 +3401,60 @@ export function UawGitPanel({
           <GitBranchIcon size={18} />
           <strong>当前目录不是 Git 仓库</strong>
         </div>
-      ) : graphLayout.rows.length === 0 ? (
+      ) : commits.length === 0 ? (
         <div className="uaw-git-empty-card">
           <GitBranchIcon size={18} />
           <strong>暂无提交记录</strong>
           <p>仓库尚无历史提交，或等待 Git 信息刷新。</p>
         </div>
       ) : (
-        <div className="uaw-gg-list" role="list" aria-label="Git 提交图">
+        <>
+          {commits.length >= 6 && (
+            <div className="uaw-gg-filter-bar">
+              <div className="uaw-files-search-box uaw-vsc-filter-box">
+                <SearchIcon size={11} className="uaw-files-search-ic" />
+                <input
+                  type="text"
+                  className="uaw-files-search-input"
+                  data-uaw-gg-filter=""
+                  placeholder="筛选提交说明、作者、Hash 或分支…"
+                  aria-label="筛选提交记录"
+                  value={commitFilter}
+                  onChange={(e) => setCommitFilter(e.target.value)}
+                />
+                {commitFilter && (
+                  <button
+                    type="button"
+                    className="uaw-ghost-icon is-sm"
+                    aria-label="清除提交筛选"
+                    onClick={() => setCommitFilter('')}
+                  >
+                    <CloseIcon size={11} />
+                  </button>
+                )}
+              </div>
+              {commitFilter.trim() && (
+                <span className="uaw-gg-filter-count uaw-tabular">
+                  {filteredCommits.length}/{commits.length}
+                </span>
+              )}
+            </div>
+          )}
+          {graphLayout.rows.length === 0 ? (
+            <div className="uaw-git-empty-card">
+              <SearchIcon size={18} />
+              <strong>没有匹配的提交</strong>
+              <p>未找到包含「{commitFilter.trim()}」的提交记录。</p>
+              <button
+                type="button"
+                className="uaw-tiny-btn is-accent"
+                onClick={() => setCommitFilter('')}
+              >
+                清除筛选
+              </button>
+            </div>
+          ) : (
+            <div className="uaw-gg-list" role="list" aria-label="Git 提交图">
           {graphLayout.rows.map((row) => {
             const c = row.commit
             const isSelected = selectedCommitHash === row.hash
@@ -2671,6 +3591,18 @@ export function UawGitPanel({
                                   collapsedDirs={collapsedDirs}
                                   onToggleDir={toggleDirCollapse}
                                   selectedKey={isWide ? activeCanvasTabKey : expandedCommitFile}
+                                  ctxOpenKey={gitCtxOpenKey}
+                                  baseCwd={activeRepoRoot}
+                                  onDirContextMenu={openGitDirMenu}
+                                  onFileContextMenu={(e, item, root, key) =>
+                                    openGitFileMenu(e, item, root, key, () =>
+                                      handleOpenCommitFileInCanvas(
+                                        detail,
+                                        item.rawFile,
+                                        perFilePatches?.get(item.path) || '',
+                                      ),
+                                    )
+                                  }
                                   onSelectFile={(item) =>
                                     handleOpenCommitFileInCanvas(
                                       detail,
@@ -2709,6 +3641,8 @@ export function UawGitPanel({
             )
           })}
         </div>
+          )}
+        </>
       )}
     </div>
   )
@@ -2776,20 +3710,44 @@ export function UawGitPanel({
                 {commits.length > 0 && <span className="uaw-editor-tab-count uaw-tabular">{commits.length}</span>}
               </button>
 
-              {openCanvasTabs.map((t) => {
+              <button
+                type="button"
+                role="tab"
+                data-uaw-git-subtab="compare"
+                aria-selected={activeCanvasTabKey === 'compare'}
+                className={'uaw-editor-tab is-pinned' + (activeCanvasTabKey === 'compare' ? ' is-active' : '')}
+                onClick={() => {
+                  setSubTab('compare')
+                  setActiveCanvasTabKey('compare')
+                }}
+              >
+                <SwapIcon size={12} />
+                <span>对比</span>
+                {cmpResult?.totalFiles > 0 && (
+                  <span className="uaw-editor-tab-count uaw-tabular">{cmpResult.totalFiles}</span>
+                )}
+              </button>
+
+              {openCanvasTabs.map((t, tabIdx) => {
                 const isActive = activeCanvasTabKey === t.key
                 const pill = normalizeStatusPill(t.statusRaw)
+                const tabCtxKey = `git-tab:${t.key}`
                 return (
                   <div
                     key={t.key}
                     role="tab"
                     aria-selected={isActive}
-                    className={'uaw-editor-tab' + (isActive ? ' is-active' : '')}
-                    title={`${t.relPath}${t.scopeLabel ? ` (${t.scopeLabel})` : ''}`}
+                    className={
+                      'uaw-editor-tab' +
+                      (isActive ? ' is-active' : '') +
+                      (gitCtxOpenKey === tabCtxKey ? ' is-ctx-open' : '')
+                    }
+                    title={`${t.relPath}${t.scopeLabel ? ` (${t.scopeLabel})` : ''}（右键更多操作）`}
                     onClick={() => {
                       setSubTab('changes')
                       setActiveCanvasTabKey(t.key)
                     }}
+                    onContextMenu={(e) => openGitTabMenu(e, t, tabIdx)}
                   >
                     <GitFileBadge fileName={t.fileName} />
                     <span className={'uaw-editor-tab-name is-git-' + pill.tone}>{t.fileName}</span>
@@ -2811,6 +3769,8 @@ export function UawGitPanel({
             <div className="uaw-git-canvas-body">
               {activeCanvasTabKey === 'graph' ? (
                 renderGitGraphView()
+              ) : activeCanvasTabKey === 'compare' ? (
+                renderCompareView()
               ) : activeCanvasTab ? (
                 <DiffViewer
                   variant="canvas"
@@ -2880,88 +3840,49 @@ export function UawGitPanel({
       ) : (
         /* ==================== NARROW COMPACT DRAWER LAYOUT ==================== */
         <>
-          <div className="uaw-git-status-strip">
-            <div className="uaw-git-status-left">
-              {activeGitInfo?.isGitRepo ? (
-                <>
-                  <button
-                    type="button"
-                    className="uaw-git-branch-chip is-interactive"
-                    title={`当前检视: ${activeGitInfo.branch || 'detached'} (${activeRepoRoot})`}
-                    onClick={() => setSubTab('worktrees')}
-                  >
-                    <GitBranchIcon size={12} />
-                    <span>{activeGitInfo.branch || 'detached'}</span>
-                  </button>
-                  {(ahead > 0 || behind > 0) && (
-                    <span className="uaw-git-sync-chip uaw-tabular">
-                      ↑{ahead} ↓{behind}
-                    </span>
-                  )}
-                  <span className={'uaw-git-state-pill' + (workingTreeCount > 0 ? ' is-dirty' : ' is-clean')}>
-                    <span className={'uaw-dot ' + (workingTreeCount > 0 ? 'is-auth_required' : 'is-ready')} />
-                    <span>{workingTreeCount > 0 ? `${workingTreeCount} 更改` : '干净'}</span>
-                  </span>
-                </>
-              ) : (
-                <span className="uaw-git-nonrepo" title={effectiveCwd}>
-                  非 Git 仓库
-                </span>
-              )}
-            </div>
-            <div className="uaw-git-status-right">
-              {onToggleExpandWidth && (
+          <div className="uaw-git-subtabs-row">
+            <div className="uaw-git-subtabs" role="tablist" aria-label="Git 视图切换">
+              {[
+                ['changes', '更改', totalChangesCount],
+                ['graph', '提交图', commits.length],
+                ['worktrees', 'Worktrees', worktrees.length],
+                ['compare', '对比', cmpResult?.totalFiles || 0],
+              ].map(([id, label, count]) => (
                 <button
+                  key={id}
                   type="button"
-                  className="uaw-tiny-btn"
-                  title="展开宽屏左右分栏（左侧 Worktrees + 文件树，右侧主画幅看 Diff）"
-                  onClick={onToggleExpandWidth}
+                  role="tab"
+                  aria-selected={subTab === id}
+                  data-uaw-git-subtab={id}
+                  className={'uaw-git-subtab' + (subTab === id ? ' is-active' : '')}
+                  onClick={() => setSubTab(id)}
                 >
-                  <ColumnsIcon size={11} />
-                  <span>分栏</span>
+                  <span>{label}</span>
+                  {count > 0 && <span className="uaw-git-subtab-badge uaw-tabular">{count}</span>}
                 </button>
-              )}
-              <button
-                type="button"
-                className={'uaw-ghost-icon is-sm' + (gitLoading ? ' is-spinning' : '')}
-                disabled={gitLoading}
-                title="刷新 Git 状态"
-                aria-label="刷新 Git 状态"
-                onClick={refreshActiveWorktree}
-              >
-                <RefreshIcon size={13} />
-              </button>
+              ))}
             </div>
-          </div>
-
-          <div className="uaw-git-subtabs" role="tablist" aria-label="Git 视图切换">
-            {[
-              ['changes', '更改', totalChangesCount],
-              ['graph', '提交图', commits.length],
-              ['worktrees', 'Worktrees', worktrees.length],
-            ].map(([id, label, count]) => (
-              <button
-                key={id}
-                type="button"
-                role="tab"
-                aria-selected={subTab === id}
-                data-uaw-git-subtab={id}
-                className={'uaw-git-subtab' + (subTab === id ? ' is-active' : '')}
-                onClick={() => setSubTab(id)}
-              >
-                <span>{label}</span>
-                {count > 0 && <span className="uaw-git-subtab-badge uaw-tabular">{count}</span>}
-              </button>
-            ))}
+            <button
+              type="button"
+              className={'uaw-ghost-icon is-sm' + (activeGitLoading ? ' is-spinning' : '')}
+              disabled={activeGitLoading}
+              title="刷新 Git 状态"
+              aria-label="刷新 Git 状态"
+              onClick={refreshActiveWorktree}
+            >
+              <RefreshIcon size={13} />
+            </button>
           </div>
 
           <div className="uaw-git-body is-narrow-vsc">
             {subTab === 'changes' && renderChangesPane()}
             {subTab === 'graph' && renderGitGraphView()}
             {subTab === 'worktrees' && renderWorktreesAndBranches({ compact: false })}
+            {subTab === 'compare' && renderCompareView()}
           </div>
         </>
       )}
+      {gitCtxMenu.overlay}
     </div>
   )
 }

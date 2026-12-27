@@ -511,6 +511,24 @@ test('AgentHub askSideQuestion streams SSE deltas, preserves multi-turn history,
     const askResult = await pendingAsk
     assert.equal(askResult.cancelled, true)
     assert.equal(slowProvider._interruptedNativeIds.length, 1)
+
+    // Test includeMainContext=false omits <conversation_context> and allowReadTools=true enables read-only tools + passes references
+    const isolatedRes = await hub.askSideQuestion({
+      requestId: 'sq-isolated-1',
+      sessionKey: mainSession.sessionKey,
+      providerId: 'antigravity',
+      question: '独立追问测试',
+      includeMainContext: false,
+      allowReadTools: true,
+      references: [{ path: 'src/app.mjs' }],
+    })
+    assert.equal(isolatedRes.ok, true)
+    assert.equal(isolatedRes.includeMainContext, false)
+    assert.equal(isolatedRes.allowReadTools, true)
+    const isolatedSent = provider._sentPrompts[provider._sentPrompts.length - 1]
+    assert.equal(isolatedSent.input.text.includes('<conversation_context>'), false)
+    assert.match(isolatedSent.input.text, /只读工具/)
+    assert.deepEqual(isolatedSent.input.references, [{ path: 'src/app.mjs' }])
   } finally {
     await hub.dispose()
     await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 })

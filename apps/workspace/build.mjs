@@ -4,8 +4,15 @@ import { existsSync, readFileSync, statSync } from 'node:fs'
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { resolveCodeRoot } from './siling-paths.mjs'
-import { activateRelease, clientPath, readRelease, stagedPath, writeRelease } from './workspace-release.mjs'
+import { resolveCodeRoot, resolveSilingHome } from './siling-paths.mjs'
+import {
+  activateRelease,
+  clientPath,
+  findRunningHostRecords,
+  readRelease,
+  stagedPath,
+  writeRelease,
+} from './workspace-release.mjs'
 
 const rootDir = fileURLToPath(new URL('.', import.meta.url))
 const chunksDir = join(rootDir, 'workspace/dist/chunks')
@@ -89,6 +96,7 @@ const SHARED_CSS_ENTRY = [
   "@import './workspace/agents/uaw-worktree-bots.css';",
   "@import './workspace/mail/mail.css';",
   "@import './agent-chat-window/agent-chat-window.css';",
+  "@import './workspace/shared/mermaid.css';",
   "@import './workspace/shell/siling-theme.css';",
   "@import './workspace/shell/mobile.css';",
 ].join('\n')
@@ -96,7 +104,7 @@ const SHARED_CSS_ENTRY = [
 const LAZY_CHUNKS = [
   {
     id: 'pdf',
-    entryCode: "export { PdfReader, PdfBindDialog } from './workspace/library/pdf-reader.jsx';",
+    entryCode: "export { PdfReader, PdfBindDialog, WorkspacePdfPreview } from './workspace/library/pdf-reader.jsx';",
     cssEntry: '',
   },
   {
@@ -112,6 +120,11 @@ const LAZY_CHUNKS = [
       "@import 'fullcalendar/themes/breezy/theme.css';",
       "@import 'fullcalendar/themes/breezy/palettes/indigo.css';",
     ].join('\n'),
+  },
+  {
+    id: 'mermaid',
+    entryCode: "export { renderMermaidSvg } from './workspace/shared/mermaid-chunk.mjs';",
+    cssEntry: '',
   },
   {
     id: 'editors',
@@ -290,9 +303,19 @@ const version = await writeRelease(stagedPath, output, host, { announce, verify 
 if (!announce) activateRelease(stagedPath, clientPath, version)
 await pruneUnusedChunks(Object.values(chunkManifest))
 if (announce) {
-  const live = readRelease(clientPath)
-  const needsRestart = !live || live.host !== host
+  const codeRoot = resolveCodeRoot(import.meta.url)
+  const silingHome = resolveSilingHome(codeRoot)
+  const runningRecords = findRunningHostRecords({ silingHome, codeRoot })
+  let needsRestart = false
+  let reason = ''
+  if (runningRecords.length > 0) {
+    needsRestart = runningRecords.some((rec) => rec.host !== host)
+    reason = needsRestart ? '与运行中进程宿主指纹不同' : ''
+  } else {
+    const live = readRelease(clientPath)
+    needsRestart = !live || live.host !== host
+  }
   console.log(
-    `已发布工作台更新信号 · ${version.slice(0, 12)}（${needsRestart ? '含服务端改动，点击将自动重启工作台' : '仅前端改动，点击将快速热更新'}）`,
+    `已发布工作台更新信号 · ${version.slice(0, 12)}（${needsRestart ? '含服务端改动，点击将自动重启工作台' : '仅前端改动，点击将快速热更新'}${reason ? ` · ${reason}` : ''}）`,
   )
 }

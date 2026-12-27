@@ -334,8 +334,8 @@ try {
       tabs,
     }
   })
-  assert.equal(tabMetrics.tabCount, 5, 'Right Inspector should display 5 tabs including side-question')
-  assert.equal(tabMetrics.segOverflow, false, `5-tab segmented bar should fit without overflow: ${JSON.stringify(tabMetrics)}`)
+  assert.equal(tabMetrics.tabCount, 3, 'Right Inspector should display 3 tabs (pinned git/files + newly added side-question)')
+  assert.equal(tabMetrics.segOverflow, false, `Visible tabs segmented bar should fit without overflow: ${JSON.stringify(tabMetrics)}`)
   assert.ok(tabMetrics.tabs.every((t) => !t.overflow), `No inspector tab text should clip: ${JSON.stringify(tabMetrics)}`)
 
   const sqPanel = inspector.locator('[data-uaw-side-question-panel]')

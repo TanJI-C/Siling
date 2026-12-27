@@ -19,6 +19,7 @@ import {
 import { TargetsManagerPanel } from '../agents/uaw-modals.jsx'
 import { MailAccountEditor } from '../mail/mail-modals.jsx'
 import { applySilingAccent, readSilingAccent, SILING_ACCENT_EVENT } from '../shared/siling-brand.jsx'
+import { ClipAutoBucketSettingsSection } from '../capture/clip-bucket-tools.jsx'
 import { SwitchControl } from './settings-controls.jsx'
 
 export { DesktopAssistantPanel } from './settings-desktop-panel.jsx'
@@ -379,12 +380,16 @@ export function AgentsWorkspaceSettingsPanel({
 
 export function LibraryWorkspaceSettingsPanel({
   clipConfig,
+  clipModelSources = null,
+  clipModelsLoading = false,
   meetingConfig,
   loading = false,
   saving = false,
   error = '',
   savedMsg = '',
   onSaveClipConfig,
+  onLoadClipModels,
+  onTestClipAutoBucket,
   onSaveMeetingConfig,
   onRefresh,
 }) {
@@ -516,6 +521,31 @@ export function LibraryWorkspaceSettingsPanel({
               checked={clipConfig.preserveSourceMeta}
               disabled={saving}
               onChange={(preserveSourceMeta) => onSaveClipConfig?.({ preserveSourceMeta })}
+            />
+          </div>
+        )}
+
+        {clipConfig && (
+          <div className="qc-ab-settings-divider">
+            <div className="uaw-settings-sec-header">
+              <div className="uaw-settings-sec-row">
+                <strong>自动分桶与模型来源</strong>
+                {clipConfig.autoBucket && (
+                  <span className={'uaw-settings-pill' + (clipConfig.autoBucket.enabled ? ' is-accent' : '')}>
+                    {clipConfig.autoBucket.enabled ? '已开启' : '未开启'}
+                  </span>
+                )}
+              </div>
+              <p>配置新剪藏自动分桶策略、使用的模型来源（DSH 内置 / OpenAI 兼容或 .env / AgentHub 运行时）与连接测试。规则和桶管理可在「随手剪藏 → 管理桶」中操作。</p>
+            </div>
+            <ClipAutoBucketSettingsSection
+              autoBucket={clipConfig.autoBucket}
+              modelSources={clipModelSources}
+              modelsLoading={clipModelsLoading}
+              saving={saving}
+              onLoadModels={onLoadClipModels}
+              onSaveAutoBucket={(autoBucket) => onSaveClipConfig?.({ autoBucket })}
+              onTestConnection={onTestClipAutoBucket}
             />
           </div>
         )}

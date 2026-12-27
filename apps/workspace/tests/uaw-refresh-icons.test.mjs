@@ -107,7 +107,7 @@ test('refresh buttons across Bot Studio, Git, Inspector, and Desktop Assistant w
     /className=\{'uaw-ghost-icon'\s*\+\s*\(loadingTree\s*\?\s*' is-spinning'\s*:\s*''\)\}/,
     'Bot Studio refresh button should toggle is-spinning on the ghost button',
   )
-  assert.match(gitGraph, /className=\{'uaw-ghost-icon is-sm'\s*\+\s*\(gitLoading\s*\?\s*' is-spinning'\s*:\s*''\)\}[\s\S]*disabled=\{gitLoading\}/)
+  assert.match(gitGraph, /className=\{'uaw-ghost-icon is-sm'\s*\+\s*\((?:activeGitLoading|gitLoading)\s*\?\s*' is-spinning'\s*:\s*''\)\}[\s\S]*disabled=\{(?:activeGitLoading|gitLoading)\}/)
   assert.match(
     inspector,
     /className=\{'uaw-ghost-icon is-sm'\s*\+\s*\(loadingDirs\[cwd\]\s*\?\s*' is-spinning'\s*:\s*''\)\}/,

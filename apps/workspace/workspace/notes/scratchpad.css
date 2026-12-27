@@ -39,15 +39,15 @@
   border-radius: 0;
 }
 
-/* ── Top VS Code-style Tab Bar ── */
+/* ── Top VS Code-style Tab Bar (aligned with --lib-tab-* design system) ── */
 .sp-tabbar {
   display: flex;
   align-items: stretch;
   justify-content: space-between;
-  height: 36px;
-  min-height: 36px;
-  background: var(--lw-surface-muted, #f4f4f6);
-  border-bottom: 1px solid var(--lw-border, rgba(15, 23, 42, 0.1));
+  height: var(--lib-doctab-height, 36px);
+  min-height: var(--lib-doctab-height, 36px);
+  background: var(--lib-tab-strip-bg, var(--dsw-alias-bg-layer-1, #f4f4f6));
+  border-bottom: 1px solid var(--lib-tab-border, var(--dsw-alias-border-l2, rgba(15, 23, 42, 0.12)));
   user-select: none;
   padding-right: 6px;
 }
@@ -74,24 +74,24 @@
   max-width: 210px;
   min-width: 96px;
   padding: 0 8px 0 11px;
-  font-size: 12.5px;
-  color: var(--lw-muted, #667085);
+  font-size: 12px;
+  color: var(--lib-tab-muted, var(--dsw-alias-label-secondary, #667085));
   background: transparent;
-  border-right: 1px solid var(--lw-border, rgba(15, 23, 42, 0.08));
+  border-right: 1px solid var(--lib-tab-divider, var(--dsw-alias-border-l2, rgba(15, 23, 42, 0.08)));
   cursor: pointer;
   flex-shrink: 0;
   transition: background-color 0.12s ease, color 0.12s ease;
 }
 
 .sp-tab:hover {
-  background: color-mix(in srgb, var(--lw-surface, #fff) 60%, transparent);
-  color: var(--lw-ink, #1f2328);
+  background: var(--lib-tab-hover-bg, color-mix(in srgb, var(--dsw-alias-bg-base, #fff) 60%, transparent));
+  color: var(--dsw-alias-label-primary, #1f2328);
 }
 
 .sp-tab.is-active {
-  background: var(--lw-surface, #ffffff);
-  color: var(--lw-ink, #1f2328);
-  font-weight: 500;
+  background: var(--lib-tab-active-bg, var(--dsw-alias-bg-base, #ffffff));
+  color: var(--dsw-alias-label-primary, #1f2328);
+  font-weight: 550;
 }
 
 .sp-tab.is-active::before {
@@ -101,7 +101,7 @@
   left: 0;
   right: 0;
   height: 2px;
-  background: var(--siling-crimson, #e02424);
+  background: var(--lib-tab-accent, var(--siling-crimson, #e02424));
 }
 
 .sp-tab-icon {

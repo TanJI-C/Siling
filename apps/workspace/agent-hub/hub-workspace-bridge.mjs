@@ -101,6 +101,30 @@ class _hubWorkspaceBridgeMethods {
     )
   }
 
+  formatExternalWorkspaceContext(ctx) {
+    if (!ctx || typeof ctx !== 'object') return ctx ?? null
+    const out = { ...ctx }
+    if (typeof out.promptGuide === 'string') {
+      out.promptGuide = this._adaptWorkspaceGuideForExternalRuntime(out.promptGuide)
+    }
+    if (typeof out.summaryText === 'string') {
+      const trimmed = out.summaryText.trim()
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        try {
+          out.summary = JSON.parse(trimmed)
+          delete out.summaryText
+        } catch {
+          // Keep plain summaryText as-is if not valid JSON
+        }
+      }
+    }
+    delete out.availableActions
+    delete out.skipEntityHeader
+    delete out.compactActions
+    delete out.compactActionLines
+    return out
+  }
+
   async resolveWorkspaceContext({ workspace, module = '', entityId = '', entityTitle = '', sessionId = '', extra = null } = {}) {
     const id = String(workspace || '').trim().toLowerCase()
     if (!id) return undefined
@@ -310,7 +334,12 @@ class _hubWorkspaceBridgeMethods {
     const includeRules = Boolean(coreRules)
     const includeGuide = Boolean(isFirstForScope && effectiveGuide)
     const includeTools = Boolean(isFirstForScope && canAttachTools)
-    const includeEntity = Boolean(!adapterOptedOut && entityChanged && (effectiveEntityTitle || effectiveEntityId))
+    const includeEntity = Boolean(
+      !adapterOptedOut &&
+        !adapterCtx?.skipEntityHeader &&
+        entityChanged &&
+        (effectiveEntityTitle || effectiveEntityId),
+    )
     const includeSummary = summaryChanged
     const formattedExcerpts = []
     if (hasTopLevelExcerpts) {
@@ -354,27 +383,47 @@ class _hubWorkspaceBridgeMethods {
       for (const line of formattedExcerpts) parts.push(sanitizeEnvelopeBody(line))
     }
     if (includeTools) {
-      const actionLines = this._formatWorkspaceActionDocs(adapter, effectiveModule, adapterCtx)
-      parts.push(`【工作区动作】${this._workspaceToolRuleLine(origin.workspace)}`)
-      if (actionLines.length) {
-        parts.push('可用动作：\n' + actionLines.join('\n'))
-      }
-      if (autoMountedMcp) {
-        parts.push(
-          `调用方式（当前会话已自动挂载 uaw-bridge MCP，优先直接调用 MCP 工具）：\`uaw_workspace_action\`({ "workspace": "${origin.workspace}", "action": "<action>", "session_id": "${bridgeSession}", "args": { ... } })；需要最新完整状态或参数定义时调用 \`uaw_workspace_context\` / \`uaw_workspace_list\`。`,
-        )
-      } else {
-        const invokeLines = ['调用方式：']
-        invokeLines.push(
-          `1) 若已加载 uaw-bridge MCP：调用 \`uaw_workspace_action\`({ "workspace": "${origin.workspace}", "action": "<action>", "session_id": "${bridgeSession}", "args": { ... } })。`,
-        )
-        if (isLocalTarget && this.bridgeFile) {
-          invokeLines.push(
-            `2) 或执行本地桥接 CLI（长 Markdown 正文请用 --stdin）：\n` +
-              `UAW_BRIDGE_FILE="${this.bridgeFile}" node ${BRIDGE_CLI_REL} ${origin.workspace} <action> --session "${bridgeSession}" --stdin <<'JSON'\n{ ... }\nJSON`,
+      if (adapterCtx?.compactActions && Array.isArray(adapterCtx.compactActionLines) && adapterCtx.compactActionLines.length) {
+        if (autoMountedMcp) {
+          parts.push(
+            `动作(uaw_workspace_action, ${origin.workspace}, session_id="${bridgeSession}")：\n` +
+              adapterCtx.compactActionLines.join('\n'),
           )
+        } else {
+          parts.push('动作：\n' + adapterCtx.compactActionLines.join('\n'))
+          const invokeLines = [
+            `调用方式：uaw_workspace_action({ "workspace": "${origin.workspace}", "action": "<action>", "session_id": "${bridgeSession}", "args": { ... } })`,
+          ]
+          if (isLocalTarget && this.bridgeFile) {
+            invokeLines.push(
+              `或 CLI：UAW_BRIDGE_FILE="${this.bridgeFile}" node ${BRIDGE_CLI_REL} ${origin.workspace} <action> --session "${bridgeSession}" --stdin`,
+            )
+          }
+          parts.push(invokeLines.join('\n'))
         }
-        parts.push(invokeLines.join('\n'))
+      } else {
+        const actionLines = this._formatWorkspaceActionDocs(adapter, effectiveModule, adapterCtx)
+        parts.push(`【工作区动作】${this._workspaceToolRuleLine(origin.workspace)}`)
+        if (actionLines.length) {
+          parts.push('可用动作：\n' + actionLines.join('\n'))
+        }
+        if (autoMountedMcp) {
+          parts.push(
+            `调用方式（当前会话已自动挂载 uaw-bridge MCP，优先直接调用 MCP 工具）：\`uaw_workspace_action\`({ "workspace": "${origin.workspace}", "action": "<action>", "session_id": "${bridgeSession}", "args": { ... } })；需要最新完整状态或参数定义时调用 \`uaw_workspace_context\` / \`uaw_workspace_list\`。`,
+          )
+        } else {
+          const invokeLines = ['调用方式：']
+          invokeLines.push(
+            `1) 若已加载 uaw-bridge MCP：调用 \`uaw_workspace_action\`({ "workspace": "${origin.workspace}", "action": "<action>", "session_id": "${bridgeSession}", "args": { ... } })。`,
+          )
+          if (isLocalTarget && this.bridgeFile) {
+            invokeLines.push(
+              `2) 或执行本地桥接 CLI（长 Markdown 正文请用 --stdin）：\n` +
+                `UAW_BRIDGE_FILE="${this.bridgeFile}" node ${BRIDGE_CLI_REL} ${origin.workspace} <action> --session "${bridgeSession}" --stdin <<'JSON'\n{ ... }\nJSON`,
+            )
+          }
+          parts.push(invokeLines.join('\n'))
+        }
       }
     }
     parts.push('</workspace_context>')

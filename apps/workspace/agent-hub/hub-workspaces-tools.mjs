@@ -11,7 +11,9 @@ import {
   createGitWorktree,
   detectWorktreeFromTurns,
   execWorkspaceCommand,
+  compareGitRefs,
   getGitCommitDetail,
+  getGitCompareFileDiff,
   getGitFileDiff,
   gitCheckoutBranch,
   gitCommitStaged,
@@ -28,8 +30,10 @@ import {
   listWorkspaceDirs,
   listWorkspaceEntries,
   matchSignalsToLinkedWorktrees,
+  openInExternalApp,
   preflightRemoveWorktree,
   probeRemoteTarget,
+  MAX_REMOTE_ASSET_BYTES,
   readFilePreview,
   removeGitWorktree,
   resolveRemoteWorkspaceDir,
@@ -941,7 +945,68 @@ class _hubWorkspacesToolsMethods {
   async previewFile({ filePath, cwd = '', line = null, endLine = null, targetId = 'local' }) {
     await this.store.load()
     const target = this.store.getTarget(targetId)
-    return readFilePreview({ filePath, cwd: cwd || this.defaultCwd, line, endLine, target })
+    const preview = await readFilePreview({ filePath, cwd: cwd || this.defaultCwd, line, endLine, target })
+    if (preview && preview.previewKind && preview.previewKind !== 'text') {
+      const isRemoteSsh = Boolean(target && target.kind === 'ssh')
+      if (isRemoteSsh && preview.size > MAX_REMOTE_ASSET_BYTES) {
+        return {
+          ...preview,
+          assetUrl: '',
+          downloadUrl: '',
+          assetTooLarge: true,
+          assetMaxBytes: MAX_REMOTE_ASSET_BYTES,
+        }
+      }
+      const assetUrl = this._registerWorkspaceFileAsset({
+        filePath: preview.path,
+        mimeType: preview.mimeType,
+        size: preview.size,
+        target: isRemoteSsh ? target : null,
+      })
+      return {
+        ...preview,
+        assetUrl,
+        downloadUrl: assetUrl ? `${assetUrl}&download=1` : '',
+      }
+    }
+    return preview
+  }
+
+  async compareGit({
+    cwd,
+    baseRef = '',
+    targetRef = '',
+    baseWorktreePath = '',
+    targetWorktreePath = '',
+    mode = 'merge-base',
+    includeUncommitted = false,
+    targetId = 'local',
+  } = {}) {
+    await this.store.load()
+    const target = this.store.getTarget(targetId)
+    return compareGitRefs({
+      cwd: cwd || this.defaultCwd,
+      baseRef,
+      targetRef,
+      baseWorktreePath,
+      targetWorktreePath,
+      mode,
+      includeUncommitted: Boolean(includeUncommitted),
+      target,
+    })
+  }
+
+  async getCompareFileDiff({ cwd, leftRef, rightRef, filePath, oldPath = '', targetId = 'local' } = {}) {
+    await this.store.load()
+    const target = this.store.getTarget(targetId)
+    return getGitCompareFileDiff({
+      cwd: cwd || this.defaultCwd,
+      leftRef,
+      rightRef,
+      filePath,
+      oldPath,
+      target,
+    })
   }
 
   async revealFile({ filePath = '', cwd = '', targetId = 'local' } = {}) {
@@ -949,6 +1014,13 @@ class _hubWorkspacesToolsMethods {
       throw new Error('仅支持在本地工作区定位文件')
     }
     return revealInFileManager({ filePath, cwd: cwd || this.defaultCwd })
+  }
+
+  async openExternal({ filePath = '', cwd = '', app = 'auto', targetId = 'local' } = {}) {
+    if (targetId && targetId !== 'local') {
+      throw new Error('仅支持在本地打开外部 Git 工具或编辑器')
+    }
+    return openInExternalApp({ filePath, cwd: cwd || this.defaultCwd, app })
   }
 
   async execTerminalCommand({ command = '', cwd = '', timeoutMs = 30_000, targetId = 'local' } = {}) {

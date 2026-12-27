@@ -79,6 +79,10 @@ function buildConsultWrapperPrompt({ prompt, purpose = 'optimize_prompt', refere
       'Evaluate the architecture.',
       'STRICT RULE: Do NOT edit files or run commands. Provide a crisp architecture critique, key tradeoffs, and a concrete recommended design.',
     )
+  } else if (purpose === 'classify' || purpose === 'raw') {
+    sections.push(
+      'Text only: do NOT call tools, run commands, or edit files. Follow the output format inside <request> strictly and output nothing else.',
+    )
   } else {
     sections.push(
       'Provide an independent second opinion.',
@@ -107,43 +111,123 @@ export function buildSideQuestionPrompt({
   history = [],
   sourceSession = null,
   turnId = '',
+  includeMainContext = true,
+  allowReadTools = false,
 } = {}) {
   const parts = [
     '这是一个独立于主对话的 Side Question（侧边快速追问），不会写入主对话上下文。',
-    '要求：直接、清晰、简洁地回答用户的问题；使用与用户提问相同的语言；不要调用工具、不要执行命令、不要修改任何文件。',
+    allowReadTools
+      ? '要求：直接、清晰、简洁地回答用户的问题；使用与用户提问相同的语言；可以调用只读工具查看工作区文件或检索代码以给出准确结论，但严禁修改任何文件、严禁执行会改动状态的命令。'
+      : '要求：直接、清晰、简洁地回答用户的问题；使用与用户提问相同的语言；不要调用工具、不要执行命令、不要修改任何文件。',
   ]
 
-  // Include compact relevant context from the parent conversation so references make sense
-  const turns = Array.isArray(sourceSession?.turns) ? sourceSession.turns : []
-  if (turns.length > 0) {
-    let selectedTurns = []
-    if (turnId) {
-      const idx = turns.findIndex((t) => t?.id === turnId)
-      if (idx >= 0) {
-        selectedTurns = turns.slice(Math.max(0, idx - 1), idx + 1)
+  // Include rich structured context from the parent conversation so side questions understand full state
+  const turns = includeMainContext && Array.isArray(sourceSession?.turns) ? sourceSession.turns : []
+  if (includeMainContext && sourceSession) {
+    const metaLines = []
+    if (sourceSession.title) metaLines.push(`主会话标题：${String(sourceSession.title).trim().slice(0, 160)}`)
+    if (sourceSession.cwd) metaLines.push(`工作目录：${String(sourceSession.cwd).trim()}`)
+    if (sourceSession.branch) metaLines.push(`Git 分支：${String(sourceSession.branch).trim()}`)
+
+    // Collect unique modified files & latest execution plan across all turns
+    const touchedFiles = []
+    const touchedSet = new Set()
+    let latestPlanText = ''
+    for (const turn of turns) {
+      for (const it of Array.isArray(turn?.items) ? turn.items : []) {
+        if (it?.type === 'file_change' && Array.isArray(it.changes)) {
+          for (const ch of it.changes) {
+            const p = String(ch?.path || '').trim()
+            if (p && !touchedSet.has(p) && touchedFiles.length < 24) {
+              touchedSet.add(p)
+              touchedFiles.push(p)
+            }
+          }
+        } else if (it?.type === 'plan') {
+          if (Array.isArray(it.steps) && it.steps.length > 0) {
+            latestPlanText = it.steps
+              .slice(0, 12)
+              .map((st) => `- [${st.status || 'pending'}] ${String(st.title || st.step || '').trim()}`)
+              .join('\n')
+          } else if (it.text) {
+            latestPlanText = String(it.text).trim().slice(0, 1200)
+          }
+        }
       }
     }
-    if (selectedTurns.length === 0) {
-      selectedTurns = turns.slice(-3)
+    if (touchedFiles.length > 0) {
+      metaLines.push(`已修改文件：${touchedFiles.join(', ')}`)
     }
+    if (latestPlanText) {
+      metaLines.push(`当前执行计划：\n${latestPlanText}`)
+    }
+
+    let selectedTurns = []
+    let startIndex = 0
+    if (turnId && turns.length > 0) {
+      const idx = turns.findIndex((t) => t?.id === turnId)
+      if (idx >= 0) {
+        startIndex = Math.max(0, idx - 2)
+        selectedTurns = turns.slice(startIndex, Math.min(turns.length, idx + 2))
+      }
+    }
+    if (selectedTurns.length === 0 && turns.length > 0) {
+      startIndex = Math.max(0, turns.length - 6)
+      selectedTurns = turns.slice(startIndex)
+    }
+
     const ctxLines = []
-    let budget = 4500
+    if (metaLines.length > 0) {
+      ctxLines.push(metaLines.join('\n'))
+    }
+
+    // Preserve Turn 1 initial goal when conversation is long and Turn 0 fell outside the recent window
+    if (startIndex > 0 && turns[0]) {
+      const firstUser = (turns[0].items || []).find((it) => it?.type === 'user_message' && it.text)
+      if (firstUser) {
+        const cleanGoal = stripInjectedPromptEnvelopes(firstUser.text).trim()
+        if (cleanGoal) {
+          ctxLines.push(`Initial Goal (Turn 1): ${cleanGoal.slice(0, 600)}`)
+        }
+      }
+    }
+
+    let budget = 16_000
     for (const turn of selectedTurns) {
+      const turnCmds = []
+      const turnFiles = []
       for (const it of Array.isArray(turn?.items) ? turn.items : []) {
         if (budget <= 0) break
         if (it?.type === 'user_message' && it.text) {
           const cleanText = stripInjectedPromptEnvelopes(it.text).trim()
           if (!cleanText) continue
-          const line = `User: ${cleanText.slice(0, Math.min(800, budget))}`
+          const line = `User: ${cleanText.slice(0, Math.min(1600, budget))}`
           ctxLines.push(line)
           budget -= line.length
         } else if (it?.type === 'assistant_message' && it.text) {
-          const line = `Assistant: ${String(it.text).trim().slice(0, Math.min(1800, budget))}`
+          const line = `Assistant: ${String(it.text).trim().slice(0, Math.min(3200, budget))}`
           ctxLines.push(line)
           budget -= line.length
+        } else if (it?.type === 'command_execution' && it.command && turnCmds.length < 4) {
+          const code = it.exitCode != null ? ` (exit ${it.exitCode})` : ''
+          turnCmds.push(`${String(it.command).trim().slice(0, 120)}${code}`)
+        } else if (it?.type === 'file_change' && Array.isArray(it.changes)) {
+          for (const ch of it.changes) {
+            const p = String(ch?.path || '').trim()
+            if (p && turnFiles.length < 8) turnFiles.push(p)
+          }
         }
       }
+      if (budget > 200 && (turnCmds.length > 0 || turnFiles.length > 0)) {
+        const bits = []
+        if (turnFiles.length > 0) bits.push(`files: ${turnFiles.join(', ')}`)
+        if (turnCmds.length > 0) bits.push(`cmds: ${turnCmds.join(' ; ')}`)
+        const summaryLine = `[Turn Activity] ${bits.join(' | ')}`.slice(0, Math.min(600, budget))
+        ctxLines.push(summaryLine)
+        budget -= summaryLine.length
+      }
     }
+
     if (ctxLines.length > 0) {
       parts.push(`<conversation_context>\n${ctxLines.join('\n\n')}\n</conversation_context>`)
     }
@@ -609,7 +693,9 @@ class _hubCompanionConsultMethods {
       this._activeConsultSessionKeys.add(consultSessionKey)
 
       let streamedText = ''
+      let streamedReasoning = ''
       const upsertTexts = new Map()
+      const stepsMap = new Map()
       let settled = false
       let resolveTurn
       let rejectTurn
@@ -756,6 +842,10 @@ class _hubCompanionConsultMethods {
     const quote = String(input.quote || '').trim().slice(0, 12_000)
     const question = String(input.question || '').trim()
     const turnId = input.turnId ? String(input.turnId).trim() : ''
+    const includeMainContext = input.includeMainContext !== false
+    const allowReadTools = Boolean(input.allowReadTools)
+    const attachments = Array.isArray(input.attachments) ? input.attachments.slice(0, 8) : []
+    const references = Array.isArray(input.references) ? input.references.slice(0, 20) : []
     const history = Array.isArray(input.history)
       ? input.history
           .filter((m) => m && typeof m === 'object' && typeof m.text === 'string' && m.text.trim())
@@ -767,7 +857,7 @@ class _hubCompanionConsultMethods {
       : []
     const timeoutMs = Math.max(8_000, Math.min(180_000, Number(input.timeoutMs) || 90_000))
 
-    if (!question) {
+    if (!question && attachments.length === 0) {
       const err = new Error('请输入要追问的问题')
       err.statusCode = 400
       throw err
@@ -775,6 +865,9 @@ class _hubCompanionConsultMethods {
 
     // Resolve source session context without blocking if already in liveSessions
     let sourceSession = sessionKey ? this.liveSessions.get(sessionKey) || null : null
+    if (!sourceSession && sessionKey && includeMainContext && typeof this.loadSession === 'function') {
+      sourceSession = await this.loadSession(sessionKey).catch(() => null)
+    }
     let sourceProviderId = ''
     let sourceTargetId = 'local'
     if (sessionKey) {
@@ -827,10 +920,12 @@ class _hubCompanionConsultMethods {
 
     const wrappedPrompt = buildSideQuestionPrompt({
       quote,
-      question,
+      question: question || '请结合附带的文件/图片回答。',
       history,
       sourceSession,
       turnId,
+      includeMainContext,
+      allowReadTools,
     })
 
     const effectiveCwd = isWebBridgeTarget
@@ -882,7 +977,9 @@ class _hubCompanionConsultMethods {
       this._activeConsultSessionKeys.add(sideSessionKey)
 
       let streamedText = ''
+      let streamedReasoning = ''
       const upsertTexts = new Map()
+      const stepsMap = new Map()
       let settled = false
       let resolveTurn
       let rejectTurn
@@ -926,6 +1023,17 @@ class _hubCompanionConsultMethods {
               text: streamedText,
             })
           }
+        } else if (event.type === 'item.delta' && event.itemType === 'reasoning') {
+          const delta = String(event.delta || '')
+          if (delta) {
+            streamedReasoning += delta
+            this.emitEvent('sideQuestion.reasoning', {
+              requestId,
+              sessionKey,
+              delta,
+              text: streamedReasoning,
+            })
+          }
         } else if (event.type === 'item.upsert' && event.item?.type === 'assistant_message') {
           const fullTxt = String(event.item.text || '')
           upsertTexts.set(event.item.id || 'msg', fullTxt)
@@ -939,6 +1047,31 @@ class _hubCompanionConsultMethods {
               text: combined,
             })
           }
+        } else if (event.type === 'item.upsert' && event.item?.type === 'reasoning' && event.item.text) {
+          const fullReason = String(event.item.text || '')
+          if (fullReason.length >= streamedReasoning.length) {
+            streamedReasoning = fullReason
+            this.emitEvent('sideQuestion.reasoning', {
+              requestId,
+              sessionKey,
+              delta: '',
+              text: streamedReasoning,
+            })
+          }
+        } else if (
+          event.type === 'item.upsert' &&
+          (event.item?.type === 'tool_call' || event.item?.type === 'command_execution' || event.item?.type === 'web_search')
+        ) {
+          const it = event.item
+          const stepId = String(it.id || it.name || it.command || stepsMap.size)
+          const label = String(it.title || it.name || it.command || it.query || '检查上下文').trim().slice(0, 96)
+          const status = String(it.status || 'running')
+          stepsMap.set(stepId, { id: stepId, label, status })
+          this.emitEvent('sideQuestion.step', {
+            requestId,
+            sessionKey,
+            steps: [...stepsMap.values()],
+          })
         } else if (event.type === 'turn.completed') {
           settled = true
           clearTimeout(timer)
@@ -953,7 +1086,7 @@ class _hubCompanionConsultMethods {
 
       await provider.sendPrompt(
         nativeSessionId,
-        { text: wrappedPrompt, attachments: [], references: [] },
+        { text: wrappedPrompt, attachments, references },
         isWebBridgeTarget
           ? { targetId: 'local', timeoutMs }
           : {
@@ -991,6 +1124,10 @@ class _hubCompanionConsultMethods {
         sessionKey,
         cancelled,
         answer,
+        reasoning: streamedReasoning.trim() || '',
+        steps: [...stepsMap.values()],
+        includeMainContext,
+        allowReadTools,
         providerId: targetProviderId,
         providerName: meta.name,
         model: resolvedModel || null,

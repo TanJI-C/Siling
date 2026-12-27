@@ -18,6 +18,7 @@
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.44.2",
     "@lezer/highlight": "^1.2.5",
+    "@mermaid-js/layout-elk": "0.2.0",
     "@milkdown/crepe": "^7.23.1",
     "diff": "^8.0.4",
     "dompurify": "^3.5.1",

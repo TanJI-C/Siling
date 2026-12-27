@@ -16,6 +16,8 @@ import { createImeCompositionTracker, isImeComposingEvent } from '../shared/ime-
 import { prewarmUawSession, uawRpc, uawUploadFile } from './uaw-api.mjs'
 import { formatFileSize, validateFilesForUpload } from './uaw-file-drop.mjs'
 import { useFileDropZone } from './uaw-file-drop-zone.jsx'
+import { UawImageLightbox } from './uaw-image-lightbox.jsx'
+import { resolveRenderableImageSrc } from './uaw-image-preview.mjs'
 import { compactOptionLabel } from './uaw-menu-select.jsx'
 import { ModelEffortPicker, WebModelEffortPicker } from './uaw-model-effort.jsx'
 import {
@@ -541,6 +543,7 @@ export const UawComposer = forwardRef(function UawComposer(
   const [editingQueueId, setEditingQueueId] = useState('')
   const [editingQueueText, setEditingQueueText] = useState('')
   const [queueBusyId, setQueueBusyId] = useState('')
+  const [previewImage, setPreviewImage] = useState(null)
 
   const setAttachments = useCallback(
     (updater) => {
@@ -591,6 +594,7 @@ export const UawComposer = forwardRef(function UawComposer(
     setEditingQueueText('')
     setExpandedQuoteIds({})
     setUploadError('')
+    setPreviewImage(null)
     // In uncontrolled mode, isolate unsent attachments/references when switching between two sessions
     // (preserving them during lazy empty -> created sessionKey transitions).
     if (prevKey && nextKey && prevKey !== nextKey) {
@@ -1249,16 +1253,31 @@ export const UawComposer = forwardRef(function UawComposer(
                                 @{ref.path || ref}
                               </span>
                             ))}
-                            {itemAtts.map((att, attIdx) => (
-                              <span key={att.id || att.name || attIdx} className="uaw-queue-meta-chip is-att">
-                                {att.isImage && att.assetUrl ? (
-                                  <img src={att.assetUrl} alt={att.name || 'image'} className="uaw-queue-meta-thumb" />
-                                ) : (
+                            {itemAtts.map((att, attIdx) => {
+                              const imgSrc = resolveRenderableImageSrc(att)
+                              if (imgSrc) {
+                                return (
+                                  <button
+                                    key={att.id || att.name || attIdx}
+                                    type="button"
+                                    className="uaw-queue-meta-chip is-att is-previewable"
+                                    data-uaw-queue-image-preview={att.name || ''}
+                                    aria-label={att.name ? `放大查看图片：${att.name}` : '放大查看图片'}
+                                    title={att.name ? `点击放大查看：${att.name}` : '点击放大查看'}
+                                    onClick={() => setPreviewImage({ src: imgSrc, name: att.name || 'image' })}
+                                  >
+                                    <img src={imgSrc} alt={att.name || 'image'} className="uaw-queue-meta-thumb" />
+                                    <span className="uaw-queue-meta-name">{att.name || '附件'}</span>
+                                  </button>
+                                )
+                              }
+                              return (
+                                <span key={att.id || att.name || attIdx} className="uaw-queue-meta-chip is-att">
                                   <PaperclipIcon size={10} />
-                                )}
-                                <span>{att.name || '附件'}</span>
-                              </span>
-                            ))}
+                                  <span className="uaw-queue-meta-name">{att.name || '附件'}</span>
+                                </span>
+                              )
+                            })}
                           </div>
                         )}
                       </div>
@@ -1409,21 +1428,34 @@ export const UawComposer = forwardRef(function UawComposer(
           {attachments.map((att, idx) => {
             const sizeLabel = typeof att.size === 'number' ? formatFileSize(att.size) : ''
             const chipTitle = sizeLabel ? `${att.name || '附件'} (${sizeLabel})` : att.name || '附件'
+            const imgSrc = resolveRenderableImageSrc(att)
             return (
               <span
                 key={att.id || `${att.name || 'att'}-${idx}`}
-                className="uaw-chip is-att"
+                className={'uaw-chip is-att' + (imgSrc ? ' is-image' : '')}
                 data-uaw-attachment-chip={att.name || ''}
-                title={chipTitle}
+                title={imgSrc ? `${chipTitle}（点击放大查看）` : chipTitle}
               >
-                {att.isImage && att.assetUrl ? (
-                  <img src={att.assetUrl} alt={att.name} className="uaw-chip-thumb" />
+                {imgSrc ? (
+                  <button
+                    type="button"
+                    className="uaw-chip-preview-btn"
+                    data-uaw-attachment-preview={att.name || ''}
+                    aria-label={att.name ? `放大查看图片：${att.name}` : '放大查看图片'}
+                    onClick={() => setPreviewImage({ src: imgSrc, name: att.name || 'image' })}
+                  >
+                    <img src={imgSrc} alt={att.name || 'image'} className="uaw-chip-thumb" />
+                    <span className="uaw-chip-name">{att.name}</span>
+                  </button>
                 ) : (
-                  <PaperclipIcon size={11} className="uaw-chip-ic" />
+                  <>
+                    <PaperclipIcon size={11} className="uaw-chip-ic" />
+                    <span className="uaw-chip-name">{att.name}</span>
+                  </>
                 )}
-                <span className="uaw-chip-name">{att.name}</span>
                 <button
                   type="button"
+                  className="uaw-chip-remove-btn"
                   aria-label={'移除 ' + att.name}
                   onClick={() =>
                     setAttachments((prev) =>
@@ -1806,6 +1838,8 @@ export const UawComposer = forwardRef(function UawComposer(
           )}
         </div>
       </div>
+
+      <UawImageLightbox image={previewImage} onClose={() => setPreviewImage(null)} />
     </div>
   )
 })

@@ -8,9 +8,10 @@
 
 import { spawn } from 'node:child_process'
 import { closeSync, openSync } from 'node:fs'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, open, stat, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
+import { Readable } from 'node:stream'
 import { CompanionServer } from './companion-server.mjs'
 import { AgentDesktopNotifier } from './desktop-bridge.mjs'
 import {
@@ -26,7 +27,10 @@ import { RemoteRelayManager } from './remote-relay.mjs'
 
 const _require = createRequire(import.meta.url)
 let _wfsMod = null
-const readUploadedAsset = (...args) => (_wfsMod ??= _require('./workspace-fs.mjs')).readUploadedAsset(...args)
+const _wfs = () => (_wfsMod ??= _require('./workspace-fs.mjs'))
+const readUploadedAsset = (...args) => _wfs().readUploadedAsset(...args)
+const parseByteRange = (...args) => _wfs().parseByteRange(...args)
+const readRemoteFileBuffer = (...args) => _wfs().readRemoteFileBuffer(...args)
 
 export const name = 'unified-agent-hub'
 export const inject = ['connection']
@@ -395,13 +399,126 @@ export async function apply(ctx, config = {}) {
   })
 
   // 4. Scoped Asset Reader (`/api/uaw.asset`)
+  const SANDBOXED_INLINE_MIMES = new Set([
+    'image/svg+xml',
+    'text/html',
+    'application/xhtml+xml',
+    'application/xml',
+    'text/xml',
+  ])
   ctx.connection.fetch.register({
     path: '/api/uaw.asset',
-    methods: ['GET'],
+    methods: ['GET', 'HEAD'],
     requestBody: 'buffered',
     async fetch(request) {
       try {
         const url = new URL(request.url)
+        const fileToken = url.searchParams.get('file') || ''
+        if (fileToken) {
+          const entry = hub.resolveWorkspaceFileAsset(fileToken)
+          const isDownload = url.searchParams.get('download') === '1'
+          const baseMime = String(entry.mimeType || 'application/octet-stream').split(';')[0].trim().toLowerCase()
+          const disposition = `${isDownload ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(entry.name || 'file')}`
+          const rangeHeader = request.headers.get('range')
+
+          if (entry.target && entry.target.kind === 'ssh') {
+            const baseHeaders = {
+              'Content-Type': baseMime,
+              'X-Content-Type-Options': 'nosniff',
+              'Cache-Control': 'private, no-cache',
+              'Accept-Ranges': 'bytes',
+              'Content-Disposition': disposition,
+              ...(SANDBOXED_INLINE_MIMES.has(baseMime)
+                ? { 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; sandbox" }
+                : {}),
+            }
+            const buffer = await readRemoteFileBuffer(entry.target, entry.path)
+            const total = buffer.length
+            const parsedRange = parseByteRange(rangeHeader, total)
+            if (parsedRange === 'invalid') {
+              return new Response(null, {
+                status: 416,
+                headers: { ...baseHeaders, 'Content-Range': `bytes */${total}` },
+              })
+            }
+            const sliceStart = parsedRange ? parsedRange.start : 0
+            const sliceEnd = parsedRange ? parsedRange.end : Math.max(0, total - 1)
+            const length = parsedRange ? sliceEnd - sliceStart + 1 : total
+            const headers = parsedRange
+              ? { ...baseHeaders, 'Content-Range': `bytes ${sliceStart}-${sliceEnd}/${total}`, 'Content-Length': String(length) }
+              : { ...baseHeaders, 'Content-Length': String(total) }
+            if (request.method === 'HEAD') {
+              return new Response(null, { status: parsedRange ? 206 : 200, headers })
+            }
+            const body = parsedRange ? buffer.subarray(sliceStart, sliceEnd + 1) : buffer
+            return new Response(body, { status: parsedRange ? 206 : 200, headers })
+          }
+
+          const info = await stat(entry.path)
+          if (!info.isFile()) {
+            return Response.json({ error: '目标不是普通文件' }, { status: 404 })
+          }
+          const total = info.size
+          const etag = `W/"${total.toString(16)}-${Math.trunc(info.mtimeMs).toString(16)}"`
+          const baseHeaders = {
+            'Content-Type': baseMime,
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'private, no-cache',
+            'Accept-Ranges': 'bytes',
+            ETag: etag,
+            'Last-Modified': info.mtime.toUTCString(),
+            'Content-Disposition': disposition,
+            ...(SANDBOXED_INLINE_MIMES.has(baseMime)
+              ? { 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; sandbox" }
+              : {}),
+          }
+          if (!rangeHeader) {
+            const inm = request.headers.get('if-none-match')
+            if (!isDownload && inm && inm.split(',').some((tag) => tag.trim() === etag)) {
+              return new Response(null, { status: 304, headers: baseHeaders })
+            }
+            if (request.method === 'HEAD') {
+              return new Response(null, {
+                status: 200,
+                headers: { ...baseHeaders, 'Content-Length': String(total) },
+              })
+            }
+          }
+          const parsedRange = parseByteRange(rangeHeader, total)
+          if (parsedRange === 'invalid') {
+            return new Response(null, {
+              status: 416,
+              headers: { ...baseHeaders, 'Content-Range': `bytes */${total}` },
+            })
+          }
+          if (parsedRange && request.method === 'HEAD') {
+            return new Response(null, {
+              status: 206,
+              headers: {
+                ...baseHeaders,
+                'Content-Range': `bytes ${parsedRange.start}-${parsedRange.end}/${total}`,
+                'Content-Length': String(parsedRange.end - parsedRange.start + 1),
+              },
+            })
+          }
+          const fileHandle = await open(entry.path, 'r')
+          const stream = parsedRange
+            ? fileHandle.createReadStream({ start: parsedRange.start, end: parsedRange.end })
+            : fileHandle.createReadStream()
+          request.signal?.addEventListener('abort', () => stream.destroy(), { once: true })
+          const headers = parsedRange
+            ? {
+                ...baseHeaders,
+                'Content-Range': `bytes ${parsedRange.start}-${parsedRange.end}/${total}`,
+                'Content-Length': String(parsedRange.end - parsedRange.start + 1),
+              }
+            : { ...baseHeaders, 'Content-Length': String(total) }
+          return new Response(Readable.toWeb(stream), {
+            status: parsedRange ? 206 : 200,
+            headers,
+          })
+        }
+
         const source = url.searchParams.get('source') || ''
         if (source === 'dsh') {
           const attachmentsSvc = ctx.get?.('attachments') || ctx.attachments
@@ -821,6 +938,26 @@ async function dispatchRpc(hub, op, body = {}) {
         branch: body.branch,
         targetId: body.targetId || 'local',
       })
+    case 'git.compare':
+      return hub.compareGit({
+        cwd: body.cwd,
+        baseRef: body.baseRef || '',
+        targetRef: body.targetRef || '',
+        baseWorktreePath: body.baseWorktreePath || '',
+        targetWorktreePath: body.targetWorktreePath || '',
+        mode: body.mode || 'merge-base',
+        includeUncommitted: Boolean(body.includeUncommitted),
+        targetId: body.targetId || 'local',
+      })
+    case 'git.compareDiff':
+      return hub.getCompareFileDiff({
+        cwd: body.cwd,
+        leftRef: body.leftRef || '',
+        rightRef: body.rightRef || '',
+        filePath: body.filePath || '',
+        oldPath: body.oldPath || '',
+        targetId: body.targetId || 'local',
+      })
     case 'git.worktrees.list':
       return hub.listWorktrees({ cwd: body.cwd || '', targetId: body.targetId || 'local' })
     case 'git.worktrees.create':
@@ -920,6 +1057,13 @@ async function dispatchRpc(hub, op, body = {}) {
       return hub.revealFile({
         filePath: body.filePath || '',
         cwd: body.cwd || '',
+        targetId: body.targetId || 'local',
+      })
+    case 'files.openExternal':
+      return hub.openExternal({
+        filePath: body.filePath || '',
+        cwd: body.cwd || '',
+        app: body.app || 'auto',
         targetId: body.targetId || 'local',
       })
     case 'terminal.exec':

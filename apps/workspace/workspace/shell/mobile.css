@@ -377,6 +377,17 @@
   }
 
   /* 2. Agent 工作台: compact mobile topbar + slide-over sidebar & inspector drawers */
+  .uaw-root,
+  .uaw-root.is-inspector-open,
+  .uaw-root.is-inspector-focus {
+    grid-template-columns: minmax(0, 1fr) !important;
+    grid-template-rows: auto minmax(0, 1fr) !important;
+  }
+
+  .uaw-inspector-slot {
+    display: contents !important;
+  }
+
   .uaw-topbar {
     padding: calc(env(safe-area-inset-top, 0px)) 8px 0 !important;
     min-height: calc(46px + env(safe-area-inset-top, 0px)) !important;
@@ -442,20 +453,39 @@
     background: var(--dsw-alias-bg-base, #ffffff) !important;
   }
 
-  .uaw-inspector {
+  .uaw-inspector,
+  .uaw-inspector-v2,
+  .uaw-inspector.uaw-inspector-v2.is-focus {
     position: fixed !important;
     top: calc(46px + env(safe-area-inset-top, 0px)) !important;
     right: 0 !important;
     bottom: var(--siling-mobile-nav-h) !important;
+    height: auto !important;
+    min-width: 0 !important;
     width: min(92vw, 390px) !important;
     max-width: 92vw !important;
     z-index: 145 !important;
     box-shadow: -4px 0 24px rgba(0, 0, 0, 0.22) !important;
     background: var(--dsw-alias-bg-base, #ffffff) !important;
+    animation: none !important;
   }
 
   .uaw-resize-handle {
     display: none !important;
+  }
+
+  /* Ensure modals & portaled menus always sit above mobile sidebar/inspector drawers (140/145) */
+  .uaw-modal-backdrop {
+    z-index: 155 !important;
+  }
+
+  .uaw-portal-modal {
+    z-index: 160 !important;
+  }
+
+  .uaw-ctx-menu,
+  .uaw-side-filter-pop.is-portaled {
+    z-index: 165 !important;
   }
 
   /* Full-width chat stage & touch-friendly composer (16px avoids iOS Safari zoom) */

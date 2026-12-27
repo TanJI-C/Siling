@@ -14,6 +14,7 @@ import {
 } from './hub-shared.mjs'
 
 const MAX_LOCAL_IMAGE_ASSETS = 200
+const MAX_WORKSPACE_FILE_ASSETS = 200
 const MAX_INLINE_IMAGE_MEM = 8
 const INLINE_DATA_IMAGE_RE = /^data:(image\/(?:png|jpeg|jpg|gif|webp|bmp|avif));base64,([A-Za-z0-9+/=\s]+)$/i
 const MIME_TO_IMAGE_EXT = Object.freeze({
@@ -66,6 +67,67 @@ class _hubAssetMethods {
     }
     const buffer = await readFile(entry.path)
     return { buffer, mimeType: entry.mimeType || inferMimeTypeFromExt(entry.path), path: entry.path }
+  }
+
+  _registerWorkspaceFileAsset({ filePath, mimeType = '', size = 0, target = null } = {}) {
+    if (!filePath || typeof filePath !== 'string') return ''
+    const isRemoteSsh = Boolean(target && target.kind === 'ssh')
+    const resolvedPath = isRemoteSsh ? filePath : resolve(filePath)
+    const targetKey = isRemoteSsh ? String(target.id || target.host || 'ssh') : 'local'
+    const reverseKey = `${targetKey}:${resolvedPath}`
+    const name = basename(resolvedPath) || 'file'
+    const resolvedMime = (mimeType || inferMimeTypeFromExt(resolvedPath)).split(';')[0].trim().toLowerCase() || 'application/octet-stream'
+    const existingToken = this._workspaceFileTokenByKey.get(reverseKey)
+    if (existingToken && this._workspaceFileAssets.has(existingToken)) {
+      const prev = this._workspaceFileAssets.get(existingToken)
+      this._workspaceFileAssets.delete(existingToken)
+      this._workspaceFileAssets.set(existingToken, {
+        ...prev,
+        mimeType: resolvedMime,
+        size: typeof size === 'number' ? size : prev.size,
+        target: isRemoteSsh ? target : null,
+      })
+      return `api/uaw.asset?file=${encodeURIComponent(existingToken)}&name=${encodeURIComponent(name)}`
+    }
+    const token = randomBytes(16).toString('hex')
+    this._workspaceFileAssets.set(token, {
+      path: resolvedPath,
+      name,
+      mimeType: resolvedMime,
+      size: typeof size === 'number' ? size : 0,
+      target: isRemoteSsh ? target : null,
+    })
+    this._workspaceFileTokenByKey.set(reverseKey, token)
+    if (this._workspaceFileAssets.size > MAX_WORKSPACE_FILE_ASSETS) {
+      const oldestKey = this._workspaceFileAssets.keys().next().value
+      if (oldestKey) {
+        const entry = this._workspaceFileAssets.get(oldestKey)
+        this._workspaceFileAssets.delete(oldestKey)
+        const oldTargetKey = entry?.target?.kind === 'ssh'
+          ? String(entry.target.id || entry.target.host || 'ssh')
+          : 'local'
+        const oldReverse = entry?.path ? `${oldTargetKey}:${entry.path}` : ''
+        if (oldReverse && this._workspaceFileTokenByKey.get(oldReverse) === oldestKey) {
+          this._workspaceFileTokenByKey.delete(oldReverse)
+        }
+      }
+    }
+    return `api/uaw.asset?file=${encodeURIComponent(token)}&name=${encodeURIComponent(name)}`
+  }
+
+  resolveWorkspaceFileAsset(token) {
+    const clean = String(token || '').trim()
+    if (!/^[a-f0-9]{32}$/.test(clean)) {
+      throw new Error('无效的文件预览令牌')
+    }
+    const entry = this._workspaceFileAssets.get(clean)
+    if (!entry?.path) {
+      throw new Error('文件预览令牌不存在或已过期')
+    }
+    // Refresh LRU order
+    this._workspaceFileAssets.delete(clean)
+    this._workspaceFileAssets.set(clean, entry)
+    return entry
   }
 
   _offloadInlineImageAsset(dataUrl) {

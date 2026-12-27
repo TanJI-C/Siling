@@ -102,10 +102,12 @@ export const ChatSessionView = forwardRef(function ChatSessionView(
       sendPrompt: (text, extra = {}) => chat.sendMessage({ text, ...extra }),
       prefillComposer: chat.prefill,
       interrupt: chat.handleInterrupt,
+      resetSession: chat.resetSession,
+      clearError: () => chat.setError(''),
       focusComposer: () => inputRef.current?.focus?.(),
       getSessionKey: () => chat.sessionRef.current?.sessionKey || chat.activeKeyRef.current || '',
     }),
-    [chat.sendMessage, chat.prefill, chat.handleInterrupt, chat.sessionRef, chat.activeKeyRef],
+    [chat.sendMessage, chat.prefill, chat.handleInterrupt, chat.resetSession, chat.setError, chat.sessionRef, chat.activeKeyRef],
   )
 
   const originBadge = formatWorkspaceOriginBadge(workspaceOrigin || chat.session?.workspaceOrigin)

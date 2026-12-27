@@ -71,6 +71,7 @@ const dateFormat = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' 
 
 export const surveySessionFor = (id) => 'siling-survey-' + id
 const isSurveySession = (id) => /^siling-survey-[a-f0-9-]{36}$/.test(id || '')
+const isDraftSurveySession = (id) => /^library-survey-new-[a-f0-9-]{36}$/.test(id || '')
 const todayShanghai = () => dateFormat.format(new Date())
 const bounded = (v, n = 20000) =>
   String(v ?? '')
@@ -756,8 +757,15 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
   const notesFn = options.notesCli || notesCli
   const viewContext = new Map()
   const planned = new Map()
+  const plannedById = new Map()
   const activeRuns = new Map()
   const restore = new Map()
+
+  const clearPlanned = (id, sid = surveySessionFor(id), runId = '') => {
+    if (sid && (!runId || planned.get(sid)?.id === runId)) planned.delete(sid)
+    if (id && (!runId || plannedById.get(id)?.id === runId)) plannedById.delete(id)
+    if (sid && (!runId || activeRuns.get(sid) === runId)) activeRuns.delete(sid)
+  }
 
   const json = (data, status = 200) =>
     Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } })
@@ -955,6 +963,7 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
         }
         if (q.op === 'create') {
           const created = await store.create(q)
+          notifyHub('survey.create', created.meta.id)
           return json(await detailPayload(created.meta.id))
         }
         if (q.op === 'downloadPaper') {
@@ -1005,12 +1014,13 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
         }
         if (q.op === 'delete') {
           const sid = surveySessionFor(id)
-          planned.delete(sid)
-          activeRuns.delete(sid)
+          clearPlanned(id, sid)
           ctx.agents?.get?.(sid)?.cancel?.({ kind: 'user' })
           return json(await store.remove(id))
         }
         if (q.op === 'begin') {
+          const via = q.via === 'chat' ? 'chat' : 'direct'
+          const force = Boolean(q.force)
           let override
           if (q.model) {
             if (!q.model.provider || !q.model.model) throw Error('请选择有效的调研模型')
@@ -1023,7 +1033,7 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
           const run = randomUUID()
           const surveyPrompt = await registry.getText('survey.report')
           const started = await store.change(id, (s) => {
-            if (s.meta.task?.status === 'running' && s.meta.task.owner === owner) {
+            if (!force && s.meta.task?.status === 'running' && s.meta.task.owner === owner) {
               throw Error('当前调研已有运行中的任务')
             }
             if (extraFocus && kind === 'report') s.meta.focus = extraFocus
@@ -1033,6 +1043,7 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
               id: run,
               owner,
               kind,
+              via,
               status: 'running',
               focus: extraFocus || s.meta.focus || '',
               time: Date.now(),
@@ -1059,7 +1070,10 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
             '- papers 数组中每篇论文尽量提供：title、url（标准 arXiv/OpenReview/ACL/DOI 链接）、pdfUrl（如有）、arxivId（如有）、authors、year、venue、section、role（经典奠基/范式转折/近期前沿/Benchmark/反例反思）、whyMatters。未知可选字段留空。',
           ].join('\n')
           const sid = surveySessionFor(id)
-          planned.set(sid, { id: run, kind, instruction, override })
+          const planEntry = { id: run, kind, via, focus: extraFocus || started.meta.focus || '', instruction, override }
+          planned.set(sid, planEntry)
+          plannedById.set(id, planEntry)
+          notifyHub('survey.begin', id)
           return json({
             run,
             prompt:
@@ -1079,9 +1093,9 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
             })
             return { rev: s.meta.rev + 1, canceled: q.op === 'cancel' }
           })
-          if (planned.get(sid)?.id === q.run) planned.delete(sid)
-          if (activeRuns.get(sid) === q.run) activeRuns.delete(sid)
+          clearPlanned(id, sid, q.run)
           if (q.op === 'cancel' && res?.canceled) ctx.agents?.get?.(sid)?.cancel?.({ kind: 'user' })
+          notifyHub(`survey.${q.op}`, id)
           return json(res)
         }
         if (q.op === 'exportNote') {
@@ -1180,9 +1194,20 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
     interpolate: false,
     text: ({ agent }) => {
       const sid = agent?.session?.id || ''
-      if (!isSurveySession(sid) || !belongs(agent.session)) return ''
+      if (!belongs(agent?.session)) return ''
+      if (isDraftSurveySession(sid)) {
+        const guide = registry.getTextSyncFallback('survey.chat')
+        return [
+          '当前位于深度调研工作台（尚未选中/新建具体调研报告）。',
+          '',
+          guide,
+          '',
+          '如果用户直接提出要调研的研究方向，请先调用 siling_survey(op: "create", topic: "...", title?: "...", focus?: "...", scope?: "hybrid"|"local") 创建调研报告并记录返回的 id，随后调用 siling_survey(op: "skill") 读取调研指南，再调用 siling_survey(op: "publish", surveyId: "<新 id>", ...) 发布完整报告与结构化论文清单。',
+        ].join('\n')
+      }
+      if (!isSurveySession(sid)) return ''
       const id = sid.slice('siling-survey-'.length)
-      const task = planned.get(sid)
+      const task = planned.get(sid) || plannedById.get(id)
       const view = viewContext.get(id) || {}
       const guide = registry.getTextSyncFallback('survey.chat')
       const header =
@@ -1244,6 +1269,25 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
     }
     if (args.op === 'listSurveys') {
       return { items: await store.list() }
+    }
+    if (args.op === 'create') {
+      const created = await store.create({
+        title: args.title,
+        topic: args.topic || args.title,
+        focus: args.focus || '',
+        scope: args.scope || 'hybrid',
+        cutoffDate: args.cutoffDate || '',
+        body: args.body || '',
+        papers: args.papers || [],
+      })
+      notifyHub('survey.create', created.meta.id)
+      return {
+        ok: true,
+        id: created.meta.id,
+        surveyId: created.meta.id,
+        survey: created.meta,
+        paperCount: Math.max(created.meta.papers.length, extractPapersFromMarkdown(created.body).length),
+      }
     }
     if (args.op === 'catalog') {
       if (!work?.catalog) return { total: 0, items: [], next: null }
@@ -1416,10 +1460,7 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
           paperCount: Math.max(s.meta.papers.length, extractPapersFromMarkdown(body).length),
         }
       })
-      if (sid) {
-        planned.delete(sid)
-        activeRuns.delete(sid)
-      }
+      clearPlanned(id, sid || surveySessionFor(id), args.run || '')
       notifyHub('survey.publish', id)
       return result
     }
@@ -1435,13 +1476,21 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
     if (!id) {
       const list = await store.list()
       return {
-        promptGuide: guide,
+        promptGuide: [
+          guide,
+          '当前尚未选中或创建具体调研报告。若用户直接发起调研，请先调用 survey.create 创建调研报告（记录返回的 surveyId），再调用 survey.skill 获取调研规范，最后调用 survey.publish(surveyId, ...) 发布完整报告与论文清单。',
+        ].join('\n\n'),
         summaryText: JSON.stringify({ activeSurvey: null, surveys: list.slice(0, compact ? 6 : 10) }),
         bridgeSessionId: sessionId || '',
       }
     }
     try {
       const d = await detailPayload(id)
+      const activeTask = plannedById.get(id)
+      const effectiveGuide =
+        activeTask?.instruction && d.survey?.task?.status === 'running' && d.survey?.task?.id === activeTask.id
+          ? `${guide}\n\n【当前正在执行的调研任务指令（run=${activeTask.id}）】\n${activeTask.instruction}`
+          : guide
       const bodyCap = compact ? 1200 : 3500
       const paperCap = compact ? 12 : 30
       const viewObj = {
@@ -1459,9 +1508,12 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
         return row
       })
       return {
-        promptGuide: guide,
+        promptGuide: effectiveGuide,
         summaryText: JSON.stringify({
           survey: d.survey,
+          ...(activeTask && d.survey?.task?.status === 'running' && d.survey?.task?.id === activeTask.id
+            ? { activeRun: { id: activeTask.id, kind: activeTask.kind, focus: activeTask.focus || '' } }
+            : {}),
           ...(hasView ? { view: viewObj } : {}),
           bodyLength: d.body.length,
           bodyPreview: d.body.slice(0, bodyCap),
@@ -1480,7 +1532,7 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
   ctx.tools.register({
     name: 'siling_survey',
     description:
-      'Read survey context and skill (report/metadata guides); catalog/readPaper search local papers; listSurveys/readSurvey read reports. publish submits complete Markdown and paper list; addPapers appends papers; updateMeta updates survey metadata; exportNote exports the survey into 具身学习日志 or 普通笔记 专题笔记.',
+      'Read survey context and skill (report/metadata guides); catalog/readPaper search local papers; listSurveys/readSurvey read reports. create creates a new survey record; publish submits complete Markdown and paper list; addPapers appends papers; updateMeta updates survey metadata; exportNote exports the survey into 具身学习日志 or 普通笔记 专题笔记.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1488,7 +1540,7 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
       properties: {
         op: {
           type: 'string',
-          enum: ['context', 'skill', 'catalog', 'readPaper', 'listSurveys', 'readSurvey', 'publish', 'addPapers', 'exportNote', 'updateMeta'],
+          enum: ['context', 'skill', 'catalog', 'readPaper', 'listSurveys', 'readSurvey', 'create', 'publish', 'addPapers', 'exportNote', 'updateMeta'],
         },
         surveyId: str,
         query: str,
@@ -1508,7 +1560,7 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
     output: { schema: { type: 'string' }, render: (_args, v) => [{ type: 'text', text: v }] },
     async execute(args, { agent }) {
       const sid = agent?.session?.id || ''
-      if (!belongs(agent?.session) || (!isSurveySession(sid) && !args.surveyId && !['skill', 'listSurveys', 'catalog', 'readPaper'].includes(args.op))) {
+      if (!belongs(agent?.session) || (!isSurveySession(sid) && !args.surveyId && !['skill', 'listSurveys', 'catalog', 'readPaper', 'create'].includes(args.op))) {
         throw Error('请在深度调研工作台会话中使用 siling_survey')
       }
       const res = await executeSurveyToolAction(args, { sessionId: sid })
@@ -1551,8 +1603,7 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
     }
     if (e.type === 'turn/end' && activeRuns.has(session.id)) {
       const run = activeRuns.get(session.id)
-      activeRuns.delete(session.id)
-      planned.delete(session.id)
+      clearPlanned(id, session.id, run)
       void store
         .change(id, (s) => {
           if (s.meta.task?.id !== run || s.meta.task.status !== 'running') return unchanged
@@ -1565,6 +1616,7 @@ export function registerSurvey(ctx, papers, belongs, scope, prompts, options = {
                   '本轮结束但未调用 siling_survey(publish) 提交调研报告，请在调研对话中查看详情或重试。',
           })
         })
+        .then(() => notifyHub('survey.turnEnd', id))
         .catch(() => {})
     }
   })

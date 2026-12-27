@@ -384,6 +384,16 @@ def main():
             subprocess.run(["npm","ci","--no-audit","--no-fund"],cwd=PLUGIN,env=env,check=True)
         if not args.apply_update:
             subprocess.run(["npm","run","build"],cwd=PLUGIN,env=env,check=True)
+        # Capture the exact host fingerprint being launched so update:notify can detect
+        # server edits even if a later plain `npm run build` overwrites dist/client.js.
+        try:
+            with (PLUGIN / "workspace/dist/client.js").open("r", encoding="ascii", errors="ignore") as f:
+                header = f.readline(256)
+            m = re.match(r"^// siling-release ([0-9a-f]{64}) ([0-9a-f]{64}) (?:built|announced)\n$", header)
+            if m:
+                env["SILING_WORKSPACE_HOST_HASH"] = m.group(2)
+        except OSError:
+            pass
         restart_args = [sys.executable, str(PLUGIN / "launch.py"), "--library", str(library),
                         "--dsh", str(args.dsh), "--port", str(args.port), "--no-open"]
         if args.no_memory_opt:

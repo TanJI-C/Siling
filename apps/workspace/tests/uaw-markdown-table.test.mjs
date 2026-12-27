@@ -24,9 +24,12 @@ async function loadRenderUawMarkdownHtml() {
             contents: `
               const React = { memo: (fn) => fn };
               export default React;
+              export const forwardRef = (fn) => fn;
               export const useCallback = (fn) => fn;
+              export const useEffect = () => {};
               export const useMemo = (fn) => fn();
               export const useRef = (v) => ({ current: v });
+              export const useState = (init) => [typeof init === 'function' ? init() : init, () => {}];
             `,
             loader: 'js',
           }))

@@ -239,6 +239,8 @@ export class PaperCatalog {
       id: p.id,
       title: p.title,
       paperId: p.paperId,
+      url: p.urls?.[0] || '',
+      urls: (p.urls || []).slice(0, 4),
       tags: [...new Set([...p.tags, ...(state.preview?.tags || [])])],
       metadata: { ...p.meta, ...n?.preview?.metadata },
       highlights,
@@ -414,6 +416,7 @@ export class PaperCatalog {
           kind: 'pdf',
           indexed: true,
           source: relative(this.root, path).split(sep).join('/'),
+          absPath: path,
           url: src.url,
           paperId: p.paperId,
           items: selected.map((u) => ({
@@ -477,6 +480,7 @@ export class PaperCatalog {
       total,
       kind: usePdf ? 'pdf' : 'markdown',
       source: relative(this.root, path),
+      absPath: path,
       url: src.url,
       paperId: p.paperId,
       items: items.map((u) => ({

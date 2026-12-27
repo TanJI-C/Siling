@@ -46,6 +46,11 @@ export function UawContextMenu({
     return out
   }, [items])
 
+  const hasAnyIcon = useMemo(
+    () => items.some((it) => !isDividerItem(it) && !isLabelItem(it) && Boolean(it?.icon)),
+    [items],
+  )
+
   // Reset focus whenever the menu opens or changes target coordinates
   useEffect(() => {
     if (!open) {
@@ -79,7 +84,11 @@ export function UawContextMenu({
     }
     if (top < VIEWPORT_PADDING) top = VIEWPORT_PADDING
 
-    setPos({ left: Math.round(left), top: Math.round(top), ready: true })
+    setPos({
+      left: Math.max(VIEWPORT_PADDING, Math.floor(left)),
+      top: Math.max(VIEWPORT_PADDING, Math.floor(top)),
+      ready: true,
+    })
   }, [open, x, y, items])
 
   // Focus menu container for immediate keyboard navigation
@@ -94,23 +103,23 @@ export function UawContextMenu({
 
     const handlePointerDown = (e) => {
       if (menuRef.current && menuRef.current.contains(e.target)) return
-      onClose?.()
+      onClose?.('outside')
     }
 
     const handleScroll = (e) => {
       if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) return
-      onClose?.()
+      onClose?.('scroll')
     }
 
     const handleWindowChange = () => {
-      onClose?.()
+      onClose?.('window')
     }
 
     const handleKeyDown = (e) => {
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
-        onClose?.()
+        onClose?.('escape')
         return
       }
       if (!actionableIndices.length) return
@@ -143,7 +152,7 @@ export function UawContextMenu({
         e.preventDefault()
         e.stopPropagation()
         const target = items[focusedIdx]
-        onClose?.()
+        onClose?.('select')
         target.onSelect?.()
       }
     }
@@ -213,13 +222,13 @@ export function UawContextMenu({
             onClick={(e) => {
               e.stopPropagation()
               if (item.disabled) return
-              onClose?.()
+              onClose?.('select')
               item.onSelect?.()
             }}
           >
-            {item.icon && (
+            {(item.icon || hasAnyIcon) && (
               <span className="uaw-ctx-icon" aria-hidden="true">
-                {item.icon}
+                {item.icon || null}
               </span>
             )}
             <span className="uaw-ctx-text">{item.label}</span>

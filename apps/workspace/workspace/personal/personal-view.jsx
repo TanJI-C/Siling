@@ -925,24 +925,6 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
 
   const [historySessionOverride, setHistorySessionOverride] = useState(null)
 
-  const createPersonalChatSession = useCallback(async () => {
-    setActiveChatOverride('')
-    setHistorySessionOverride(null)
-    const res = await runOp('newChat')
-    const nextId = res?.chatSessionId || res?.snapshot?.chatSessionId
-    if (nextId) {
-      const created = await uawRpc('sessions.create', {
-        providerId: 'dsh',
-        targetId: 'local',
-        sessionId: nextId,
-        cwd: res?.snapshot?.root || data?.root || '',
-        workspaceOrigin: { workspace: 'personal', module: 'personal', label: '个人管家' },
-      })
-      return created
-    }
-    return null
-  }, [runOp, data?.root, setActiveChatOverride])
-
   useEffect(() => {
     agent.registerPrimary?.(
       {
@@ -954,8 +936,20 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
       {
         onNewSession: ({ providerId } = {}) => {
           if (!providerId || providerId === 'dsh') {
-            void createPersonalChatSession()
+            return {
+              handled: true,
+              draft: true,
+              nativeSessionId: 'siling-personal-' + crypto.randomUUID(),
+            }
           }
+          return null
+        },
+        onPersistSession: (sid, meta) => {
+          if (sid && (!meta?.kind || meta.kind === 'personal')) {
+            setActiveChatOverride(sid)
+            return true
+          }
+          return false
         },
         onOpenSession: (id, meta) => {
           if (meta?.sessionKey) {
@@ -971,7 +965,7 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
         },
       },
     )
-  }, [agent, effectiveChatId, createPersonalChatSession, setActiveChatOverride])
+  }, [agent, effectiveChatId, setActiveChatOverride])
 
   const today = data?.today || ''
   const goals = data?.goals || []
@@ -2038,14 +2032,14 @@ export function PersonalDesk({ binding, ctx, ordinary, onLibrary, onAgents, onMa
                 mode: 'prefill',
                 prompt: r.prompt,
               }))}
-              onNewSession={async ({ providerId }) => {
+              onNewSession={({ providerId }) => {
                 setHistorySessionOverride(null)
                 if (providerId === 'dsh') {
-                  const created = await createPersonalChatSession()
-                  if (created?.sessionKey) {
-                    return { sessionKey: created.sessionKey }
+                  return {
+                    handled: true,
+                    draft: true,
+                    nativeSessionId: 'siling-personal-' + crypto.randomUUID(),
                   }
-                  return { handled: true }
                 }
                 return null
               }}

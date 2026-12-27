@@ -1,7 +1,13 @@
-import React, { useId, useMemo } from 'react'
+import React, { useId, useMemo, useRef } from 'react'
 import MarkdownIt from 'markdown-it'
 import katex from 'katex'
 import { journalWiki } from './journal-links.mjs'
+import {
+  isFenceClosed,
+  isMermaidLanguage,
+  renderMermaidPlaceholderHtml,
+  useMermaidDiagrams,
+} from './mermaid-host.mjs'
 const md = new MarkdownIt({ html: false }).use(journalWiki)
 // Rendered blocks keep local line numbers for click-to-edit positioning.
 md.core.ruler.after('block', 'journal_source_lines', (state) => {
@@ -90,6 +96,17 @@ md.renderer.rules.math = (tokens, i) =>
     trust: false,
     maxSize: 20,
   })
+const defaultFenceRule =
+  md.renderer.rules.fence || ((tokens, i, options, env, self) => self.renderToken(tokens, i, options))
+md.renderer.rules.fence = (tokens, i, options, env, self) => {
+  const token = tokens[i]
+  const lang = ((token.info || '').trim().split(/\s+/)[0] || '')
+  if (isMermaidLanguage(lang)) {
+    const pending = Boolean(env?.streaming && !isFenceClosed(env?.rawSource, tokens, i))
+    return renderMermaidPlaceholderHtml(token.content || '', { escapeHtml: esc, lang, pending })
+  }
+  return defaultFenceRule(tokens, i, options, env, self)
+}
 const frontmatter = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/
 
 // Index block boundaries once. Rendering including KaTeX and attachments is deferred
@@ -140,6 +157,7 @@ export function journalBlockHTML(source, kind, journal, references, ordinal) {
 }
 export function Markdown({ text, asset, journal, outline = false }) {
   const prefix = useId()
+  const hostRef = useRef(null)
   const { html, metadata, sections } = useMemo(() => {
     const body = text || '',
       front = frontmatter.exec(body)
@@ -162,6 +180,7 @@ export function Markdown({ text, asset, journal, outline = false }) {
       sections,
     }
   }, [text, asset, journal, outline, prefix])
+  useMermaidDiagrams(hostRef, html)
   return (
     <>
       {sections.length >= 4 && (
@@ -186,6 +205,7 @@ export function Markdown({ text, asset, journal, outline = false }) {
         </details>
       )}
       <article
+        ref={hostRef}
         className="lw-md"
         onClick={
           journal &&

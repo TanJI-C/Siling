@@ -27,6 +27,9 @@ export function CreateSubtopicModal({
   providers = [],
   items = [],
   defaultCwd = '',
+  initialTitleDraft = '',
+  initialPromptDraft = '',
+  initialContextStrategy = '',
   onClose,
   onCreated,
 }) {
@@ -56,17 +59,21 @@ export function CreateSubtopicModal({
   useEffect(() => {
     if (!open) return
     setCardMode('subtopic')
-    setContextStrategy(canNativeFork ? 'clean' : 'clean')
-    setTitle('')
+    const validStrat =
+      initialContextStrategy && ['clean', 'fork', 'handoff_summary'].includes(initialContextStrategy)
+        ? initialContextStrategy
+        : 'clean'
+    setContextStrategy(validStrat === 'fork' && !canNativeFork ? 'handoff_summary' : validStrat)
+    setTitle(String(initialTitleDraft || ''))
     setBranch('')
     setBaseRef('')
-    setInitialPrompt('')
+    setInitialPrompt(String(initialPromptDraft || ''))
     setAutoSend(true)
     setLinkedItemId('')
     setError('')
     const defPid = parentSession?.providerId || bot?.providerId || runnableProviders[0]?.id || 'codex'
     setProviderId(defPid)
-  }, [open, parentSession?.sessionKey, bot?.id])
+  }, [open, parentSession?.sessionKey, bot?.id, initialTitleDraft, initialPromptDraft, initialContextStrategy, canNativeFork])
 
   useEffect(() => {
     if (!open) return

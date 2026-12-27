@@ -245,6 +245,53 @@ export async function savePdfBytesForPaper(root, paper, filename, bytes) {
   }
 }
 
+async function findDuplicatePdfBySha256(root, bytes) {
+  const digest = createHash('sha256').update(bytes).digest('hex')
+  const targetSize = bytes.length
+  const candidateDirs = ['papers/inbox', 'data/user/paper-pdfs', 'papers']
+  const seen = new Set()
+  const stack = []
+  for (const relBase of candidateDirs) {
+    stack.push(join(root, relBase))
+  }
+  while (stack.length) {
+    const dir = stack.pop()
+    let entries
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch (e) {
+      if (e.code === 'ENOENT' || e.code === 'EACCES') continue
+      throw e
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        stack.push(full)
+      } else if (entry.isFile() && /\.pdf$/i.test(entry.name)) {
+        const real = await realpath(full).catch(() => null)
+        if (!real || seen.has(real)) continue
+        seen.add(real)
+        const info = await stat(real).catch(() => null)
+        if (!info || info.size !== targetSize) continue
+        const existingBytes = await readFile(real).catch(() => null)
+        if (!existingBytes || existingBytes.length !== targetSize) continue
+        if (createHash('sha256').update(existingBytes).digest('hex') === digest) {
+          return {
+            absPath: real,
+            relPath: relative(root, real).split(sep).join('/'),
+            sha256: digest,
+            deduped: true,
+          }
+        }
+      }
+    }
+  }
+  return null
+}
+
+export { findDuplicatePdfBySha256 }
+
 export async function downloadPdfForPaper(root, paper, explicitUrl = '') {
   const url = deriveDownloadUrl(paper, explicitUrl)
   if (!url) throw Error('未找到可下载的 arXiv 或直链 PDF 地址，请手动上传或绑定本地 PDF')
@@ -260,6 +307,11 @@ export async function downloadPdfForPaper(root, paper, explicitUrl = '') {
     const len = Number(res.headers.get('content-length') || 0)
     if (len > MAX_PDF_BYTES) throw Error('远程 PDF 超过 100 MB 大小限制')
     const buf = Buffer.from(await res.arrayBuffer())
+    assertValidPdfBytes(buf)
+    const existing = await findDuplicatePdfBySha256(root, buf)
+    if (existing) {
+      return { absPath: existing.absPath, relPath: existing.relPath, deduped: true, url }
+    }
     const slug = paper.paperId ? paper.paperId.replace(/[^a-zA-Z0-9._-]+/g, '_') : paper.title
     const saved = await savePdfBytesForPaper(root, paper, slug + '.pdf', buf)
     return { ...saved, url }
@@ -275,19 +327,25 @@ export async function downloadPdfForPaper(root, paper, explicitUrl = '') {
 const memoryBboxCache = new Map()
 const inFlightBbox = new Map()
 
-export async function getPdfBboxIndex(root, pdfPath) {
+async function computePdfCacheKey(pdfPath) {
   if (!pdfPath) return null
-  let real, info
   try {
-    real = await realpath(pdfPath)
-    info = await stat(real)
+    const real = await realpath(pdfPath)
+    const info = await stat(real)
+    const cacheKey = createHash('sha256')
+      .update(`${real}:${info.mtimeMs}:${info.size}`)
+      .digest('hex')
+      .slice(0, 32)
+    return { real, cacheKey }
   } catch {
     return null
   }
-  const cacheKey = createHash('sha256')
-    .update(`${real}:${info.mtimeMs}:${info.size}`)
-    .digest('hex')
-    .slice(0, 32)
+}
+
+export async function getPdfBboxIndex(root, pdfPath) {
+  const resolved = await computePdfCacheKey(pdfPath)
+  if (!resolved) return null
+  const { real, cacheKey } = resolved
 
   if (memoryBboxCache.has(cacheKey)) {
     const cached = memoryBboxCache.get(cacheKey)
@@ -344,6 +402,93 @@ function rememberBbox(key, value) {
 export function formatIndexedPageText(pageEntry) {
   if (!pageEntry?.blocks?.length) return ''
   return pageEntry.blocks.map((block) => `[p${pageEntry.page}-b${block.b}] ${block.text}`).join('\n\n')
+}
+
+export function formatPdfBlocksMarkdown(index, { title = '', pdfPath = '' } = {}) {
+  const heading = String(title || basename(pdfPath || 'paper')).replace(/\s+/g, ' ').trim()
+  const numPages = index?.numPages || index?.pages?.length || 0
+  const metaParts = []
+  if (pdfPath) metaParts.push(`source: ${pdfPath}`)
+  if (numPages) metaParts.push(`pages: ${numPages}`)
+  if (index?.engine) metaParts.push(`engine: ${index.engine}`)
+  const lines = [`# ${heading}`]
+  if (metaParts.length) lines.push(`<!-- ${metaParts.join(' | ')} -->`)
+  for (const pageEntry of index?.pages || []) {
+    const body = formatIndexedPageText(pageEntry)
+    lines.push('', `## Page ${pageEntry.page}`, '', body || '(此页无提取文本)')
+  }
+  return lines.join('\n') + '\n'
+}
+
+export async function peekPdfBlocksMarkdownPath(root, pdfPath) {
+  const resolved = await computePdfCacheKey(pdfPath)
+  if (!resolved) return null
+  const blocksFile = join(root, 'data/tmp/pdf-bbox-cache', `${resolved.cacheKey}.blocks.md`)
+  const info = await stat(blocksFile).catch(() => null)
+  return info?.isFile() && info.size > 0 ? blocksFile : null
+}
+
+export async function exportPdfBlocksMarkdown(root, pdfPath, { title = '', bboxIndex = null } = {}) {
+  const resolved = await computePdfCacheKey(pdfPath)
+  if (!resolved) return null
+  const cacheDir = join(root, 'data/tmp/pdf-bbox-cache')
+  const blocksFile = join(cacheDir, `${resolved.cacheKey}.blocks.md`)
+  const existing = await stat(blocksFile).catch(() => null)
+  if (existing?.isFile() && existing.size > 0) {
+    const cachedMeta = memoryBboxCache.get(resolved.cacheKey)
+    return {
+      path: blocksFile,
+      numPages: bboxIndex?.numPages || cachedMeta?.numPages || cachedMeta?.pages?.length || null,
+    }
+  }
+  const index = bboxIndex || (await getPdfBboxIndex(root, resolved.real))
+  if (!index?.pages?.length) return null
+  const markdown = formatPdfBlocksMarkdown(index, { title, pdfPath: resolved.real })
+  await mkdir(cacheDir, { recursive: true })
+  const tmp = `${blocksFile}.${randomUUID()}.tmp`
+  await writeFile(tmp, markdown, { mode: 0o600 })
+  await rename(tmp, blocksFile)
+  return { path: blocksFile, numPages: index.numPages || index.pages.length }
+}
+
+export async function resolveParsedPaperFile(root, src, { title = '', allowCompute = false } = {}) {
+  const pdfAbsPath = src?.pdf || null
+  if (src?.markdown) {
+    const cachedNumPages = pdfAbsPath
+      ? await computePdfCacheKey(pdfAbsPath)
+          .then((r) => (r ? memoryBboxCache.get(r.cacheKey)?.numPages || null : null))
+          .catch(() => null)
+      : null
+    return {
+      pdfAbsPath,
+      parsedPath: src.markdown,
+      parsedKind: 'markdown',
+      numPages: cachedNumPages,
+    }
+  }
+  if (!pdfAbsPath) {
+    return { pdfAbsPath: null, parsedPath: null, parsedKind: null, numPages: null }
+  }
+  if (allowCompute) {
+    const exported = await exportPdfBlocksMarkdown(root, pdfAbsPath, { title }).catch(() => null)
+    if (exported?.path) {
+      return {
+        pdfAbsPath,
+        parsedPath: exported.path,
+        parsedKind: 'pdf-blocks',
+        numPages: exported.numPages || null,
+      }
+    }
+  } else {
+    const peeked = await peekPdfBlocksMarkdownPath(root, pdfAbsPath)
+    if (peeked) {
+      const cachedNumPages = await computePdfCacheKey(pdfAbsPath)
+        .then((r) => (r ? memoryBboxCache.get(r.cacheKey)?.numPages || null : null))
+        .catch(() => null)
+      return { pdfAbsPath, parsedPath: peeked, parsedKind: 'pdf-blocks', numPages: cachedNumPages }
+    }
+  }
+  return { pdfAbsPath, parsedPath: null, parsedKind: null, numPages: null }
 }
 
 const PDFJS_KINDS = {

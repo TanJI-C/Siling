@@ -439,6 +439,8 @@ export class Journal {
       bodyRevision: entry?.bodyRevision ?? null,
       metadata: entry?.metadata ?? extractMetadata({}, contentSourceHash(title, ''), { title, group }),
       frontmatterWarning: entry?.frontmatterWarning || '',
+      sourceBasketId: typeof entry?.frontmatter?.source_basket_id === 'string' ? entry.frontmatter.source_basket_id : '',
+      sourceBasketTitle: typeof entry?.frontmatter?.source_basket_title === 'string' ? entry.frontmatter.source_basket_title : '',
       links,
       backlinks,
     }

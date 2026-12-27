@@ -394,3 +394,95 @@ test('mergeAndEnrichPapers works cleanly without catalog', async () => {
   assert.equal(papers[0].inCatalog, false)
   assert.equal(papers[0].downloadable, true)
 })
+
+test('registerSurvey supports chat-centered flow: draft context, create tool, via=chat bridge instruction injection & cleanup', async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'siling-survey-chat-')))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  await mkdir(join(root, 'docs'), { recursive: true })
+  await writeFile(join(root, 'docs/RESEARCH_SURVEY_GUIDE.md'), '# Guide\n')
+
+  const routes = {}
+  const tools = {}
+  const contexts = {}
+  const hubEvents = []
+  const mockCtx = {
+    agentHub: { notifyWorkspaceUpdated: (ev) => hubEvents.push(ev) },
+    connection: { fetch: { register: (r) => { routes[r.path] = r } } },
+    tools: { register: (tool) => { tools[tool.name] = tool } },
+    systemPrompt: { context: (c) => { contexts[c.name] = c } },
+    sessions: new Map(),
+    sessionQuery: { listSessions: async () => [] },
+    agents: new Map(),
+    on() {},
+  }
+  const prompts = new PromptRegistry(root, { codexSkillsDir: '' })
+  const surveyMod = registerSurvey(mockCtx, new PaperIndex(root), (s) => s?.cwd === root, () => {}, prompts)
+
+  // 1. Draft session context (both DSH siling:survey & external getBridgeContext)
+  const draftSid = 'library-survey-new-11111111-2222-3333-4444-555555555555'
+  const dshDraftCtx = contexts['siling:survey'].text({ agent: { session: { id: draftSid, cwd: root } } })
+  assert.match(dshDraftCtx, /siling_survey\(op: "create"/)
+
+  const bridgeDraftCtx = await surveyMod.getBridgeContext({ entityId: '', sessionId: draftSid })
+  assert.match(bridgeDraftCtx.promptGuide, /survey\.create/)
+
+  // 2. Agent creates survey directly from draft session
+  const createdByTool = JSON.parse(
+    await tools.siling_survey.execute(
+      { op: 'create', topic: 'Full-duplex RL for CUA', focus: 'Compare duplex RL in CUA' },
+      { agent: { session: { id: draftSid, cwd: root } } },
+    ),
+  )
+  assert.equal(createdByTool.ok, true)
+  const surveyId = createdByTool.surveyId
+  assert.ok(hubEvents.some((e) => e.action === 'survey.create' && e.entityId === surveyId))
+
+  // 3. Begin via unified chat injects active survey.report instruction into getBridgeContext & siling:survey
+  const beginRes = await routes['/api/siling.survey'].fetch(
+    new Request('http://local/api/siling.survey', {
+      method: 'POST',
+      body: JSON.stringify({ session: 'browser', op: 'begin', id: surveyId, via: 'chat' }),
+    }),
+  )
+  assert.equal(beginRes.status, 200)
+  const begun = await beginRes.json()
+  assert.match(begun.prompt, /^深度调研 · /)
+
+  const bridgeActive = await surveyMod.getBridgeContext({ entityId: surveyId, sessionId: surveySessionFor(surveyId) })
+  assert.match(bridgeActive.promptGuide, new RegExp(begun.run))
+  assert.match(bridgeActive.summaryText, /"activeRun"/)
+
+  const dshActive = contexts['siling:survey'].text({
+    agent: { session: { id: surveySessionFor(surveyId), cwd: root } },
+  })
+  assert.match(dshActive, new RegExp(begun.run))
+
+  // 4. Publish clears active task instruction from getBridgeContext
+  await surveyMod.executeAction(
+    { op: 'publish', surveyId, run: begun.run, body: '# Report\n\nDone.' },
+    { sessionId: draftSid },
+  )
+  const bridgeAfter = await surveyMod.getBridgeContext({ entityId: surveyId, sessionId: surveySessionFor(surveyId) })
+  assert.doesNotMatch(bridgeAfter.promptGuide, new RegExp(begun.run))
+  assert.doesNotMatch(bridgeAfter.summaryText, /"activeRun"/)
+
+  // 5. Force re-run works even if previous task remained running (e.g. retry after stale state)
+  const runA = await (
+    await routes['/api/siling.survey'].fetch(
+      new Request('http://local/api/siling.survey', {
+        method: 'POST',
+        body: JSON.stringify({ session: 'browser', op: 'begin', id: surveyId, via: 'chat' }),
+      }),
+    )
+  ).json()
+  assert.ok(runA.run)
+  const runBRes = await routes['/api/siling.survey'].fetch(
+    new Request('http://local/api/siling.survey', {
+      method: 'POST',
+      body: JSON.stringify({ session: 'browser', op: 'begin', id: surveyId, via: 'chat', force: true }),
+    }),
+  )
+  assert.equal(runBRes.status, 200)
+  const runB = await runBRes.json()
+  assert.notEqual(runB.run, runA.run)
+})

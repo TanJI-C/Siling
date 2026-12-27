@@ -1,12 +1,94 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, linkSync, openSync, readSync, renameSync, rmSync } from 'node:fs'
+import {
+  closeSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 export const clientPath = fileURLToPath(new URL('./workspace/dist/client.js', import.meta.url))
 export const stagedPath = fileURLToPath(new URL('./workspace/dist/update.js', import.meta.url))
+export const RUNNING_HOST_FILE = 'running-host.json'
 const headerPattern = /^\/\/ siling-release ([0-9a-f]{64}) ([0-9a-f]{64}) (built|announced)\n/
+const hashPattern = /^[0-9a-f]{64}$/
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    // Inside a restricted sandbox EPERM means the process still exists.
+    return err?.code === 'EPERM'
+  }
+}
+
+/**
+ * Record the exact host fingerprint loaded by a running workspace process inside its DSH_HOME
+ * so CLI `update:notify` checks do not get fooled if a plain `npm run build` overwrites `client.js`.
+ */
+export function writeRunningHost(dshHome, { host, version = null, codeRoot = '', pid = process.pid } = {}) {
+  if (!dshHome || !hashPattern.test(String(host || ''))) return false
+  const dest = join(dshHome, RUNNING_HOST_FILE)
+  const temp = `${dest}.${randomUUID()}.tmp`
+  const payload = {
+    host,
+    version: hashPattern.test(String(version || '')) ? version : null,
+    codeRoot: codeRoot ? resolve(codeRoot) : '',
+    pid,
+    startedAt: new Date().toISOString(),
+  }
+  try {
+    mkdirSync(dshHome, { recursive: true })
+    writeFileSync(temp, JSON.stringify(payload) + '\n', { mode: 0o600, flag: 'wx' })
+    renameSync(temp, dest)
+    return true
+  } catch {
+    rmSync(temp, { force: true })
+    return false
+  }
+}
+
+/**
+ * Read active running-host records for `codeRoot` under `<silingHome>/data/runtime`.
+ * Ignores stale records whose PID is no longer alive or belongs to a different checkout.
+ */
+export function findRunningHostRecords({ silingHome = '', codeRoot = '', runtimeRoot = '', checkPidAlive = isPidAlive } = {}) {
+  const base = runtimeRoot || (silingHome ? join(silingHome, 'data/runtime') : '')
+  if (!base) return []
+  const expectedRoot = codeRoot ? resolve(codeRoot) : ''
+  let entries = []
+  try {
+    entries = readdirSync(base, { withFileTypes: true })
+  } catch {
+    return []
+  }
+  const found = []
+  for (const ent of entries) {
+    if (!ent.isDirectory() || (ent.name !== 'dsh-siling' && !ent.name.startsWith('dsh-worktree-'))) continue
+    const file = join(base, ent.name, 'harness', RUNNING_HOST_FILE)
+    let rec = null
+    try {
+      rec = JSON.parse(readFileSync(file, 'utf8'))
+    } catch {
+      continue
+    }
+    if (!rec || !hashPattern.test(String(rec.host || ''))) continue
+    if (!checkPidAlive(rec.pid)) continue
+    if (expectedRoot && rec.codeRoot && resolve(rec.codeRoot) !== expectedRoot) continue
+    found.push({ ...rec, runtimeName: ent.name, file })
+  }
+  return found
+}
 
 // Keep the signal and executable in one atomically replaced file. Checking for
 // an update only reads its header, including on a workspace mounted via SSH.

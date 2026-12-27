@@ -32,6 +32,7 @@ import {
   CopyIcon,
   FolderIcon,
   MessageSquareIcon,
+  MoreHorizontalIcon,
   PlayIcon,
   RotateCcwIcon,
   TerminalIcon,
@@ -157,6 +158,35 @@ export function UawTerminalPanel({
   const [runsFilter, setRunsFilter] = useState('all') // 'all' | 'failed' | 'running'
   const [expandedRunId, setExpandedRunId] = useState('')
   const [copiedId, setCopiedId] = useState('')
+  const [termMenuOpen, setTermMenuOpen] = useState(false)
+  const termMenuRef = useRef(null)
+  const termMenuBtnRef = useRef(null)
+
+  useEffect(() => {
+    setTermMenuOpen(false)
+  }, [subTab, shellCwd])
+
+  useEffect(() => {
+    if (!termMenuOpen) return
+    const onDown = (e) => {
+      if (termMenuRef.current && !termMenuRef.current.contains(e.target)) {
+        setTermMenuOpen(false)
+      }
+    }
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        setTermMenuOpen(false)
+        termMenuBtnRef.current?.focus()
+      }
+    }
+    document.addEventListener('pointerdown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('pointerdown', onDown)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [termMenuOpen])
 
   const stageRef = useRef(null)
   const termRef = useRef(null)
@@ -536,10 +566,10 @@ export function UawTerminalPanel({
   const ptyStatusLabel =
     ptyState.status === 'running'
       ? ptyState.isRemote
-        ? `SSH TTY · ${ptyState.targetLabel || targetId}`
-        : 'TTY 已连接'
+        ? `SSH · ${ptyState.targetLabel || targetId}`
+        : ''
       : ptyState.status === 'connecting'
-        ? '正在连接 TTY…'
+        ? '连接中…'
         : ptyState.status === 'exited'
           ? `已退出 (${ptyState.exitCode ?? 0})`
           : ptyState.status === 'error'
@@ -616,60 +646,11 @@ export function UawTerminalPanel({
                   根目录
                 </button>
               )}
-              {shellCwd && (
-                <>
-                  <button
-                    type="button"
-                    className="uaw-ghost-icon is-sm"
-                    title="复制选中文本或最近终端输出"
-                    aria-label="复制终端输出"
-                    onClick={() => void handleCopyPty()}
-                  >
-                    {copiedId === 'pty-copy' ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
-                  </button>
-                  <button
-                    type="button"
-                    className="uaw-ghost-icon is-sm"
-                    title="清屏 (⌘K)"
-                    aria-label="清空终端屏幕"
-                    onClick={handleClearScreen}
-                  >
-                    <TrashIcon size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    className="uaw-ghost-icon is-sm"
-                    title="重启交互式终端会话"
-                    aria-label="重启交互式终端"
-                    onClick={() => void handleRestartPty()}
-                  >
-                    <RotateCcwIcon size={12} />
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
-
-          {/* Quick Command Presets + Send to Agent */}
-          {shellCwd && (
-            <div className="uaw-term-presets" aria-label="快捷命令">
-              {QUICK_PRESETS.map((p) => (
-                <button
-                  key={p.cmd}
-                  type="button"
-                  className="uaw-term-preset-chip"
-                  disabled={!ptyRunning}
-                  title={`在终端中执行: ${p.cmd}`}
-                  onClick={() => sendCommandToPty(p.cmd)}
-                >
-                  {p.label}
-                </button>
-              ))}
-              {onInsertToComposer && (
+              {shellCwd && onInsertToComposer && (
                 <button
                   type="button"
-                  className="uaw-tiny-btn is-accent uaw-term-preset-send"
-                  disabled={!ptyIdRef.current}
+                  className="uaw-tiny-btn uaw-term-preset-send"
+                  disabled={!ptyState.ptyId}
                   title="将选中文本或最近终端输出发给 Agent (@terminal)"
                   onClick={() => void handleSendPtyToAgent()}
                 >
@@ -677,8 +658,84 @@ export function UawTerminalPanel({
                   <span>发给 Agent</span>
                 </button>
               )}
+              {shellCwd && (
+                <div className="uaw-shortcuts-pop-wrap" ref={termMenuRef}>
+                  <button
+                    ref={termMenuBtnRef}
+                    type="button"
+                    className={'uaw-ghost-icon is-sm' + (termMenuOpen ? ' is-active' : '')}
+                    data-uaw-term-menu=""
+                    title="终端操作与快捷命令"
+                    aria-label="终端操作与快捷命令"
+                    aria-haspopup="menu"
+                    aria-expanded={termMenuOpen}
+                    onClick={() => setTermMenuOpen((v) => !v)}
+                  >
+                    <MoreHorizontalIcon size={13} />
+                  </button>
+                  {termMenuOpen && (
+                    <div className="uaw-menu-pop uaw-insp-tools-pop" role="menu" aria-label="终端操作">
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="uaw-menu-item"
+                        onClick={() => {
+                          setTermMenuOpen(false)
+                          void handleCopyPty()
+                        }}
+                      >
+                        {copiedId === 'pty-copy' ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+                        <span>{copiedId === 'pty-copy' ? '已复制输出' : '复制终端输出'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="uaw-menu-item"
+                        onClick={() => {
+                          setTermMenuOpen(false)
+                          handleClearScreen()
+                        }}
+                      >
+                        <TrashIcon size={13} />
+                        <span>清屏</span>
+                        <span className="uaw-insp-menu-kbd">⌘K</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="uaw-menu-item"
+                        onClick={() => {
+                          setTermMenuOpen(false)
+                          void handleRestartPty()
+                        }}
+                      >
+                        <RotateCcwIcon size={13} />
+                        <span>重启交互式终端</span>
+                      </button>
+                      <div className="uaw-menu-sep" />
+                      <div className="uaw-menu-group-label">快捷命令</div>
+                      {QUICK_PRESETS.map((p) => (
+                        <button
+                          key={p.cmd}
+                          type="button"
+                          role="menuitem"
+                          className="uaw-menu-item"
+                          disabled={!ptyRunning}
+                          onClick={() => {
+                            setTermMenuOpen(false)
+                            sendCommandToPty(p.cmd)
+                          }}
+                        >
+                          <PlayIcon size={11} />
+                          <code>{p.label}</code>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
-          )}
+          </div>
 
           {/* Real Interactive xterm.js PTY Canvas */}
           {!shellCwd ? (

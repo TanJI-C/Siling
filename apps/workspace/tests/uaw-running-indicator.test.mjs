@@ -6,8 +6,18 @@ import { join } from 'node:path'
 
 import { normalizeTurn, settleTurnItems } from '../agent-hub/contract.mjs'
 import { AgentHub } from '../agent-hub/hub.mjs'
-import { AntigravityProvider } from '../agent-plugins/antigravity/index.mjs'
-import { applyLiveEventToSession } from '../workspace/agents/uaw-api.mjs'
+import { AntigravityProvider, isAntigravityCommandTool, parseAntigravityTranscriptJsonl } from '../agent-plugins/antigravity/index.mjs'
+import {
+  applyLiveEventToSession,
+  applyStreamEventToSessions,
+  getCachedSessionDetail,
+  mergeSessionSnapshotSafely,
+  mergeSessionSummaryIntoDetail,
+  reconcileCachedSessionDetail,
+  removeCachedSessionDetail,
+  setCachedSessionDetail,
+  shouldSkipFreshSessionLoad,
+} from '../workspace/agents/uaw-api.mjs'
 import { extractSessionCommands } from '../workspace/agents/uaw-inspector-helpers.mjs'
 import {
   isItemEffectivelyRunning,
@@ -372,4 +382,188 @@ test('AgentHub settles running tool statuses on turn.completed and heals stale d
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('applyStreamEventToSessions keeps sidebar and drawer summaries in sync with zero churn on item deltas', () => {
+  const initial = [
+    { sessionKey: 'antigravity:local:s1', status: 'idle', title: 'Old', queuedCount: 0 },
+    { sessionKey: 'codex:local:s2', status: 'idle', title: 'Other', queuedCount: 0 },
+  ]
+
+  // High-frequency streaming chunks must return the exact same array reference
+  assert.equal(
+    applyStreamEventToSessions(initial, {
+      type: 'session.event',
+      payload: {
+        sessionKey: 'antigravity:local:s1',
+        event: { type: 'item.delta', turnId: 't1', itemId: 'a1', delta: 'hi' },
+      },
+    }),
+    initial,
+  )
+
+  const started = applyStreamEventToSessions(initial, {
+    type: 'session.event',
+    payload: { sessionKey: 'antigravity:local:s1', event: { type: 'turn.started', turnId: 't1' } },
+  })
+  assert.notEqual(started, initial)
+  assert.equal(started[0].status, 'running')
+  assert.equal(started[1], initial[1])
+
+  // Repeated identical status is a reference-preserving no-op
+  assert.equal(
+    applyStreamEventToSessions(started, {
+      type: 'session.event',
+      payload: { sessionKey: 'antigravity:local:s1', event: { type: 'session.status', status: 'running' } },
+    }),
+    started,
+  )
+
+  const waiting = applyStreamEventToSessions(started, {
+    type: 'interaction.requested',
+    payload: { request: { requestId: 'r1', sessionKey: 'antigravity:local:s1', kind: 'approval' } },
+  })
+  assert.equal(waiting[0].status, 'waiting_approval')
+
+  const resumed = applyStreamEventToSessions(waiting, {
+    type: 'interaction.resolved',
+    payload: { requestId: 'r1', sessionKey: 'antigravity:local:s1', nextStatus: 'running' },
+  })
+  assert.equal(resumed[0].status, 'running')
+
+  const metaUpdated = applyStreamEventToSessions(resumed, {
+    type: 'session.event',
+    payload: { sessionKey: 'antigravity:local:s1', event: { type: 'session.meta', title: 'Renamed', model: 'm2' } },
+  })
+  assert.equal(metaUpdated[0].title, 'Renamed')
+  assert.equal(metaUpdated[0].model, 'm2')
+
+  const finished = applyStreamEventToSessions(metaUpdated, {
+    type: 'session.event',
+    payload: { sessionKey: 'antigravity:local:s1', event: { type: 'turn.completed', status: 'failed' } },
+  })
+  assert.equal(finished[0].status, 'error')
+  assert.ok(finished[0].updatedAt)
+
+  const queued = applyStreamEventToSessions(finished, {
+    type: 'session.queue',
+    payload: { sessionKey: 'codex:local:s2', queue: [{ id: 'q1' }] },
+  })
+  assert.equal(queued[1].queuedCount, 1)
+
+  const replaced = applyStreamEventToSessions(queued, {
+    type: 'session.replaced',
+    payload: { previousSessionKey: 'antigravity:local:s1', session: { sessionKey: 'antigravity:local:s1b', status: 'running' } },
+  })
+  assert.equal(replaced[0].sessionKey, 'antigravity:local:s1b')
+})
+
+test('reconcileCachedSessionDetail, summary merge, and authoritative stream.gap resync behave safely', () => {
+  const key = 'antigravity:local:reconcile-test'
+  try {
+    const liveDetail = {
+      sessionKey: key,
+      status: 'running',
+      updatedAt: '2026-12-26T10:00:00Z',
+      turns: [
+        { id: 't1', status: 'completed', items: [{ id: 'u1', type: 'user_message', text: 'first' }] },
+        { id: 't2', status: 'running', items: [{ id: 'u2', type: 'user_message', text: 'second' }, { id: 'c1', type: 'command_execution', command: 'ls', status: 'running' }] },
+      ],
+    }
+    setCachedSessionDetail(key, liveDetail)
+
+    // Summary merge must never downgrade a live running detail to stale idle
+    assert.equal(mergeSessionSummaryIntoDetail(liveDetail, { status: 'idle', title: 'Updated' }).status, 'running')
+    assert.equal(mergeSessionSummaryIntoDetail(liveDetail, { status: 'idle', title: 'Updated' }).title, 'Updated')
+
+    // Idle cached detail must adopt running summary and force reload
+    const idleEntry = { data: { ...liveDetail, status: 'idle' }, cachedAt: Date.now() }
+    assert.equal(mergeSessionSummaryIntoDetail(idleEntry.data, { status: 'running' }).status, 'running')
+    assert.equal(shouldSkipFreshSessionLoad(idleEntry, { status: 'running', updatedAt: liveDetail.updatedAt }, 5_000), false)
+    assert.equal(shouldSkipFreshSessionLoad(idleEntry, { status: 'idle', updatedAt: liveDetail.updatedAt }, 5_000), true)
+
+    // Non-authoritative stale snapshot must NOT clobber live running LRU cache
+    reconcileCachedSessionDetail(key, {
+      sessionKey: key,
+      status: 'idle',
+      turns: [{ id: 't1', status: 'completed', items: [{ id: 'u1', type: 'user_message', text: 'first' }] }],
+    })
+    assert.equal(getCachedSessionDetail(key).data.status, 'running')
+    assert.equal(getCachedSessionDetail(key).data.turns.length, 2)
+
+    // Authoritative resync (e.g. after hub restart / stream.gap) clears frozen live run
+    const restartedSnapshot = {
+      sessionKey: key,
+      status: 'idle',
+      turns: [{ id: 't1', status: 'completed', items: [{ id: 'u1', type: 'user_message', text: 'first' }] }],
+    }
+    reconcileCachedSessionDetail(key, restartedSnapshot, { allowCompletion: true, authoritative: true })
+    assert.equal(getCachedSessionDetail(key).data.status, 'idle')
+    assert.equal(getCachedSessionDetail(key).data.turns.length, 1)
+
+    // Authoritative resync still preserves brand-new __optimistic turns sent right before reconnect
+    const withOptimistic = {
+      ...liveDetail,
+      turns: [
+        ...liveDetail.turns.slice(0, 1),
+        { id: 'opt-turn-1', status: 'running', __optimistic: true, items: [{ id: 'opt-u1', type: 'user_message', text: 'just sent' }] },
+      ],
+    }
+    const mergedOpt = mergeSessionSnapshotSafely(withOptimistic, restartedSnapshot, {
+      allowCompletion: true,
+      authoritative: true,
+    })
+    assert.equal(mergedOpt.status, 'running')
+    assert.ok(mergedOpt.turns.some((t) => t.id === 'opt-turn-1'))
+  } finally {
+    removeCachedSessionDetail(key)
+  }
+})
+
+test('isAntigravityCommandTool keeps live ACP, replay, and transcript classification aligned', () => {
+  assert.equal(isAntigravityCommandTool({ name: 'read_file', kind: 'read', title: 'Read workspace/shell/client.jsx' }), false)
+  assert.equal(isAntigravityCommandTool({ name: 'edit_file', kind: 'edit', title: 'Edit run_command helper' }), false)
+  assert.equal(isAntigravityCommandTool({ name: 'run_command', kind: 'execute', title: 'Run tests' }), true)
+  assert.equal(isAntigravityCommandTool({ name: 'custom_exec', rawInput: { CommandLine: 'git status' } }), true)
+  assert.equal(isAntigravityCommandTool({ name: 'execute_command' }), true)
+  assert.equal(isAntigravityCommandTool({ name: 'read_file' }), false)
+  assert.equal(isAntigravityCommandTool({ title: 'run_command ls' }), true)
+
+  const parsed = parseAntigravityTranscriptJsonl([
+    JSON.stringify({ type: 'USER_INPUT', content: 'check' }),
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [
+        { id: 'c1', name: 'read_file', args: { Path: 'workspace/shell/client.jsx' } },
+        { id: 'c2', name: 'execute_command', args: { CommandLine: 'ls -la' } },
+        { id: 'c3', name: 'shell_wrapper', args: { CommandLine: 'pwd' } },
+      ],
+    }),
+  ].join('\n'))
+  assert.deepEqual(
+    parsed.turns[0].items.slice(1).map((i) => i.type),
+    ['tool_call', 'command_execution', 'command_execution'],
+  )
+
+  const agy = new AntigravityProvider({ appDataDir: 'mock-dir', idleTimeoutMs: 0 })
+  const collector = { turns: [], currentTurn: null, lastKind: '', lastMsg: null, lastThought: null }
+  agy._collectReplayUpdate(collector, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'hi' } })
+  agy._collectReplayUpdate(collector, {
+    sessionUpdate: 'tool_call',
+    toolCallId: 'r-read',
+    name: 'read_file',
+    kind: 'read',
+    title: 'Read workspace/shell/client.jsx',
+  })
+  agy._collectReplayUpdate(collector, {
+    sessionUpdate: 'tool_call',
+    toolCallId: 'r-cmd',
+    kind: 'execute',
+    title: 'ls',
+    rawInput: { CommandLine: 'ls' },
+  })
+  assert.deepEqual(
+    collector.turns[0].items.slice(1).map((i) => i.type),
+    ['tool_call', 'command_execution'],
+  )
 })

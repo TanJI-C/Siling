@@ -6,7 +6,21 @@
 import { isItemEffectivelyRunning } from './uaw-timeline-groups.mjs'
 
 const DOC_EXTS = new Set(['.md', '.markdown', '.mdx', '.txt', '.rst', '.html', '.htm', '.pdf'])
-const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg'])
+const IMAGE_EXTS = new Set([
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.avif', '.ico', '.svg',
+  '.heic', '.heif', '.tif', '.tiff',
+])
+const AUDIO_EXTS = new Set(['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.oga', '.opus', '.flac'])
+const VIDEO_EXTS = new Set(['.mp4', '.m4v', '.mov', '.webm', '.ogv'])
+const ARCHIVE_EXTS = new Set(['.zip', '.tar', '.gz', '.tgz', '.bz2', '.xz', '.7z', '.rar'])
+const SAFE_DEFAULT_OPEN_EXTS = new Set([
+  ...IMAGE_EXTS,
+  '.pdf',
+  ...AUDIO_EXTS,
+  ...VIDEO_EXTS,
+  '.docx', '.xlsx', '.pptx', '.doc', '.xls', '.ppt', '.rtf', '.csv', '.tsv',
+  ...ARCHIVE_EXTS,
+])
 const DATA_EXTS = new Set(['.json', '.yaml', '.yml', '.toml', '.csv', '.tsv'])
 
 const CODE_KEYWORDS =
@@ -34,6 +48,9 @@ const EXT_TO_LANG = {
   '.css': 'css',
   '.scss': 'css',
   '.html': 'html',
+  '.htm': 'html',
+  '.svg': 'html',
+  '.xml': 'html',
   '.sql': 'sql',
   '.c': 'c',
   '.cpp': 'cpp',
@@ -387,7 +404,14 @@ export function resolveCodeFileBadge(fileName = '') {
   if (ext === '.json') return { tag: '{}', tone: 'json' }
   if (ext === '.md' || ext === '.markdown' || ext === '.mdx') return { tag: 'md', tone: 'md' }
   if (ext === '.css' || ext === '.scss' || ext === '.less') return { tag: '#', tone: 'css' }
-  if (ext === '.html' || ext === '.htm' || ext === '.svg') return { tag: '<>', tone: 'html' }
+  if (ext === '.html' || ext === '.htm') return { tag: '<>', tone: 'html' }
+  if (ext === '.pdf') return { tag: 'pdf', tone: 'pdf' }
+  if (AUDIO_EXTS.has(ext)) return { tag: 'aud', tone: 'audio' }
+  if (VIDEO_EXTS.has(ext)) return { tag: 'vid', tone: 'video' }
+  if (ARCHIVE_EXTS.has(ext)) return { tag: 'zip', tone: 'archive' }
+  if (ext === '.doc' || ext === '.docx') return { tag: 'doc', tone: 'md' }
+  if (ext === '.xls' || ext === '.xlsx') return { tag: 'xls', tone: 'sh' }
+  if (ext === '.ppt' || ext === '.pptx') return { tag: 'ppt', tone: 'html' }
   if (ext === '.yml' || ext === '.yaml' || ext === '.toml') return { tag: 'cfg', tone: 'cfg' }
   if (ext === '.sh' || ext === '.zsh' || ext === '.bash') return { tag: '$_', tone: 'sh' }
   if (ext === '.swift') return { tag: 'sw', tone: 'swift' }
@@ -399,6 +423,33 @@ export function resolveCodeFileBadge(fileName = '') {
   if (ext === '.sql') return { tag: 'sql', tone: 'data' }
   if (IMAGE_EXTS.has(ext)) return { tag: 'img', tone: 'img' }
   return { tag: '', tone: 'default' }
+}
+
+/**
+ * Resolve the preview renderer kind for a `files.preview` payload, falling back
+ * to extension/binary heuristics for cached or legacy preview objects.
+ */
+export function resolvePreviewKind(preview = null) {
+  if (!preview || typeof preview !== 'object') return 'none'
+  const explicit = String(preview.previewKind || '').toLowerCase()
+  if (['image', 'pdf', 'audio', 'video', 'binary', 'text'].includes(explicit)) {
+    return explicit
+  }
+  const ext = extOf(preview.name || preview.path || '')
+  if (IMAGE_EXTS.has(ext)) return 'image'
+  if (ext === '.pdf') return 'pdf'
+  if (AUDIO_EXTS.has(ext)) return 'audio'
+  if (VIDEO_EXTS.has(ext)) return 'video'
+  return preview.binary ? 'binary' : 'text'
+}
+
+export function isSvgPreview(preview = null) {
+  if (!preview || typeof preview !== 'object') return false
+  return Boolean(preview.isSvg || extOf(preview.name || preview.path || '') === '.svg')
+}
+
+export function isSafeDefaultOpenPath(filePath = '') {
+  return SAFE_DEFAULT_OPEN_EXTS.has(extOf(filePath))
 }
 
 /**
@@ -549,7 +600,24 @@ export function buildSplitDiffRows(parsedLines = []) {
 
 export const INSPECTOR_WIDE_THRESHOLD = 640
 export const INSPECTOR_HIDE_CHAT_THRESHOLD = 240
-export const INSPECTOR_MIN_WIDTH = 320
+export const INSPECTOR_MIN_WIDTH = 340
+
+/**
+ * Compute the minimum width reserved for the primary column (left sidebar + chat + topbar)
+ * so opening or resizing the full-height right sidebar never clips topbar controls or crushes
+ * the chat stage, accounting for macOS traffic-light insets and an open left sidebar.
+ */
+export function computeMinPrimaryColumnWidth({
+  sidebarOpen = false,
+  sidebarWidth = 272,
+  isNativeMac = false,
+} = {}) {
+  const minTopbarFloor = isNativeMac ? 420 : 340
+  if (sidebarOpen) {
+    return Math.max(minTopbarFloor, sidebarWidth + 6 + INSPECTOR_HIDE_CHAT_THRESHOLD)
+  }
+  return minTopbarFloor
+}
 
 /**
  * Pure helper computing responsive inspector geometry during drag/resize:
@@ -774,4 +842,565 @@ export function parseQuickOpenQuery(raw = '') {
     }
   }
   return { fileQuery: s, line: null, isLineOnly: false }
+}
+
+/**
+ * Normalize a local/POSIX path for worktree prefix matching and equality checks.
+ */
+export function normalizeWorktreePath(rawPath = '') {
+  const cleaned = String(rawPath || '').replace(/^file:\/\//, '').trim()
+  if (!cleaned) return ''
+  const norm = cleaned.replace(/\\/g, '/').replace(/\/+$/, '')
+  return norm || (cleaned.startsWith('/') ? '/' : '')
+}
+
+function pathMatchKey(rawPath = '') {
+  const norm = normalizeWorktreePath(rawPath)
+  // Align macOS firmlink/symlink aliases (/private/var <-> /var, /private/tmp <-> /tmp, /private/etc <-> /etc)
+  // so git worktree roots match tool-reported file_change paths.
+  return norm.replace(/^\/private\/(var|tmp|etc)(?=\/|$)/, '/$1')
+}
+
+/**
+ * Compact display label for a worktree path (e.g. `.worktrees/feat-x` or `parent/name`).
+ */
+export function shortenWorktreePathLabel(wtPath = '', repoRoot = '') {
+  const norm = normalizeWorktreePath(wtPath)
+  if (!norm) return ''
+  const wtIdx = norm.indexOf('/.worktrees/')
+  if (wtIdx >= 0) {
+    return `.worktrees/${norm.slice(wtIdx + '/.worktrees/'.length)}`
+  }
+  const normRoot = normalizeWorktreePath(repoRoot)
+  if (normRoot && norm === normRoot) {
+    const segs = norm.split('/').filter(Boolean)
+    return segs[segs.length - 1] || norm
+  }
+  if (normRoot && norm.startsWith(normRoot + '/')) {
+    return norm.slice(normRoot.length + 1)
+  }
+  const segs = norm.split('/').filter(Boolean)
+  if (segs.length >= 2) return `${segs[segs.length - 2]}/${segs[segs.length - 1]}`
+  return segs[0] || norm
+}
+
+function resolveSessionFilePath(rawPath = '', baseCwd = '') {
+  const cleaned = String(rawPath || '').replace(/^file:\/\//, '').trim()
+  if (!cleaned) return ''
+  const norm = cleaned.replace(/\\/g, '/')
+  if (norm.startsWith('/') || /^[A-Za-z]:\//.test(norm)) {
+    return normalizeWorktreePath(norm)
+  }
+  const base = normalizeWorktreePath(baseCwd)
+  if (!base) return norm
+  const joined = `${base}/${norm}`.replace(/\/+/g, '/')
+  const parts = []
+  for (const seg of joined.split('/')) {
+    if (!seg || seg === '.') continue
+    if (seg === '..') {
+      if (parts.length > 0) parts.pop()
+      continue
+    }
+    parts.push(seg)
+  }
+  return `${joined.startsWith('/') ? '/' : ''}${parts.join('/')}`
+}
+
+const WT_SHELL_TOOL_RE = /(?:^|[._/-])(run_command|shell|bash|zsh|sh|exec_command|terminal|command_execution)$/i
+const WT_WRITE_TOOL_RE =
+  /(?:^|[._/-])(edit|edit_file|write|write_file|write_to_file|create_file|patch|apply_patch|replace|replace_file_content|multi_replace_file_content|update_file|notebook_edit)$/i
+const WT_READ_TOOL_RE =
+  /(?:^|[._/-])(read|read_file|view_file|view_file_outline|view_code_item|grep|grep_search|find|find_by_name|list_dir|ls|glob|search)$/i
+
+function tokenizeSimpleShell(seg = '') {
+  const tokens = []
+  let cur = ''
+  let quote = ''
+  let escaped = false
+  for (let i = 0; i < seg.length; i++) {
+    const ch = seg[i]
+    if (escaped) {
+      cur += ch
+      escaped = false
+      continue
+    }
+    if (ch === '\\' && quote !== "'") {
+      escaped = true
+      continue
+    }
+    if (quote) {
+      if (ch === quote) quote = ''
+      else cur += ch
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur)
+        cur = ''
+      }
+      continue
+    }
+    cur += ch
+  }
+  if (cur) tokens.push(cur)
+  return tokens
+}
+
+/**
+ * Pure browser-safe extractor for directory targets referenced via `cd`, `pushd`, or `git -C`
+ * in shell commands executed during a session.
+ */
+export function extractCommandWorktreeDirs(command = '', baseCwd = '') {
+  const text = String(command || '')
+  if (!text) return []
+  const dirs = []
+  const push = (raw, curBase) => {
+    const clean = String(raw || '').trim()
+    if (!clean || /^[a-z]+:\/\//i.test(clean) || clean.startsWith('-') || clean.includes('$')) return ''
+    const resolved = resolveSessionFilePath(clean, curBase)
+    if (resolved && !dirs.includes(resolved)) dirs.push(resolved)
+    return resolved
+  }
+
+  let activeCwd = normalizeWorktreePath(baseCwd)
+  for (const rawSeg of text.split(/(?:&&|\|\||;|\r?\n)+/)) {
+    const tokens = tokenizeSimpleShell(rawSeg.trim())
+    if (tokens.length === 0) continue
+    if ((tokens[0] === 'cd' || tokens[0] === 'pushd') && tokens[1] && !tokens[1].startsWith('-')) {
+      const next = push(tokens[1], activeCwd)
+      if (next) activeCwd = next
+      continue
+    }
+    let idx = 0
+    while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) idx += 1
+    if (idx >= tokens.length) continue
+    const bin = tokens[idx].split('/').pop()
+    if (bin !== 'git') continue
+    let gitCwd = activeCwd
+    idx += 1
+    while (idx < tokens.length) {
+      const tok = tokens[idx]
+      if (tok === '-C' && tokens[idx + 1]) {
+        const next = push(tokens[idx + 1], gitCwd)
+        if (next) gitCwd = next
+        idx += 2
+        continue
+      }
+      if (tok.startsWith('-C') && tok.length > 2) {
+        const next = push(tok.slice(2), gitCwd)
+        if (next) gitCwd = next
+        idx += 1
+        continue
+      }
+      if ((tok === '-c' || tok === '--git-dir' || tok === '--work-tree') && tokens[idx + 1]) {
+        idx += 2
+        continue
+      }
+      if (tok.startsWith('-')) {
+        idx += 1
+        continue
+      }
+      break
+    }
+  }
+  return dirs
+}
+
+function extractBrowserToolPaths(args, baseCwd = '') {
+  if (!args) return []
+  let obj = args
+  if (typeof args === 'string') {
+    try {
+      obj = JSON.parse(args)
+    } catch {
+      return []
+    }
+  }
+  if (!obj || typeof obj !== 'object') return []
+  const raw = []
+  for (const key of ['Path', 'path', 'TargetFile', 'file_path', 'AbsolutePath', 'filepath', 'file', 'target_file', 'SearchPath']) {
+    if (typeof obj[key] === 'string' && obj[key].trim()) raw.push(obj[key].trim())
+  }
+  if (Array.isArray(obj.files)) {
+    for (const f of obj.files) {
+      if (typeof f === 'string') raw.push(f)
+      else if (f && typeof f.path === 'string') raw.push(f.path)
+    }
+  }
+  const out = []
+  for (const r of raw) {
+    if (/^[a-z]+:\/\//i.test(r) || r.includes('$')) continue
+    const resolved = resolveSessionFilePath(r, baseCwd)
+    if (resolved && !out.includes(resolved)) out.push(resolved)
+  }
+  return out
+}
+
+/**
+ * Group a session's layered worktree activity signals (strong: `file_change`/write tools,
+ * medium: shell `cwd`/`cd`/`git -C`, browse: read-only tools) by owning Git worktree
+ * using longest-prefix matching with macOS `/private/{var,tmp,etc}` alias normalization.
+ */
+export function summarizeSessionWorktrees(session = null, worktrees = [], repoRoot = '', cwd = '') {
+  const normRepoRoot = normalizeWorktreePath(repoRoot)
+  const normCwd = normalizeWorktreePath(cwd || session?.cwd || '')
+  const boundPath = normalizeWorktreePath(session?.worktreePath || '')
+
+  // Build deduplicated worktree candidates ordered longest-prefix first for exact matching.
+  const candMap = new Map()
+  const rawList = Array.isArray(worktrees) ? worktrees : []
+  for (let i = 0; i < rawList.length; i++) {
+    const wt = rawList[i]
+    const norm = normalizeWorktreePath(wt?.path)
+    if (!norm || candMap.has(norm)) continue
+    candMap.set(norm, {
+      ...wt,
+      path: wt.path,
+      normPath: norm,
+      isPrimary: Boolean(wt.isPrimary) || i === 0,
+      origIndex: i,
+    })
+  }
+  if (normRepoRoot && !candMap.has(normRepoRoot)) {
+    candMap.set(normRepoRoot, {
+      path: repoRoot,
+      normPath: normRepoRoot,
+      branch: '',
+      isPrimary: candMap.size === 0,
+      dirtyCount: 0,
+      origIndex: candMap.size,
+    })
+  }
+
+  const matchCandidates = [...candMap.values()]
+    .map((c) => ({ ...c, matchKey: pathMatchKey(c.normPath) }))
+    .sort((a, b) => b.matchKey.length - a.matchKey.length)
+  const findOwner = (absPath) => {
+    const key = pathMatchKey(absPath)
+    return matchCandidates.find((c) => key === c.matchKey || key.startsWith(c.matchKey + '/')) || null
+  }
+
+  const boundKey = pathMatchKey(boundPath)
+  const isBoundNorm = (normPath) => Boolean(boundKey && pathMatchKey(normPath) === boundKey)
+
+  const byPath = new Map()
+  const ensureBucket = (normPath) => {
+    let bucket = byPath.get(normPath)
+    if (!bucket) {
+      bucket = {
+        path: candMap.get(normPath)?.path || normPath,
+        normPath,
+        filesMap: new Map(),
+        writeToolFiles: new Set(),
+        commandCount: 0,
+        readCount: 0,
+        lastTurnIndex: -1,
+        lastWriteTurn: -1,
+        lastCommandTurn: -1,
+        lastReadTurn: -1,
+        isBound: isBoundNorm(normPath),
+      }
+      byPath.set(normPath, bucket)
+    }
+    return bucket
+  }
+
+  const boundOwner = boundKey ? matchCandidates.find((c) => c.matchKey === boundKey) : null
+  if (boundOwner) {
+    ensureBucket(boundOwner.normPath)
+  }
+
+  const allUniqueFiles = new Set()
+  const turns = Array.isArray(session?.turns) ? session.turns : []
+  for (let ti = 0; ti < turns.length; ti++) {
+    const turn = turns[ti]
+    for (const item of turn?.items || []) {
+      const failed =
+        item?.status === 'failed' ||
+        item?.status === 'error' ||
+        (typeof item?.exitCode === 'number' && item.exitCode !== 0)
+      if (item?.type === 'file_change' && Array.isArray(item.changes)) {
+        for (const ch of item.changes) {
+          if (!ch?.path) continue
+          const resolved = resolveSessionFilePath(ch.path, normCwd || normRepoRoot)
+          if (!resolved) continue
+          allUniqueFiles.add(resolved)
+          const owner = findOwner(resolved)
+          if (!owner) continue
+          const bucket = ensureBucket(owner.normPath)
+          const disp = normalizeRelPath(pathMatchKey(resolved), owner.matchKey, owner.matchKey)
+          const key = disp.relPath || resolved
+          const prev = bucket.filesMap.get(key)
+          bucket.filesMap.set(key, {
+            key,
+            path: resolved,
+            relPath: disp.relPath || resolved,
+            fileName: disp.fileName || resolved,
+            dirPath: disp.dirPath,
+            kind: ch.kind || prev?.kind || 'modify',
+            additions: typeof ch.additions === 'number' ? ch.additions : prev?.additions || 0,
+            deletions: typeof ch.deletions === 'number' ? ch.deletions : prev?.deletions || 0,
+            diff: ch.diff || prev?.diff || '',
+            lastTurnIndex: ti,
+          })
+          if (ti > bucket.lastTurnIndex) bucket.lastTurnIndex = ti
+          if (ti > bucket.lastWriteTurn) bucket.lastWriteTurn = ti
+        }
+        continue
+      }
+
+      if (failed) continue
+
+      if (item?.type === 'command_execution') {
+        const targets = new Set()
+        if (item.cwd) {
+          const r = resolveSessionFilePath(item.cwd, normCwd || normRepoRoot)
+          if (r) targets.add(r)
+        }
+        for (const d of extractCommandWorktreeDirs(item.command || '', item.cwd || normCwd || normRepoRoot)) {
+          targets.add(d)
+        }
+        const hitOwners = new Set()
+        for (const t of targets) {
+          const owner = findOwner(t)
+          if (owner) hitOwners.add(owner.normPath)
+        }
+        for (const normPath of hitOwners) {
+          const bucket = ensureBucket(normPath)
+          bucket.commandCount += 1
+          if (ti > bucket.lastTurnIndex) bucket.lastTurnIndex = ti
+          if (ti > bucket.lastCommandTurn) bucket.lastCommandTurn = ti
+        }
+        continue
+      }
+
+      if (item?.type === 'tool_call') {
+        const name = String(item.name || item.title || '').trim()
+        const kind = String(item.kind || '').toLowerCase()
+        if (WT_SHELL_TOOL_RE.test(name) || kind === 'execute' || kind === 'command') {
+          let cmd = ''
+          let cmdCwd = item.cwd || normCwd || normRepoRoot
+          let argsObj = item.arguments
+          if (typeof argsObj === 'string') {
+            try {
+              argsObj = JSON.parse(argsObj)
+            } catch {
+              cmd = argsObj
+            }
+          }
+          if (argsObj && typeof argsObj === 'object') {
+            cmd = String(argsObj.CommandLine || argsObj.command || argsObj.cmd || argsObj.script || '')
+            if (typeof argsObj.Cwd === 'string' && argsObj.Cwd.trim()) cmdCwd = argsObj.Cwd.trim()
+            else if (typeof argsObj.cwd === 'string' && argsObj.cwd.trim()) cmdCwd = argsObj.cwd.trim()
+          }
+          const targets = new Set()
+          if (cmdCwd && cmdCwd !== normCwd) targets.add(resolveSessionFilePath(cmdCwd, normCwd || normRepoRoot))
+          for (const d of extractCommandWorktreeDirs(cmd, cmdCwd)) targets.add(d)
+          const hitOwners = new Set()
+          for (const t of targets) {
+            const owner = findOwner(t)
+            if (owner) hitOwners.add(owner.normPath)
+          }
+          for (const normPath of hitOwners) {
+            const bucket = ensureBucket(normPath)
+            bucket.commandCount += 1
+            if (ti > bucket.lastTurnIndex) bucket.lastTurnIndex = ti
+            if (ti > bucket.lastCommandTurn) bucket.lastCommandTurn = ti
+          }
+          continue
+        }
+
+        const isRead = WT_READ_TOOL_RE.test(name) && kind !== 'edit'
+        const isWrite = !isRead && (kind === 'edit' || WT_WRITE_TOOL_RE.test(name))
+        if (!isRead && !isWrite) continue
+        const toolPaths = []
+        if (Array.isArray(item.locations)) {
+          for (const loc of item.locations) {
+            const raw = loc?.path || loc?.filePath || ''
+            if (raw) toolPaths.push(resolveSessionFilePath(raw, normCwd || normRepoRoot))
+          }
+        }
+        for (const p of extractBrowserToolPaths(item.arguments, normCwd || normRepoRoot)) {
+          if (!toolPaths.includes(p)) toolPaths.push(p)
+        }
+        for (const p of toolPaths) {
+          const owner = findOwner(p)
+          if (!owner) continue
+          const bucket = ensureBucket(owner.normPath)
+          if (isWrite) {
+            bucket.writeToolFiles.add(pathMatchKey(p))
+            if (ti > bucket.lastWriteTurn) bucket.lastWriteTurn = ti
+          } else {
+            bucket.readCount += 1
+            if (ti > bucket.lastReadTurn) bucket.lastReadTurn = ti
+          }
+          if (ti > bucket.lastTurnIndex) bucket.lastTurnIndex = ti
+        }
+      }
+    }
+  }
+
+  const finalizedByPath = new Map()
+  for (const [normPath, bucket] of byPath.entries()) {
+    const files = [...bucket.filesMap.values()]
+    finalizedByPath.set(normPath, {
+      path: bucket.path,
+      normPath,
+      files,
+      count: files.length,
+      writeToolCount: bucket.writeToolFiles.size,
+      commandCount: bucket.commandCount,
+      readCount: bucket.readCount,
+      lastTurnIndex: bucket.lastTurnIndex,
+      lastWriteTurn: bucket.lastWriteTurn,
+      lastCommandTurn: bucket.lastCommandTurn,
+      lastReadTurn: bucket.lastReadTurn,
+      isBound: bucket.isBound,
+    })
+  }
+
+  const confidenceRank = (wt) => {
+    if (wt.sessionCount > 0 || wt.writeToolCount > 0) return 4
+    if (wt.commandCount > 0) return 3
+    if (wt.isBound) return 2
+    if (wt.readCount >= 2) return 1
+    return 0
+  }
+
+  const list = [...candMap.values()]
+    .map((wt) => {
+      const bucket = finalizedByPath.get(wt.normPath)
+      const sessionCount = bucket?.count || 0
+      const writeToolCount = bucket?.writeToolCount || 0
+      const commandCount = bucket?.commandCount || 0
+      const readCount = bucket?.readCount || 0
+      const isBound = isBoundNorm(wt.normPath)
+      let confidence = 'none'
+      let signalLabel = ''
+      if (sessionCount > 0) {
+        confidence = 'write'
+        signalLabel = `本会话 ${sessionCount}`
+      } else if (writeToolCount > 0) {
+        confidence = 'write'
+        signalLabel = `改动 ${writeToolCount}`
+      } else if (commandCount > 0) {
+        confidence = 'command'
+        signalLabel = `命令 ${commandCount}`
+      } else if (isBound) {
+        confidence = 'bound'
+        signalLabel = '关联'
+      } else if (readCount >= 2) {
+        confidence = 'read'
+        signalLabel = `浏览 ${readCount}`
+      }
+      return {
+        ...wt,
+        shortPath: shortenWorktreePathLabel(wt.path, normRepoRoot),
+        sessionCount,
+        writeToolCount,
+        commandCount,
+        readCount,
+        confidence,
+        signalLabel,
+        lastTurnIndex: bucket?.lastTurnIndex ?? -1,
+        lastWriteTurn: bucket?.lastWriteTurn ?? -1,
+        lastCommandTurn: bucket?.lastCommandTurn ?? -1,
+        lastReadTurn: bucket?.lastReadTurn ?? -1,
+        isBound,
+        isSessionTouched: sessionCount > 0 || writeToolCount > 0 || isBound,
+      }
+    })
+    .sort((a, b) => {
+      const ra = confidenceRank(a)
+      const rb = confidenceRank(b)
+      if (ra !== rb) return rb - ra
+      if (ra === 4 && a.lastWriteTurn !== b.lastWriteTurn) return b.lastWriteTurn - a.lastWriteTurn
+      if (ra === 3 && a.lastCommandTurn !== b.lastCommandTurn) return b.lastCommandTurn - a.lastCommandTurn
+      if (ra === 1 && a.lastReadTurn !== b.lastReadTurn) return b.lastReadTurn - a.lastReadTurn
+      if (a.isBound !== b.isBound) return a.isBound ? -1 : 1
+      if (a.isPrimary !== b.isPrimary) return a.isPrimary ? -1 : 1
+      return a.origIndex - b.origIndex
+    })
+
+  return {
+    totalFiles: allUniqueFiles.size,
+    touchedCount: list.filter((w) => w.sessionCount > 0 || w.writeToolCount > 0).length,
+    activeCount: list.filter((w) => confidenceRank(w) > 0).length,
+    byPath: finalizedByPath,
+    list,
+  }
+}
+
+export const PINNED_INSPECTOR_TABS = ['git', 'files']
+export const OPTIONAL_INSPECTOR_TABS = ['terminal', 'artifacts', 'side-question']
+
+const OPTIONAL_INSPECTOR_TAB_SET = new Set(OPTIONAL_INSPECTOR_TABS)
+
+/**
+ * Normalize persisted/requested optional Inspector tab IDs:
+ * keeps only valid optional tab IDs, preserves first-seen order without duplicates,
+ * and appends `activeTab` if it is an optional tab not yet present so the active view is never hidden.
+ */
+export function normalizeOpenOptionalTabs(raw, activeTab = '') {
+  const result = []
+  const seen = new Set()
+  if (Array.isArray(raw)) {
+    for (const id of raw) {
+      if (OPTIONAL_INSPECTOR_TAB_SET.has(id) && !seen.has(id)) {
+        seen.add(id)
+        result.push(id)
+      }
+    }
+  }
+  if (OPTIONAL_INSPECTOR_TAB_SET.has(activeTab) && !seen.has(activeTab)) {
+    result.push(activeTab)
+  }
+  return result
+}
+
+/**
+ * Pick the next active Inspector tab after closing `closingTab`.
+ * Leaves `activeTab` unchanged when closing an inactive tab; otherwise prefers the
+ * immediately preceding visible tab, falling back to the first remaining tab or `'files'`.
+ */
+export function resolveNextTabAfterClose(visibleTabs = [], closingTab = '', activeTab = '') {
+  if (activeTab !== closingTab) return activeTab || 'git'
+  const list = Array.isArray(visibleTabs) ? visibleTabs : []
+  const idx = list.indexOf(closingTab)
+  const remaining = list.filter((id) => id !== closingTab)
+  if (idx > 0 && list[idx - 1] && list[idx - 1] !== closingTab) {
+    return list[idx - 1]
+  }
+  return remaining[0] || 'files'
+}
+
+export const DEFAULT_FILES_EXPLORER_HEIGHT = 220
+export const MIN_FILES_EXPLORER_HEIGHT = 110
+export const MIN_FILES_PREVIEW_HEIGHT = 160
+export const MAX_FILES_EXPLORER_HEIGHT = 640
+
+/**
+ * Clamp the upper explorer height in the stacked Files view so both the tree and preview
+ * keep usable vertical space across tall and compact pane heights.
+ */
+export function computeClampedExplorerHeight({
+  desiredHeight,
+  paneHeight,
+  resizerSize = 8,
+  minExplorer = MIN_FILES_EXPLORER_HEIGHT,
+  minPreview = MIN_FILES_PREVIEW_HEIGHT,
+  maxExplorer = MAX_FILES_EXPLORER_HEIGHT,
+} = {}) {
+  const desired = Number.isFinite(Number(desiredHeight)) ? Number(desiredHeight) : DEFAULT_FILES_EXPLORER_HEIGHT
+  const ph = Number(paneHeight)
+  const effectiveMax =
+    Number.isFinite(ph) && ph > 0
+      ? Math.max(88, Math.min(maxExplorer, Math.floor(ph - minPreview - resizerSize)))
+      : maxExplorer
+  const effectiveMin = Math.min(minExplorer, effectiveMax)
+  return Math.round(Math.max(effectiveMin, Math.min(effectiveMax, desired)))
 }

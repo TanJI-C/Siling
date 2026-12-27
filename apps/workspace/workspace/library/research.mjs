@@ -10,7 +10,7 @@ import { resolveCodeRoot, resolveDocsDir, resolveSkillsDir } from '../../siling-
 const _require = createRequire(import.meta.url)
 let _lockfile = null
 const lockfile = { lock: (...args) => (_lockfile ??= (_require('proper-lockfile').default || _require('proper-lockfile'))).lock(...args) }
-import { PaperCatalog } from './paper-catalog.mjs'
+import { PaperCatalog, identity } from './paper-catalog.mjs'
 import { parsePreview } from '../../paper-index/index.mjs'
 import { notesCli } from '../notes/notes.mjs'
 import { queueCommand } from './queue.mjs'
@@ -21,9 +21,33 @@ import {
   downloadPdfForPaper,
   filterPdfCandidates,
   getPdfBboxIndex,
+  resolveParsedPaperFile,
   resolvePdfjsAsset,
   savePdfBytesForPaper,
 } from './pdf-binding.mjs'
+
+const BEGIN_INPUT_HINTS = Object.freeze({
+  impression:
+    '优先读 parsedPath 全文文件（必要时看首页/主实验表），仅输出 Layer 1 八项；无需拉取 discussion/note/preview。用 publish 提交当前 run。',
+  insight:
+    '基于当前讨论与对应原文段落提炼一条不重复洞察，无需全量重读论文。用 publish 提交当前 run。',
+  verify:
+    '聚焦目标选区/论断回查对应页码原文及对照实验条件（需精确块号时查 source(query=...)）。用 publish 提交当前 run。',
+  deep:
+    '优先读 parsedPath 全文文件（关键图表/公式核对 PDF 原页），按问题规模缩放篇幅。用 publish 提交当前 run。',
+  delta:
+    '按矩阵维度读取相关论文摘要/笔记与关键章节，仅更新目标维度或缺失格。用 publish 提交当前 run。',
+  note:
+    '优先读 parsedPath 全文文件；仅在存在旧笔记、讨论或洞察时补读对应记录。须含 YAML Frontmatter、`## 1. First Impression` 八项及 `## 2. Key Insights` 等正文标题，一次写齐后用 publish 提交当前 run。',
+  comparisonNote:
+    '基于比较矩阵、相关论文摘要/笔记与关键证据，按 SYNTHESIS_NOTE_TEMPLATE 一次写齐 YAML Frontmatter 与对比章节后用 publish 提交当前 run。',
+})
+
+const NOTE_REQUIRED_CHECKS = Object.freeze([
+  '开头须含 YAML Frontmatter（`--- ... ---`）',
+  '须含 `## 1. First Impression` 全部八项固定标签',
+  '须含 `## 2. Key Insights` 等固定研究正文章节标题',
+])
 
 export const actions = {
   impression: ['First Impression', getDefaultPromptText('paper.impression')],
@@ -95,6 +119,15 @@ export class Research {
     this.prompts = prompts || new PromptRegistry(index.root)
     this.dir = join(index.root, 'data/user/research-workspace')
     this.context = new Map()
+    this.sourcePaths = new Map()
+  }
+  rememberSourcePaths(id, info) {
+    if (!id) return
+    if (this.sourcePaths.has(id)) this.sourcePaths.delete(id)
+    if (this.sourcePaths.size >= 64) {
+      this.sourcePaths.delete(this.sourcePaths.keys().next().value)
+    }
+    this.sourcePaths.set(id, info)
   }
   path(id) {
     if (!/^[a-f0-9]{24}$/.test(id)) throw Error('无效论文编号')
@@ -139,6 +172,8 @@ export class Research {
     if (previous === stamp) return { unchanged: true }
     const c = this.catalog.card(p, s),
       src = await this.catalog.sources(p, s)
+    const parsedInfo = await resolveParsedPaperFile(this.root, src, { title: p.title, allowCompute: false })
+    this.rememberSourcePaths(p.id, parsedInfo)
     if (s.task?.status === 'running' && s.task.owner !== owner)
       s.task = { ...s.task, status: 'failed', error: '服务已重启，可以重试这个动作' }
     const latest = p.managed[0],
@@ -157,8 +192,12 @@ export class Research {
       src: {
         pdf: !!src.pdf,
         pdfPath: src.pdfRelPath,
+        pdfAbsPath: parsedInfo.pdfAbsPath,
         pdfSource: src.pdfSource,
         markdown: !!src.markdown,
+        parsedPath: parsedInfo.parsedPath,
+        parsedKind: parsedInfo.parsedKind,
+        ...(parsedInfo.numPages ? { numPages: parsedInfo.numPages } : {}),
         url: src.url,
         downloadUrl: deriveDownloadUrl(p),
       },
@@ -258,6 +297,7 @@ export class Research {
         readingPrompt: readingGuide,
         template,
         spec,
+        ...(kind === 'note' ? { requiredChecks: [...NOTE_REQUIRED_CHECKS] } : {}),
       }
     }
     if (kind === 'impression') {
@@ -265,11 +305,14 @@ export class Research {
         readDoc('PAPER_NOTE_GUIDE.md'),
         readDoc('PAPER_NOTE_TEMPLATE.md'),
       ])
+      const layer1GuideMatch = noteGuide.match(/##\s*Layer\s*1\b[\s\S]*?(?=\n##\s*Layer\s*2\b)/i)
       const layer1Match = noteTemplate.match(/##\s*1\.\s*First Impression[\s\S]*?(?=\n##\s*2\.)/)
       return {
         name: found.name,
-        body: found.body,
-        prompt: noteGuide,
+        body: '',
+        prompt: layer1GuideMatch
+          ? layer1GuideMatch[0].trim()
+          : '## Layer 1 — First Impression\n仅输出模板 `## 1. First Impression` 八项，每项 1–3 句，整体一分钟左右；写清 Research Delta、Key Findings、Scope & Limitations 与 Research Takeaway，不生成完整笔记。',
         readingPrompt: '',
         template: layer1Match ? layer1Match[0].trim() : noteTemplate,
         spec: '',
@@ -341,6 +384,49 @@ export class Research {
     if (entering && recent) scan.catch(() => { this.catalog.expires = 0 })
     else await scan
     if (['list', 'refresh'].includes(q.op)) return { root: this.root, cards: await this.cards() }
+    if (q.op === 'quickAdd') {
+      const rawUrl = bounded(q.url, 1024).trim()
+      if (!/^https?:\/\//i.test(rawUrl)) throw Error('请提供有效的 http/https 论文链接')
+      const rawTitle = bounded(q.title, 200).replace(/\r?\n/g, ' ').trim()
+      const normId = identity(rawUrl)
+      const fallbackTitle = rawTitle || (normId && /^arxiv:/i.test(normId) ? normId : '未命名论文')
+      const added = await queueCommand(this.root, { op: 'add', title: fallbackTitle, url: rawUrl })
+      this.catalog.invalidate()
+      await this.catalog.refresh(true)
+      const matched =
+        [...this.catalog.items.values()].find((item) => {
+          if (normId && item.paperId && identity(item.paperId) === normId) return true
+          return (item.urls || []).some((u) => identity(u) === normId)
+        }) ||
+        [...this.catalog.items.values()].find((item) => item.title === added.title)
+      if (!matched) throw Error('论文已加入待读，但暂未同步到馆藏索引，请稍后刷新')
+      let downloadError = ''
+      let downloaded = false
+      if (q.downloadPdf) {
+        try {
+          const saved = await downloadPdfForPaper(this.root, matched, bounded(q.downloadUrl || rawUrl, 1024))
+          await this.change(matched.id, (s) => {
+            s.pdfBinding = { path: saved.relPath, sourceUrl: saved.url, updatedAt: new Date().toISOString() }
+          })
+          this.sourcePaths.delete(matched.id)
+          this.catalog.invalidate()
+          await this.catalog.refresh(true)
+          downloaded = true
+        } catch (err) {
+          downloadError = err?.message || 'PDF 下载失败'
+        }
+      }
+      const latest = this.catalog.items.get(matched.id) || matched
+      const card = this.catalog.card(latest, await this.state(latest.id))
+      return {
+        ok: true,
+        id: latest.id,
+        card,
+        addedStatus: added.status || '已加入清单',
+        downloaded,
+        ...(downloadError ? { downloadError } : {}),
+      }
+    }
     const p = this.catalog.get(q.paper),
       id = p.id
     if (q.op === 'sessionExists') {
@@ -378,6 +464,16 @@ export class Research {
       if (!agent) return { ok: true }
       const detail = await this.detail(p),
         s = detail.state
+      const rawSrc = await this.catalog.sources(p, s)
+      const parsedInfo = await resolveParsedPaperFile(this.root, rawSrc, { title: p.title, allowCompute: true })
+      this.rememberSourcePaths(id, parsedInfo)
+      const enrichedSrc = {
+        ...detail.src,
+        pdfAbsPath: parsedInfo.pdfAbsPath,
+        parsedPath: parsedInfo.parsedPath,
+        parsedKind: parsedInfo.parsedKind,
+        ...(parsedInfo.numPages ? { numPages: parsedInfo.numPages } : {}),
+      }
       const slim = {
         ...s,
         draft: s.draft ? { id: s.draft.id, kind: s.draft.kind, version: s.draft.version } : null,
@@ -388,7 +484,7 @@ export class Research {
       return {
         current: this.context.get(id),
         card: detail.card,
-        src: detail.src,
+        src: enrichedSrc,
         latest: detail.latest,
         state: slim,
       }
@@ -415,6 +511,7 @@ export class Research {
         await this.change(id, (s) => {
           delete s.pdfBinding
         })
+        this.sourcePaths.delete(id)
         this.catalog.invalidate()
         return { ok: true, bound: null }
       }
@@ -426,6 +523,7 @@ export class Research {
       await this.change(id, (s) => {
         s.pdfBinding = { path: relPath, updatedAt: new Date().toISOString() }
       })
+      this.sourcePaths.delete(id)
       this.catalog.invalidate()
       return { ok: true, bound: relPath }
     }
@@ -434,8 +532,9 @@ export class Research {
       await this.change(id, (s) => {
         s.pdfBinding = { path: saved.relPath, sourceUrl: saved.url, updatedAt: new Date().toISOString() }
       })
+      this.sourcePaths.delete(id)
       this.catalog.invalidate()
-      return { ok: true, bound: saved.relPath, url: saved.url }
+      return { ok: true, bound: saved.relPath, url: saved.url, ...(saved.deduped ? { deduped: true } : {}) }
     }
     if (q.op === 'skill') return this.skill(q.kind)
     if (q.op === 'discussion') return this.discussion(id, q.offset, q.chat)
@@ -453,15 +552,22 @@ export class Research {
       const target = q.target ? this.catalog.get(q.target) : p
       if (q.op === 'preview') return (await this.detail(target)).card
       if (q.op === 'source') {
-        const query = bounded(q.query, 300),
-          section = Math.max(1, Math.floor(Number(q.section) || 1))
+        const query = bounded(q.query, 300)
+        const hasSection = q.section !== undefined && q.section !== null && q.section !== ''
+        const rawOffset = Math.max(0, Math.floor(Number(q.offset) || 0))
+        if (!query && !hasSection && rawOffset > 0 && rawOffset < 200) {
+          throw Error(
+            'offset 是单页内的字符偏移（通常为 0、14000…），不是页码；翻页请传 section（1-indexed 页码），按关键词定位请传 query。',
+          )
+        }
+        const section = Math.max(1, Math.floor(Number(q.section) || 1))
         const targetState = target.id === id ? s : await this.state(target.id)
         const preferPdf = q.format === 'pdf' || (agent && q.format !== 'markdown')
         const result = await this.catalog.original(
           target,
           section,
           query,
-          Math.max(0, Math.floor(Number(q.offset) || 0)),
+          rawOffset,
           { state: targetState, preferPdf },
         )
         if (query && target.archive[0]?.paperId)
@@ -552,9 +658,8 @@ export class Research {
         s.started = true
         s.sessionUsed = true
         const actionPrompt = await this.prompts.getText('paper.' + q.kind)
-        const instruction =
-          actionPrompt +
-          '\n用 siling_research 读取 context、source；按动作补齐尚未加载的 skill 规范和 discussion、note、preview。纯链接论文用可用来源核验。用 publish 提交当前 run。'
+        const hint = BEGIN_INPUT_HINTS[q.kind] || '用 publish 提交当前 run。'
+        const instruction = actionPrompt + '\n' + hint
         return {
           run,
           prompt:
@@ -833,6 +938,7 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
             'pdfCandidates',
             'pdfBind',
             'pdfDownload',
+            'quickAdd',
             'dismissTask',
           ].includes(q.op)
         )
@@ -1015,6 +1121,7 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
         await work.change(p.id, (s) => {
           s.pdfBinding = { path: saved.relPath, uploaded: true, updatedAt: new Date().toISOString() }
         })
+        work.sourcePaths.delete(p.id)
         work.catalog.invalidate()
         return json({ ok: true, bound: saved.relPath })
       } catch (e) {
@@ -1053,11 +1160,16 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
       const sid = agent?.session?.id || '',
         id = paperIdFromSession(sid)
       if (!id || !belongs(agent.session)) return ''
+      const source = work.sourcePaths.get(id)
       return (
         '当前独立论文工作台 ' +
         id +
         ' ' +
-        JSON.stringify({ page: work.context.get(id), action: planned.get(sid) }) +
+        JSON.stringify({
+          page: work.context.get(id),
+          ...(source?.parsedPath || source?.pdfAbsPath ? { source } : {}),
+          action: planned.get(sid),
+        }) +
         '。' +
         work.prompts.getTextSyncFallback('paper.session')
       )
@@ -1066,7 +1178,7 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
   ctx.tools.register({
     name: 'siling_research',
     description:
-      'Read paper context, source by section/page or literal query ([pX-bY] block IDs), note by version/offset, related preview, discussion by offset, and skill by kind. related/matrix/insight/mark_read update the GUI; propose_note / edit_draft submit or revise a paper note draft for human review in one step; begin + publish runs structured research actions (impression/deep/verify/insight/note/delta/comparisonNote). Note drafts always require human review.',
+      'Read paper context (includes parsedPath/pdfAbsPath when available), source by 1-indexed section/page or literal query ([pX-bY] block IDs; offset is char offset within the page, not page number), note by version/offset, related preview, discussion by offset, and skill by kind. related/matrix/insight/mark_read update the GUI; propose_note / edit_draft submit or revise a paper note draft for human review in one step; begin + publish runs structured research actions. Note drafts always require human review.',
     parameters: {
       type: 'object',
       required: ['op'],
@@ -1079,8 +1191,8 @@ export function registerResearch(ctx, papers, belongs, scope, prompts, options =
         target: str,
         query: str,
         version: str,
-        offset: num,
-        section: num,
+        offset: { type: 'integer', minimum: 0, description: 'Single-page character offset (NOT page number; use section for 1-indexed page).' },
+        section: { type: 'integer', minimum: 1, description: '1-indexed PDF page or Markdown section number.' },
         papers: strings,
         dimensions: strings,
         dimension: str,

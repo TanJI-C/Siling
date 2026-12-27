@@ -71,6 +71,7 @@ export function WorkspaceSettingsButton({
   className = 'lw-top-icon-btn',
   title = 'Siling 设置（开机自启、外观、桌面应用与运行时设置）',
   onClick,
+  children = null,
 }) {
   return (
     <button
@@ -85,7 +86,7 @@ export function WorkspaceSettingsButton({
         else openWorkspaceSettings({ workspace, tab })
       }}
     >
-      <SettingsIcon size={15} />
+      {children || <SettingsIcon size={15} />}
     </button>
   )
 }

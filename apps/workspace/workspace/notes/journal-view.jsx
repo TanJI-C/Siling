@@ -5,6 +5,7 @@ import { Markdown } from '../shared/markdown.jsx'
 import { AgentConversation, PrimaryConversation } from '../shell/agent-workspace.jsx'
 import { subscribeWorkspaceUpdates } from '../agents/uaw-api.mjs'
 import { PromptPin } from '../library/prompt-inspector.jsx'
+import { LibraryStripTabs } from '../library/library-tabs.jsx'
 import { createLazyChunkComponent } from '../shared/lazy-chunk.mjs'
 
 const JournalEditor = createLazyChunkComponent('editors', 'JournalEditor', { label: 'Markdown 编辑器' })
@@ -714,13 +715,32 @@ export function JournalView({
   openPaper,
   openAssistant,
   space = JOURNAL_SPACE,
+  embedded = false,
+  showChat = !embedded,
+  docIdOverride = '',
+  onActiveDocChange,
+  onOpenClipBasket,
+  onOpenSiblingNote,
+  onOpenResearchNote,
 }) {
   const key = space.storagePrefix + chat
-  const [id, setId] = useState(() => sessionStorage.getItem(key + '.id') || '')
+  const [id, setId] = useState(() => docIdOverride || sessionStorage.getItem(key + '.id') || '')
   const [directoryOpen, setDirectoryOpen] = useState(false)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
-    () => localStorage.getItem('siling.journal.sidebarCollapsed') === 'true',
+    () => embedded || localStorage.getItem('siling.journal.sidebarCollapsed') === 'true',
   )
+  const [provenance, setProvenance] = useState({ basket: null, siblings: [] })
+  useEffect(() => {
+    if (docIdOverride && docIdOverride !== id) {
+      setId(docIdOverride)
+      setGroup(docIdOverride.split('/')[0] || groups[0])
+      sessionStorage.setItem(key + '.id', docIdOverride)
+      setSelection('')
+      setPicked('')
+      setQuoteError('')
+      setNote(null)
+    }
+  }, [docIdOverride])
   const directoryId = useId()
   const directoryToggle = useRef(null)
   const showDirectory = useCallback(() => {
@@ -852,6 +872,39 @@ export function JournalView({
   const docId = doc?.id
   const activeDocIdRef = useRef('')
   activeDocIdRef.current = docId || ''
+  useEffect(() => {
+    if (!docId) {
+      setProvenance({ basket: null, siblings: [] })
+      return
+    }
+    let alive = true
+    const loadProv = () => {
+      fetch('api/siling.clip', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          session: binding,
+          op: 'basketForNote',
+          target: space.id,
+          id: docId,
+          sourceBasketId: doc?.sourceBasketId || '',
+        }),
+      })
+        .then((r) => (r.ok ? r.json() : { basket: null, siblings: [] }))
+        .then((res) => {
+          if (alive) setProvenance({ basket: res?.basket || null, siblings: res?.siblings || [] })
+        })
+        .catch(() => {
+          if (alive) setProvenance({ basket: null, siblings: [] })
+        })
+    }
+    loadProv()
+    const unsub = subscribeWorkspaceUpdates({ workspace: 'library', module: 'clip' }, loadProv)
+    return () => {
+      alive = false
+      unsub()
+    }
+  }, [binding, space.id, docId, doc?.sourceBasketId])
   useEffect(() => {
     setRevealed(false)
     if (revealResetTimer.current) {
@@ -1177,6 +1230,53 @@ export function JournalView({
   const pendingMetaCount = (view?.metaStats?.missing || 0) + (view?.metaStats?.stale || 0)
   const metaBatch = view?.metaBatch
   const relatedCards = (cards || []).filter((c) => related.has(c.paperId))
+  useEffect(() => {
+    if (!onActiveDocChange) return
+    onActiveDocChange({
+      spaceId: space.id,
+      spaceLabel: space.shortLabel,
+      itemLabel: space.itemLabel,
+      chatLabel: space.chatLabel,
+      chatPromptId: space.chatPromptId,
+      root: view?.root || '',
+      chat,
+      docId: docId || '',
+      title: doc?.title || '',
+      group: doc?.group || '',
+      exists: Boolean(doc?.exists),
+      contextReady: Boolean(contextReady),
+      syncError,
+      retrySync: () => setSyncAttempt((n) => n + 1),
+      quoteMode: mode,
+      changeQuoteMode: changeMode,
+      followed,
+      quoteError,
+      excerpts,
+      removeExcerpt: (idx) => updateExcerpts(excerpts.filter((_, index) => index !== idx)),
+      clearExcerpts: () => updateExcerpts([]),
+      provenance,
+    })
+  }, [
+    onActiveDocChange,
+    space.id,
+    space.shortLabel,
+    space.itemLabel,
+    space.chatLabel,
+    space.chatPromptId,
+    view?.root,
+    chat,
+    docId,
+    doc?.title,
+    doc?.group,
+    doc?.exists,
+    contextReady,
+    syncError,
+    mode,
+    followed,
+    quoteError,
+    excerpts,
+    provenance,
+  ])
   const batchControl = view && (metaBatch?.running || batchPending || (view.metaStats?.total || 0) > 0) && (() => {
     const batchRunning = !!(metaBatch?.running || batchPending)
     const label = batchRunning
@@ -1287,20 +1387,17 @@ export function JournalView({
               </button>
             </div>
             <SearchField label={space.searchLabel} placeholder="搜索标题、正文…" value={query} onChange={setQuery} onReveal={showDirectory} />
-            <div className="rd-tabs jr-groups" role="group" aria-label={space.groupLabel}>
-              {groups.map((g) => (
-                <button
-                  key={g}
-                  aria-current={!query && g === group ? 'page' : undefined}
-                  onClick={() => {
-                    setQuery('')
-                    setGroup(g)
-                  }}
-                >
-                  {g}
-                </button>
-              ))}
-            </div>
+            <LibraryStripTabs
+              className="jr-groups"
+              label={space.groupLabel}
+              size="sm"
+              items={groups.map((g) => ({ id: g, label: g }))}
+              activeId={query ? '' : group}
+              onSelect={(g) => {
+                setQuery('')
+                setGroup(g)
+              }}
+            />
             {!view && !error && <p className="lw-loading" role="status">正在读取{space.itemLabel}…</p>}
             {view && !visible.length && <p className="lw-empty">没有匹配的记录</p>}
             <div className="jr-list">
@@ -1371,6 +1468,66 @@ export function JournalView({
                   <span>{revealing ? '打开中…' : revealed ? '已打开' : '在 Finder 中打开'}</span>
                 </button>
               </div>
+              {(provenance.basket || relatedCards.length > 0) && (
+                <div className="jr-provenance-bar" aria-label="来源剪藏与关联内容">
+                  {provenance.basket && (
+                    <button
+                      type="button"
+                      className="jr-prov-btn is-basket"
+                      title={`打开来源剪藏篮「${provenance.basket.title}」`}
+                      onClick={() => onOpenClipBasket?.(provenance.basket.id)}
+                    >
+                      ← 剪藏篮：{provenance.basket.title}
+                    </button>
+                  )}
+                  {provenance.siblings.length > 1 && (
+                    <div className="jr-prov-siblings" role="group" aria-label="同一剪藏篮总结的其他笔记">
+                      <span className="jr-prov-label">同篮笔记</span>
+                      {provenance.siblings.map((sib, idx) => {
+                        const isSelf = sib.target === space.id && sib.id === doc.id
+                        return (
+                          <button
+                            key={`${sib.target}:${sib.id}:${idx}`}
+                            type="button"
+                            className={'jr-prov-chip' + (isSelf ? ' is-current' : '')}
+                            aria-current={isSelf ? 'page' : undefined}
+                            title={`${sib.targetLabel || sib.target} · ${sib.title}`}
+                            onClick={() => {
+                              if (isSelf) return
+                              if (sib.target === 'research-notes') {
+                                onOpenResearchNote?.(sib)
+                              } else if (onOpenSiblingNote) {
+                                onOpenSiblingNote(sib.target || 'notes', sib.id, sib.title)
+                              } else if (sib.target === space.id) {
+                                navigate(sib.id)
+                              }
+                            }}
+                          >
+                            {sib.target === 'journal' ? '日志·' : sib.target === 'research-notes' ? '研究·' : ''}
+                            {sib.title}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
+                  {relatedCards.length > 0 && (
+                    <div className="jr-prov-siblings" role="group" aria-label="文中引用的馆藏论文">
+                      <span className="jr-prov-label">关联论文</span>
+                      {relatedCards.slice(0, 4).map((c) => (
+                        <button
+                          key={c.id}
+                          type="button"
+                          className="jr-prov-chip is-paper"
+                          title={`在媒体页打开论文：${c.title}`}
+                          onClick={() => openPaper?.(c.id, c.hasPdf ? 'PDF' : '速览')}
+                        >
+                          {c.hasPdf ? 'PDF·' : ''}{c.title.slice(0, 26)}{c.title.length > 26 ? '…' : ''}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
               <JournalMetaPanel
                 doc={doc}
                 metaJob={view.metaJob}
@@ -1545,6 +1702,7 @@ export function JournalView({
           </DocumentDialog>
         )}
       </main>
+      {showChat && (
       <PrimaryConversation>
         {view?.root ? (
           <AgentConversation
@@ -1656,6 +1814,7 @@ export function JournalView({
           </p>
         )}
       </PrimaryConversation>
+      )}
     </>
   )
 }

@@ -684,20 +684,32 @@ The Codex-first workflow is documented in `CODEX_WORKFLOW.md`.
 The DSH owner Web profile serves `POST /api/siling.research` for paper-scoped
 catalog, reading, PDF binding/indexing, comparison and review operations. Paper
 `detail` includes `latestRevision` when the selected note has a managed
-revision, `src` (`pdf`, `pdfPath`, `pdfSource`, `markdown`, `url`,
-`downloadUrl`), and live resolved `chatPrompts` (`read`, `explain`, `verify`).
-`PaperCatalog` resolves local PDFs in priority order: manual `pdfBinding` stored
-in `data/user/research-workspace/<id>.json`, archive/queue/note paths,
-`data/processed/documents/`, and automatic arXiv ID / title matching across
-`papers/**` without moving corpus files. `op: "pdfCandidates"`, `op: "pdfBind"`,
-`op: "pdfDownload"`, and `POST /api/siling.paper-pdf-upload` manage manual PDF
-binding, upload (saved under `data/user/paper-pdfs/`), and arXiv/PDF downloads.
+revision, `src` (`pdf`, `pdfPath`, `pdfAbsPath`, `pdfSource`, `markdown`,
+`parsedPath`, `parsedKind`, optional `numPages`, `url`, `downloadUrl`), and live
+resolved `chatPrompts` (`read`, `explain`, `verify`). `detail` only peeks for
+an already-exported parsed file without spawning PyMuPDF; agent `op: "context"`
+materializes `data/tmp/pdf-bbox-cache/<cacheKey>.blocks.md` (with `[pX-bY]`
+markers) on demand when MinerU `paper.md` is absent and reuses the existing bbox
+cache JSON. `PaperCatalog` resolves local PDFs in priority order: manual
+`pdfBinding` stored in `data/user/research-workspace/<id>.json`,
+archive/queue/note paths, `data/processed/documents/`, and automatic arXiv ID /
+title matching across `papers/**` without moving corpus files.
+`op: "pdfCandidates"`, `op: "pdfBind"`, `op: "pdfDownload"` (with SHA-256
+deduplication against existing local PDFs under `papers/inbox`,
+`data/user/paper-pdfs`, and `papers`), and `POST /api/siling.paper-pdf-upload`
+manage manual PDF binding, upload (saved under `data/user/paper-pdfs/`), and
+arXiv/PDF downloads.
 `op: "pdfIndex"` returns cached PyMuPDF (`fitz`) page blocks and normalized
-bounding boxes (`[x0, y0, x1, y1]`); PDF `source` reads return `[pX-bY]`
-block-indexed page text when PyMuPDF is available (falling back to `pdftotext`)
-so Agent Chat citations (`[第 X 页](https://pdf.local/cite?p=X&b=Y&q=...)`)
-intercept locally in the workspace to scroll and highlight exact bounding boxes
-and TextLayer spans. `op: "context"` also accepts PDF `page`, `selectionPage`,
+bounding boxes (`[x0, y0, x1, y1]`); PDF `source` reads return `absPath` and
+`[pX-bY]` block-indexed page text when PyMuPDF is available (falling back to
+`pdftotext`) and reject ambiguous `0 < offset < 200` requests that omit both
+`section` and `query` (`offset` is a single-page character offset, not a page
+number) so Agent Chat citations (`[第 X 页](https://pdf.local/cite?p=X)` with
+optional `&q=`/`&b=Y`) intercept locally in the workspace to scroll and
+highlight exact bounding boxes and TextLayer spans. External
+`POST /companion/workspaces/context` (`uaw_workspace_context`) adapts DSH tool
+names via `formatExternalWorkspaceContext`, parses JSON `summaryText` into
+`summary` (no double escaping), and omits redundant `availableActions`. `op: "context"` also accepts PDF `page`, `selectionPage`,
 `selectionBlock`, monotonic `contextVersion`, and up to 24 pinned `excerpts`
 (4,000 chars each, 16,000 total). Registered local PDF/image assets are served
 by `GET`/`HEAD /api/siling.paper-asset` (with `Content-Length`, `ETag`/`304`,
@@ -838,19 +850,32 @@ previews of discovered Skill files and registered spec documents.
 (`paper-reading` for `deep`/`note`/`comparisonNote`/`impression`/`insight`/`delta`,
 and `research-library` for `verify`) and progressively loads only the
 task-relevant authoritative `docs/` guides and templates (`PAPER_READING_GUIDE.md`
-for `deep`/`verify`, `PAPER_NOTE_GUIDE.md` + Layer 1 template excerpt for
-`impression`, `PAPER_NOTE_GUIDE.md` for `insight`/`delta`, and full guide +
-template + `NOTE_METADATA_SPEC.md` for `note`/`comparisonNote`, returning
-`SYNTHESIS_NOTE_TEMPLATE` for `comparisonNote`).
+for `deep`/`verify`, Layer 1-only excerpt of `PAPER_NOTE_GUIDE.md` + Layer 1
+template excerpt with empty `body` for `impression`, `PAPER_NOTE_GUIDE.md` for
+`insight`/`delta`, and full guide + template + `NOTE_METADATA_SPEC.md` plus
+`requiredChecks` for `note`, returning `SYNTHESIS_NOTE_TEMPLATE` for
+`comparisonNote`). `op: "begin"` appends per-`kind` minimal input hints without
+hardcoding DSH tool names.
 
 `POST /api/siling.survey` serves the Research Landscape & Open Problems Survey
 workspace (`apps/workspace/workspace/library/survey.mjs`, `survey_paper.py`, and
-`survey-view.jsx`). Survey reports persist under `data/user/surveys/<id>/`
-(`meta.json` + `report.md`, soft-deleted into `data/user/surveys/.trash/`) with
-per-survey persistent DSH sessions (`siling-survey-<id>`), context
-`siling:survey` (combining `survey.chat` and active `survey.report` run
-instructions), and Agent tool `siling_survey` (`context`, `skill`, `catalog`,
-`readPaper`, `listSurveys`, `readSurvey`, `publish`, `addPapers`). Survey
+`survey-view.jsx`), centered on the unified **`调研对话`** chat window
+(`AgentConversation` / `AgentHub`, docked open by default). Survey reports
+persist under `data/user/surveys/<id>/` (`meta.json` + `report.md`, soft-deleted
+into `data/user/surveys/.trash/`) with per-survey persistent DSH sessions
+(`siling-survey-<id>`) and external runtime session scoping (`codex`,
+`antigravity`). Runtime, model, reasoning effort, permissions, streaming,
+interrupt, and retry are managed solely inside the unified chat window (the
+standalone toolbar `<select>` model override and direct DSH-bypass run path
+have been removed). `op: "begin"` accepts `via: "chat"` (plus `force` on
+explicit retry) and stores the active `survey.report` run instruction for both
+DSH context `siling:survey` (which also covers `library-survey-new-*` draft
+sessions) and AgentHub's `getBridgeContext` so external runtimes receive the
+exact active run contract. Agent tool `siling_survey` and `library-bridge.mjs`
+`survey.*` actions support `create` (allowing direct chat-initiated surveys),
+`context`, `skill`, `catalog`, `readPaper`/`read_paper`,
+`listSurveys`/`list`, `readSurvey`/`read`, `publish`, `addPapers`/`add_papers`,
+`updateMeta`/`update_meta`, and `exportNote`/`export_note`. Survey
 `detail` merges structured Agent citations and Markdown-extracted paper links
 (arXiv, alphaXiv, Hugging Face Papers, OpenReview, ACL Anthology, DOI, and
 direct PDFs) and enriches them live against `PaperCatalog`. Linkage endpoints
@@ -916,6 +941,11 @@ authenticated via `X-Recorder-Token` written to `data/runtime/meetings/recorder-
   basket and persisting it as the new `activeBasketId` / last-used bucket for subsequent
   `⌥C` / `⌥V` clips when the user takes no action on the toast); `op: "selectBasket"` also
   emits `clip.selectBasket` workspace update notifications.
+- Quick Clip automated bucketing, model/source config & bucket tools (`/api/siling.clip`, `clip-bucketing.mjs`, `clip-bucket-tools.jsx`):
+  - Config (`config.autoBucket`, persisted `0o600` in `data/runtime/clips/config.json`; `openai.apiKey` is redacted from all API snapshots/responses and only cleared via `openai.clearApiKey: true`): `enabled`, `autoOnIngest`, `mode` (`"rules-first" | "llm" | "rules-only"`), `source` (`"dsh" | "openai-compat" | "agent-hub"`), `dshModel`, `hubProviderId`, `hubModel`, `openai` (`baseUrl`, `model`, `apiKey`), `allowCreateBucket`, `maxActiveBuckets` (`2..28`), `minConfidence` (`0.2..0.98`), `timeoutMs` (`4000..60000`), and ordered `rules[]` (`apps`, `domains`, `exts`, `keywords`, `matchMode`, `targetBasketId` / `newBasketTitle`).
+  - Auto-on-ingest: when enabled and no explicit `basketId` (or `skipAutoBucket: true`) is provided on `add` / `addFiles` / `uploadFiles`, local rules apply synchronously inside the HTTP response (safe for macOS `DshClient.swift` timeouts), while unmatched items run LLM classification asynchronously in the background (or inline when `awaitAutoBucket: true`), guarding origin basket membership before moving and emitting `clip.autoBucket`.
+  - New HTTP ops: `listModels`, `testAutoBucketSource`, `previewAutoBucket`, `applyBucketPlan`, `classifyItem`, `undoMove` (bounded 8-entry in-memory undo stack restoring `bucketMeta` and cleaning emptied auto-created buckets), `updateBasket` (`title`, `description`, `keywords`, `status`, `target`, `group`), `mergeBaskets`, `deleteBasket` (refuses deleting sole basket; supports `moveItemsToBasketId`), `pruneEmptyBaskets`, and `removeItems`.
+  - Agent tool (`siling_clip`) & WorkspaceBridge (`clip.*`): extends `manage_basket` with `description` / `keywords` / `status` and adds `auto_bucket` (defaults to `dryRun: true`), `move_items`, and `merge_baskets`.
 
 ### Web Upstream Companion Bridge (`CompanionServer` `/companion/web/*` & `/api/siling.quick-chat-stage`)
 

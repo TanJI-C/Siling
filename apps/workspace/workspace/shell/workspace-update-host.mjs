@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process'
 import { closeSync, openSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { activateRelease, clientPath, readRelease, stagedPath } from '../../workspace-release.mjs'
+import { resolveCodeRoot } from '../../siling-paths.mjs'
+import { activateRelease, clientPath, readRelease, stagedPath, writeRunningHost } from '../../workspace-release.mjs'
 
 function readUpdateLogHint() {
   try {
@@ -32,8 +33,22 @@ function restartWorkspace(version) {
   }
 }
 
-export function registerWorkspaceUpdate(ctx, { live = clientPath, staged = stagedPath, restart = restartWorkspace } = {}) {
-  const runningHost = readRelease(live)?.host
+export function registerWorkspaceUpdate(
+  ctx,
+  {
+    live = clientPath,
+    staged = stagedPath,
+    restart = restartWorkspace,
+    dshHome = process.env.DSH_HOME || '',
+    hostHash = process.env.SILING_WORKSPACE_HOST_HASH || '',
+    codeRoot = process.env.SILING_CODE_ROOT || resolveCodeRoot(import.meta.url),
+  } = {},
+) {
+  const initialRelease = readRelease(live)
+  const runningHost = /^[0-9a-f]{64}$/.test(String(hostHash || '')) ? hostHash : initialRelease?.host
+  if (dshHome && runningHost) {
+    writeRunningHost(dshHome, { host: runningHost, version: initialRelease?.version || null, codeRoot })
+  }
   let restarting = false
   let failure = null
   const reply = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } })

@@ -1,7 +1,7 @@
-import React, { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react'
+import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react'
 import { diffLines } from 'diff'
 import { ClipView, clipApi } from '../capture/clip-view.jsx'
-import { JournalView, NOTES_SPACE, PaperJournalLinks } from '../notes/journal-view.jsx'
+import { JOURNAL_SPACE, JournalView, NOTES_SPACE, PaperJournalLinks } from '../notes/journal-view.jsx'
 import { scratchpadApi } from '../notes/scratchpad-api.mjs'
 import { createLazyChunkComponent } from '../shared/lazy-chunk.mjs'
 
@@ -13,8 +13,25 @@ import { NewsView } from './news-view.jsx'
 import { PromptsView } from './prompts-view.jsx'
 import { SurveyView } from './survey-view.jsx'
 import { PromptInspectBanner, PromptPin, usePromptInspector } from './prompt-inspector.jsx'
+import { LibraryActionPopover, LibraryStripTabs } from './library-tabs.jsx'
+import { StudyWorkbench } from './study-workbench.jsx'
+import {
+  closeTabAndPickNext,
+  ensureNoteSession,
+  labelForWebUrl,
+  mediaTabIdForPaper,
+  mediaTabIdForWeb,
+  noteTabId,
+  readNoteSessions,
+  readStudyState,
+  sanitizeWebUrl,
+  upsertTab,
+  writeNoteSessions,
+  writeStudyState,
+} from './study-workbench-state.mjs'
 import { Markdown } from '../shared/markdown.jsx'
 import { AgentConversation, PrimaryConversation, useAgentPage } from '../shell/agent-workspace.jsx'
+import { readSessionString, writeSessionString } from '../shell/agent-workspace-state.mjs'
 import { CatalogIcon, Library, useCatalogSearch } from './catalog-view.jsx'
 import { stages } from './catalog-query.mjs'
 import { WorkspaceFrame, DocumentDialog, WorkspaceSwitcher, WorkspaceToolbarActions } from '../shell/workbench.jsx'
@@ -914,7 +931,12 @@ function Reading({
   selectAgent,
   openJournal,
   openNotes,
+  openClip,
   back,
+  showChat = true,
+  embedded = false,
+  pendingCitation = null,
+  onConsumeCitation,
 }) {
   const sid = paperChat || 'siling-paper-' + id
   const call = useCallback((op, opts = {}) => api(binding, op, { ...opts, paper: id, chat: sid }), [binding, id, sid])
@@ -938,6 +960,7 @@ function Reading({
     [pdfEverOpened, setPdfEverOpened] = useState(() => tab === 'PDF'),
     [citation, setCitation] = useState(null),
     [headerCompact, setHeaderCompact] = useState(false),
+    [actionsMenuOpen, setActionsMenuOpen] = useState(false),
     [bindOpen, setBindOpen] = useState(false),
     [dismissedTaskId, setDismissedTaskId] = useState(''),
     [where, setWhere] = useState(1),
@@ -952,6 +975,7 @@ function Reading({
     [ctx, hold, sid],
   )
   const host = useRef(null),
+    actionsBtnRef = useRef(null),
     last = useRef(null),
     stamp = useRef(''),
     isAlive = useRef(true),
@@ -1018,6 +1042,12 @@ function Reading({
     },
     [setTab],
   )
+  useEffect(() => {
+    if (pendingCitation?.page) {
+      jumpToPdf(pendingCitation)
+      onConsumeCitation?.()
+    }
+  }, [pendingCitation?.nonce, jumpToPdf, onConsumeCitation])
   const handleCitationClickCapture = useCallback(
     (e) => {
       if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
@@ -1242,7 +1272,7 @@ function Reading({
       selectAgent('main')
       const basePrompt =
         kind === 'read'
-          ? `${d?.chatPrompts?.read || '从科研人员视角深入理解当前论文。'}\n请直接在当前对话回复导读结果（无需调用 begin/publish）。`
+          ? `${d?.chatPrompts?.read || '从科研人员视角解读当前论文。'}（直接回复，不调 begin/publish）`
           : kind === 'explain'
             ? d?.chatPrompts?.explain || '结合全文解释我选中的片段。'
             : d?.chatPrompts?.verify || '围绕当前选区或论断回查原文依据。'
@@ -1332,6 +1362,167 @@ function Reading({
           <p className="lw-loading" role="status">正在打开论文…</p>
         ) : (
           <>
+            {embedded ? (
+              !(isPdfTab && headerCompact) && (
+                <div className="rd-embedded-bar" data-paper-embedded-bar="">
+                  <LibraryStripTabs
+                    className="rd-embedded-tabs"
+                    label="论文视图"
+                    size="sm"
+                    items={tabs.map((v) => ({
+                      id: v,
+                      label: v,
+                      count: v === '洞察' && d.state.insights.length > 0 ? d.state.insights.length : undefined,
+                    }))}
+                    activeId={tab}
+                    onSelect={setTab}
+                  />
+                  <div className="rd-embedded-actions">
+                    {active && (
+                      <button
+                        type="button"
+                        className="lw-stop-btn rd-embedded-act-btn"
+                        disabled={canceling}
+                        onClick={cancel}
+                      >
+                        {canceling ? '停止中…' : '停止'}
+                      </button>
+                    )}
+                    <button
+                      ref={actionsBtnRef}
+                      type="button"
+                      className={'rd-embedded-act-btn' + (actionsMenuOpen ? ' is-open' : '')}
+                      aria-haspopup="dialog"
+                      aria-expanded={actionsMenuOpen}
+                      data-paper-actions-trigger=""
+                      title="研究动作、单次模型、阅读状态与 Prompt"
+                      onClick={() => setActionsMenuOpen((v) => !v)}
+                    >
+                      操作 ▾
+                    </button>
+                    {isPdfTab && d.src.pdf && (
+                      <button
+                        type="button"
+                        className="rd-embedded-act-btn"
+                        title="专注阅读（隐藏论文子标签栏）"
+                        onClick={() => setHeaderCompact(true)}
+                      >
+                        专注
+                      </button>
+                    )}
+                  </div>
+                  <LibraryActionPopover
+                    open={actionsMenuOpen}
+                    anchorEl={actionsBtnRef.current}
+                    onClose={() => setActionsMenuOpen(false)}
+                    label="论文操作菜单"
+                    className="rd-actions-popover"
+                  >
+                    <div className="lib-pop-meta">
+                      <strong>{d.card.status}</strong>
+                      <span>{d.card.paperId || '研究资料'}</span>
+                    </div>
+                    <div className="lib-pop-group">
+                      {d.card.status === '待读' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActionsMenuOpen(false)
+                            void mutate('start')
+                          }}
+                        >
+                          开始阅读
+                        </button>
+                      )}
+                      <ActionButton
+                        className="lw-primary"
+                        active={primaryActive}
+                        busyAny={busyAny}
+                        disabled={actionDisabled}
+                        canceling={canceling}
+                        label={d.impression ? '生成研究笔记' : '生成 First Impression'}
+                        stopLabel="停止生成"
+                        onRun={() => {
+                          setActionsMenuOpen(false)
+                          void run(primaryKind, '', { trigger: 'primary' })
+                        }}
+                        onCancel={() => {
+                          setActionsMenuOpen(false)
+                          void cancel()
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActionsMenuOpen(false)
+                          setBindOpen(true)
+                        }}
+                      >
+                        {d.src.pdf ? '更换 PDF' : '绑定 PDF'}
+                      </button>
+                      {d.card.queued && (
+                        <label className="lib-pop-check">
+                          <input
+                            type="checkbox"
+                            checked={!!d.card.done}
+                            onChange={(e) => mutate('mark', { done: e.target.checked })}
+                          />{' '}
+                          标记已读
+                        </label>
+                      )}
+                    </div>
+                    <div className="lib-pop-divider" />
+                    <div className="lib-pop-label">更多研究动作</div>
+                    <div className="lib-pop-grid">
+                      {Object.entries(d.actions).map(([k, v]) => (
+                        <button
+                          key={k}
+                          type="button"
+                          disabled={actionDisabled || busyAny}
+                          onClick={() => {
+                            setActionsMenuOpen(false)
+                            void run(k, '', { trigger: 'dropdown' })
+                          }}
+                        >
+                          {v}
+                        </button>
+                      ))}
+                    </div>
+                    {models.data?.groups?.some((g) => g.models.length) && (
+                      <>
+                        <div className="lib-pop-divider" />
+                        <label className="lib-pop-field">
+                          <span>单次任务模型</span>
+                          <select
+                            aria-label="单次任务模型"
+                            value={model}
+                            onChange={(e) => setModel(e.target.value)}
+                          >
+                            <option value="">使用会话模型</option>
+                            {models.data.groups.map((g) => (
+                              <optgroup key={g.id} label={g.name}>
+                                {g.models.map((m) => (
+                                  <option key={m.id} value={JSON.stringify({ provider: g.id, model: m.id })}>
+                                    {m.name} · 仅此次
+                                  </option>
+                                ))}
+                              </optgroup>
+                            ))}
+                          </select>
+                        </label>
+                      </>
+                    )}
+                    <div className="lib-pop-divider" />
+                    <div className="lib-pop-pins">
+                      <PromptPin id="paper.impression" label="First Impression" />
+                      <PromptPin id="paper.note" label="研究笔记" />
+                      <PromptPin id="paper.deep" label="深度解读" />
+                      <PromptPin id="paper.verify" label="核验依据" />
+                    </div>
+                  </LibraryActionPopover>
+                </div>
+              )
+            ) : (
             <div className={isPdfTab ? 'rd-pdf-head' + (headerCompact ? ' rd-pdf-head-compact' : '') : ''}>
               <div className="rd-breadcrumb">
                 <button className="lw-link" onClick={back}>‹ 返回列表</button>
@@ -1471,16 +1662,58 @@ function Reading({
                   </p>
                 )
               })()}
-              <nav className="rd-tabs" aria-label="论文视图">
-                {tabs.map((v) => (
-                  <button key={v} aria-current={tab === v ? 'page' : undefined} onClick={() => setTab(v)}>
-                    {v}
-                    {v === 'PDF' && d.src.pdf ? ' ·' : ''}
-                    {v === '洞察' && d.state.insights.length > 0 ? ' ' + d.state.insights.length : ''}
-                  </button>
-                ))}
-              </nav>
+              <LibraryStripTabs
+                label="论文视图"
+                items={tabs.map((v) => ({
+                  id: v,
+                  label: v === 'PDF' && d.src.pdf ? 'PDF ·' : v,
+                  count: v === '洞察' && d.state.insights.length > 0 ? d.state.insights.length : undefined,
+                }))}
+                activeId={tab}
+                onSelect={setTab}
+              />
             </div>
+            )}
+            {embedded && task && task.status !== 'done' && (() => {
+              const taskRunning = running || pendingAction?.trigger === 'retry'
+              if (!taskRunning && dismissedTaskId === task.id) return null
+              return (
+                <p className="rd-task" role="status" data-running={taskRunning}>
+                  <span>
+                    {d.actions[task.kind]} ·{' '}
+                    {taskRunning ? '执行中' : task.status === 'canceled' ? '已取消' : '执行失败'}
+                    {!taskRunning && task.error ? '　' + task.error : ''}
+                  </span>
+                  {taskRunning ? (
+                    <button type="button" className="lw-stop-btn" disabled={canceling} onClick={cancel}>
+                      {canceling ? '停止中…' : '取消任务'}
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        disabled={actionDisabled || busyAny}
+                        onClick={() => run(task.kind, task.dimension, { trigger: 'retry' })}
+                      >
+                        重试动作
+                      </button>
+                      <button
+                        type="button"
+                        className="rd-task-close"
+                        aria-label="关闭任务提示"
+                        title="关闭提示"
+                        onClick={() => {
+                          setDismissedTaskId(task.id)
+                          void mutate('dismissTask', { run: task.id })
+                        }}
+                      >
+                        ×
+                      </button>
+                    </>
+                  )}
+                </p>
+              )
+            })()}
             {!isPdfTab && selection && (
               <div className="rd-selection">
                 <span>选区 · {selection.slice(0, 72)}</span>
@@ -1516,6 +1749,9 @@ function Reading({
             {(tab === 'PDF' || (pdfEverOpened && d.src.pdf)) && (
               <PdfReader
                 active={tab === 'PDF'}
+                embedded={embedded}
+                headerCompact={headerCompact}
+                onToggleCompact={() => setHeaderCompact((v) => !v)}
                 binding={binding}
                 paperId={id}
                 src={d.src}
@@ -1651,6 +1887,7 @@ function Reading({
           </>
         )}
       </main>
+      {showChat && (
       <PrimaryConversation>
         <div className="lw-chat-body" onClickCapture={handleCitationClickCapture}>
           <AgentConversation
@@ -1834,6 +2071,7 @@ function Reading({
           />
         </div>
       </PrimaryConversation>
+      )}
     </>
   )
 }
@@ -1892,23 +2130,101 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
       }
       return 'scratchpad'
     }
-    if (fromJournal) return 'journal'
-    if (fromNotes) return 'notes'
+    if (fromJournal) return 'study'
+    if (fromNotes) return 'study'
     if (fromNews) return 'news'
-    if (fromClip) return 'clip'
+    if (fromClip) return 'study'
     if (fromMeeting) return 'meeting'
     if (fromSurvey) return 'survey'
     const storedArea = sessionStorage.getItem(areaKey)
+    if (storedArea === 'clip' || storedArea === 'notes' || storedArea === 'journal') return 'study'
     if (storedArea) return storedArea
-    if (sessionStorage.getItem('siling.currentPaper')) return 'papers'
+    if (sessionStorage.getItem('siling.currentPaper')) return 'study'
     try {
       const last = localStorage.getItem('siling.workspace.lastSection')
-      if (last && ['papers', 'journal', 'notes', 'scratchpad', 'clip', 'meeting', 'news', 'survey', 'prompts'].includes(last)) return last
+      if (last === 'clip' || last === 'notes' || last === 'journal') return 'study'
+      if (last && ['study', 'papers', 'scratchpad', 'meeting', 'news', 'survey', 'prompts'].includes(last)) return last
     } catch {
       // ignore storage error
     }
     return 'papers'
   })
+  const [studyState, setStudyState] = useState(() => {
+    const saved = readStudyState()
+    const base = saved || {
+      mediaTabs: [{ id: 'clip:main', type: 'clip', entityId: 'clip', title: '随手剪藏' }],
+      activeMediaId: 'clip:main',
+      noteTabs: [],
+      activeNoteId: '',
+      notePaneOpen: true,
+      chatFocus: 'media',
+    }
+    let mediaTabs = Array.isArray(base.mediaTabs) && base.mediaTabs.length ? base.mediaTabs : [{ id: 'clip:main', type: 'clip', entityId: 'clip', title: '随手剪藏' }]
+    let activeMediaId = base.activeMediaId || mediaTabs[0]?.id || ''
+    let noteTabs = Array.isArray(base.noteTabs) ? base.noteTabs : []
+    let activeNoteId = base.activeNoteId || ''
+    let notePaneOpen = Boolean(base.notePaneOpen)
+    let chatFocus = base.chatFocus === 'note' ? 'note' : 'media'
+    if (fromClip) {
+      mediaTabs = upsertTab(mediaTabs, { id: 'clip:main', type: 'clip', entityId: 'clip', title: '随手剪藏' })
+      activeMediaId = 'clip:main'
+      chatFocus = 'media'
+    } else if (fromJournal) {
+      const tid = noteTabId('journal', '')
+      noteTabs = upsertTab(noteTabs, { id: tid, space: 'journal', docId: '', title: '具身日志' })
+      activeNoteId = tid
+      notePaneOpen = true
+      chatFocus = 'note'
+    } else if (fromNotes) {
+      const tid = noteTabId('notes', '')
+      noteTabs = upsertTab(noteTabs, { id: tid, space: 'notes', docId: '', title: '普通笔记' })
+      activeNoteId = tid
+      notePaneOpen = true
+      chatFocus = 'note'
+    } else {
+      const curPaper = sessionStorage.getItem('siling.currentPaper')
+      const curTab = sessionStorage.getItem('siling.currentTab') || 'PDF'
+      if (curPaper && !mediaTabs.some((t) => t.id === mediaTabIdForPaper(curPaper))) {
+        mediaTabs = upsertTab(mediaTabs, {
+          id: mediaTabIdForPaper(curPaper),
+          type: 'paper',
+          entityId: curPaper,
+          title: '论文',
+          subTab: curTab,
+        })
+        activeMediaId = mediaTabIdForPaper(curPaper)
+        chatFocus = 'media'
+      }
+    }
+    return { mediaTabs, activeMediaId, noteTabs, activeNoteId, notePaneOpen, chatFocus }
+  })
+  const [noteSessions, setNoteSessions] = useState(() => readNoteSessions())
+  const noteSessionsRef = useRef(noteSessions)
+  noteSessionsRef.current = noteSessions
+  const [activeClipSavedLinks, setActiveClipSavedLinks] = useState([])
+  const [researchNotePreview, setResearchNotePreview] = useState(null)
+  const [pendingPdfCitation, setPendingPdfCitation] = useState(null)
+  useEffect(() => {
+    writeStudyState(studyState)
+  }, [studyState])
+  useEffect(() => {
+    if (!cards?.length) return
+    setStudyState((prev) => {
+      let changed = false
+      const nextMedia = prev.mediaTabs.map((t) => {
+        if (t.type !== 'paper') return t
+        const card = cards.find((c) => c.id === t.entityId)
+        if (!card) return t
+        const nextTitle = card.title || t.title
+        if (nextTitle !== t.title) {
+          changed = true
+          return { ...t, title: nextTitle }
+        }
+        return t
+      })
+      return changed ? { ...prev, mediaTabs: nextMedia } : prev
+    })
+  }, [cards])
   const [clipEnabled, setClipEnabled] = useState(true)
   const [clipCount, setClipCount] = useState(0)
   const [scratchpadCount, setScratchpadCount] = useState(0)
@@ -1923,9 +2239,29 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
     return () => window.removeEventListener('siling:clip-config-changed', onClipCfg)
   }, [])
   const [meetingRecState, setMeetingRecState] = useState({ recording: false, elapsedMs: 0 })
-  const [clipChatOverride, setClipChatOverride] = useState(() => (fromClip ? workspaceSession : ''))
+  const [clipChatOverride, setClipChatOverrideState] = useState(
+    () => (fromClip ? workspaceSession : readSessionString(areaKey + '.clipChat')),
+  )
+  const setClipChatOverride = useCallback(
+    (next) => {
+      const value = String(next || '')
+      setClipChatOverrideState(value)
+      writeSessionString(areaKey + '.clipChat', value)
+    },
+    [areaKey],
+  )
   const [activeClipChat, setActiveClipChat] = useState(() => (fromClip ? workspaceSession : ''))
-  const [meetingChatOverride, setMeetingChatOverride] = useState(() => (fromMeeting ? workspaceSession : ''))
+  const [meetingChatOverride, setMeetingChatOverrideState] = useState(
+    () => (fromMeeting ? workspaceSession : readSessionString(areaKey + '.meetingChat')),
+  )
+  const setMeetingChatOverride = useCallback(
+    (next) => {
+      const value = String(next || '')
+      setMeetingChatOverrideState(value)
+      writeSessionString(areaKey + '.meetingChat', value)
+    },
+    [areaKey],
+  )
   const [activeMeetingChat, setActiveMeetingChat] = useState(() => (fromMeeting ? workspaceSession : ''))
   const [selectedSurveyId, setSelectedSurveyId] = useState(() => fromSurvey?.[1] || '')
   const [activeSurveyId, setActiveSurveyId] = useState(
@@ -1933,6 +2269,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
   )
   const lastClipFocusSeq = useRef(null)
   const lastMeetingFocusSeq = useRef(null)
+  const study = section === 'study'
   const journal = section === 'journal'
   const notes = section === 'notes'
   const scratchpad = section === 'scratchpad'
@@ -1941,6 +2278,21 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
   const meeting = section === 'meeting'
   const survey = section === 'survey'
   const prompts = section === 'prompts'
+  const activeMediaTab = studyState.mediaTabs.find((t) => t.id === studyState.activeMediaId) || studyState.mediaTabs[0] || null
+  const activeNoteTab = studyState.noteTabs.find((t) => t.id === studyState.activeNoteId) || studyState.noteTabs[0] || null
+  const effectiveChatFocus = study
+    ? studyState.chatFocus === 'note' && activeNoteTab && studyState.notePaneOpen
+      ? 'note'
+      : 'media'
+    : 'media'
+  const activeStudyNoteSession = useMemo(() => {
+    if (!activeNoteTab) return ''
+    const { sessionId, created, map } = ensureNoteSession(noteSessionsRef.current, activeNoteTab.space, activeNoteTab.docId)
+    if (created) {
+      noteSessionsRef.current = writeNoteSessions(map)
+    }
+    return sessionId
+  }, [activeNoteTab?.space, activeNoteTab?.docId, noteSessions])
   const [newsChat, setNewsChat] = useState(() => {
     if (fromNews) return workspaceSession
     const key = areaKey + '.newsChat'
@@ -1962,17 +2314,58 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
     sessionStorage.setItem(key, value)
     return value
   })
+  const primaryLabel = study
+    ? effectiveChatFocus === 'note' && activeNoteTab
+      ? activeNoteTab.space === 'journal'
+        ? '日志对话'
+        : '笔记对话'
+      : activeMediaTab?.type === 'clip'
+        ? '剪藏对话'
+        : activeMediaTab?.type === 'paper'
+          ? '论文对话'
+          : activeMediaTab?.type === 'web'
+            ? '网页对话'
+            : '研究助手'
+    : survey
+      ? '调研对话'
+      : news
+        ? '资讯对话'
+        : journal
+          ? '日志对话'
+          : notes
+            ? '笔记对话'
+            : clip
+              ? '剪藏对话'
+              : meeting
+                ? '会议助手'
+                : scratchpad || prompts
+                  ? ''
+                  : id
+                    ? '论文对话'
+                    : ''
+  const defaultChatOpen =
+    study
+      ? true
+      : journal || notes || news
+        ? undefined
+        : clip || meeting || survey
+          ? true
+          : scratchpad || prompts
+            ? false
+            : Boolean(id)
+  const defaultChatMode =
+    study || survey || (!journal && !notes && !scratchpad && !news && !clip && !meeting && !prompts && id && tab === 'PDF')
+      ? 'docked'
+      : 'floating'
   const {
     select: selectAgent,
     registerPrimary,
     registerSearchChat,
     primaryVisible,
-  } = useAgentPage(
-    folder,
-    survey ? '调研对话' : news ? '资讯对话' : journal ? '日志对话' : notes ? '笔记对话' : clip ? '剪藏对话' : meeting ? '会议助手' : scratchpad || prompts ? '' : id ? '论文对话' : '',
-    journal || notes || news || survey ? undefined : clip || meeting ? true : scratchpad || prompts ? false : Boolean(id),
-    !journal && !notes && !scratchpad && !news && !clip && !meeting && !survey && !prompts && id && tab === 'PDF' ? 'docked' : 'floating',
-  )
+    sendPrompt: sendAgentPrompt,
+    prefillComposer: prefillAgentComposer,
+    interruptChat: interruptAgentChat,
+  } = useAgentPage(folder, primaryLabel, defaultChatOpen, defaultChatMode)
   const search = useCatalogSearch({ ctx, binding, folder, registerSearchChat })
   const inspector = usePromptInspector()
   const [promptFocus, setPromptFocus] = useState(() => {
@@ -1992,14 +2385,108 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
     }
     setSection(value)
   }
+  const openClipInStudy = useCallback(
+    async (basketId = '') => {
+      setStudyState((prev) => ({
+        ...prev,
+        mediaTabs: upsertTab(prev.mediaTabs, { id: 'clip:main', type: 'clip', entityId: 'clip', title: '随手剪藏' }),
+        activeMediaId: 'clip:main',
+        chatFocus: 'media',
+      }))
+      area('study')
+      if (basketId) {
+        try {
+          await clipApi(binding, 'selectBasket', { basketId })
+        } catch {
+          // ignore if basket was removed
+        }
+        window.dispatchEvent(new CustomEvent('siling:clip-updated'))
+      }
+      selectAgent('main')
+    },
+    [binding, selectAgent],
+  )
+  const openNoteInStudy = useCallback(
+    (spaceId, documentId = '', title = '', { forceNewSession = false } = {}) => {
+      const safeSpace = spaceId === 'journal' ? 'journal' : 'notes'
+      const cleanDocId = String(documentId || '').trim()
+      const ensured = ensureNoteSession(noteSessionsRef.current, safeSpace, cleanDocId, {
+        forceNew: forceNewSession,
+      })
+      if (ensured.created) {
+        const persisted = writeNoteSessions(ensured.map)
+        noteSessionsRef.current = persisted
+        setNoteSessions(persisted)
+      }
+      const tid = noteTabId(safeSpace, cleanDocId)
+      const fallbackTitle = cleanDocId
+        ? cleanDocId.split('/').pop().replace(/\.md$/i, '')
+        : safeSpace === 'journal'
+          ? '具身日志'
+          : '普通笔记'
+      if (cleanDocId) {
+        sessionStorage.setItem(
+          (safeSpace === 'journal' ? 'siling.journal.' : 'siling.notes.') + ensured.sessionId + '.id',
+          cleanDocId,
+        )
+      }
+      setStudyState((prev) => ({
+        ...prev,
+        noteTabs: upsertTab(prev.noteTabs, {
+          id: tid,
+          space: safeSpace,
+          docId: cleanDocId,
+          title: title || fallbackTitle,
+        }),
+        activeNoteId: tid,
+        notePaneOpen: true,
+        chatFocus: 'note',
+      }))
+      area('study')
+      selectAgent('main')
+    },
+    [selectAgent],
+  )
+  const openWebInStudy = useCallback((rawUrl) => {
+    const clean = sanitizeWebUrl(rawUrl)
+    if (!clean) return
+    const tid = mediaTabIdForWeb(clean)
+    setStudyState((prev) => ({
+      ...prev,
+      mediaTabs: upsertTab(prev.mediaTabs, {
+        id: tid,
+        type: 'web',
+        entityId: clean,
+        url: clean,
+        title: labelForWebUrl(clean),
+      }),
+      activeMediaId: tid,
+      chatFocus: 'media',
+    }))
+    area('study')
+  }, [])
   function openJournal(documentId) {
-    if (documentId) sessionStorage.setItem('siling.journal.' + chat + '.id',documentId)
-    area('journal')
+    openNoteInStudy('journal', documentId || '')
   }
   function openNotes(documentId) {
-    if (documentId) sessionStorage.setItem('siling.notes.' + notesChat + '.id', documentId)
-    area('notes')
+    openNoteInStudy('notes', documentId || '')
   }
+  const createNoteInStudy = useCallback(
+    async (spaceId, group, title) => {
+      const apiPath = spaceId === 'journal' ? 'api/siling.journal' : 'api/siling.notes'
+      const tempChat =
+        (spaceId === 'journal' ? 'siling-journal-' : 'siling-notes-') + crypto.randomUUID()
+      const res = await fetch(apiPath, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session: binding, chat: tempChat, op: 'create', group, title, body: '' }),
+      })
+      const created = await res.json()
+      if (!res.ok) throw Error(created?.error || '创建笔记失败')
+      openNoteInStudy(spaceId, created.id, created.title, { forceNewSession: true })
+    },
+    [binding, openNoteInStudy],
+  )
   const refresh = useCallback(
     async (force = false) => {
       try {
@@ -2036,7 +2523,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
           setClipCount(res.basket?.items?.length || 0)
           if (typeof res.focusSeq === 'number') {
             if (lastClipFocusSeq.current !== null && res.focusSeq > lastClipFocusSeq.current) {
-              area('clip')
+              void openClipInStudy()
               setTimeout(() => {
                 window.dispatchEvent(new CustomEvent('siling:clip-updated'))
                 window.dispatchEvent(new CustomEvent('siling:clip-focus-input'))
@@ -2054,7 +2541,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
     const applyLibraryDeepLinkHash = () => {
       const rawHash = String(window.location.hash || '')
       if (rawHash === '#section=clip') {
-        area('clip')
+        void openClipInStudy()
         try {
           window.history.replaceState(null, '', window.location.pathname + window.location.search)
         } catch {
@@ -2198,19 +2685,63 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
     }
   }, [binding])
   const open = (nextId, nextTab, explicitChat) => {
-    area('papers')
+    const card = cards?.find((c) => c.id === nextId)
+    const resolvedTab = nextTab || (card?.hasPdf ? 'PDF' : '速览')
     setId(nextId)
     sessionStorage.setItem('siling.currentPaper', nextId)
     const nextChat = explicitChat || readPaperChat(nextId)
     sessionStorage.setItem('siling.paperChat.' + nextId, nextChat)
     setPaperChat(nextChat)
-    const resolvedTab = nextTab || (cards?.find((c) => c.id === nextId)?.hasPdf ? 'PDF' : '速览')
     setTab(resolvedTab)
     sessionStorage.setItem('siling.currentTab', resolvedTab)
+    const tid = mediaTabIdForPaper(nextId)
+    setStudyState((prev) => ({
+      ...prev,
+      mediaTabs: upsertTab(prev.mediaTabs, {
+        id: tid,
+        type: 'paper',
+        entityId: nextId,
+        title: card?.title || '论文',
+        subTab: resolvedTab,
+      }),
+      activeMediaId: tid,
+      chatFocus: 'media',
+    }))
+    area('study')
   }
+  const quickAddPaperFromClip = useCallback(
+    async (linkInfo, suggestedTitle = '') => {
+      try {
+        setError('')
+        const res = await api(binding, 'quickAdd', {
+          url: linkInfo.url,
+          title: suggestedTitle,
+          downloadPdf: linkInfo.kind === 'arxiv' || linkInfo.kind === 'pdf',
+          downloadUrl: linkInfo.downloadUrl || linkInfo.url,
+        })
+        await refresh(true)
+        if (res.id) {
+          const targetTab = res.downloaded || res.card?.hasPdf ? 'PDF' : '速览'
+          open(res.id, targetTab)
+        }
+        if (res.downloadError) {
+          setError(`已加入待读清单，但 PDF 下载失败：${res.downloadError}`)
+        }
+      } catch (e) {
+        setError(e?.message || '加入待读失败')
+      }
+    },
+    [binding, refresh, open],
+  )
   const updateTab = useCallback((nextTab) => {
     setTab(nextTab)
     sessionStorage.setItem('siling.currentTab', nextTab)
+    setStudyState((prev) => ({
+      ...prev,
+      mediaTabs: prev.mediaTabs.map((t) =>
+        t.id === prev.activeMediaId && t.type === 'paper' ? { ...t, subTab: nextTab } : t,
+      ),
+    }))
   }, [])
   const home = (f) => {
     if (f !== stage) listPosition.current = 0
@@ -2221,7 +2752,33 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
     sessionStorage.removeItem('siling.currentPaper')
   }
   useEffect(() => {
-    const meta = journal
+    const meta = study
+      ? effectiveChatFocus === 'note' && activeNoteTab
+        ? {
+            sessionId: activeStudyNoteSession,
+            kind: activeNoteTab.space,
+            paperId: '',
+            scopeLabel: activeNoteTab.space === 'journal' ? '仅当前日志对话' : '仅当前笔记对话',
+            newLabel: activeNoteTab.space === 'journal' ? '新建日志对话' : '新建笔记对话',
+          }
+        : activeMediaTab?.type === 'clip'
+          ? {
+              sessionId: clipChatOverride || activeClipChat,
+              kind: 'clip',
+              paperId: '',
+              scopeLabel: '仅剪藏对话',
+              newLabel: '新建剪藏对话',
+            }
+          : activeMediaTab?.type === 'paper'
+            ? {
+                sessionId: readPaperChat(activeMediaTab.entityId),
+                kind: 'paper',
+                paperId: activeMediaTab.entityId,
+                scopeLabel: '仅本篇论文',
+                newLabel: '新建论文讨论',
+              }
+            : { sessionId: '', kind: 'catalog', paperId: '', scopeLabel: '仅研究台对话', newLabel: '新建对话' }
+      : journal
       ? { sessionId: chat, kind: 'journal', paperId: '', scopeLabel: '仅日志对话', newLabel: '新建日志对话' }
       : notes
         ? { sessionId: notesChat, kind: 'notes', paperId: '', scopeLabel: '仅笔记对话', newLabel: '新建笔记对话' }
@@ -2261,48 +2818,67 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
                   }
                 : { sessionId: '', kind: 'catalog', paperId: '', scopeLabel: '仅论文库对话', newLabel: '新建论文库对话' }
     registerPrimary(meta, {
-      onNewSession() {
+      onNewSession({ providerId } = {}) {
+        if (providerId && providerId !== 'dsh') return null
+        if (study) {
+          if (effectiveChatFocus === 'note' && activeNoteTab) {
+            const ensured = ensureNoteSession(noteSessionsRef.current, activeNoteTab.space, activeNoteTab.docId, {
+              forceNew: true,
+            })
+            const persisted = writeNoteSessions(ensured.map)
+            noteSessionsRef.current = persisted
+            setNoteSessions(persisted)
+            if (activeNoteTab.docId) {
+              sessionStorage.setItem(
+                (activeNoteTab.space === 'journal' ? 'siling.journal.' : 'siling.notes.') +
+                  ensured.sessionId +
+                  '.id',
+                activeNoteTab.docId,
+              )
+            }
+            return { handled: true, draft: true, nativeSessionId: ensured.sessionId }
+          }
+          if (activeMediaTab?.type === 'clip') {
+            return { handled: true, draft: true, nativeSessionId: 'siling-clip-' + crypto.randomUUID() }
+          }
+          if (activeMediaTab?.type === 'paper') {
+            return {
+              handled: true,
+              draft: true,
+              nativeSessionId: 'siling-paper-' + activeMediaTab.entityId + '-' + crypto.randomUUID(),
+            }
+          }
+          selectAgent('general', true)
+          return { handled: true }
+        }
         if (journal) {
-          const next = 'siling-journal-' + crypto.randomUUID()
-          sessionStorage.setItem(areaKey + '.chat', next)
-          setJournalChat(next)
-          return
+          return { handled: true, draft: true, nativeSessionId: 'siling-journal-' + crypto.randomUUID() }
         }
         if (notes) {
-          const next = 'siling-notes-' + crypto.randomUUID()
-          sessionStorage.setItem(areaKey + '.notesChat', next)
-          setNotesChat(next)
-          return
+          return { handled: true, draft: true, nativeSessionId: 'siling-notes-' + crypto.randomUUID() }
         }
         if (news) {
-          const next = 'siling-news-' + crypto.randomUUID()
-          sessionStorage.setItem(areaKey + '.newsChat', next)
-          setNewsChat(next)
-          return
+          return { handled: true, draft: true, nativeSessionId: 'siling-news-' + crypto.randomUUID() }
         }
         if (clip) {
-          const next = 'siling-clip-' + crypto.randomUUID()
-          setClipChatOverride(next)
-          setActiveClipChat(next)
-          return
+          return { handled: true, draft: true, nativeSessionId: 'siling-clip-' + crypto.randomUUID() }
         }
         if (meeting) {
-          const next = 'siling-meeting-' + crypto.randomUUID()
-          setMeetingChatOverride(next)
-          setActiveMeetingChat(next)
-          return
+          return { handled: true, draft: true, nativeSessionId: 'siling-meeting-' + crypto.randomUUID() }
         }
         if (survey) {
           selectAgent('general', true)
-          return
+          return { handled: true }
         }
         if (section === 'papers' && id) {
-          const next = 'siling-paper-' + id + '-' + crypto.randomUUID()
-          sessionStorage.setItem('siling.paperChat.' + id, next)
-          setPaperChat(next)
-          return
+          return {
+            handled: true,
+            draft: true,
+            nativeSessionId: 'siling-paper-' + id + '-' + crypto.randomUUID(),
+          }
         }
         selectAgent('catalog', true)
+        return { handled: true }
       },
       onOpenSession(sid, itemMeta) {
         if (!itemMeta) return
@@ -2313,13 +2889,13 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
         if (itemMeta.kind === 'journal') {
           sessionStorage.setItem(areaKey + '.chat', sid)
           setJournalChat(sid)
-          area('journal')
+          openNoteInStudy('journal', '')
           return
         }
         if (itemMeta.kind === 'notes') {
           sessionStorage.setItem(areaKey + '.notesChat', sid)
           setNotesChat(sid)
-          area('notes')
+          openNoteInStudy('notes', '')
           return
         }
         if (itemMeta.kind === 'news') {
@@ -2331,7 +2907,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
         if (itemMeta.kind === 'clip') {
           setClipChatOverride(sid)
           setActiveClipChat(sid)
-          area('clip')
+          void openClipInStudy()
           return
         }
         if (itemMeta.kind === 'meeting') {
@@ -2347,12 +2923,51 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
           area('survey')
         }
       },
+      onPersistSession(sid, itemMeta) {
+        if (!sid || !itemMeta) return false
+        if (itemMeta.kind === 'paper' && itemMeta.entityId) {
+          sessionStorage.setItem('siling.paperChat.' + itemMeta.entityId, sid)
+          setPaperChat(sid)
+          return true
+        }
+        if (itemMeta.kind === 'journal') {
+          sessionStorage.setItem(areaKey + '.chat', sid)
+          setJournalChat(sid)
+          return true
+        }
+        if (itemMeta.kind === 'notes') {
+          sessionStorage.setItem(areaKey + '.notesChat', sid)
+          setNotesChat(sid)
+          return true
+        }
+        if (itemMeta.kind === 'news') {
+          sessionStorage.setItem(areaKey + '.newsChat', sid)
+          setNewsChat(sid)
+          return true
+        }
+        if (itemMeta.kind === 'clip') {
+          setClipChatOverride(sid)
+          setActiveClipChat(sid)
+          return true
+        }
+        if (itemMeta.kind === 'meeting') {
+          setMeetingChatOverride(sid)
+          setActiveMeetingChat(sid)
+          return true
+        }
+        return false
+      },
       paperTitleById(paperId) {
         return cards?.find((c) => c.id === paperId)?.title || ''
       },
     })
   }, [
     registerPrimary,
+    study,
+    effectiveChatFocus,
+    activeMediaTab,
+    activeNoteTab,
+    activeStudyNoteSession,
     journal,
     notes,
     news,
@@ -2462,14 +3077,22 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
           compact
         />
         <nav className="lw-nav" aria-label="论文库导航">
+          <button
+            className="rd-nav-study"
+            aria-current={study ? 'page' : undefined}
+            title="三栏研究台：媒体页（PDF / 剪藏 / 网页）+ 笔记页 + 右侧会话窗"
+            onClick={() => area('study')}
+          >
+            研究台
+          </button>
           {stages.map((f) => (
             <button key={f} aria-current={section === 'papers' && !id && stage === f ? 'page' : undefined} onClick={() => home(f)}>
               {f}
               <small>{cards?.filter((c) => f === stages[0] || c.status === f).length}</small>
             </button>
           ))}
-          <button className="rd-nav-section" aria-current={journal ? 'page' : undefined} onClick={() => openJournal()}>具身日志</button>
-          <button aria-current={notes ? 'page' : undefined} onClick={() => openNotes()}>普通笔记</button>
+          <button className="rd-nav-section" aria-current={journal || (study && effectiveChatFocus === 'note' && activeNoteTab?.space === 'journal') ? 'page' : undefined} onClick={() => openJournal()}>具身日志</button>
+          <button aria-current={notes || (study && effectiveChatFocus === 'note' && activeNoteTab?.space === 'notes') ? 'page' : undefined} onClick={() => openNotes()}>普通笔记</button>
           <button
             aria-current={scratchpad ? 'page' : undefined}
             title="随手记：类似 VS Code 临时标签页，热退出自动保存（全局快捷键 ⌥N）"
@@ -2478,8 +3101,8 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
             随手记
             {scratchpadCount > 0 && <small>{scratchpadCount}</small>}
           </button>
-          {(clipEnabled || clip) && (
-            <button aria-current={clip ? 'page' : undefined} onClick={() => area('clip')}>
+          {(clipEnabled || clip || (study && activeMediaTab?.type === 'clip')) && (
+            <button aria-current={clip || (study && effectiveChatFocus === 'media' && activeMediaTab?.type === 'clip') ? 'page' : undefined} onClick={() => openClipInStudy()}>
               随手剪藏
               {clipCount > 0 && <small>{clipCount}</small>}
             </button>
@@ -2507,7 +3130,7 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
                 const res = await clipApi(binding, 'config', { enabled: next })
                 setClipEnabled(res.config.enabled)
                 if (!next && clip) area('papers')
-                else if (next) area('clip')
+                else if (next) void openClipInStudy()
               } catch (e) {
                 setError(e.message)
               }
@@ -2527,7 +3150,216 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
             {error} <button onClick={() => refresh(true)}>重新加载</button>
           </div>
         )}
-        {prompts ? (
+        {study ? (
+          <StudyWorkbench
+            binding={binding}
+            cards={cards || []}
+            mediaTabs={studyState.mediaTabs}
+            activeMediaId={activeMediaTab?.id || ''}
+            onSelectMediaTab={(tid) => {
+              const target = studyState.mediaTabs.find((t) => t.id === tid)
+              setStudyState((prev) => ({ ...prev, activeMediaId: tid, chatFocus: 'media' }))
+              if (target?.type === 'paper') {
+                setId(target.entityId)
+                sessionStorage.setItem('siling.currentPaper', target.entityId)
+                setPaperChat(readPaperChat(target.entityId))
+                if (target.subTab) {
+                  setTab(target.subTab)
+                  sessionStorage.setItem('siling.currentTab', target.subTab)
+                }
+              }
+            }}
+            onCloseMediaTab={(tid) => {
+              setStudyState((prev) => {
+                const { tabs: nextTabs, activeId: nextActive } = closeTabAndPickNext(
+                  prev.mediaTabs,
+                  prev.activeMediaId,
+                  tid,
+                )
+                return { ...prev, mediaTabs: nextTabs, activeMediaId: nextActive }
+              })
+            }}
+            onOpenClipTab={() => void openClipInStudy()}
+            onOpenPaperTab={(paperId, subTab) => open(paperId, subTab)}
+            onOpenWebTab={(url) => openWebInStudy(url)}
+            onUpdateWebTabUrl={(tid, nextUrl) => {
+              setStudyState((prev) => ({
+                ...prev,
+                mediaTabs: prev.mediaTabs.map((t) =>
+                  t.id === tid ? { ...t, url: nextUrl, entityId: nextUrl, title: labelForWebUrl(nextUrl) } : t,
+                ),
+              }))
+            }}
+            noteTabs={studyState.noteTabs}
+            activeNoteId={activeNoteTab?.id || ''}
+            notePaneOpen={studyState.notePaneOpen}
+            onToggleNotePane={(openFlag) =>
+              setStudyState((prev) => ({
+                ...prev,
+                notePaneOpen: openFlag,
+                chatFocus: !openFlag && prev.chatFocus === 'note' ? 'media' : prev.chatFocus,
+              }))
+            }
+            onSelectNoteTab={(tid) =>
+              setStudyState((prev) => ({ ...prev, activeNoteId: tid, notePaneOpen: true, chatFocus: 'note' }))
+            }
+            onCloseNoteTab={(tid) => {
+              setStudyState((prev) => {
+                const { tabs: nextTabs, activeId: nextActive } = closeTabAndPickNext(
+                  prev.noteTabs,
+                  prev.activeNoteId,
+                  tid,
+                )
+                return {
+                  ...prev,
+                  noteTabs: nextTabs,
+                  activeNoteId: nextActive,
+                  chatFocus: nextTabs.length ? prev.chatFocus : 'media',
+                }
+              })
+            }}
+            onOpenNote={(target, docId, title) => {
+              if (target === 'research-notes') {
+                setResearchNotePreview({ target, id: docId, title })
+              } else {
+                openNoteInStudy(target, docId, title)
+              }
+            }}
+            onCreateNote={createNoteInStudy}
+            chatFocus={effectiveChatFocus}
+            onSetChatFocus={(focus) => setStudyState((prev) => ({ ...prev, chatFocus: focus }))}
+            activeClipSavedLinks={activeClipSavedLinks}
+            researchNotePreview={researchNotePreview}
+            onCloseResearchNotePreview={() => setResearchNotePreview(null)}
+            renderClipPane={() => (
+              <ClipView
+                binding={binding}
+                ctx={ctx}
+                cards={cards || []}
+                embedded
+                showChat={effectiveChatFocus === 'media'}
+                chatOverride={clipChatOverride}
+                onActiveChatChange={setActiveClipChat}
+                onBasketChange={(snap) => setActiveClipSavedLinks(snap?.basket?.savedLinks || [])}
+                SessionProvider={SessionProvider}
+                renderSlot={renderSlot}
+                onOpenNotes={(docId, receipt) => openNoteInStudy('notes', docId, receipt?.title || '')}
+                onOpenJournal={(docId, receipt) => openNoteInStudy('journal', docId, receipt?.title || '')}
+                onOpenResearchNote={(receipt) => setResearchNotePreview(receipt)}
+                onOpenPaper={(paperId, subTab) => open(paperId, subTab)}
+                onQuickAddPaper={quickAddPaperFromClip}
+                onOpenWebUrl={openWebInStudy}
+                onOpenAssistant={() => {
+                  setStudyState((prev) => ({ ...prev, chatFocus: 'media' }))
+                  selectAgent('main')
+                }}
+                onConfigChange={(cfg) => {
+                  if (cfg) setClipEnabled(cfg.enabled !== false)
+                }}
+              />
+            )}
+            renderPaperPane={(mediaTab) =>
+              cards ? (
+                <Reading
+                  key={mediaTab.entityId}
+                  embedded
+                  showChat={effectiveChatFocus === 'media'}
+                  id={mediaTab.entityId}
+                  paperChat={readPaperChat(mediaTab.entityId)}
+                  binding={binding}
+                  ctx={ctx}
+                  cards={cards}
+                  tab={mediaTab.subTab || tab}
+                  setTab={(nextTab) => {
+                    updateTab(nextTab)
+                    setStudyState((prev) => ({
+                      ...prev,
+                      mediaTabs: prev.mediaTabs.map((t) =>
+                        t.id === mediaTab.id ? { ...t, subTab: nextTab } : t,
+                      ),
+                    }))
+                  }}
+                  open={open}
+                  refresh={refresh}
+                  SessionProvider={SessionProvider}
+                  renderSlot={renderSlot}
+                  selectAgent={selectAgent}
+                  openJournal={(docId) => openNoteInStudy('journal', docId)}
+                  openNotes={(docId) => openNoteInStudy('notes', docId)}
+                  openClip={openClipInStudy}
+                  pendingCitation={
+                    pendingPdfCitation?.paperId === mediaTab.entityId ? pendingPdfCitation : null
+                  }
+                  onConsumeCitation={() => setPendingPdfCitation(null)}
+                  back={() => home(stage)}
+                  root={folder}
+                />
+              ) : (
+                <p className="lw-loading" role="status">正在读取论文库…</p>
+              )
+            }
+            renderNotePane={(noteTab) => (
+              <JournalView
+                key={`${noteTab.space}:${activeStudyNoteSession}`}
+                embedded
+                showChat={effectiveChatFocus === 'note'}
+                binding={binding}
+                chat={activeStudyNoteSession}
+                docIdOverride={noteTab.docId}
+                ctx={ctx}
+                SessionProvider={SessionProvider}
+                renderSlot={renderSlot}
+                cards={cards}
+                space={noteTab.space === 'notes' ? NOTES_SPACE : JOURNAL_SPACE}
+                openPaper={(paperId, subTab) => open(paperId, subTab)}
+                openAssistant={() => {
+                  setStudyState((prev) => ({ ...prev, chatFocus: 'note' }))
+                  selectAgent('main')
+                }}
+                onOpenClipBasket={(basketId) => void openClipInStudy(basketId)}
+                onOpenSiblingNote={(target, docId, title) => openNoteInStudy(target, docId, title)}
+                onOpenResearchNote={(receipt) => setResearchNotePreview(receipt)}
+                onActiveDocChange={(info) => {
+                  if (!info?.docId) return
+                  setStudyState((prev) => {
+                    const idx = prev.noteTabs.findIndex((t) => t.id === noteTab.id)
+                    if (idx < 0) return prev
+                    const cur = prev.noteTabs[idx]
+                    const nextId = noteTabId(noteTab.space, info.docId)
+                    const nextTitle = info.title || cur.title
+                    if (cur.id === nextId && cur.docId === info.docId && cur.title === nextTitle) return prev
+                    const nextTab = { ...cur, id: nextId, docId: info.docId, title: nextTitle }
+                    const nextTabs = prev.noteTabs.slice()
+                    nextTabs[idx] = nextTab
+                    return {
+                      ...prev,
+                      noteTabs: nextTabs,
+                      activeNoteId: prev.activeNoteId === cur.id ? nextId : prev.activeNoteId,
+                    }
+                  })
+                }}
+              />
+            )}
+            conversationPortal={
+              effectiveChatFocus === 'media' && activeMediaTab?.type === 'web' ? (
+                <PrimaryConversation>
+                  <div className="lw-connect">
+                    <p>当前媒体页打开了网页预览。点击右侧笔记标签的「聊笔记」或切回剪藏/论文标签即可继续对话。</p>
+                    {activeNoteTab && (
+                      <button
+                        type="button"
+                        className="lw-primary"
+                        onClick={() => setStudyState((prev) => ({ ...prev, chatFocus: 'note' }))}
+                      >
+                        切换到笔记对话
+                      </button>
+                    )}
+                  </div>
+                </PrimaryConversation>
+              ) : null
+            }
+          />
+        ) : prompts ? (
           <PromptsView
             binding={binding}
             focusRequest={promptFocus}
@@ -2552,6 +3384,10 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
             openNotes={openNotes}
             refreshCatalog={refresh}
             comparePapers={compareByIds}
+            primaryVisible={primaryVisible}
+            sendPrompt={sendAgentPrompt}
+            prefillComposer={prefillAgentComposer}
+            interruptChat={interruptAgentChat}
             openAssistant={() => selectAgent('main')}
             onSurveyChange={setActiveSurveyId}
           />
@@ -2561,12 +3397,17 @@ export function ResearchDesk({ workspaceSession, binding, ctx, ordinary, onAgent
           <ClipView
             binding={binding}
             ctx={ctx}
+            cards={cards || []}
             chatOverride={clipChatOverride}
             onActiveChatChange={setActiveClipChat}
             SessionProvider={SessionProvider}
             renderSlot={renderSlot}
-            onOpenNotes={openNotes}
-            onOpenJournal={openJournal}
+            onOpenNotes={(docId, receipt) => openNoteInStudy('notes', docId, receipt?.title || '')}
+            onOpenJournal={(docId, receipt) => openNoteInStudy('journal', docId, receipt?.title || '')}
+            onOpenResearchNote={(receipt) => setResearchNotePreview(receipt)}
+            onOpenPaper={(paperId, subTab) => open(paperId, subTab)}
+            onQuickAddPaper={quickAddPaperFromClip}
+            onOpenWebUrl={openWebInStudy}
             onOpenAssistant={() => selectAgent('main')}
             onConfigChange={(cfg) => {
               if (cfg) setClipEnabled(cfg.enabled !== false)

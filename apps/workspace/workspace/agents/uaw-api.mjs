@@ -197,7 +197,155 @@ export function prefetchUawBootstrap({ targetId = 'local', refresh = false } = {
   return req
 }
 
-export async function uawRpc(op, payload = {}, signal = null) {
+/**
+ * Merge lightweight sidebar/drawer session summary fields into a cached session
+ * detail without ever letting a stale non-running summary downgrade a live run.
+ */
+export function mergeSessionSummaryIntoDetail(detail, summary) {
+  if (!detail || !summary || typeof detail !== 'object' || typeof summary !== 'object') return detail
+  return {
+    ...detail,
+    ...(summary.title ? { title: summary.title } : {}),
+    ...(typeof summary.pinned === 'boolean' ? { pinned: summary.pinned } : {}),
+    ...(typeof summary.archived === 'boolean' ? { archived: summary.archived } : {}),
+    ...(summary.worktreePath !== undefined ? { worktreePath: summary.worktreePath } : {}),
+    ...(summary.worktreeBranch !== undefined ? { worktreeBranch: summary.worktreeBranch } : {}),
+    ...(summary.status && detail.status !== 'running' ? { status: summary.status } : {}),
+  }
+}
+
+/**
+ * Decide whether a cached session detail entry is fresh enough to skip an
+ * immediate `sessions.load` round-trip. Always revalidates when the sidebar
+ * summary's `updatedAt` or `status` disagrees with the cached detail.
+ */
+export function shouldSkipFreshSessionLoad(cachedEntry, summary, maxAgeMs = 5_000) {
+  if (!cachedEntry?.data || typeof cachedEntry.data !== 'object') return false
+  if (summary?.updatedAt && cachedEntry.data.updatedAt && summary.updatedAt !== cachedEntry.data.updatedAt) {
+    return false
+  }
+  if (summary?.status && cachedEntry.data.status && summary.status !== cachedEntry.data.status) {
+    return false
+  }
+  return Date.now() - (cachedEntry.cachedAt || 0) < maxAgeMs
+}
+
+/**
+ * Reconcile an incoming session detail snapshot into `_sessionDetailCache`
+ * without letting stale non-running loads/reloads clobber live SSE state.
+ */
+export function reconcileCachedSessionDetail(sessionKey, detail, mergeOpts = {}) {
+  if (!sessionKey || !detail || typeof detail !== 'object') return null
+  const prevEntry = _sessionDetailCache.get(sessionKey)
+  const merged = prevEntry?.data
+    ? mergeSessionSnapshotSafely(prevEntry.data, detail, mergeOpts)
+    : detail
+  return setCachedSessionDetail(sessionKey, merged)
+}
+
+/**
+ * Single pure reducer keeping session summary lists (`_bootstrapCache.sessions`
+ * and `UnifiedAgentWorkspace` sidebar state) in lockstep on every SSE event.
+ *
+ * Returns the exact input array reference when nothing changed so high-frequency
+ * token events (`item.delta` / `item.upsert`) trigger zero drawer/sidebar renders.
+ */
+export function applyStreamEventToSessions(sessions, ev) {
+  const list = Array.isArray(sessions) ? sessions : null
+  if (!list || !ev || typeof ev !== 'object') return sessions
+  const { type, payload } = ev
+
+  if (type === 'sessions.synced' && Array.isArray(payload?.sessions)) {
+    return payload.sessions
+  }
+
+  if (type === 'session.created' && payload?.session?.sessionKey) {
+    const nextRow = payload.session
+    const idx = list.findIndex((s) => s.sessionKey === nextRow.sessionKey)
+    if (idx < 0) return [nextRow, ...list]
+    const updated = list.slice()
+    updated[idx] = { ...updated[idx], ...nextRow }
+    return updated
+  }
+
+  if (type === 'session.replaced' && payload?.session?.sessionKey) {
+    const prevKey = payload.previousSessionKey
+    const nextSession = payload.session
+    const prevIdx = prevKey ? list.findIndex((s) => s.sessionKey === prevKey) : -1
+    const filtered = list.filter((s) => s.sessionKey !== prevKey && s.sessionKey !== nextSession.sessionKey)
+    if (prevIdx >= 0) {
+      filtered.splice(Math.min(prevIdx, filtered.length), 0, nextSession)
+      return filtered
+    }
+    return [nextSession, ...filtered]
+  }
+
+  const patchRow = (targetKey, buildPatch) => {
+    if (!targetKey) return sessions
+    const idx = list.findIndex((s) => s.sessionKey === targetKey)
+    if (idx < 0) return sessions
+    const prevRow = list[idx]
+    const patch = buildPatch(prevRow)
+    if (!patch) return sessions
+    const keys = Object.keys(patch)
+    if (keys.length === 0 || keys.every((k) => Object.is(prevRow[k], patch[k]))) return sessions
+    const updated = list.slice()
+    updated[idx] = { ...prevRow, ...patch }
+    return updated
+  }
+
+  if (type === 'session.updated' && payload?.sessionKey && payload?.patch) {
+    return patchRow(payload.sessionKey, () => payload.patch)
+  }
+
+  if (type === 'session.queue' && payload?.sessionKey && Array.isArray(payload?.queue)) {
+    return patchRow(payload.sessionKey, () => ({ queuedCount: payload.queue.length }))
+  }
+
+  if (type === 'interaction.requested' && payload?.request?.sessionKey) {
+    const nextStatus = payload.request.kind === 'user_input' ? 'waiting_input' : 'waiting_approval'
+    return patchRow(payload.request.sessionKey, () => ({ status: nextStatus }))
+  }
+
+  if (type === 'interaction.resolved' && payload?.sessionKey && payload?.nextStatus) {
+    return patchRow(payload.sessionKey, () => ({ status: payload.nextStatus }))
+  }
+
+  if (type === 'provider.config' && payload?.sessionKey && payload?.config) {
+    const cur = payload.config.current || payload.config
+    return patchRow(payload.sessionKey, (prev) => ({
+      model: cur?.model ?? prev.model,
+      effort: cur?.effort ?? prev.effort,
+    }))
+  }
+
+  if (type === 'session.event' && payload?.sessionKey && payload?.event) {
+    const event = payload.event
+    if (event.type === 'turn.started') {
+      return patchRow(payload.sessionKey, () => ({ status: 'running' }))
+    }
+    if (event.type === 'turn.completed') {
+      return patchRow(payload.sessionKey, () => ({
+        status: event.status === 'failed' ? 'error' : 'idle',
+        updatedAt: new Date().toISOString(),
+      }))
+    }
+    if (event.type === 'session.status' && event.status) {
+      return patchRow(payload.sessionKey, () => ({ status: event.status }))
+    }
+    if (event.type === 'session.meta') {
+      const patch = {}
+      if (event.title) patch.title = event.title
+      if (event.externalUrl) patch.externalUrl = event.externalUrl
+      if (event.model) patch.model = event.model
+      return Object.keys(patch).length > 0 ? patchRow(payload.sessionKey, () => patch) : sessions
+    }
+  }
+
+  return sessions
+}
+
+export async function uawRpc(op, payload = {}, signal = null, opts = null) {
   const res = await fetch('api/uaw.rpc', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -210,7 +358,7 @@ export async function uawRpc(op, payload = {}, signal = null) {
   if (op === 'bootstrap') {
     setCachedBootstrap(data)
   } else if (op === 'sessions.load' && data?.sessionKey && Array.isArray(data?.turns)) {
-    setCachedSessionDetail(data.sessionKey, data)
+    reconcileCachedSessionDetail(data.sessionKey, data, opts?.cacheMerge || undefined)
   } else if (op === 'sessions.fork' && data?.sessionKey && Array.isArray(data?.turns)) {
     setCachedSessionDetail(data.sessionKey, data)
   } else if (op === 'turns.editResend' && data?.session?.sessionKey && Array.isArray(data.session.turns)) {
@@ -387,6 +535,7 @@ export function connectUawStream({ sinceSeq = 0, onEvent, onStatus }) {
     es = new EventSource(`api/uaw.events?since=${encodeURIComponent(String(lastSeq))}`)
     es.onopen = () => {
       if (closed) return
+      const wasDisconnected = consecutiveErrors > 0
       if (consecutiveErrors >= 3) {
         reportClientError({
           level: 'info',
@@ -397,6 +546,14 @@ export function connectUawStream({ sinceSeq = 0, onEvent, onStatus }) {
       }
       consecutiveErrors = 0
       onStatus?.('connected')
+      if (wasDisconnected) {
+        // Trigger authoritative resync across all surfaces even if a restarted hub's seq surpassed lastSeq.
+        onEvent?.({
+          type: 'stream.gap',
+          timestamp: new Date().toISOString(),
+          payload: { source: 'reconnect' },
+        })
+      }
     }
     es.addEventListener('uaw', (ev) => {
       if (closed) return
@@ -457,12 +614,18 @@ let _sharedStreamStatus = 'connecting'
 const _sharedEventSubs = new Set()
 const _sharedStatusSubs = new Set()
 
+function _notifySharedEvent(ev) {
+  for (const fn of _sharedEventSubs) {
+    try { fn(ev) } catch {}
+  }
+}
+
 function _applyStreamEventToCache(ev) {
   if (!ev) return
   const { type, payload } = ev
   // Keep session detail LRU cache live even before/without bootstrap cache
   if (type === 'session.reloaded' && payload?.sessionKey && payload?.session) {
-    setCachedSessionDetail(payload.sessionKey, payload.session)
+    reconcileCachedSessionDetail(payload.sessionKey, payload.session, { allowCompletion: true })
   } else if (type === 'session.replaced' && payload?.session?.sessionKey) {
     if (payload.previousSessionKey && payload.previousSessionKey !== payload.session.sessionKey) {
       removeCachedSessionDetail(payload.previousSessionKey)
@@ -487,6 +650,24 @@ function _applyStreamEventToCache(ev) {
     patchCachedSessionDetail(payload.sessionKey, (prev) => ({ ...prev, status: payload.nextStatus }))
   }
   if (!_bootstrapCache) return
+  if (type === 'stream.gap') {
+    void prefetchUawBootstrap()
+      .then((fresh) => {
+        if (fresh && Array.isArray(fresh.sessions)) {
+          _notifySharedEvent({
+            type: 'sessions.synced',
+            timestamp: new Date().toISOString(),
+            payload: { sessions: fresh.sessions, source: 'gap_resync' },
+          })
+        }
+      })
+      .catch(() => {})
+    return
+  }
+  const nextSessions = applyStreamEventToSessions(_bootstrapCache.sessions, ev)
+  if (nextSessions !== _bootstrapCache.sessions) {
+    patchCachedBootstrap((prev) => ({ ...prev, sessions: nextSessions }))
+  }
   if (type === 'provider.status' && payload?.providerId) {
     const tid = payload.targetId || 'local'
     if (tid === 'local') {
@@ -558,46 +739,6 @@ function _applyStreamEventToCache(ev) {
     }))
   } else if (type === 'targets.updated' && Array.isArray(payload?.targets)) {
     patchCachedBootstrap((prev) => ({ ...prev, targets: payload.targets }))
-  } else if (type === 'sessions.synced' && Array.isArray(payload?.sessions)) {
-    patchCachedBootstrap((prev) => ({ ...prev, sessions: payload.sessions }))
-  } else if (type === 'session.created' && payload?.session?.sessionKey) {
-    patchCachedBootstrap((prev) => {
-      const list = prev.sessions || []
-      const exists = list.some((s) => s.sessionKey === payload.session.sessionKey)
-      return {
-        ...prev,
-        sessions: exists
-          ? list.map((s) => (s.sessionKey === payload.session.sessionKey ? { ...s, ...payload.session } : s))
-          : [payload.session, ...list],
-      }
-    })
-  } else if (type === 'session.replaced' && payload?.session?.sessionKey) {
-    const prevKey = payload.previousSessionKey
-    const nextSession = payload.session
-    patchCachedBootstrap((prev) => {
-      const list = prev.sessions || []
-      const prevIdx = prevKey ? list.findIndex((s) => s.sessionKey === prevKey) : -1
-      const filtered = list.filter((s) => s.sessionKey !== prevKey && s.sessionKey !== nextSession.sessionKey)
-      if (prevIdx >= 0) {
-        filtered.splice(Math.min(prevIdx, filtered.length), 0, nextSession)
-        return { ...prev, sessions: filtered }
-      }
-      return { ...prev, sessions: [nextSession, ...filtered] }
-    })
-  } else if (type === 'session.updated' && payload?.sessionKey && payload?.patch) {
-    patchCachedBootstrap((prev) => ({
-      ...prev,
-      sessions: (prev.sessions || []).map((s) =>
-        s.sessionKey === payload.sessionKey ? { ...s, ...payload.patch } : s,
-      ),
-    }))
-  } else if (type === 'session.queue' && payload?.sessionKey && Array.isArray(payload?.queue)) {
-    patchCachedBootstrap((prev) => ({
-      ...prev,
-      sessions: (prev.sessions || []).map((s) =>
-        s.sessionKey === payload.sessionKey ? { ...s, queuedCount: payload.queue.length } : s,
-      ),
-    }))
   } else if (type === 'interaction.requested' && payload?.request?.requestId) {
     const req = payload.request
     patchCachedBootstrap((prev) => ({
@@ -634,9 +775,7 @@ export function subscribeUawStream({ onEvent, onStatus } = {}) {
       },
       onEvent(ev) {
         _applyStreamEventToCache(ev)
-        for (const fn of _sharedEventSubs) {
-          try { fn(ev) } catch {}
-        }
+        _notifySharedEvent(ev)
       },
     })
   }
@@ -808,7 +947,7 @@ function extractUserMessages(turn) {
  * current live client state (`prev`) without ever clobbering optimistic turns, active
  * live runs (after `turn.started` strips `__optimistic`), or visible user messages.
  */
-export function mergeSessionSnapshotSafely(prev, incoming, { allowCompletion = false } = {}) {
+export function mergeSessionSnapshotSafely(prev, incoming, { allowCompletion = false, authoritative = false } = {}) {
   if (!incoming) return incoming
   if (!prev) return incoming
   if (
@@ -852,24 +991,29 @@ export function mergeSessionSnapshotSafely(prev, incoming, { allowCompletion = f
     }
   }
 
-  // 1. Incoming snapshot was taken BEFORE the current live turn started (strictly fewer turns).
-  if (prevHasLiveRun && mergedTurns.length < prevTurns.length) {
-    return keepPrevLiveProjection()
-  }
-
-  // 2. Incoming snapshot is non-running for the same turn count while client has an active live run.
-  if (prevHasLiveRun && !mergedHasLiveRun && mergedTurns.length === prevTurns.length) {
-    const incomingCompletedLast = Boolean(
-      mergedLast &&
-        mergedLast.status &&
-        mergedLast.status !== 'running' &&
-        (allowCompletion ||
-          mergedLast.id === prevLast?.id ||
-          (Array.isArray(mergedLast.items) &&
-            mergedLast.items.some((it) => it?.type === 'assistant_message' && String(it.text || '').trim()))),
-    )
-    if (!incomingCompletedLast) {
+  // On authoritative resync (e.g. `stream.gap` / reconnect after hub restart),
+  // trust a non-running server snapshot (still preserving any `__optimistic` turn
+  // via `mergeOptimisticTurnsIntoSession` above) so a frozen client run clears cleanly.
+  if (!authoritative) {
+    // 1. Incoming snapshot was taken BEFORE the current live turn started (strictly fewer turns).
+    if (prevHasLiveRun && mergedTurns.length < prevTurns.length) {
       return keepPrevLiveProjection()
+    }
+
+    // 2. Incoming snapshot is non-running for the same turn count while client has an active live run.
+    if (prevHasLiveRun && !mergedHasLiveRun && mergedTurns.length === prevTurns.length) {
+      const incomingCompletedLast = Boolean(
+        mergedLast &&
+          mergedLast.status &&
+          mergedLast.status !== 'running' &&
+          (allowCompletion ||
+            mergedLast.id === prevLast?.id ||
+            (Array.isArray(mergedLast.items) &&
+              mergedLast.items.some((it) => it?.type === 'assistant_message' && String(it.text || '').trim()))),
+      )
+      if (!incomingCompletedLast) {
+        return keepPrevLiveProjection()
+      }
     }
   }
 
@@ -1193,10 +1337,16 @@ export function parseFileLocation(raw = '') {
   const s = String(raw || '').trim()
   if (!s || /^https?:\/\//i.test(s)) return null
 
-  const fileUrl = /^file:\/\/([^#\s]+)(?:#L?(\d+)(?:-L?(\d+))?)?$/i.exec(s)
+  const fileUrl = /^file:\/\/(?:localhost)?(\/[^#\s]+)(?:#L?(\d+)(?:-L?(\d+))?)?$/i.exec(s)
   if (fileUrl) {
+    let decoded = fileUrl[1]
+    try {
+      decoded = decodeURIComponent(fileUrl[1])
+    } catch {
+      decoded = fileUrl[1]
+    }
     return {
-      filePath: decodeURIComponent(fileUrl[1]),
+      filePath: decoded,
       line: fileUrl[2] ? Number(fileUrl[2]) : null,
       endLine: fileUrl[3] ? Number(fileUrl[3]) : null,
     }

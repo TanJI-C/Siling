@@ -203,11 +203,13 @@ html:not([data-siling-accent='blue']) .lw-root {
 }
 
 /* ── 3.1 Main Chat Markdown Rendering: User Bubble, File/Code Pills & Links ── */
-html:not([data-siling-accent='blue']) .uaw-msg-bubble {
+html:not([data-siling-accent='blue']) .uaw-msg-bubble,
+html:not([data-siling-accent='blue']) .uaw-sq-user-bubble {
   box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--siling-crimson) 18%, transparent);
 }
 
-html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-msg-bubble {
+html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-msg-bubble,
+html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-sq-user-bubble {
   box-shadow: inset 0 0 0 0.5px rgba(240, 68, 68, 0.24);
 }
 
@@ -500,37 +502,53 @@ html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-git-sec-titl
 }
 
 html:not([data-siling-accent='blue']) .uaw-art-progress-fill,
-html:not([data-siling-accent='blue']) .uaw-insp-tab-dot {
+html:not([data-siling-accent='blue']) .uaw-insp-tab-dot,
+html:not([data-siling-accent='blue']) .uaw-insp-header-v2 .uaw-insp-tab.is-active::after {
   background: var(--siling-crimson);
+}
+
+html:not([data-siling-accent='blue']) .uaw-insp-header-v2 .uaw-insp-tab.is-active > svg {
+  color: var(--siling-crimson);
+}
+
+html:not([data-siling-accent='blue']) .uaw-files-search-box:focus-within {
+  border-color: var(--siling-crimson-border);
+  box-shadow: 0 0 0 2.5px var(--siling-focus-ring);
+}
+
+/* Keep the segmented Files mode switcher calm & elevated like Git/Terminal subtabs */
+html:not([data-siling-accent='blue']) .uaw-files-mode-row > .uaw-files-mode-bar .uaw-files-mode-pill.is-active {
+  background: var(--dsw-specific-input-major, #ffffff);
+  color: var(--dsw-alias-label-primary, #0f1115);
+}
+
+html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-files-mode-row > .uaw-files-mode-bar .uaw-files-mode-pill.is-active {
+  background: rgba(255, 255, 255, 0.11);
+  color: var(--dsw-alias-label-primary, #f5f6f8);
 }
 
 /* Side Question Panel (Docked in Right Inspector & Inline Compact) */
 html:not([data-siling-accent='blue']) .uaw-sq-head-ic,
+html:not([data-siling-accent='blue']) .uaw-sq-starter-ic,
 html:not([data-siling-accent='blue']) .uaw-sq-quote-label,
 html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-sq-quote-label {
   color: var(--siling-crimson-text);
 }
 
-html:not([data-siling-accent='blue']) .uaw-sq-badge,
-html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-sq-badge {
+html:not([data-siling-accent='blue']) .uaw-sq-mode-pill,
+html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-sq-mode-pill {
   background: var(--siling-crimson-soft);
+  border-color: var(--siling-crimson-border);
   color: var(--siling-crimson-text);
 }
 
 html:not([data-siling-accent='blue']) .uaw-sq-quote,
 html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-sq-quote {
   border-left-color: var(--siling-crimson);
-  background: color-mix(in srgb, var(--siling-crimson) 8%, transparent);
+  background: color-mix(in srgb, var(--siling-crimson) 7%, transparent);
 }
 
-html:not([data-siling-accent='blue']) .uaw-sq-starter:hover,
-html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-sq-starter:hover {
-  background: var(--siling-crimson-soft);
-  border-color: color-mix(in srgb, var(--siling-crimson) 36%, transparent);
-  color: var(--siling-crimson-text);
-}
-
-html:not([data-siling-accent='blue']) .uaw-sq-send:not(.is-stop) {
+html:not([data-siling-accent='blue']) .uaw-sq-send:not(.is-stop):not(:disabled) {
   background: var(--siling-crimson);
 }
 
@@ -556,7 +574,6 @@ html:not([data-siling-accent='blue']) .uaw-vsc-commit-btn.is-primary:hover:not(:
 html:not([data-siling-accent='blue']) .uaw-editor-tab.is-active {
   border-top-color: var(--siling-crimson);
 }
-html:not([data-siling-accent='blue']) .uaw-restore-chat-btn,
 html:not([data-siling-accent='blue']) .uaw-vsc-mini-pill.is-active {
   background: var(--siling-crimson-soft) !important;
   color: var(--siling-crimson-text) !important;
@@ -574,7 +591,11 @@ html:not([data-siling-accent='blue']) .uaw-files-case-btn.is-active {
   color: var(--siling-crimson-text);
 }
 html:not([data-siling-accent='blue']) .uaw-split-resizer:hover::after,
-html:not([data-siling-accent='blue']) .uaw-split-resizer.is-active::after {
+html:not([data-siling-accent='blue']) .uaw-split-resizer.is-active::after,
+html:not([data-siling-accent='blue']) .uaw-split-resizer:focus-visible::after,
+html:not([data-siling-accent='blue']) .uaw-split-resizer.is-horizontal:hover::before,
+html:not([data-siling-accent='blue']) .uaw-split-resizer.is-horizontal.is-active::before,
+html:not([data-siling-accent='blue']) .uaw-split-resizer.is-horizontal:focus-visible::before {
   background: var(--siling-crimson);
 }
 
@@ -618,7 +639,7 @@ html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-tiny-btn.is-
  * 6. Sidebar, Worktrees, Automation, Effort Slider & Cross-Agent Consult
  * ============================================================================ */
 
-/* Sidebar Active Thread: 2.5px Crimson Silk Ribbon ("绯绫丝带") */
+/* Sidebar Active Thread: Refined 2px Crimson Silk Ribbon ("绯绫丝带") */
 html:not([data-siling-accent='blue']) .uaw-session-row {
   position: relative;
 }
@@ -630,33 +651,19 @@ html:not([data-siling-accent='blue']) .uaw-side-automation-btn.is-active::before
   left: 2px;
   top: 7px;
   bottom: 7px;
-  width: 2.5px;
+  width: 2px;
   border-radius: 2px;
   background: var(--siling-crimson);
   pointer-events: none;
 }
 
-html:not([data-siling-accent='blue']) .uaw-ws-section.has-current {
-  border-color: color-mix(in srgb, var(--siling-crimson) 26%, var(--dsw-alias-border-l2, rgba(15, 23, 42, 0.14)));
+html:not([data-siling-accent='blue']) .uaw-ws-section.is-context-open > .uaw-ws-section-head,
+html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-ws-section.is-context-open > .uaw-ws-section-head {
+  box-shadow: inset 0 0 0 1px var(--siling-crimson-border);
 }
 
-html:not([data-siling-accent='blue']) .uaw-ws-section.has-current.is-expanded:has(> .uaw-ws-section-head:hover),
-html:not([data-siling-accent='blue']) .uaw-ws-section.has-current:not(.is-expanded):hover {
-  border-color: color-mix(in srgb, var(--siling-crimson) 42%, var(--dsw-alias-border-l2, rgba(15, 23, 42, 0.14)));
-}
-
-html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-ws-section.has-current {
-  border-color: color-mix(in srgb, var(--siling-crimson) 30%, rgba(255, 255, 255, 0.15));
-}
-
-html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-ws-section.has-current.is-expanded:has(> .uaw-ws-section-head:hover),
-html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-ws-section.has-current:not(.is-expanded):hover {
-  border-color: color-mix(in srgb, var(--siling-crimson) 46%, rgba(255, 255, 255, 0.18));
-}
-
-html:not([data-siling-accent='blue']) .uaw-ws-section.is-context-open,
-html:not([data-siling-accent='blue']) body[data-ds-dark-theme] .uaw-ws-section.is-context-open {
-  border-color: var(--siling-crimson-border);
+html:not([data-siling-accent='blue']) .uaw-side-menu-trigger.has-filter-dot::after {
+  background: var(--siling-crimson);
 }
 
 html:not([data-siling-accent='blue']) .uaw-hero-agent-pill.is-active {
@@ -728,9 +735,12 @@ html:not([data-siling-accent='blue']) .uaw-project-row.is-context-open {
 }
 
 html:not([data-siling-accent='blue']) .uaw-pin-ic.is-pinned,
-html:not([data-siling-accent='blue']) .uaw-session-actions button.is-pinned,
-html:not([data-siling-accent='blue']) .uaw-project-folder.is-active {
+html:not([data-siling-accent='blue']) .uaw-session-actions button.is-pinned {
   color: var(--siling-crimson);
+}
+
+html:not([data-siling-accent='blue']) .uaw-project-folder.is-active:not(.is-web-companion):not(.is-remote):not(.is-feature) {
+  color: var(--dsw-alias-label-primary, #0f1115);
 }
 
 html:not([data-siling-accent='blue']) .uaw-session-actions button.is-pinned {

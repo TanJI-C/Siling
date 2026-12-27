@@ -595,6 +595,86 @@ try {
   await mainPane.locator('.uaw-msg-user .uaw-user-text', { hasText: msg1 }).waitFor({ state: 'visible', timeout: 8000 })
   await mainPane.locator('.uaw-msg-user .uaw-user-text', { hasText: afterScrollMsg }).waitFor({ state: 'visible', timeout: 8000 })
 
+  // TEST 4b: Switching Library <-> Agent 工作台 (and page reload) preserves the EXACT last-viewed
+  // Library session — including explicitly selected same-module history rows (`primaryHistoryOverride`),
+  // even when Agent 工作台 Hero runtime is changed to Codex!
+  step = 'library-agent-base-roundtrip-session-retention'
+  await acwWin.locator('[data-acw-action="toggle-drawer"]').click()
+  const roundtripDrawer = page.locator('[data-acw-side-subwindow][data-acw-workspace="library"]')
+  await roundtripDrawer.waitFor({ state: 'visible', timeout: 5000 })
+  const originalRowKey = await roundtripDrawer.locator('[data-acw-session-row].is-active').first().getAttribute('data-acw-session-row')
+  assert.ok(originalRowKey && originalRowKey.startsWith('antigravity:'), `Expected active Antigravity clip row in drawer, got ${originalRowKey}`)
+  await acwWin.locator('[data-acw-action="toggle-drawer"]').click()
+
+  // Verify clicking "+" 3 times switches immediately to a blank draft WITHOUT calling sessions.create
+  const createRequests = []
+  const onNewSessionReq = (req) => {
+    if (req.method() !== 'POST') return
+    const url = req.url()
+    if (!url.includes('uaw') && !url.includes('rpc')) return
+    const postData = req.postData() || ''
+    if (postData.includes('"sessions.create"')) createRequests.push(postData)
+  }
+  page.on('request', onNewSessionReq)
+  const tNewStart = Date.now()
+  await mainPane.locator('[data-acw-action="new-session"]').click()
+  await mainPane.locator('.uaw-msg-user').waitFor({ state: 'detached', timeout: 1000 })
+  const firstResetMs = Date.now() - tNewStart
+  assert.ok(firstResetMs < 400, `Expected instant new-session switch (<400ms), got ${firstResetMs}ms`)
+  await mainPane.locator('[data-acw-action="new-session"]').click()
+  await mainPane.locator('[data-acw-action="new-session"]').click()
+  await page.waitForTimeout(180)
+  assert.equal(createRequests.length, 0, 'Clicking new-session 3 times must NOT eagerly call sessions.create')
+  const tempMsg = '临时新建会话-用于验证回切后保留原历史会话'
+  await composer.fill(tempMsg)
+  await composer.press('Enter')
+  await mainPane.locator('.uaw-msg-user .uaw-user-text', { hasText: tempMsg }).waitFor({ state: 'visible', timeout: 3000 })
+  await mainPane.getByText(/Antigravity 已完成/).waitFor({ timeout: 10_000 })
+  page.off('request', onNewSessionReq)
+  assert.equal(createRequests.length, 1, 'Sending the first message in a lazy draft must create exactly one session')
+
+  // Open left attached drawer and explicitly select the original clip session -> sets primaryHistoryOverride
+  await acwWin.locator('[data-acw-action="toggle-drawer"]').click()
+  await roundtripDrawer.waitFor({ state: 'visible', timeout: 5000 })
+  const msg1HistoryRow = roundtripDrawer.locator(`[data-acw-session-row="${originalRowKey}"] .acw-drawer-row-main`).first()
+  await msg1HistoryRow.waitFor({ state: 'visible', timeout: 8000 })
+  await msg1HistoryRow.click()
+  await mainPane.locator('.uaw-msg-user .uaw-user-text', { hasText: msg1 }).waitFor({ state: 'visible', timeout: 8000 })
+  await acwWin.locator('[data-acw-action="toggle-drawer"]').click()
+
+  // Roundtrip 1: Library -> Agent 工作台 -> Library (unmounts & remounts LibraryPanel + AgentWorkspace!)
+  await page.locator('.lw-top').getByRole('button', { name: 'Agent 工作台' }).click()
+  await page.locator('[data-uaw-keepalive][data-uaw-active="true"]').waitFor({ timeout: 10_000 })
+  await page.locator('[data-uaw-keepalive] .lw-ws-option', { hasText: 'Library' }).first().click()
+  await page.locator('[data-research-desk]').waitFor({ timeout: 10_000 })
+  await acwWin.waitFor({ state: 'visible', timeout: 10_000 })
+  await mainPane.locator('[data-acw-chat-core][data-acw-provider="antigravity"]').waitFor({ timeout: 8000 })
+  await mainPane.locator('.uaw-msg-user .uaw-user-text', { hasText: msg1 }).waitFor({ state: 'visible', timeout: 8000 })
+  await mainPane.locator('.uaw-msg-user .uaw-user-text', { hasText: afterScrollMsg }).waitFor({ state: 'visible', timeout: 8000 })
+  assert.equal(await mainPane.locator('.uaw-msg-user .uaw-user-text', { hasText: tempMsg }).count(), 0, 'Must stay on selected history session, not temp session')
+
+  // Roundtrip 2: Switch Agent 工作台 Hero runtime to Codex -> return to Library -> explicitly opened history session keeps Antigravity!
+  await page.locator('.lw-top').getByRole('button', { name: 'Agent 工作台' }).click()
+  await page.locator('[data-uaw-keepalive][data-uaw-active="true"]').waitFor({ timeout: 10_000 })
+  const heroCodexBtn = page.locator('[data-uaw-hero-agent-switcher] button', { hasText: /Codex/i }).first()
+  if (await heroCodexBtn.isVisible().catch(() => false)) {
+    await heroCodexBtn.click()
+    await page.waitForTimeout(100)
+  }
+  await page.locator('[data-uaw-keepalive] .lw-ws-option', { hasText: 'Library' }).first().click()
+  await page.locator('[data-research-desk]').waitFor({ timeout: 10_000 })
+  await mainPane.locator('[data-acw-chat-core][data-acw-provider="antigravity"]').waitFor({ timeout: 8000 })
+  await mainPane.locator('.uaw-msg-user .uaw-user-text', { hasText: msg1 }).waitFor({ state: 'visible', timeout: 8000 })
+
+  // Roundtrip 3: Full page reload in Library -> sessionStorage restores the exact last-viewed session!
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.locator('[data-research-desk]').waitFor({ timeout: 15_000 })
+  await acwWin.waitFor({ state: 'visible', timeout: 10_000 })
+  await mainPane.locator('[data-acw-chat-core][data-acw-provider="antigravity"]').waitFor({ timeout: 8000 })
+  await mainPane.locator('.uaw-msg-user .uaw-user-text', { hasText: msg1 }).waitFor({ state: 'visible', timeout: 10_000 })
+  assert.equal(await mainPane.locator('.uaw-msg-user .uaw-user-text', { hasText: tempMsg }).count(), 0, 'Reload must still preserve the last-viewed history session')
+  if (shotsDir) await page.screenshot({ path: join(shotsDir, '00-clip-roundtrip-restored.png') })
+
   // TEST 5: Rapid tab switching (`剪藏对话` <-> `自由对话` <-> `新增待读` <-> `整理笔记`) + Queueing while streaming!
   step = 'rapid-tab-switching-and-queueing'
   const slowMsg = '[SLOW_STREAM] 边切换标签边流式输出压测'
